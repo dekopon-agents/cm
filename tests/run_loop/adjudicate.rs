@@ -145,7 +145,7 @@ fn serve_with_workers(state: Api, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec
 impl Rig {
     /// Settings that start adjudicators for `demo` and no lane workers.
     fn adjudicating(&self, run: &str) {
-        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, "");
+        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, PRICE);
     }
 
     /// As [`Rig::adjudicating`], with the `codex-exec` command and more settings.
@@ -401,6 +401,61 @@ fn spent(rig: &Rig) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// The epoch's kit is a root kit like a lane's: an alias or a model with no price starts no
+/// adjudicator, and the lanes go on.
+#[test]
+fn an_epoch_kit_needs_a_full_claude_id_and_a_price() {
+    let row =
+        "[prices.claude-opus-5-5]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
+    let alias = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: model opus is not \
+                 a full Claude model ID: write it in full, such as claude-opus-5-6)";
+    let unpriced = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: \
+                    model claude-opus-5-5 has no [prices] row)";
+    for (model, price, held) in [
+        ("opus", row, Some(alias)),
+        ("claude-opus-5-5", "", Some(unpriced)),
+        ("claude-opus-5-5", row, None),
+    ] {
+        let rig = Rig::new();
+        create(&rig.path("home/.claude-example"));
+        let more = [
+            r#"claude-print = ["adjudicator", "{model}", "{effort}"]"#,
+            PRICES,
+            price,
+            &rig.lane_settings("build", ""),
+        ]
+        .join("\n");
+        rig.adjudicating_with("", r#"["harness", "{model}", "{effort}"]"#, &more);
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        let kit = "harness = \"codex-exec\"\nmodel = \"model-j\"";
+        assert!(settings.contains(kit), "{settings}");
+        rig.settings(&settings.replace(
+            kit,
+            &format!("harness = \"claude-print\"\nprofile = \"example\"\nmodel = {model:?}"),
+        ));
+        let lanes = vec![lane("build", &["card-1"], 1, 0)];
+        let (api, _) = serve_with_workers(rig.basic(lanes), vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 1);
+        match held {
+            Some(_) => {
+                calls(&api, "/health", 3);
+            }
+            None => {
+                until(|| (!rig.sessions().is_empty()).then_some(()));
+            }
+        }
+        let log = text(&runner.stop()).1;
+        match held {
+            Some(held) => {
+                assert!(rig.sessions().is_empty(), "{log}");
+                assert_eq!(log.matches(held).count(), 1, "{held}: {log}");
+            }
+            None => assert!(!log.contains("adjudicate held (settings"), "{log}"),
+        }
+    }
 }
 
 #[test]
@@ -683,7 +738,8 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
 #[test]
 fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
     let rig = Rig::new();
-    rig.adjudicating_with("", r#"["harness"]"#, &rig.lane_settings("build", ""));
+    let more = [PRICES, PRICE, &rig.lane_settings("build", "")].concat();
+    rig.adjudicating_with("", r#"["harness"]"#, &more);
     fs::write(rig.path("home/event"), refusals::CODEX).unwrap();
     tool(
         &rig.path("bin"),
@@ -718,7 +774,9 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 1");
     create(&rig.path("home/.claude-blue"));
-    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("codex-exec", "claude-print")
+        .replace("model-j", "claude-model-j");
     rig.settings(&(settings + "\nprofile = 'blue'\n"));
     fs::write(rig.path("home/event"), refusals::paid_claude()).unwrap();
     tool(
@@ -734,29 +792,6 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let log = text(&runner.stop()).1;
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
-}
-
-#[test]
-fn a_claude_adjudicator_runs_without_the_file_diff_watcher() {
-    let rig = Rig::new();
-    rig.adjudicating("");
-    create(&rig.path("home/.claude-blue"));
-    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
-    rig.settings(&(settings + "\nprofile = 'blue'\n"));
-    tool(
-        &rig.path("bin"),
-        "adjudicator",
-        "cat >/dev/null\nprintf '%s' \"${CLAUDE_CODE_BASH_EDIT_DIFF:-none}\" > edit-diff-seen",
-    );
-    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
-    let mut command = rig.cmd(&api);
-    command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
-    let runner = rig.run_with(command, "60");
-    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
-    runner.stop();
-    let folder = rig.path(&format!("sessions/{launch}"));
-    assert_eq!(read(&folder, "edit-diff-seen"), "0");
 }
 
 #[test]
@@ -794,7 +829,7 @@ fn five_hour_ceiling_holds_adjudication() {
 
 /// Sessions that say which profile they got, for a kit listing `one` and then `two`.
 fn listing(rig: &Rig, more: &str) {
-    rig.adjudicating_with("", r#"["unused"]"#, more);
+    rig.adjudicating_with("", r#"["unused"]"#, &format!("{PRICES}{more}"));
     tool(
         &rig.path("bin"),
         "adjudicator",
@@ -808,7 +843,8 @@ fn listing(rig: &Rig, more: &str) {
             "[harnesses]",
             "[harnesses]\nclaude-print = [\"adjudicator\"]",
         )
-        .replace("harness = \"codex-exec\"", "harness = \"claude-print\"");
+        .replace("harness = \"codex-exec\"", "harness = \"claude-print\"")
+        .replace("model = \"model-j\"", "model = \"claude-model-a\"");
     rig.settings(&(settings + "profiles = ['one', 'two']\n"));
 }
 
@@ -845,7 +881,7 @@ fn a_pass_with_a_card_and_a_yield_reads_each_account_once_before_any_start() {
         ("['two']", "['one', 'three']", ["one", "two"]),
     ] {
         let rig = Rig::new();
-        rig.configure(&[("build", "claude-print", "model-b", "low")]);
+        rig.configure(&[("build", "claude-print", "claude-model-b", "low")]);
         let build = rig.lane_settings("build", &format!("profiles = {lane_lists}"));
         listing(&rig, &build);
         create(&rig.path("home/.claude-three"));

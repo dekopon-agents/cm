@@ -412,7 +412,6 @@ pub async fn take(
             .await?;
             Some(types::ChildBody {
                 file,
-                follows: None,
                 front: true,
                 lane: lane.into(),
             })
