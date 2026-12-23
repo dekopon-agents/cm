@@ -982,6 +982,17 @@ pub(crate) fn draft_body(file: &Path, at: &Oid) -> Result<FileBody, Error> {
     Ok(file_body(path, at, text))
 }
 
+/// `path` in the checkout at `root` as the disk has it, committed or not. In a commit's place
+/// it carries the blob id of its bytes, which changes with them, so an edited file never goes
+/// under a commit that holds other bytes. Nothing is written to the checkout.
+pub(crate) fn on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
+    let (_, text) = read_draft(&root.join(path))?;
+    let args = ["hash-object", "--no-filters", "--stdin"];
+    let id = with_input(root, &args, Class::Local, text.as_bytes())?;
+    let id = Oid::parse(&id).map_err(|why| failed(root, &args, why))?;
+    Ok(file_body(path.to_owned(), &id, text))
+}
+
 fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
     let shown = file.display();
     let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;

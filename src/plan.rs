@@ -4,12 +4,14 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod preview;
 mod sweep;
 mod trail;
 mod why;
 pub use first::first;
 pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
+pub use preview::preview;
 pub use sweep::repin_behind;
 pub use why::why;
 

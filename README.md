@@ -141,7 +141,19 @@ cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain
 
 ## Changing an epoch's lanes
 
-Edit the epoch's lane table, merge it to `origin/main`, pull, then apply it:
+Edit the epoch's lane table or a template, rule or skill it names, and look at what its workers
+would be handed before you publish it:
+
+```sh
+cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/card-9.md
+```
+
+cm reads the table, the files it names and the card from the disk, committed or not, and writes
+nothing. With the read token it follows that one card down that one lane and prints a line for each
+claim: the lane, the card, its kind, and the packet's size in bytes or `no packet`. `--json` has the
+packet texts. The card's `relies_on` must be empty.
+
+Then merge the table to `origin/main`, pull, and apply it:
 
 ```sh
 cm --epoch demo epoch apply epochs/demo.toml

@@ -437,8 +437,34 @@ enum EpochCommand {
     /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
     /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
     /// no live card, and its name can't be used again in that epoch.
+    ///
+    /// To look first, `cm epoch preview` shows the packets the table would hand out, from the
+    /// files on disk.
     #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
+    /// Show the packets a lane table would hand out as one card goes down one lane (read).
+    ///
+    /// Writes nothing, here or in the API. The table, every file it names and the card are read
+    /// from the disk, committed or not, so an edit is seen before it is published. The epoch
+    /// need not have the table or the card.
+    ///
+    /// Prints one line a claim, in the order the claims are made: the lane, the card, its kind,
+    /// and the packet's size in bytes or `no packet`. --json has the packet texts. It follows
+    /// one card down one lane: run it again for another.
+    #[command(
+        after_help = "For example:\n  cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/card-9.md"
+    )]
+    Preview {
+        /// The lane table.
+        table: PathBuf,
+        /// The lane the card goes down.
+        #[arg(long)]
+        lane: Id,
+        /// The card's file, named `<card>.md`. The lane must fit it, and its relies_on must be
+        /// empty: the preview holds no other card.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,
     /// Prune a closed epoch's events (admin).
@@ -839,6 +865,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
+        Command::Epoch(EpochCommand::Preview { table, lane, file }) => {
+            plan::preview(&ctx, &table, &lane, &file).await
+        }
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
