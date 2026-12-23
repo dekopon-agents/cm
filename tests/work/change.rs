@@ -1,0 +1,200 @@
+//! What a pull request's reviewer reads after its packet, and that no other claim gets it.
+
+use super::*;
+use sha2::{Digest, Sha256};
+
+const PACKET: &str = "Do the work.\n";
+const JUDGED: &str = r#"cat > "$SEEN"
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
+
+struct Pull {
+    dir: tempfile::TempDir,
+    work: PathBuf,
+    tokens: PathBuf,
+    main: String,
+    head: String,
+}
+
+impl Pull {
+    /// A branch that writes `files`, cut before main's newest commit.
+    fn new(files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "review", FILES);
+        let head = branch(&work, &base, files);
+        let main = commit(&work, &[("later.txt", "main moved\n")], "later");
+        Self {
+            dir,
+            work,
+            tokens,
+            main,
+            head,
+        }
+    }
+
+    fn claim(&self, kind: &str) -> Value {
+        judging(reply(kind, "claim-1", &self.main, FAR), &self.head)
+    }
+
+    /// Runs `script` as the claim's worker. What it wrote to `$SEEN`, and cm's output.
+    fn run(&self, claim: Value, script: &str) -> (String, Output) {
+        let api = api(claim, |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let seen = self.dir.path().join("seen");
+        let env = [("SEEN", seen.to_str().unwrap())];
+        let api = (api.url.as_str(), self.tokens.as_path());
+        let out = run(api, &self.work, "review", &[], script, &env, None);
+        (std::fs::read_to_string(seen).unwrap(), out)
+    }
+
+    fn attempts(&self) -> Vec<Value> {
+        attempts(&self.tokens.join("state"))
+    }
+}
+
+/// Pushes a commit of `files` on `base` to a branch, and goes back to main.
+pub(super) fn branch(work: &Path, base: &str, files: &[(&str, &str)]) -> String {
+    sh(work, &["checkout", "-q", "--detach", base]);
+    for (path, text) in files {
+        std::fs::write(work.join(path), text).unwrap();
+    }
+    sh(work, &["add", "--all"]);
+    sh(work, &["commit", "-qm", "change"]);
+    sh(
+        work,
+        &["push", "-q", "origin", "HEAD:refs/heads/card/demo/card-1"],
+    );
+    let head = sh(work, &["rev-parse", "HEAD"]);
+    sh(work, &["checkout", "-q", "main"]);
+    head
+}
+
+/// `claim` as one that judges a pull request at `head`, its packet's hash given.
+pub(super) fn judging(mut claim: Value, head: &str) -> Value {
+    claim["judges"] = json!({"kind": "pull", "patch": "0".repeat(40), "head": head,
+        "pull": "https://forge.example.invalid/o/r/pull/1"});
+    claim["hash"] = json!(sha256(PACKET));
+    claim
+}
+
+fn sha256(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
+    let pull = Pull::new(&[("src.txt", "a\nb\n"), ("new.txt", "new\n")]);
+    let (seen, out) = pull.run(pull.claim("review"), JUDGED);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let added = seen.strip_prefix(PACKET).unwrap();
+    assert!(
+        added.starts_with("\n\nThis is the change's diff and every touched file"),
+        "{added}"
+    );
+    let at = [
+        &format!("`git diff {}...{}`", pull.main, pull.head),
+        "diff --git a/src.txt b/src.txt",
+        "+b\n",
+        "`new.txt` at the head",
+        "     1\tnew\n",
+        "`src.txt` at the head",
+        "     1\ta\n     2\tb\n",
+    ]
+    .map(|part| {
+        added
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {added}"))
+    });
+    assert!(at.is_sorted(), "{at:?} {added}");
+    // Main's own commit is no part of the change.
+    assert!(!added.contains("later.txt"), "{added}");
+    let packet = std::fs::read_to_string(pull.work.join(".cm/packet.md")).unwrap();
+    assert_eq!(packet, PACKET);
+    let rows = pull.attempts();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["packet_sha256"], sha256(PACKET));
+    assert_eq!(rows[0]["added_bytes"], added.len());
+}
+
+#[test]
+fn a_review_taken_up_again_sends_the_same_text_after_main_moves() {
+    let pull = Pull::new(&[("src.txt", "b\n")]);
+    let stopped = r#"cat > "$SEEN"; kill -KILL "$PPID"; sleep 10"#;
+    let (first, out) = pull.run(pull.claim("review"), stopped);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(first.contains("diff --git a/src.txt"), "{first}");
+    let tree = format!("{}^{{tree}}", pull.main);
+    let moved = ["commit-tree", &tree, "-p", &pull.main, "-m", "moved"];
+    let moved = sh(&pull.work, &moved);
+    let to_main = format!("{moved}:refs/heads/main");
+    sh(&pull.work, &["push", "-q", "origin", &to_main]);
+    let mut again = pull.claim("review");
+    again["repeated"] = json!(true);
+    let (second, out) = pull.run(again, JUDGED);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(first, second);
+    let rows = pull.attempts();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["added_bytes"], rows[1]["added_bytes"]);
+}
+
+#[test]
+fn a_change_that_cannot_be_built_leaves_the_review_its_packet() {
+    let large = "x\n".repeat(60_000);
+    let pull = Pull::new(&[("large.txt", &large)]);
+    // Git refuses the diff of a head that shares no history with main.
+    let tree = format!("{}^{{tree}}", pull.head);
+    let orphan = sh(&pull.work, &["commit-tree", &tree, "-m", "orphan"]);
+    let branch = format!("{orphan}:refs/heads/orphan");
+    sh(&pull.work, &["push", "-q", "origin", &branch]);
+    let unrelated = judging(pull.claim("review"), &orphan);
+    for (claim, why) in [
+        (pull.claim("review"), "exceed the 120000 B trunk cap"),
+        (unrelated, "no merge base"),
+    ] {
+        std::fs::remove_dir_all(pull.work.join(".cm")).ok();
+        let (seen, out) = pull.run(claim, JUDGED);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(seen, PACKET);
+        let (_, stderr) = text(&out);
+        let said: Vec<_> = stderr
+            .lines()
+            .filter(|l| l.contains("the change's diff"))
+            .collect();
+        assert_eq!(said.len(), 1, "{stderr}");
+        assert!(said[0].starts_with("cm work: card-1~review~1: the reviewer gets the packet"));
+        assert!(said[0].ends_with(why), "{stderr}");
+    }
+    assert!(pull.attempts().iter().all(|row| row["added_bytes"] == 0));
+}
+
+#[test]
+fn other_claims_send_the_packet_alone() {
+    let pull = Pull::new(&[("src.txt", "b\n")]);
+    let mut commit = pull.claim("review");
+    commit["judges"] = json!({"kind": "commit", "commit": pull.head});
+    let mut work = pull.claim("work");
+    work["judges"] = Value::Null;
+    let mut bug = pull.claim("bug");
+    bug["judges"] = Value::Null;
+    let ask = r#"cat > "$SEEN"; printf '{"ask":"decision"}' > .cm/result.json"#;
+    for (case, claim, script) in [
+        ("commit", commit, JUDGED),
+        ("ship", pull.claim("ship"), JUDGED),
+        ("preflight", pull.claim("preflight"), JUDGED),
+        ("bug", bug, ask),
+        ("work", work, ask),
+    ] {
+        std::fs::remove_dir_all(pull.work.join(".cm")).ok();
+        let (seen, out) = pull.run(claim, script);
+        assert!(out.status.success(), "{case}: {:?}", text(&out));
+        assert_eq!(seen, PACKET, "{case}");
+        assert!(!text(&out).1.contains("diff"), "{case}: {:?}", text(&out));
+    }
+    let rows = pull.attempts();
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row["added_bytes"] == 0), "{rows:?}");
+}

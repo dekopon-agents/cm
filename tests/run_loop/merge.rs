@@ -29,6 +29,7 @@ test "$1 $2" = "model-a high"
 test "$(git branch --show-current)" = card/demo/card-1
 test "$(git rev-parse HEAD)" = "$ACCEPTED"
 test -z "$(git status --porcelain)"
+cmp - .cm/packet.md
 if git merge --no-ff -m 'Merge main into this branch' origin/main; then exit 2; fi
 test "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse origin/main)"
 printf '%s\n' "${RESOLUTION:-resolved}" > source

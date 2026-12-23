@@ -1,6 +1,6 @@
 //! A standalone review. Only cm supplies the subject, the spend and the gate flag.
 
-mod trunk;
+pub(crate) mod trunk;
 
 use std::fmt;
 use std::fs;

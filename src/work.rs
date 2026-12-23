@@ -20,7 +20,8 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
-use crate::reason::{Decision, Flag, Reason};
+use crate::reason::{Decision, Flag, Reason, one_line};
+use crate::review::trunk;
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
@@ -2734,6 +2735,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
         merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
     });
+    // Built once, so a retry after a refusal reads the same text.
+    let change = change(dir, &file);
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -2793,6 +2796,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     OnRefusal::Retry => None,
                     OnRefusal::Ask(previous) => previous.as_ref(),
                 },
+                added: change.as_deref(),
             },
             || Ok(()),
         )
@@ -2920,6 +2924,30 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ok(kind) => trace.outcome(kind),
         }
         return ctx.answer(&written);
+    }
+}
+
+/// What a pull request's reviewer reads after the packet: the change against main's tip as
+/// fetched for the claim. A review whose text cannot be built goes on without it.
+fn change(dir: &Path, file: &ClaimFile) -> Option<String> {
+    let (CardKind::Review, Some(types::RevisionBody::PullBody(pull))) =
+        (file.card_kind, &file.judges)
+    else {
+        return None;
+    };
+    match worktree::replied(&pull.head, "judged commit")
+        .and_then(|head| trunk::build(dir, &file.tip, &head, None, trunk::CAP))
+    {
+        // A packet need not end with a line break.
+        Ok(text) => Some(format!("\n\n{text}")),
+        Err(error) => {
+            eprintln!(
+                "cm work: {}: the reviewer gets the packet without the change's diff and files: {}",
+                file.card,
+                one_line(&error.to_string())
+            );
+            None
+        }
     }
 }
 
