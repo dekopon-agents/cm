@@ -153,7 +153,6 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         card,
         base: None,
         worktree: None,
-        reap: Vec::new(),
         direct: false,
     };
     let taken = take(ctx, &claim, &launch, super::Take::Claim, None, None, &[]).await?;

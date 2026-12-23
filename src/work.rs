@@ -45,9 +45,6 @@ pub struct ClaimArgs {
     /// Put this worktree on the card's commit and lay out `.cm/` there.
     #[arg(long, requires = "card")]
     worktree: Option<PathBuf>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long, requires = "worktree")]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long, requires = "worktree")]
@@ -539,7 +536,6 @@ async fn delivered(
         let trace = Reserved::new();
         return answered(held, signer, &report, launch, &trace, api::patience()).await;
     };
-    worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
         dir: Some(dir),
         launch: &file.launch,
@@ -1081,7 +1077,6 @@ impl ClaimRequest<'_> {
     async fn send_for_clone<'a>(
         &mut self,
         dir: &Path,
-        reap: &[String],
         origins: &'a CloneOrigins,
         mode: Take<'_>,
     ) -> Result<(Option<types::ClaimReply>, Option<(&'a str, Oid)>), Error> {
@@ -1115,7 +1110,7 @@ impl ClaimRequest<'_> {
         };
         let (main, fresh) = mode
             .clone_into(dir, origin, origins.references.of(origin))
-            .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
+            .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
             .inspect_err(|error| {
                 setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
             })?;
@@ -1126,11 +1121,10 @@ impl ClaimRequest<'_> {
     async fn claim_then_clone(
         &mut self,
         dir: &Path,
-        reap: &[String],
         origins: &CloneOrigins,
         mode: Take<'_>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, client_tip) = self.send_for_clone(dir, reap, origins, mode).await?;
+        let (reply, client_tip) = self.send_for_clone(dir, origins, mode).await?;
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
@@ -1161,7 +1155,7 @@ impl ClaimRequest<'_> {
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
                     None => match clone_after_claim(dir, origins, origin, mode) {
-                        Ok(()) => ready_tip(dir, reap, mode)
+                        Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
                             .map_err(|why| (clone_setup(why), Some(dir))),
                         Err((why, site)) => Err((clone_setup(why), site)),
@@ -1307,8 +1301,8 @@ fn clone_after_claim<'a>(
     })
 }
 
-fn ready_tip(dir: &Path, reap: &[String], mode: Take<'_>) -> Result<Oid, Error> {
-    worktree::ready(dir, reap, mode.manual())?;
+fn ready_tip(dir: &Path) -> Result<Oid, Error> {
+    worktree::ready(dir)?;
     crate::git::main_tip(dir)
 }
 
@@ -1382,7 +1376,7 @@ async fn take(
         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
     };
     let pending_checkout = match existing {
-        Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
+        Some(dir) => worktree::ready(dir).inspect_err(before_claim)?,
         None => manual && clone.is_some(),
     };
     // Both a printed retry and a hand claim can reach a pending clone while
@@ -1436,11 +1430,7 @@ async fn take(
         plan,
     };
     let acquired = match clone {
-        Some((dir, origins)) => {
-            request
-                .claim_then_clone(dir, &args.reap, origins, mode)
-                .await
-        }
+        Some((dir, origins)) => request.claim_then_clone(dir, origins, mode).await,
         None => {
             let base = tip
                 .as_ref()
@@ -1475,7 +1465,7 @@ async fn take(
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
-            reap: args.reap.clone(),
+            reap: Vec::new(),
             tip: main.clone(),
             direct: args.direct,
             card: claimed.card.clone(),
@@ -1558,11 +1548,6 @@ async fn take(
             if !already_laid {
                 merge_tip =
                     worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
-                if pending {
-                    args.reap
-                        .iter()
-                        .try_for_each(|path| worktree::reapable(dir, path))?;
-                }
                 worktree::lay_out(dir, &file, packet)?;
             }
             if pending {
@@ -1592,8 +1577,6 @@ async fn take(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
             );
-            // Setup may not have written the claim file. Leave any existing work alone.
-            file.reap.clear();
             let held = Held::Worktree {
                 dir: dir.clone(),
                 file: Box::new(file),
@@ -2451,10 +2434,12 @@ pub struct ChildArgs {
     /// The child's lane.
     #[arg(long)]
     on: Id,
+    /// The child's card file. Without `--at`, `<cards folder>/<epoch>/<id>.md` in any checkout.
     #[arg(long)]
     file: PathBuf,
+    /// A commit origin's main holds the file at. Without it, cm puts the file on main itself.
     #[arg(long)]
-    at: String,
+    at: Option<String>,
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
@@ -2463,6 +2448,11 @@ pub struct ChildArgs {
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
+    // First, since the line check can push a stop card.
+    let source = match args.at {
+        Some(at) => ChildFile::Registered(at),
+        None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
+    };
     // A child on a person's lane is no version of any line: nothing more is read for it.
     if !crate::board::PEOPLE
         .iter()
@@ -2479,21 +2469,72 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         })
         .await?;
     }
+    // The client next: without the lane's token, nothing is pushed.
+    let client = held.client(Signer::Lane)?;
+    let (file, published) = match source {
+        ChildFile::Registered(at) => (crate::git::registered(&args.file, &at)?, None),
+        ChildFile::Draft(draft) => {
+            let file = crate::git::publish_child(&draft)?;
+            let published = (file.path.clone(), file.commit.clone());
+            (file, Some(published))
+        }
+    };
     let body = types::ChildBody {
-        file: crate::git::registered(&args.file, &args.at)?,
+        file,
         follows: None,
         front: args.front,
         lane: args.on.to_string(),
     };
-    let client = held.client(Signer::Lane)?;
-    ctx.answer(&call!(
+    let created = call!(
         client,
         create_child,
         held.epoch().as_str(),
         held.claim(),
         card.as_str(),
         &body
-    )?)
+    );
+    match (created, published) {
+        (Ok(created), _) => ctx.answer(&created),
+        (Err(why), Some((path, commit))) => Err(Error::ChildUnregistered {
+            path,
+            commit,
+            why: Box::new(why),
+        }),
+        (Err(why), None) => Err(why),
+    }
+}
+
+/// Where a child's file comes from: a commit main holds (`--at`), or the checkout.
+enum ChildFile {
+    Registered(String),
+    Draft(crate::git::Draft),
+}
+
+/// The child's file, read once, and refused with every reason it is not `card`'s: its path,
+/// its folder on origin's main, and its header. Once pushed it could not be corrected.
+fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, Error> {
+    let draft = crate::git::Draft::anywhere(file)?;
+    let path = draft.path();
+    let own = format!("{epoch}/{card}.md");
+    let mut whys = Vec::new();
+    if path != own && !path.ends_with(&format!("/{own}")) {
+        whys.push(format!("this card's file is <cards folder>/{own}"));
+    } else if !draft.folder_on_main()? {
+        whys.push(format!(
+            "origin's main holds no such folder: a card goes in the {epoch}/ folder main already has"
+        ));
+    }
+    whys.extend(crate::plan::unfit(
+        draft.text(),
+        &format!("cmrn:{epoch}:card/{card}"),
+    ));
+    match whys.is_empty() {
+        true => Ok(draft),
+        false => Err(Error::Input(format!(
+            "{path}: {}: nothing was pushed or registered. Correct the file and run this again",
+            whys.join("; ")
+        ))),
+    }
 }
 
 #[derive(clap::Args)]
@@ -2538,9 +2579,6 @@ pub struct Worker {
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long)]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long)]
@@ -2600,12 +2638,6 @@ impl WorkerConfig {
         if worker.direct {
             command.push("--direct".to_owned());
         }
-        command.extend(
-            worker
-                .reap
-                .iter()
-                .map(|path| format!("--reap={}", shell_word(path))),
-        );
         Ok(command.join(" "))
     }
 }
@@ -2721,7 +2753,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         card: worker.card,
         base: None,
         worktree: Some(dir.clone()),
-        reap: worker.reap,
         direct: worker.direct || plan.adopts,
     };
     if loop_worker {

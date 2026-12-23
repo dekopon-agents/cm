@@ -547,7 +547,76 @@ pub fn literal(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     bytes(dir, &all)
 }
 
-/// The one way cm asks whether Git ignores `path` as a folder. `check-ignore` takes no
+/// A single -f protects a whole untracked checkout, but Git still visits
+/// its contents if the outer index tracks a file there. Negate the checkout
+/// and everything below it, including checkouts with a broken .git pointer.
+/// `rules` are the folders that hold a .gitignore, which stays too.
+pub(crate) fn clean_ignored(
+    dir: &Path,
+    nested: &[PathBuf],
+    rules: &[PathBuf],
+) -> Result<(), Error> {
+    let mut paths = std::collections::BTreeSet::new();
+    let checkouts = nested.iter().map(|dir| (dir, true));
+    let rules = rules.iter().map(|dir| (dir, false));
+    for (kept, checkout) in checkouts.chain(rules) {
+        let relative = kept
+            .strip_prefix(dir)
+            .map_err(|e| Error::Input(e.to_string()))?;
+        for path in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            paths.insert((path, checkout && path == relative));
+        }
+    }
+    let mut patterns = Vec::new();
+    let mut opened = std::collections::BTreeSet::new();
+    for (path, checkout) in paths {
+        let name = path
+            .to_str()
+            .ok_or_else(|| Error::Input(format!("kept path {} is not UTF-8", path.display())))?;
+        let literal = name
+            .replace('\\', "\\\\")
+            .replace('*', "\\*")
+            .replace('?', "\\?")
+            .replace('[', "\\[");
+        patterns.push(format!("!/{literal}/"));
+        if checkout {
+            patterns.push(format!("!/{literal}/**"));
+        } else if !path
+            .iter()
+            .next()
+            .is_some_and(|root| root.eq_ignore_ascii_case(".cm"))
+            // Parents come first, and an opened one ignores all its children.
+            && (path.parent().is_some_and(|parent| opened.contains(parent))
+                || holds(
+                    dir,
+                    &[
+                        "check-ignore",
+                        "-q",
+                        "--no-index",
+                        "--",
+                        &format!("./{name}"),
+                    ],
+                )?)
+        {
+            opened.insert(path);
+            // Git cannot re-include a child of an ignored directory. Open
+            // that directory but keep its other children ignored. No trailing
+            // slash on the probe: "dir/*" need not ignore dir itself.
+            patterns.push(format!("/{literal}/*"));
+        }
+    }
+    let mut args = vec!["clean", "-dfqX", "-e", "!/.cm/", "-e", "!/.cm/*"];
+    for pattern in &patterns {
+        args.extend(["-e", pattern]);
+    }
+    // An ignored .gitignore can be all that makes untracked work visible to
+    // the next sweep and to a retry. Last, so no pattern above overrides it.
+    // Below an ignored folder it needs the folder opened, as `rules` are above.
+    args.extend(["-e", "!.gitignore"]);
+    bytes(dir, &args).map(drop)
+}
+
+/// Whether Git ignores a folder. `check-ignore` takes no
 /// literal pathspecs, so the path starts with `./`, which no magic does.
 pub fn ignored(dir: &Path, path: &str) -> Result<bool, Error> {
     holds(dir, &["check-ignore", "-q", "--", &format!("./{path}/")])
@@ -708,6 +777,76 @@ pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Er
             run_class(dir, args, class)
         }
     })
+}
+
+/// Prove reachability from current origin tips, never stale tracking refs.
+pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
+    let args = [
+        "ls-remote",
+        "--refs",
+        "origin",
+        "refs/heads/*",
+        "refs/tags/*",
+        "refs/pull/*/head",
+    ];
+    let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    let mut tips = String::new();
+    for line in listed.lines() {
+        let (id, _) = line
+            .split_once('\t')
+            .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
+        let tip = Oid::parse(id).map_err(|why| failed(dir, &args, why))?;
+        tips.push_str(&format!("{tip}\n"));
+    }
+
+    // rev-list --reflog includes tracking logs even with --exclude. Walk
+    // local reflogs explicitly so an unrelated deleted branch cannot pin us.
+    let exclude = "--exclude=refs/remotes/*";
+    let logs = git(dir, &["reflog", "show", "--format=%H", exclude, "--all"])?;
+    let mut revisions = String::new();
+    for line in logs.lines() {
+        let id = Oid::parse(line).map_err(Error::Input)?;
+        revisions.push_str(&format!("{id}\n"));
+    }
+    let revs = ["rev-list", "-1", "HEAD", exclude, "--all", "--stdin", "--"];
+
+    // A pull request may be the only ref left after a squash merge. First
+    // try the advertised tips already here, to avoid downloading the whole
+    // pull request history into every disposable clone.
+    let probe = ["cat-file", "--batch-check=%(objectname)"];
+    let mut missing = String::new();
+    for line in with_input(dir, &probe, Class::Local, tips.as_bytes())?.lines() {
+        if let Some(id) = line.strip_suffix(" missing") {
+            let id = Oid::parse(id).map_err(Error::Input)?;
+            missing.push_str(&format!("{id}\n"));
+        } else {
+            let id = Oid::parse(line).map_err(Error::Input)?;
+            revisions.push_str(&format!("^{id}\n"));
+        }
+    }
+    let mut commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
+    if !commit.is_empty() && !missing.is_empty() {
+        // Fetch without moving refs in a clone we may need to keep.
+        let fetch = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--stdin",
+            "origin",
+        ];
+        with_input(dir, &fetch, Class::Network, missing.as_bytes())?;
+        for id in missing.lines() {
+            revisions.push_str(&format!("^{id}\n"));
+        }
+        commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
+    }
+    match commit.is_empty() {
+        true => Ok(None),
+        false => Oid::parse(&commit).map(Some).map_err(Error::Input),
+    }
 }
 
 /// Whether `origin` has the branch: `ls-remote` read for that full name exactly.
@@ -905,9 +1044,9 @@ fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
     Ok((mode, text))
 }
 
-/// A card file named on the command line, read once and checked, for `publish`: the
-/// checkout it is in, its path from the root, and its bytes as read. The checkout must be on
-/// `main`, and the file a regular UTF-8 file.
+/// A card file named on the command line, read once and checked, for `publish` or
+/// `publish_child`: the checkout it is in, its path from the root, and its bytes as read. The
+/// file must be a regular UTF-8 file.
 pub struct Draft {
     root: PathBuf,
     path: String,
@@ -916,9 +1055,20 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// A draft in a checkout on `main`.
     pub fn read(file: &Path) -> Result<Self, Error> {
         let (root, path) = locate(file)?;
         on_main(&root)?;
+        Self::at(root, path, file)
+    }
+
+    /// A draft in any checkout, detached or on any branch.
+    pub fn anywhere(file: &Path) -> Result<Self, Error> {
+        let (root, path) = locate(file)?;
+        Self::at(root, path, file)
+    }
+
+    fn at(root: PathBuf, path: String, file: &Path) -> Result<Self, Error> {
         let (mode, text) = read_draft(file)?;
         Ok(Self {
             root,
@@ -935,6 +1085,20 @@ impl Draft {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// Whether origin's main, fetched now, holds the folder the draft is in.
+    pub fn folder_on_main(&self) -> Result<bool, Error> {
+        holds_folder(&self.root, &main_tip(&self.root)?, &self.path)
+    }
+}
+
+/// Whether `commit` holds the folder `path` is in, as a folder. The root is none.
+fn holds_folder(root: &Path, commit: &Oid, path: &str) -> Result<bool, Error> {
+    let Some((folder, _)) = path.rsplit_once('/') else {
+        return Ok(false);
+    };
+    let args = ["ls-tree", "--full-tree", commit.as_str(), "--", folder];
+    Ok(literal(root, &args)?.starts_with(b"040000 tree "))
 }
 
 /// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
@@ -955,6 +1119,19 @@ pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
     land(root, path, text.as_bytes(), mode, Checkout::Follows)
 }
 
+/// As [`publish`], for a child's card file, without moving the checkout, which may be detached
+/// or on any branch. Each tip it commits on must already hold the file's folder.
+pub fn publish_child(draft: &Draft) -> Result<FileBody, Error> {
+    let bytes = draft.text.as_bytes();
+    land(
+        &draft.root,
+        &draft.path,
+        bytes,
+        draft.mode,
+        Checkout::StaysInFolder,
+    )
+}
+
 /// What a commit put on origin's main does to the checkout it was made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Checkout {
@@ -963,6 +1140,8 @@ enum Checkout {
     Follows,
     /// Nothing moves: a detached worktree, or one on another branch, can file too.
     Stays,
+    /// As `Stays`, and nothing is committed on a tip that lacks the file's folder.
+    StaysInFolder,
 }
 
 /// `text` as `path` alone on origin's main, as [`publish`] puts a card file there, without
@@ -986,10 +1165,18 @@ fn land(
             let held = revision(root, path, &tip)?;
             return match held.hash == sha256(bytes) {
                 true => revision(root, path, &last_change(root, &tip, path)?),
-                false => Err(Error::Input(
-                    "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
-                )),
+                false => Err(Error::Input(match checkout {
+                    Checkout::Follows | Checkout::Stays => "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
+                    Checkout::StaysInFolder => format!(
+                        "origin's main already holds {path} with other content, and a file on main is never edited: nothing was pushed or registered. Write this card under a new id"
+                    ),
+                })),
             };
+        }
+        if checkout == Checkout::StaysInFolder && !holds_folder(root, &tip, path)? {
+            return Err(Error::Input(format!(
+                "origin's main no longer holds the folder of {path}: nothing was pushed or registered. Put the file in a folder main holds and run this again"
+            )));
         }
         if checkout == Checkout::Follows {
             can_follow(root, &tip)?;
@@ -1119,15 +1306,19 @@ fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
 /// file again, and with no `.gitattributes` filter.
 fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
     let args = ["hash-object", "-w", "--no-filters", "--stdin"];
-    let out = command(root, Class::Local)?.args(args).start(
-        &shown(root, &args),
+    with_input(root, &args, Class::Local, bytes)
+}
+
+fn with_input(root: &Path, args: &[&str], class: Class, bytes: &[u8]) -> Result<String, Error> {
+    let out = command(root, class)?.args(args).start(
+        &shown(root, args),
         Mode::Run {
-            class: Class::Local,
+            class,
             shorter: None,
             stdin: Some(bytes),
         },
     )?;
-    checked_text(root, &args, out)
+    checked_text(root, args, out)
 }
 
 /// The checkout at `root` has `main` checked out.

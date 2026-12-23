@@ -201,6 +201,16 @@ Example settings.toml prices in USD per million tokens
     /// Write a child card under a bug or carding card's claim (work and read tokens; plan to
     /// file a stopped line's stop card). A child joins its line, and a line refused twice
     /// registers nothing, as `card create`.
+    ///
+    /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
+    /// commit on main's tip holding that file alone, whatever else the checkout changed. The
+    /// checkout may be detached or a second clone, and does not move. The file must be
+    /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
+    /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
+    /// is refused before anything is pushed.
+    #[command(
+        after_help = "For example, under a bug card's claim:\n  cm child --worktree . --launch <launch id> --on build --file cards/rain/topic-2.md --front"
+    )]
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
     Demand,

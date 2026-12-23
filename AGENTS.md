@@ -19,7 +19,7 @@ cargo build --locked && .github/scripts/check-binary.sh target/debug/cm <Cargo.t
 CI also builds `x86_64-unknown-linux-musl`, which needs `musl-gcc`.
 
 `.github/workflows/mac.yml` (job "macOS tests") runs the tests of the code only a Mac runs, on pull
-requests and on `main`: `cargo test --locked --bin cm --test work --test reap`.
+requests and on `main`: `cargo test --locked --bin cm --test work`.
 
 Before you report, run these:
 
