@@ -1059,6 +1059,28 @@ deletions. Review returns count review verdicts requesting a fix. If another
 card submitted the same pull request first, its name appears beside the total
 so you can look up its work separately.
 
+### A child card's file
+
+`cm child` registers a card under a bug or carding card's claim. Without `--at` it publishes the
+card's file itself, so the worker commits and pushes nothing:
+
+```sh
+cm child --worktree . --launch "$launch" --on build --file cards/rain/topic-2.md --front
+```
+
+cm reads the file once, commits those bytes alone on the fetched tip of origin's main, pushes
+without force, and registers the child at that commit. The checkout the file is in may be
+detached or a second clone. It does not move, and nothing else changed in it is published. If main
+moved, cm pushes once more. If it moved again, nothing is registered: run the command again.
+
+Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
+`<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
+lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
+
+If the push lands and the registration doesn't, cm prints the commit. Run the command again with
+`--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
+a file on main is never edited. `--at` registers any file a commit on origin's main holds.
+
 ### A card line refused twice
 
 A card line is every work card whose id, less one trailing `-<digits>`, is the same

@@ -7,7 +7,7 @@ mod moves;
 mod trail;
 mod why;
 pub use first::first;
-pub(crate) use header::Header;
+pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
 pub use why::why;
 
@@ -192,11 +192,9 @@ fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Err
         Err(why) => why.to_string(),
         Ok(header) => {
             let own = format!("cmrn:{epoch}:card/{card}");
-            match header.name {
-                Some(name) if !same(&name, &own) => {
-                    format!("its header names {name}, and this card is {own}")
-                }
-                Some(_) | None => return Ok(()),
+            match header.name.and_then(|name| header::misnamed(&name, &own)) {
+                Some(why) => why,
+                None => return Ok(()),
             }
         }
     };
