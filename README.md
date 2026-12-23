@@ -715,8 +715,9 @@ tags and pull request heads, so a squash merge can leave proof of publication
 even after the branch is deleted. Remote-tracking refs alone prove nothing.
 The same cleanup applies to individual clones in an adjudicator session. Session
 notes and records stay. Ship clones and hand-launched workers are exempt.
-Cleanup stops between clones once it has taken 30 seconds of a pass, and the next pass goes on
-with the clones it did not reach, so old clones or a slow origin don't hold up starts.
+A pass clears every clone's scratch before it removes the first clone. Cleanup stops between
+clones once it has taken 30 seconds of a pass, and the next pass goes on with the clones it did
+not reach, so old clones or a slow origin don't hold up starts.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one

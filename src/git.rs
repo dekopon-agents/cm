@@ -718,12 +718,16 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     ];
     let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
     let mut tips = String::new();
+    let mut branches = std::collections::BTreeSet::new();
     for line in listed.lines() {
-        let (id, _) = line
+        let (id, name) = line
             .split_once('\t')
             .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
         let tip = Oid::parse(id).map_err(|why| failed(dir, &args, why))?;
         tips.push_str(&format!("{tip}\n"));
+        if name.starts_with("refs/heads/") {
+            branches.insert(tip.to_string());
+        }
     }
 
     // rev-list --reflog includes tracking logs even with --exclude. Walk
@@ -741,18 +745,27 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     // try the advertised tips already here, to avoid downloading the whole
     // pull request history into every disposable clone.
     let probe = ["cat-file", "--batch-check=%(objectname)"];
-    let mut missing = String::new();
+    let mut missing = [String::new(), String::new()];
     for line in with_input(dir, &probe, Class::Local, tips.as_bytes())?.lines() {
         if let Some(id) = line.strip_suffix(" missing") {
             let id = Oid::parse(id).map_err(Error::Input)?;
-            missing.push_str(&format!("{id}\n"));
+            let branch = branches.contains(id.as_str());
+            missing[usize::from(!branch)].push_str(&format!("{id}\n"));
         } else {
             let id = Oid::parse(line).map_err(Error::Input)?;
             revisions.push_str(&format!("^{id}\n"));
         }
     }
     let mut commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
-    if !commit.is_empty() && !missing.is_empty() {
+    // Branches first: they settle most clones, and every pull request's history is a far
+    // bigger download.
+    for missing in missing {
+        if commit.is_empty() {
+            break;
+        }
+        if missing.is_empty() {
+            continue;
+        }
         // Fetch without moving refs in a clone we may need to keep.
         let fetch = [
             "fetch",
