@@ -735,3 +735,36 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
 }
+
+#[test]
+fn five_hour_ceiling_holds_adjudication() {
+    for (settings, script, _) in common::five_hour_cases() {
+        let rig = Rig::new();
+        rig.adjudicating("");
+        if let Some(settings) = settings {
+            let base = fs::read_to_string(rig.path("settings.toml")).unwrap();
+            rig.settings(&format!("{settings}\n{base}"));
+        }
+        tool(&rig.path("bin"), "codexbar", &script);
+        let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 1);
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            r#"printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":101}}}]'"#,
+        );
+        calls(&api, "/health", 2);
+        let log = text(&runner.stop()).1;
+        assert!(rig.sessions().is_empty(), "{log}");
+        assert_eq!(log.matches("cm run: adjudicate held").count(), 1, "{log}");
+        logging::has(
+            &log,
+            &[
+                "cm run: adjudicate held",
+                "codex 5-hour gauge",
+                "2099-05-29T03:00:00Z",
+            ],
+        );
+    }
+}

@@ -96,7 +96,7 @@ impl Meter {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Record {
+pub(crate) struct Record {
     epoch: Id,
     card: String,
     lane: Id,
@@ -150,7 +150,7 @@ pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
     })
 }
 
-/// Who ran: the claim's epoch, card, lane and launch, or an adjudicator's.
+/// Who ran: the claim's epoch, card, lane and launch, an adjudicator's or a standalone review's.
 pub(crate) struct Whose<'a> {
     pub(crate) epoch: &'a Id,
     pub(crate) card: &'a str,
@@ -176,7 +176,7 @@ pub(crate) fn record(
     last: Option<Meter>,
     session_id: Option<String>,
     trace: &crate::telemetry::Span,
-) -> Result<(), Error> {
+) -> Result<Record, Error> {
     let inclusive = last.as_ref().and_then(Meter::api);
     let (usage, cost_usd) = match last {
         Some(Meter::Claude(counts, cost)) => (Some(counts), cost),
@@ -209,7 +209,7 @@ pub(crate) fn record(
             (program, None, None)
         }
     };
-    Record {
+    let record = Record {
         epoch: whose.epoch.clone(),
         card: whose.card.to_owned(),
         lane: whose.lane.clone(),
@@ -221,8 +221,9 @@ pub(crate) fn record(
         ended_at: tokens::now(),
         usage,
         cost_usd,
-    }
-    .append(&path()?)
+    };
+    record.append(&path()?)?;
+    Ok(record)
 }
 
 impl Record {
