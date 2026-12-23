@@ -3044,3 +3044,77 @@ fn manual_reserves_require_an_explicit_settings_file() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(api.requests()[0].path.ends_with("/starts"));
 }
+
+#[test]
+fn a_manual_start_takes_the_second_listed_account_while_the_first_is_held() {
+    let op = Operator::new(false, FILES);
+    let first = op.claude();
+    let second = op.path(".claude-second");
+    std::fs::create_dir(&second).unwrap();
+    let path = op.path("config/cm/settings.toml");
+    let settings = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("profile = 'testing'", "profiles = ['testing', 'second']");
+    std::fs::write(&path, settings).unwrap();
+    tool(
+        &op.path("bin"),
+        "codexbar",
+        r#"
+printf '%s\n' "${CLAUDE_CONFIG_DIR##*/}" >> "$HOME/gauge-calls"
+cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
+"#,
+    );
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$HOME/ran\"\n{ASK}"),
+    );
+    let used = |profile: &str, five_hour: u32, weekly: u32| {
+        let reading = json!([{"usage": {
+            "primary": {"windowMinutes": 300, "usedPercent": five_hour},
+            "secondary": {"usedPercent": weekly}
+        }}]);
+        std::fs::write(
+            op.path(&format!("used.claude-{profile}")),
+            reading.to_string(),
+        )
+        .unwrap();
+    };
+    // A held first account, then one with room again, for a new launch and a recorded one.
+    for (weekly, expected, reads) in [
+        (90, &second, ".claude-testing\n.claude-second\n"),
+        (89, &first, ".claude-testing\n"),
+    ] {
+        used("testing", 0, weekly);
+        used("second", 0, 0);
+        for recorded in [false, true] {
+            let _ = std::fs::remove_file(op.path("gauge-calls"));
+            let api = work_api(op.claim());
+            let mut cm = op.work(&api);
+            cm.arg("--settings").arg(&path);
+            if recorded {
+                cm.args(["--launch", &format!("recorded-{weekly}")]);
+            }
+            let out = cm.output().unwrap();
+            assert!(out.status.success(), "{:?}", text(&out));
+            let ran = std::fs::read_to_string(op.path("ran")).unwrap();
+            assert_eq!(ran, expected.to_str().unwrap());
+            let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+            assert_eq!(calls, reads);
+        }
+    }
+    used("testing", 0, 95);
+    used("second", 100, 0);
+    let api = work_api(op.claim());
+    let out = op.work(&api).arg("--settings").arg(&path).output().unwrap();
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    for said in [
+        "claude:testing held (95% weekly",
+        "claude:second held (100% 5-hour",
+        "claude:testing is held by the weekly gauge, claude:second is held by the 5-hour gauge",
+    ] {
+        assert!(err.contains(said), "{said}: {err}");
+    }
+    assert!(api.requests().is_empty());
+}

@@ -22,10 +22,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::super::gauge::{Account, Gate, Permission};
+use super::super::gauge::{Account, Named, Permission};
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
-use super::{Config, Pass, Profile, Refusals, Watch, detach, fill, profile, worker_command};
+use super::{
+    Config, Gates, Login, Pass, Pick, Refusals, Watch, all_held, detach, fill, logins,
+    worker_command,
+};
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
@@ -74,6 +77,26 @@ pub(super) struct EpochKit {
     model: String,
     effort: String,
     profile: Option<String>,
+    /// The profiles its sessions may start on, first choice first, in place of `profile`.
+    profiles: Option<Vec<String>>,
+}
+
+impl EpochKit {
+    fn named(&self) -> Named<'_> {
+        Named {
+            profile: self.profile.as_deref(),
+            profiles: self.profiles.as_deref(),
+        }
+    }
+}
+
+impl Table {
+    /// Each epoch's kit: its harness and the profiles it names.
+    pub(super) fn kits(&self) -> impl Iterator<Item = (&str, &str, Named<'_>)> {
+        self.epochs
+            .iter()
+            .map(|(epoch, kit)| (epoch.as_str(), kit.harness.as_str(), kit.named()))
+    }
 }
 
 /// The duty as this pass's settings give it for the epoch.
@@ -85,7 +108,7 @@ struct Duty<'a> {
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
     command: Vec<String>,
-    profile: Option<Profile<&'a str>>,
+    logins: Vec<Login<&'a str>>,
     tries: usize,
     ceiling: usize,
 }
@@ -116,46 +139,41 @@ impl<'a> Duty<'a> {
                     .collect()
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
-        let profile = Account::for_harness(&kit.harness, kit.profile.as_deref())
-            .map_err(|error| error.to_string())
-            .and_then(|account| profile(account).map_err(|error| error.to_string()));
+        let logins = logins(&kit.harness, kit.named());
         match (
             skill,
             given(&table.logs, "logs"),
             given(&table.sessions, "sessions"),
             command,
-            profile,
+            logins,
         ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(profile)) => Some(Ok(Self {
+            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins)) => Some(Ok(Self {
                 skill,
                 logs,
                 sessions,
                 kit,
                 priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
                 command,
-                profile,
+                logins,
                 tries: config.runner.run.adjudicate_tries,
                 ceiling: config.runner.run.ceiling,
             })),
-            (skill, logs, sessions, command, profile) => Some(Err([
+            (skill, logs, sessions, command, logins) => Some(Err([
                 skill.err(),
                 logs.err(),
                 sessions.err(),
                 command.err(),
-                profile.err(),
             ]
             .into_iter()
             .flatten()
+            .chain(logins.err().into_iter().flatten())
             .collect::<Vec<_>>()
             .join(", "))),
         }
     }
 
-    fn account(&self) -> Account<'a> {
-        match &self.profile {
-            Some(profile) => Account::Claude(profile.name),
-            None => Account::Codex,
-        }
+    fn accounts(&self) -> Vec<Account<'a>> {
+        self.logins.iter().map(|login| login.account()).collect()
     }
 }
 
@@ -296,9 +314,8 @@ impl Pass<'_> {
             })
             .collect();
         let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
-        let account = duty.account();
-        let key = account.to_string();
-        let mut gate = None;
+        let mut gates = Gates::new();
+        let mut picked = None;
         let mut hold = None;
         for line in &listed.yields {
             if self.interrupt.wait(Duration::ZERO).await {
@@ -361,23 +378,13 @@ impl Pass<'_> {
                 });
                 break;
             }
-            if gate.is_none() {
-                let profile_dir = duty.profile.as_ref().map(|p| p.path.as_path());
-                let wait = self.interrupt.wait(Duration::ZERO);
-                let gauge_override = config.accounts.gauge_override.get(&key);
-                let read = Gate::read(
-                    account,
-                    profile_dir,
-                    config.accounts.reserve(&key),
-                    gauge_override,
-                    self.notices,
-                    wait,
-                );
-                let Some((read, windows)) = read.await else {
-                    return Ok(());
+            if picked.is_none() {
+                let pick = self.pick(&duty.logins, &config.accounts, &mut gates).await;
+                picked = match pick {
+                    Pick::Start(login) => Some(login),
+                    Pick::Held => None,
+                    Pick::Interrupted => return Ok(()),
                 };
-                self.refusals.observe(account, windows);
-                gate = Some(read);
             }
             // The gauge can take a while: what it held up is read again after it, and the
             // start is timed from then.
@@ -389,24 +396,33 @@ impl Pass<'_> {
             }
             // Later than the ceiling's reading, so the hour it holds a slot starts no early.
             let now = tokens::now();
-            let Some(gauge) = gate.as_mut() else {
-                break;
-            };
-            if self.refused(Some(&key)) {
-                break;
-            }
-            let until = config.accounts.push_through.get(&key);
-            match gauge.permission(account, until, OffsetDateTime::now_utc()) {
-                Permission::Start | Permission::Override(_) => {}
-                Permission::PushThrough(until) => gauge.announce(account, until),
-                Permission::Hold => {
-                    if let Some(held) = gauge.hold() {
-                        self.notices.adjudication_gauge(account, held);
+            let login = picked.as_ref().filter(|login| {
+                let account = login.account();
+                let key = account.to_string();
+                let Some(gauge) = gates
+                    .get_mut(&account)
+                    .filter(|_| !self.refused(Some(&key)))
+                else {
+                    return false;
+                };
+                let until = config.accounts.push_through.get(&key);
+                match gauge.permission(account, until, OffsetDateTime::now_utc()) {
+                    Permission::Start | Permission::Override(_) => true,
+                    Permission::PushThrough(until) => {
+                        gauge.announce(account, until);
+                        true
                     }
+                    Permission::Hold => false,
+                }
+            });
+            let Some(login) = login else {
+                if let Some(held) = all_held(self.refusals, &gates, &duty.accounts()) {
+                    self.notices.adjudication_accounts(&held);
                     return Ok(());
                 }
-            }
-            match start(epoch, self.key, duty, line, now, self.refusals) {
+                break;
+            };
+            match start(epoch, self.key, (duty, login), line, now, self.refusals) {
                 Ok(launch) => {
                     tracing::info!(
                         card = line.card,
@@ -442,7 +458,7 @@ impl Pass<'_> {
 fn start(
     epoch: &Id,
     key: &Path,
-    duty: &Duty<'_>,
+    (duty, login): (&Duty<'_>, &Login<&str>),
     line: &types::YieldLine,
     now: u64,
     refusals: &Refusals,
@@ -496,7 +512,7 @@ fn start(
         .arg("--logs")
         .arg(absolute(duty.logs.to_owned())?)
         .arg("--refusal")
-        .arg(refusals.watch(&launch, duty.account()).argument()?)
+        .arg(refusals.watch(&launch, login.account()).argument()?)
         .arg("--skill")
         .arg(&duty.skill)
         .args([
@@ -510,11 +526,8 @@ fn start(
         command.arg("--opened").arg(opened.to_string());
     }
     command.arg("--").args(&duty.command);
-    match &duty.profile {
-        Some(profile) => command.env("CLAUDE_CONFIG_DIR", &profile.path),
-        None => command.env_remove("CLAUDE_CONFIG_DIR"),
-    };
-    let account = duty.account().to_string();
+    login.give(&mut command);
+    let account = login.account().to_string();
     detach(
         command,
         "cm adjudicate-worker",

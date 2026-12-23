@@ -906,3 +906,50 @@ fn five_hour_hold_prevents_a_draft_judge_launch() {
         draft.cleaned();
     }
 }
+
+#[test]
+fn a_check_judges_on_the_second_listed_account_while_the_first_is_held() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    fs::create_dir(dir.join(".claude-spent")).unwrap();
+    let settings = draft
+        .read("settings.toml")
+        .replace("profile = 'judge'", "profiles = ['spent', 'judge']");
+    fs::write(dir.join("settings.toml"), settings).unwrap();
+    tool(
+        dir,
+        "codexbar",
+        r#"
+case "$CLAUDE_CONFIG_DIR" in
+    */.claude-spent) used=90 ;;
+    *) used=$USED ;;
+esac
+printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
+"#,
+    );
+    let check = |used| {
+        let api = engine_api("claude-print");
+        let out = draft
+            .command(&api, ACCEPT)
+            .env("USED", used)
+            .env("SESSION", r#"{"session_id":"session-2"}"#)
+            .output()
+            .unwrap();
+        (api, out)
+    };
+    let (api, out) = check("95");
+    let err = text(&out).1;
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let said = "claude:spent is held by the weekly gauge, claude:judge is held by the weekly gauge";
+    assert!(err.contains(said), "{err}");
+    assert!(err.contains("claude:spent held (90% weekly"), "{err}");
+    assert!(err.contains("claude:judge held (95% weekly"), "{err}");
+    assert!(!dir.join("checkout").exists());
+    assert_eq!(api.requests().len(), 1);
+    draft.cleaned();
+
+    let (_api, out) = check("89");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let profile = dir.join(".claude-judge");
+    assert_eq!(draft.read("profile").trim(), profile.to_str().unwrap());
+}

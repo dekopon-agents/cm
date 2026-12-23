@@ -2383,6 +2383,8 @@ pub struct Worker {
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
     /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
     /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
+    /// A Claude lane names its account with profile = "a", or several with
+    /// profiles = ["a", "b"]: cm starts on the first with room and names each if all are held.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]

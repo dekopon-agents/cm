@@ -1017,3 +1017,38 @@ fn a_five_hour_ceiling_ends_a_named_wait() {
         ],
     );
 }
+
+#[test]
+fn a_named_wait_ends_only_when_every_listed_account_is_at_a_ceiling() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#);
+    rig.reads("two", "bad JSON");
+    let state = rig.basic(vec![lane("review", &["A", "B"], 2, 0)]);
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let pass = Cell::new(0);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        DEMAND => {
+            pass.set(pass.get() + 1);
+            if pass.get() == 4 {
+                let full = r#"[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100}}}]"#;
+                fs::write(&gauge, full).unwrap();
+            }
+            state.answer(req)
+        }
+        BOARD => live(json!([card("A", "review"), card("B", "review")])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    // Three passes with `two` only unread, then the matching pair that ends the wait.
+    assert_eq!(requests(&api, BOARD).len(), 5, "{log}");
+    logging::has(
+        &log,
+        &[
+            "cm run: A held by claude:one weekly gauge: 95% weekly",
+            "; claude:two 5-hour gauge: 100% 5-hour",
+        ],
+    );
+}

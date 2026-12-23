@@ -1,6 +1,7 @@
 //! Account allowances for one loop pass. Only Codex binds a push-through to the gauge reset.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -39,15 +40,114 @@ impl<'a> Account<'a> {
         Ok(Self::Claude(name))
     }
 
-    pub(super) fn for_harness(
-        harness: &str,
-        profile: Option<&'a str>,
-    ) -> Result<Self, AccountError> {
-        match (harness, profile) {
-            ("codex-exec", _) => Ok(Self::Codex),
-            ("claude-print", None) => Err(AccountError::NoProfile),
-            ("claude-print", Some(name)) => Self::claude(name),
-            (harness, _) => Err(AccountError::UnsupportedHarness(harness.to_owned())),
+    /// The accounts a lane or an adjudicator's kit may start on, first choice first, with
+    /// every problem in how they are named. Codex has one account and ignores both keys.
+    pub(super) fn listed(harness: &str, named: Named<'a>) -> (Vec<Self>, Vec<AccountError>) {
+        match harness {
+            "claude-print" => {}
+            "codex-exec" => return (vec![Self::Codex], Vec::new()),
+            _ => {
+                return (
+                    Vec::new(),
+                    vec![AccountError::UnsupportedHarness(harness.to_owned())],
+                );
+            }
+        }
+        let mut problems = Vec::new();
+        match (named.profile, named.profiles) {
+            (None, None) => problems.push(AccountError::NoProfile),
+            (Some(_), Some(_)) => problems.push(AccountError::BothKeys),
+            _ => {}
+        }
+        if named.profiles.is_some_and(<[String]>::is_empty) {
+            problems.push(AccountError::EmptyList);
+        }
+        let mut seen = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        let mut accounts = Vec::new();
+        for name in named.profiles.into_iter().flatten().map(String::as_str) {
+            if !seen.insert(name) {
+                if repeated.insert(name) {
+                    problems.push(AccountError::RepeatedProfile(name.to_owned()));
+                }
+                continue;
+            }
+            match Self::claude(name) {
+                Ok(account) => accounts.push(account),
+                Err(error) => problems.push(error),
+            }
+        }
+        if let Some(name) = named.profile.filter(|name| !seen.contains(name)) {
+            match Self::claude(name) {
+                Ok(account) => accounts.push(account),
+                Err(error) => problems.push(error),
+            }
+        }
+        (accounts, problems)
+    }
+}
+
+/// `profile` and `profiles` as a lane or an adjudicator's kit gives them.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Named<'a> {
+    pub(super) profile: Option<&'a str>,
+    pub(super) profiles: Option<&'a [String]>,
+}
+
+/// What an account allows a start now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Allows {
+    /// Below its ceilings, or unread with an override standing in.
+    Room,
+    /// At its weekly ceiling, with a live push-through.
+    PushThrough,
+    Nothing,
+}
+
+impl From<Permission<'_, '_>> for Allows {
+    fn from(permission: Permission<'_, '_>) -> Self {
+        match permission {
+            Permission::Start | Permission::Override(_) => Self::Room,
+            Permission::PushThrough(_) => Self::PushThrough,
+            Permission::Hold => Self::Nothing,
+        }
+    }
+}
+
+pub(super) enum Next<'l, L> {
+    Read(&'l L),
+    Start(&'l L),
+    Held,
+}
+
+/// The order of preference, for every start: the first listed account with room, and only
+/// when none has any, the first a push-through lets start. `seen` is what the accounts read
+/// so far allow, in the list's order, so a later one is read only when it is needed.
+pub(super) fn next<'l, L>(listed: &'l [L], seen: &[Allows]) -> Next<'l, L> {
+    let first = |allows| {
+        let mut accounts = listed.iter().zip(seen);
+        accounts.find_map(|(account, seen)| (*seen == allows).then_some(account))
+    };
+    if let Some(account) = first(Allows::Room) {
+        Next::Start(account)
+    } else if let Some(account) = listed.get(seen.len()) {
+        Next::Read(account)
+    } else {
+        first(Allows::PushThrough).map_or(Next::Held, Next::Start)
+    }
+}
+
+/// Why an account starts nothing.
+pub(super) enum Why<'a> {
+    Refused,
+    Gauge(&'a Held),
+}
+
+impl fmt::Display for Why<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused => f.write_str("the vendor refused: usage limit"),
+            Self::Gauge(held) => held.fmt(f),
         }
     }
 }
@@ -115,6 +215,9 @@ impl fmt::Display for Account<'_> {
 pub(super) enum AccountError {
     InvalidAccount(String),
     NoProfile,
+    BothKeys,
+    EmptyList,
+    RepeatedProfile(String),
     InvalidProfile(String),
     UnsupportedHarness(String),
 }
@@ -126,6 +229,9 @@ impl fmt::Display for AccountError {
                 write!(f, "expected codex or claude:<profile>, got {name:?}")
             }
             Self::NoProfile => f.write_str("no Claude profile in settings"),
+            Self::BothKeys => f.write_str("both profile and profiles in settings, give one"),
+            Self::EmptyList => f.write_str("profiles names no Claude profile"),
+            Self::RepeatedProfile(name) => write!(f, "profiles names {name:?} twice"),
             Self::InvalidProfile(name) => write!(f, "refused Claude profile {name:?}"),
             Self::UnsupportedHarness(harness) => write!(f, "unsupported harness {harness}"),
         }
@@ -798,6 +904,28 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn the_order_is_room_first_then_push_through_reading_no_further_than_needed() {
+        use Allows::{Nothing, PushThrough, Room};
+        let at = |seen: &[Allows]| match next(&["a", "b", "c"], seen) {
+            Next::Read(name) => format!("read {name}"),
+            Next::Start(name) => format!("start {name}"),
+            Next::Held => "held".to_owned(),
+        };
+        for (seen, expected) in [
+            (&[][..], "read a"),
+            (&[Room], "start a"),
+            (&[PushThrough], "read b"),
+            (&[PushThrough, Nothing], "read c"),
+            (&[PushThrough, Room], "start b"),
+            (&[Nothing, PushThrough, Room], "start c"),
+            (&[Nothing, PushThrough, PushThrough], "start b"),
+            (&[Nothing; 3], "held"),
+        ] {
+            assert_eq!(at(seen), expected);
+        }
+    }
 
     fn parse(usage: Value) -> Result<Reading, ReadError> {
         Reading::from_json(
