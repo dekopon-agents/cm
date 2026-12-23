@@ -5,7 +5,8 @@
 //! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
-//! seconds, is answered that much later.
+//! seconds, is answered that much later. While `silent` exists no read is answered, as when
+//! `gh` cannot connect.
 
 use super::*;
 
@@ -72,6 +73,11 @@ case "$1 $2" in
     cat "$d/graphql-$owner-$name$page.json"
     exit 0 ;;
 "api "*)
+    if [ -f "$d/silent" ]; then
+        echo "error connecting to api.example.net" >&2
+        echo "check your internet connection or https://status.example.net" >&2
+        exit 1
+    fi
     f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
     if [ -f "${f%.json}.slow" ]; then
         sleep "$(cat "${f%.json}.slow")"
@@ -348,15 +354,17 @@ fn start(rig: &Rig, api: &StandIn) -> Runner {
     rig.run_with(command, "1")
 }
 
-/// At least `n` whole passes of a loop, then its log. A pass that finds a deploy's turn still
-/// open is not one of the `n`: the answer comes when it comes, not at the next pass.
+/// At least `n` whole passes of a loop, then its log. A pass that finds the turn `api` answers
+/// still open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let answers = settings.contains(&format!("{}/webhooks/check", api.url));
     let mut seen = requests(api, DEMAND).len();
     let mut enough = seen + n + 1;
     let runner = start(rig, api);
     until(|| {
         let now = requests(api, DEMAND).len();
-        if turn_open(rig) {
+        if answers && turn_open(rig) {
             enough += now - seen;
         }
         seen = now;
@@ -365,17 +373,26 @@ fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
     text(&runner.stop()).1
 }
 
+/// As `passes`, a real second from one pass to the next, as `--every 1` is in a release build:
+/// for a test of the time the passes take.
+fn whole_second_passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    let before = requests(api, DEMAND).len();
+    let runner = rig.run(api, "1");
+    calls(api, DEMAND, before + n + 1);
+    text(&runner.stop()).1
+}
+
 /// Whether `deploy.json` keeps a turn that was sent and whose answer no pass has read.
 fn turn_open(rig: &Rig) -> bool {
     let Ok(kept) = fs::read(rig.path("state/cm/demo/deploy.json")) else {
         return false;
     };
-    // A test may have damaged the file.
-    let kept: Value = serde_json::from_slice(&kept).unwrap_or_default();
+    let kept: Value = serde_json::from_slice(&kept).unwrap();
     kept["releases"].as_object().is_some_and(|releases| {
-        releases
-            .values()
-            .any(|release| release["flight"]["stage"]["live"]["sent"].is_u64())
+        releases.values().any(|release| {
+            let asked = &release["flight"]["stage"]["live"]["asked"];
+            asked["once"].is_object() || asked["again"].is_object()
+        })
     })
 }
 

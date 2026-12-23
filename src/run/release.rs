@@ -546,6 +546,13 @@ impl fmt::Display for Write {
     }
 }
 
+/// The HTTP status in what `gh` said of a call that failed: none when it got no answer.
+fn status(said: &str) -> Option<u16> {
+    said.split("HTTP ")
+        .skip(1)
+        .find_map(|rest| rest.get(..3)?.parse().ok())
+}
+
 /// How the forge answered a write that did not succeed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
@@ -563,11 +570,7 @@ impl Answer {
             Failed::Auth(_) => return Self::Unmade,
             Failed::Other(said) => said,
         };
-        let code = said
-            .split("HTTP ")
-            .skip(1)
-            .find_map(|rest| rest.get(..3)?.parse::<u16>().ok());
-        match code {
+        match status(said) {
             Some(408 | 429) => Self::Unmade,
             Some(403) if said.to_ascii_lowercase().contains("rate limit") => Self::Unmade,
             Some(400..=499) => Self::Refused,
@@ -1123,10 +1126,43 @@ struct Gh<'a> {
     repo: &'a str,
 }
 
+/// Why a read of the forge's REST API gave nothing.
+enum Unread {
+    /// `gh` ended with no HTTP status to show: the forge did not answer at all.
+    Silent(String),
+    /// The forge refused the read, or answered what does not read.
+    Failed(Failed),
+}
+
+impl From<Failed> for Unread {
+    fn from(failed: Failed) -> Self {
+        Self::Failed(failed)
+    }
+}
+
+impl From<Unread> for Failed {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Silent(why) => Self::Other(why),
+            Unread::Failed(failed) => failed,
+        }
+    }
+}
+
+impl From<Unread> for Problem {
+    fn from(unread: Unread) -> Self {
+        Self::Forge(unread.into())
+    }
+}
+
 impl Gh<'_> {
-    fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Failed> {
-        let text = forge::call(self.dir, Class::Local, &["api", path])?;
-        forge::read(&text, path)
+    fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Unread> {
+        let text =
+            forge::call(self.dir, Class::Local, &["api", path]).map_err(|failed| match failed {
+                Failed::Other(why) if status(&why).is_none() => Unread::Silent(why),
+                failed => Unread::Failed(failed),
+            })?;
+        Ok(forge::read(&text, path)?)
     }
 
     fn pages<T: for<'de> Deserialize<'de> + Serialize>(
@@ -1181,7 +1217,7 @@ impl Gh<'_> {
         }
     }
 
-    fn runs(&self, workflow: &str) -> Result<Vec<Run>, Failed> {
+    fn runs(&self, workflow: &str) -> Result<Vec<Run>, Unread> {
         let workflow = utf8_percent_encode(workflow, PART);
         let path = format!(
             "repos/{}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page={RUNS}",
@@ -1191,7 +1227,7 @@ impl Gh<'_> {
     }
 
     fn run(&self, run: u64) -> Result<Run, Failed> {
-        self.api(&format!("repos/{}/actions/runs/{run}", self.repo))
+        Ok(self.api(&format!("repos/{}/actions/runs/{run}", self.repo))?)
     }
 
     fn tag_runs(&self, tag: &str) -> Result<Vec<Run>, Failed> {
@@ -1660,6 +1696,13 @@ struct Found<'a> {
     charted: Option<Version>,
 }
 
+/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+#[derive(Clone, Copy)]
+pub(super) struct Tick {
+    pub(super) pass: u64,
+    pub(super) every: Duration,
+}
+
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
 /// deploy's check in flight.
 #[derive(Default)]
@@ -1674,6 +1717,7 @@ impl Releaser {
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
     pub(super) async fn pass(
         &mut self,
+        tick: Tick,
         epoch: &Id,
         settings: &Release,
         dir: &Path,
@@ -1700,13 +1744,11 @@ impl Releaser {
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
         tell(settings, &mut store).await;
-        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled)
-            && let Some(file) = &mut files.deploys
-        {
+        if let Some(file) = &mut files.deploys {
             // The newest release that was ready: only a release ends with its tags.
             let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
             self.deployer
-                .pass(epoch, settings, deploy, dir, released, file)
+                .pass(tick, epoch, settings, dir, released, file)
                 .await;
         }
     }
@@ -2271,7 +2313,7 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     write_new(&file, text)?;
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
-        file: git::publish(&draft, None)?,
+        file: git::publish(&draft)?,
         lane: "owner".to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
