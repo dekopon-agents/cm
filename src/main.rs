@@ -11,6 +11,7 @@
 
 mod adjudicate;
 mod api;
+mod auth;
 mod board;
 mod clobber;
 mod compat;
@@ -102,6 +103,9 @@ enum Command {
     /// <folder>/connectors/<name>.secret (admin token).
     #[command(subcommand)]
     Connector(connector::Command),
+    /// Subscription logins the API reads usage with, made on this machine (no token or API).
+    #[command(subcommand)]
+    Auth(auth::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -464,19 +468,14 @@ enum CardCommand {
     /// read token, and the file's folder and each folder beside it that the API knows as an
     /// epoch are read.
     ///
-    /// Next, before anything is pushed or registered, it lists every live work card of the
-    /// new card's repository (the `repo` of each one's file, read in this checkout at the
-    /// commit its reference pins, from `<cards folder>/<its epoch>/<card>.md`) in every lane of
-    /// those epochs; none for an owner-question or credential card, and no gate or bug card.
-    /// Each planned card never submitted, off the owner and mac lanes, is to answer: folded,
-    /// named in the new card's relies_on, or given --alone. Working and submitted cards,
-    /// planned ones with a pull request in flight, and owner and mac lane cards are shown for
-    /// information. While one is unanswered it stops, changing nothing, and says the ways on.
+    /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
+    /// card is refused, changing nothing.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
-    /// registered at main's tip; one main holds with other content is refused. That commit
-    /// is built from the file's bytes as read, so no Git hook or filter runs for it.
+    /// registered at the commit that last changed it, so running it again is safe; one main
+    /// holds with other content is refused. The commit cm makes is built from the file's
+    /// bytes as read, so no Git hook or filter runs for it.
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
@@ -487,12 +486,6 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
-        /// `<id>="<why>"`, or `<id>,<id>="<why>"`: register it beside these cards to answer,
-        /// saying why it goes alone. An id is `<card>`, or `<epoch>:<card>` for a card of
-        /// another epoch. Each answer is printed, and is in the body of the commit cm makes
-        /// without --at.
-        #[arg(long, value_parser = plan::alone)]
-        alone: Vec<plan::Alone>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
     Edit {
@@ -770,6 +763,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 format!("renewed {}: {}", names.len(), names.join(" "))
             })
         }
+        Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
@@ -786,10 +780,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             lane,
             file,
             at,
-            alone,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), &alone).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref()).await
         }
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await

@@ -87,10 +87,6 @@ pub enum Error {
         registered: Vec<String>,
         why: Box<Error>,
     },
-    /// `card create` found a planned card of the new card's repository beside it that is
-    /// unanswered, or an `--alone` that names no card to answer: nothing was pushed or
-    /// registered.
-    Neighbours(Box<crate::plan::Check>),
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -163,6 +159,8 @@ pub enum Error {
     Unsent(String),
     /// The live API can send an answer this cm cannot read: every reason, sorted.
     Incompatible(Vec<String>),
+    /// `auth login` stopped before the login was kept anywhere.
+    Auth(Box<crate::auth::Failure>),
     /// A named answer acquired a claim for another card.
     AnswerClaimMismatch {
         expected: String,
@@ -216,7 +214,6 @@ impl Error {
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
-            | Self::Neighbours(_)
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -244,6 +241,7 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
+            | Self::Auth(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
@@ -318,7 +316,6 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
-            Self::Neighbours(check) => write!(f, "{check}"),
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
@@ -450,6 +447,7 @@ impl fmt::Display for Error {
                     n => write!(f, " (and {} more)", n - 1),
                 }
             }
+            Self::Auth(failure) => failure.fmt(f),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",

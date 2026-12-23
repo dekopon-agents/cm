@@ -642,6 +642,12 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     assert_eq!(sent.json()["file"]["path"], "cards/card-1.md");
 }
 
+/// The API's answer to a card it created, now or, `repeated`, by the same request before.
+fn created_reply(repeated: bool) -> String {
+    json!({"repeated": repeated, "receipt": {"kind": "created", "card": "card"}, "opened": []})
+        .to_string()
+}
+
 /// A scratch checkout on main with a bare origin, a plan token and an API that creates any
 /// card, for `cm card create` without `--at`.
 struct Publish {
@@ -653,21 +659,19 @@ struct Publish {
 
 impl Publish {
     fn new() -> Self {
+        Self::with(StandIn::start(|req, _| match no_history(req) {
+            Some(answer) => answer,
+            None => (200, created_reply(false)),
+        }))
+    }
+
+    /// As `new`, against `api`.
+    fn with(api: StandIn) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(dir.path(), &[("cards/card-1.md", "one\n")]);
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "plan", None);
         token(&tokens, "demo", "read", None);
-        let api = StandIn::start(|req, _| {
-            match no_history(req) {
-            Some(answer) => answer,
-            None => (
-                200,
-                json!({"repeated": false, "receipt": {"kind": "created", "card": "card"}, "opened": []})
-                    .to_string(),
-            ),
-        }
-        });
         Self {
             dir,
             work,
@@ -702,6 +706,23 @@ impl Publish {
             Some(bin) => cm_with_path(&self.api.url, &self.tokens, bin, &args),
             None => cm(&self.api.url, &self.tokens, &args),
         }
+    }
+
+    /// `create`, with `more` after its arguments.
+    fn create_with(&self, path: &str, more: &[&str]) -> std::process::Output {
+        let file = self.work.join(path);
+        let mut args = vec!["--epoch", "demo", "card", "create", "--lane", "lane-a"];
+        args.extend(["--file", file.to_str().unwrap()]);
+        args.extend(more);
+        cm(&self.api.url, &self.tokens, &args)
+    }
+
+    /// Origin's main moved on by one commit, from a second clone.
+    fn move_main(&self) -> String {
+        let side = self.side();
+        sh(&side, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+        sh(&side, &["push", "-q", "origin", "HEAD:main"]);
+        self.origin_main()
     }
 
     /// A second clone of origin, to move origin's main from.
@@ -808,32 +829,248 @@ fn a_new_card_file_is_committed_alone_pushed_and_registered_at_the_pushed_commit
 }
 
 #[test]
-fn a_card_file_main_holds_unchanged_registers_at_mains_tip_and_pushes_nothing() {
+fn a_card_file_main_holds_unchanged_registers_where_it_last_changed_and_pushes_nothing() {
     let rig = Publish::new();
-    let before = rig.origin_main();
+    let added = rig.origin_main();
+    let tip = rig.move_main();
+    assert_ne!(tip, added);
     let out = rig.create("cards/card-1.md", None);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(rig.origin_main(), before);
+    assert_eq!(rig.origin_main(), tip);
     let file = &rig.created()[0].json()["file"];
-    assert_eq!(file["commit"], before.as_str());
+    assert_eq!(file["commit"], added.as_str());
     assert_eq!(file["text"], "one\n");
 }
 
+/// The stand-in keeps the first creation and answers as the API does: the same request again
+/// is the same card, and a different one is `key_reused`.
 #[test]
-fn a_changed_registered_card_file_is_refused_and_nothing_moves() {
-    let rig = Publish::new();
-    let before = rig.origin_main();
-    std::fs::write(rig.work.join("cards/card-1.md"), "edited\n").unwrap();
-    let out = rig.create("cards/card-1.md", None);
+fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
+    let first = std::sync::Mutex::new(None);
+    let rig = Publish::with(StandIn::start_with(move |req, _| {
+        if let Some(answer) = no_history(req) {
+            return answer.into();
+        }
+        let mut first = first.lock().unwrap();
+        match first.as_ref() {
+            None => {
+                *first = Some(req.json());
+                Reply::Disconnect
+            }
+            Some(held) if *held == req.json() => (200, created_reply(true)).into(),
+            Some(_) => {
+                let why = "this key has already been used for a different request";
+                (409, problem("key_reused", why)).into()
+            }
+        }
+    }));
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let added = rig.origin_main();
+    let tip = rig.move_main();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("repeated=true"), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), tip);
+    for sent in rig.created() {
+        assert_eq!(sent.json()["file"]["commit"], added.as_str());
+    }
+}
+
+#[test]
+fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
+    let rig = Publish::with(StandIn::start(|req, _| {
+        no_history(req).unwrap_or_else(|| (409, problem("no_header", "the file has no header")))
+    }));
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(text(&out).1.contains("no header"), "{:?}", text(&out));
+    let pushed = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-2.md"), "corrected\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
     assert!(!out.status.success());
-    assert!(text(&out).1.contains("never edited"), "{:?}", text(&out));
-    assert_eq!(rig.origin_main(), before);
-    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
+    assert!(
+        text(&out).1.contains(
+            "main already holds this path with other content. If no card was registered from \
+             it, commit your version and register it with `--at`"
+        ),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(rig.origin_main(), pushed);
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), pushed);
     assert_eq!(
         sh(&rig.work, &["status", "--porcelain"]),
-        "M cards/card-1.md"
+        "M cards/card-2.md"
+    );
+    assert_eq!(rig.created().len(), 1);
+    // The way on it names: committed, pushed and registered at that commit.
+    let fixed = commit(&rig.work, &[], "correct the card");
+    rig.create_with("cards/card-2.md", &["--at", &fixed]);
+    let sent = rig.created().pop().unwrap().json();
+    assert_eq!(sent["file"]["commit"], fixed.as_str());
+    assert_eq!(sent["file"]["text"], "corrected\n");
+}
+
+#[test]
+fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
+    let header = |title: &str| format!("+++\ntitle = \"{title}\"\nrepo = \"o/r\"\n+++\n\nWork.\n");
+    let rig = Publish::with(StandIn::start(|req, _| {
+        if board_read(req) {
+            let mut board: serde_json::Value = serde_json::from_str(&empty_board()).unwrap();
+            board["cards"] = json!([{"card": "other", "lane": "lane-a", "stale": [],
+                "state": "planned", "waits_on": []}]);
+            return (200, board.to_string());
+        }
+        match (no_history(req), req.method.as_str()) {
+            (Some(answer), _) => answer,
+            (None, "GET") => (404, problem("no_such_card", "no such card")),
+            (None, _) => (200, created_reply(false)),
+        }
+    }));
+    commit(
+        &rig.work,
+        &[("cards/other.md", &header("The other card"))],
+        "add other",
+    );
+    std::fs::write(rig.work.join("cards/new.md"), header("The new card")).unwrap();
+    let draft = rig.create("cards/new.md", None);
+    let pushed = rig.origin_main();
+    assert_eq!(
+        sh(&rig.work, &["log", "-1", "--format=%B", &pushed]),
+        "Add cards/new.md"
+    );
+    let at = commit(
+        &rig.work,
+        &[("cards/later.md", &header("A later card"))],
+        "add later",
+    );
+    let named = rig.create_with("cards/later.md", &["--at", &at]);
+    for out in [draft, named] {
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(
+            stdout.trim(),
+            "opened=[] receipt.card=card receipt.kind=created repeated=false"
+        );
+        assert_eq!(stderr, "");
+    }
+    let commits: Vec<_> = rig
+        .created()
+        .iter()
+        .map(|sent| sent.json()["file"]["commit"].clone())
+        .collect();
+    assert_eq!(commits, [pushed.as_str(), at.as_str()]);
+    // Of the API it read the epoch's history and board, for the line, and no card.
+    for read in rig.api.requests().iter().filter(|r| r.method == "GET") {
+        assert!(board_read(read) || events_read(read), "{}", read.path);
+    }
+}
+
+#[test]
+fn card_create_takes_no_alone() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create_with("cards/card-2.md", &["--alone", "x=y"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out).1.contains("unexpected argument '--alone'"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(rig.api.requests().is_empty());
+    assert_eq!(rig.origin_main(), before);
+}
+
+#[test]
+fn without_a_read_token_nothing_is_pushed_or_registered() {
+    let rig = Publish::new();
+    std::fs::remove_file(rig.tokens.join("demo/read.jwt")).unwrap();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("read.jwt"), "{:?}", text(&out));
+    assert!(rig.api.requests().is_empty());
+    assert_eq!(rig.origin_main(), before);
+}
+
+#[test]
+fn a_new_card_whose_header_cannot_be_read_is_refused_changing_nothing() {
+    for (broken, why) in [
+        (
+            "+++\ntitle = \n+++\nbody\n",
+            "cards/card-2.md: its header: ",
+        ),
+        (
+            "+++\ntitle = \"T\"\n",
+            "cards/card-2.md: its +++ header never closes",
+        ),
+    ] {
+        let rig = Publish::new();
+        let before = rig.origin_main();
+        std::fs::write(rig.work.join("cards/card-2.md"), broken).unwrap();
+        let out = rig.create("cards/card-2.md", None);
+        let (_, err) = text(&out);
+        assert!(!out.status.success(), "{broken:?}: {err}");
+        assert!(err.contains(why), "{err}");
+        assert!(err.contains("nothing was pushed or registered"), "{err}");
+        assert!(rig.api.writes().is_empty(), "{broken:?}");
+        assert_eq!(rig.origin_main(), before);
+    }
+}
+
+#[test]
+fn a_header_that_names_another_card_is_refused_changing_nothing() {
+    let rig = Publish::new();
+    let named = |name: &str| format!("+++\nname = \"{name}\"\n+++\nbody\n");
+    let path = "cards/card-2.md";
+    let before = rig.origin_main();
+    // The wrong card, the wrong epoch, no card's name, and the file's own when --card differs.
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("cmrn:demo:card/card-3", &[], "card-2"),
+        ("cmrn:prior:card/card-2", &[], "card-2"),
+        ("card-2", &[], "card-2"),
+        ("cmrn:demo:card/card-2", &["--card", "card-4"], "card-4"),
+    ];
+    for (name, more, card) in cases {
+        std::fs::write(rig.work.join(path), named(name)).unwrap();
+        let out = rig.create_with(path, more);
+        let (_, err) = text(&out);
+        assert!(!out.status.success(), "{name}: {err}");
+        assert!(
+            err.contains(&format!(
+                "{path}: its header names {name}, and this card is cmrn:demo:card/{card}: \
+                 nothing was pushed or registered"
+            )),
+            "{err}"
+        );
+        assert_eq!(rig.origin_main(), before);
+    }
+    // From a commit main holds, the same.
+    let at = commit(
+        &rig.work,
+        &[(path, &named("cmrn:demo:card/card-3"))],
+        "add card-2",
+    );
+    let out = rig.create_with(path, &["--at", &at]);
+    assert!(
+        text(&out).1.contains("its header names"),
+        "{:?}",
+        text(&out)
     );
     assert!(rig.created().is_empty());
+    // Its own name, in any case, registers.
+    std::fs::write(
+        rig.work.join("cards/card-5.md"),
+        named("cmrn:Demo:card/Card-5"),
+    )
+    .unwrap();
+    let out = rig.create("cards/card-5.md", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(rig.created().len(), 1);
 }
 
 #[test]

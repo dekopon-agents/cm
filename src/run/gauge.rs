@@ -16,13 +16,13 @@ use crate::spawn::{self, Class, Limit, Mode, Spec};
 const RESET_TOLERANCE: time::Duration = time::Duration::hours(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Account<'a> {
+pub(crate) enum Account<'a> {
     Codex,
     Claude(&'a str),
 }
 
 impl<'a> Account<'a> {
-    pub(super) fn parse(name: &'a str) -> Result<Self, AccountError> {
+    pub(crate) fn parse(name: &'a str) -> Result<Self, AccountError> {
         if name == "codex" {
             return Ok(Self::Codex);
         }
@@ -112,7 +112,7 @@ impl fmt::Display for Account<'_> {
     }
 }
 
-pub(super) enum AccountError {
+pub(crate) enum AccountError {
     InvalidAccount(String),
     NoProfile,
     InvalidProfile(String),

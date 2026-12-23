@@ -152,7 +152,8 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     if !git::holds(old, &["rev-parse", "--verify", "--quiet", &reference])? {
         return Ok(Snapshot::Missing);
     }
-    let mut snapshot = git::command(dir)?;
+    // Its fetches read the old clone by its path on this disk, so they need no SSH choice.
+    let mut snapshot = git::command(dir, Class::Local)?;
     let mut fetch = snapshot.clone();
     fetch.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
     run(
@@ -241,7 +242,7 @@ fn stage(dir: &Path, old: &Path, index: &Path) -> Result<(), Error> {
     // A literal .cm pathspec makes add reject the ignored directory even
     // when the pathspec is an exclusion. Match it as a glob instead.
     run(
-        git::command(old)?
+        git::command(old, Class::Local)?
             .env("GIT_DIR", dir.join(".git"))
             .env("GIT_COMMON_DIR", old.join(".git"))
             .env("GIT_WORK_TREE", old)
