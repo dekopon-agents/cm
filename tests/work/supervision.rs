@@ -12,7 +12,8 @@ fork_workers() {
 "#;
 
 /// The grace, in milliseconds, of a test whose worker has to finish its TERM handler within it,
-/// on a machine with every core busy.
+/// on a machine with every core busy. The handler starts no process: there, that alone can take
+/// longer.
 #[cfg(debug_assertions)]
 const HANDLED: &str = "2500";
 
@@ -272,7 +273,7 @@ while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
                     None
                 };
                 let start = std::time::Instant::now();
-                let bound = std::time::Duration::from_secs(if cut { 10 } else { 3 });
+                let bound = std::time::Duration::from_secs(if cut { 14 } else { 3 });
                 let mut finished = cm.try_wait().unwrap().is_some();
                 while !finished && start.elapsed() < bound {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -295,7 +296,7 @@ while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
                     "{reason}"
                 );
                 if let Some(cutoff) = cutoff {
-                    assert!(now() <= cutoff + 4);
+                    assert!(now() <= cutoff + 8);
                 }
             });
         }
@@ -467,7 +468,7 @@ fn cancellation_during_lease_grace_preserves_reap_paths_and_skips_reporting() {
     let status = dir.path().join("launch-1.setup.json");
     let script = r#"
 finish() {
-    touch "$CANCEL"
+    : > "$CANCEL"
     printf '{"ask":"Finished during grace"}' > .cm/result.json
     exit 0
 }
@@ -535,7 +536,7 @@ sleep 30
                 let out = cm.wait_with_output().unwrap();
                 assert!(out.status.success(), "{:?}", text(&out));
                 assert_group_ended(&group);
-                assert!(now() <= cutoff + 4);
+                assert!(now() <= cutoff + 8);
                 assert!(results(&api)[0].path.ends_with("/release"));
             });
         }

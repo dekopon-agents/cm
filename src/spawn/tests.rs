@@ -7,7 +7,8 @@ const SHORT: Duration = Duration::from_secs(1);
 
 /// A grace in which the group has nothing to do.
 const BRIEF: Duration = Duration::from_millis(200);
-/// A grace in which a child has to run its TERM handler, on a machine with every core busy.
+/// A grace in which a child has to run its TERM handler, on a machine with every core busy. The
+/// handler starts no process: there, that alone can take longer.
 const HANDLED: Duration = Duration::from_secs(2);
 
 thread_local! {
@@ -754,7 +755,7 @@ fn timeout_keeps_stderr_and_status_from_its_last_look() {
     let tree = Tree::new();
     let error = tree
         .run(
-            "trap 'echo grace >&2; touch term; exit 7' TERM; echo before >&2; sleep 30 & wait",
+            "trap 'echo grace >&2; : > term; exit 7' TERM; echo before >&2; sleep 30 & wait",
             options(SHORT, None),
         )
         .unwrap_err();
