@@ -34,13 +34,13 @@ jobs:
         with:
           shared-key: cm-mac
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The tests of what only a Mac runs: process groups (cm, work) and lsof (reap). Both steps
+      # The tests of what only a Mac runs: process groups (cm, work). Both steps
       # name the same targets, so the second compiles nothing.
       - name: Build the tests
         run: |
           trap 'echo "- Build: ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"' EXIT
-          cargo test --locked --bin cm --test work --test reap --no-run
+          cargo test --locked --bin cm --test work --no-run
       - name: Run the tests
         run: |
           trap 'echo "- Tests: ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"' EXIT
-          cargo test --locked --bin cm --test work --test reap
+          cargo test --locked --bin cm --test work

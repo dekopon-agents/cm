@@ -8,6 +8,22 @@ use common::*;
 use serde_json::json;
 
 #[test]
+fn work_and_claim_no_longer_accept_reap() {
+    for action in ["work", "claim"] {
+        let out = cm_command()
+            .args([action, "--reap", "target"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).1.contains("unexpected argument '--reap'"),
+            "{:?}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
 fn version_names_the_build_commit() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let revision = if source.join(".git").exists() {
@@ -1223,8 +1239,6 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
             "card-1",
             "--worktree",
             w,
-            "--reap",
-            "target",
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
@@ -1240,6 +1254,10 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
         (claim["claim"].as_str(), claim["card_kind"].as_str()),
         (Some("claim-1"), Some("review"))
     );
+    assert!(claim.get("reap").is_none());
+    let mut legacy = claim;
+    legacy["reap"] = json!(["target"]);
+    std::fs::write(work.join(".cm/claim.json"), legacy.to_string()).unwrap();
     assert!(work.join(".cm/result.schema.json").exists());
     assert_eq!(sh(&work, &["status", "--porcelain"]), "");
     let sent = api.requests()[0].json();
@@ -1283,10 +1301,7 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
     assert_eq!(posted.path, "/v1/epochs/demo/claims/claim-1/result");
     assert_eq!(posted.json()["kind"], "verdict");
     assert_eq!(posted.json()["findings"][0]["row"], "row-1");
-    assert!(
-        !work.join("target").exists(),
-        "the reap path went with the claim"
-    );
+    assert!(work.join("target/debug").exists());
 }
 
 #[test]
@@ -1473,7 +1488,7 @@ fn a_gateway_page_or_an_empty_5xx_is_sent_again_like_any_5xx() {
     assert!(text(&out).1.contains("502"), "{:?}", text(&out));
 }
 
-/// A gate card claimed into a fresh worktree with `--reap target`, and a `target/` there.
+/// A gate card claimed into a fresh worktree with a `target/` there.
 fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::path::PathBuf) {
     let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
@@ -1504,52 +1519,11 @@ fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::pat
             "card-1",
             "--worktree",
             work.to_str().unwrap(),
-            "--reap",
-            "target",
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
     std::fs::create_dir_all(work.join("target/debug")).unwrap();
     (api, work, tokens)
-}
-
-#[test]
-fn cleanup_deletes_nothing_when_it_cannot_tell_whether_a_build_runs() {
-    for (pgrep, lsof) in [("exit 3", "exit 0"), ("echo 1", "exit 1")] {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, work, tokens) = gate_claimed(dir.path());
-        let bin = dir.path().join("bin");
-        tool(&bin, "pgrep", pgrep);
-        tool(&bin, "lsof", lsof);
-        let out = cm_with_path(
-            &api.url,
-            &tokens,
-            &bin,
-            &[
-                "verdict",
-                "--worktree",
-                work.to_str().unwrap(),
-                "--launch",
-                "launch-1",
-                "--verdict",
-                "accept",
-            ],
-        );
-        assert!(out.status.success(), "{:?}", text(&out));
-        assert!(
-            text(&out)
-                .1
-                .lines()
-                .any(|l| l.starts_with("reap-skipped: could not tell")),
-            "{pgrep}: {:?}",
-            text(&out)
-        );
-        assert!(
-            work.join("target/debug").exists(),
-            "{pgrep}: target was deleted"
-        );
-        assert_eq!(api.requests().len(), 2, "the verdict is still sent");
-    }
 }
 
 #[test]
@@ -1785,14 +1759,12 @@ fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
     assert_eq!(sent["revision"]["commit"], local.as_str());
 }
 
-/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added and
-/// `target` to reap when `reap`.
+/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added.
 fn gate_claim(
     dir: &std::path::Path,
     judged: &str,
     worktree: &std::path::Path,
     env: &[(&str, &str)],
-    reap: bool,
 ) -> (StandIn, std::process::Output) {
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
@@ -1810,10 +1782,6 @@ fn gate_claim(
         ),
     }
     });
-    let reaps: &[&str] = match reap {
-        true => &["--reap", "target"],
-        false => &[],
-    };
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &api.url)
         .env("CM_TOKEN_DIR", &tokens)
@@ -1831,7 +1799,6 @@ fn gate_claim(
             "--worktree",
             worktree.to_str().unwrap(),
         ])
-        .args(reaps)
         .output()
         .unwrap();
     (api, out)
@@ -1850,7 +1817,7 @@ fn a_judged_commit_that_is_not_an_object_id_runs_nothing() {
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     let made = dir.path().join("made");
     let judged = format!("--upload-pack=touch {};", made.display());
-    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[], true);
+    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(!made.exists(), "the reply's text ran as a command");
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head);
@@ -1873,7 +1840,7 @@ fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     let inside = work.join("scratch/wt");
     std::fs::create_dir_all(&inside).unwrap();
-    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[]);
     assert_eq!(
         std::fs::read_to_string(work.join("src.txt")).unwrap(),
         "uncommitted\n"
@@ -1884,7 +1851,7 @@ fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
 }
 
 /// En2: a caller's `GIT_LITERAL_PATHSPECS` changes no Git cm starts, so a worktree claim
-/// with a reap path still lays out.
+/// still lays out.
 #[test]
 fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
     let dir = tempfile::tempdir().unwrap();
@@ -1898,7 +1865,6 @@ fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
         &judged,
         &work,
         &[("GIT_LITERAL_PATHSPECS", "1")],
-        true,
     );
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(work.join(".cm/claim.json").exists());
@@ -2233,7 +2199,7 @@ fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(dir.path(), &[("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
-    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("no work tree"), "{:?}", text(&out));
     assert!(api.requests().is_empty());
@@ -2259,7 +2225,7 @@ fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
     std::fs::write(work.join("sub/untracked.txt"), "mine\n").unwrap();
     let judged = sh(&work.join("sub"), &["rev-parse", "HEAD"]);
     let modules = work.join(".git/modules/sub");
-    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(api.requests().is_empty());
     assert_eq!(
@@ -2281,7 +2247,7 @@ fn a_judged_tag_is_refused_before_the_worktree_is_reset() {
     assert_ne!(tag, sh(&work, &["rev-parse", "HEAD"]));
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     std::fs::write(work.join("untracked.txt"), "mine\n").unwrap();
-    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[], false);
+    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("not a commit"), "{:?}", text(&out));
     assert_eq!(
@@ -2497,7 +2463,7 @@ fn a_gate_claim_submits_nothing_even_with_a_named_commit() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(dir.path(), &[("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
-    let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &work, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
     let out = cm(
         &api.url,
@@ -3971,8 +3937,9 @@ fn a_claim_file_written_as_an_array_is_refused() {
     let out = claim_work(&api, &tokens, &work, &["--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let path = work.join(".cm/claim.json");
-    let file: serde_json::Value =
+    let mut file: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["reap"] = json!([]);
     let fields = [
         "epoch",
         "lane",
@@ -4987,11 +4954,8 @@ fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
     }
 }
 
-/// Case table 23, S16 (Fable 22c note 2, design R): a claim given back because setup failed
-/// sends its release without the cleanup, since the claim file never named the claim. Nothing
-/// is deleted and no untrue `reap-skipped:` line is printed.
 #[test]
-fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
+fn a_setup_failure_releases_the_claim_and_leaves_the_build() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
@@ -5007,10 +4971,8 @@ fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
     let api = work_api(&base);
-    let out = claim_work(&api, &tokens, &work, &["--direct", "--reap", "target"]);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
     assert!(!out.status.success());
-    let said = text(&out).1;
-    assert!(!said.contains("reap-skipped:"), "{said}");
     assert!(work.join("target/debug").is_dir());
     assert!(
         api.requests()
@@ -5260,7 +5222,7 @@ fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
             "a card commit",
         );
         unsettled(&work, state);
-        let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+        let (api, out) = gate_claim(dir.path(), &judged, &work, &[]);
         assert!(out.status.success(), "{state}: {:?}", text(&out));
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), judged, "{state}");
         assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{state}");

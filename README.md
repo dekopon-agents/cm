@@ -676,6 +676,20 @@ after a loop restart. The harness gets the same five-second grace period as at l
 cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
 worker stops polling without sending a verdict or removing an existing queue entry.
 
+After a worker exits, the standing loop removes Git-ignored scratch files from its
+clone, including logs under an ignored `target/`. Ignored `.gitignore` files stay, also
+inside ignored folders, because they can be all that makes untracked work visible. Keep
+work you want to recover in tracked or unignored files. Once the card finishes, the loop
+removes the clone except for its `.cm` records. It keeps the clone and logs why if it
+finds pending changes, untracked files, nested checkouts, saved submodule repositories
+or commits it cannot verify on origin. The loop checks origin's current branches,
+tags and pull request heads, so a squash merge can leave proof of publication
+even after the branch is deleted. Remote-tracking refs alone prove nothing.
+The same cleanup applies to individual clones in an adjudicator session. Session
+notes and records stay. Ship clones and hand-launched workers are exempt.
+Cleanup stops between clones once it has taken 30 seconds of a pass, and the next pass goes on
+with the clones it did not reach, so old clones or a slow origin don't hold up starts.
+
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.

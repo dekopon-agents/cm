@@ -124,7 +124,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
-    let mut clean = BTreeSet::new();
+    let mut cleanup = cleanup::Progress::default();
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
     let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
@@ -242,7 +242,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             history: &mut history,
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
-            clean: &mut clean,
+            cleanup: &mut cleanup,
             began: pass_time,
             every,
             key,
@@ -344,8 +344,7 @@ pub(super) struct Pass<'a> {
     history: &'a mut History,
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
-    // Clones found with no build after their worker exited, not walked again.
-    clean: &'a mut BTreeSet<PathBuf>,
+    cleanup: &'a mut cleanup::Progress,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -589,7 +588,7 @@ impl<'p> Pass<'p> {
         // from its passes.
         self.close_ended(epoch, &events.lineage, &history).await;
         if self.standing() {
-            self.clear_builds(epoch, &events.lineage, &history).await;
+            self.clear_clones(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
                 self.notices.demand(lanes);
                 return Ok(());

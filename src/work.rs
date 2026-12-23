@@ -45,9 +45,6 @@ pub struct ClaimArgs {
     /// Put this worktree on the card's commit and lay out `.cm/` there.
     #[arg(long, requires = "card")]
     worktree: Option<PathBuf>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long, requires = "worktree")]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long, requires = "worktree")]
@@ -539,7 +536,6 @@ async fn delivered(
         let trace = Reserved::new();
         return answered(held, signer, &report, launch, &trace, api::patience()).await;
     };
-    worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
         dir: Some(dir),
         launch: &file.launch,
@@ -1073,7 +1069,6 @@ impl ClaimRequest<'_> {
     async fn send_for_clone<'a>(
         &mut self,
         dir: &Path,
-        reap: &[String],
         origins: &'a CloneOrigins,
         mode: Take<'_>,
     ) -> Result<(Option<types::ClaimReply>, Option<(&'a str, Oid)>), Error> {
@@ -1107,7 +1102,7 @@ impl ClaimRequest<'_> {
         };
         let (main, fresh) = mode
             .clone_into(dir, origin)
-            .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
+            .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
             .inspect_err(|error| {
                 setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
             })?;
@@ -1118,11 +1113,10 @@ impl ClaimRequest<'_> {
     async fn claim_then_clone(
         &mut self,
         dir: &Path,
-        reap: &[String],
         origins: &CloneOrigins,
         mode: Take<'_>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, client_tip) = self.send_for_clone(dir, reap, origins, mode).await?;
+        let (reply, client_tip) = self.send_for_clone(dir, origins, mode).await?;
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
@@ -1153,7 +1147,7 @@ impl ClaimRequest<'_> {
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
                     None => match clone_after_claim(dir, origin, mode) {
-                        Ok(()) => ready_tip(dir, reap, mode)
+                        Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
                             .map_err(|why| (clone_setup(why), Some(dir))),
                         Err((why, site)) => Err((clone_setup(why), site)),
@@ -1292,8 +1286,8 @@ fn clone_after_claim<'a>(
     })
 }
 
-fn ready_tip(dir: &Path, reap: &[String], mode: Take<'_>) -> Result<Oid, Error> {
-    worktree::ready(dir, reap, mode.manual())?;
+fn ready_tip(dir: &Path) -> Result<Oid, Error> {
+    worktree::ready(dir)?;
     crate::git::main_tip(dir)
 }
 
@@ -1366,7 +1360,7 @@ async fn take(
         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
     };
     let pending_checkout = match existing {
-        Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
+        Some(dir) => worktree::ready(dir).inspect_err(before_claim)?,
         None => manual && clone.is_some(),
     };
     // Both a printed retry and a hand claim can reach a pending clone while
@@ -1420,11 +1414,7 @@ async fn take(
         plan,
     };
     let acquired = match clone {
-        Some((dir, origins)) => {
-            request
-                .claim_then_clone(dir, &args.reap, origins, mode)
-                .await
-        }
+        Some((dir, origins)) => request.claim_then_clone(dir, origins, mode).await,
         None => {
             let base = tip
                 .as_ref()
@@ -1459,7 +1449,7 @@ async fn take(
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
-            reap: args.reap.clone(),
+            reap: Vec::new(),
             tip: main.clone(),
             direct: args.direct,
             card: claimed.card.clone(),
@@ -1542,11 +1532,6 @@ async fn take(
             if !already_laid {
                 merge_tip =
                     worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
-                if pending {
-                    args.reap
-                        .iter()
-                        .try_for_each(|path| worktree::reapable(dir, path))?;
-                }
                 worktree::lay_out(dir, &file, packet)?;
             }
             if pending {
@@ -1576,8 +1561,6 @@ async fn take(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
             );
-            // Setup may not have written the claim file. Leave any existing work alone.
-            file.reap.clear();
             let held = Held::Worktree {
                 dir: dir.clone(),
                 file: Box::new(file),
@@ -2522,9 +2505,6 @@ pub struct Worker {
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long)]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long)]
@@ -2584,12 +2564,6 @@ impl WorkerConfig {
         if worker.direct {
             command.push("--direct".to_owned());
         }
-        command.extend(
-            worker
-                .reap
-                .iter()
-                .map(|path| format!("--reap={}", shell_word(path))),
-        );
         Ok(command.join(" "))
     }
 }
@@ -2705,7 +2679,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         card: worker.card,
         base: None,
         worktree: Some(dir.clone()),
-        reap: worker.reap,
         direct: worker.direct || plan.adopts,
     };
     if loop_worker {
