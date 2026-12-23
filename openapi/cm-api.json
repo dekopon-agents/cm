@@ -4980,6 +4980,8 @@
             "invalid_predecessor": "#/components/schemas/Problem_Plain",
             "key_reused": "#/components/schemas/Problem_Plain",
             "lane_full": "#/components/schemas/Problem_Plain",
+            "lane_holds_cards": "#/components/schemas/Problem_Plain",
+            "lane_was_dropped": "#/components/schemas/Problem_Plain",
             "last_in_front": "#/components/schemas/Problem_Plain",
             "lease_open": "#/components/schemas/Problem_Plain",
             "left_behind": "#/components/schemas/Problem_Plain",
@@ -5181,6 +5183,8 @@
               "epoch_live",
               "no_such_epoch",
               "epoch_exists",
+              "lane_holds_cards",
+              "lane_was_dropped",
               "model_named",
               "repo_named",
               "move_open",
@@ -8354,7 +8358,7 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
-        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nOn a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe), model and script capacities, repository lists and `merge.after`.\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\nAn admin may add lanes. No lane is lost or otherwise changed, and none\nnamed `triage` or `merge` is added: `epoch_exists`. No model is taken off a lane\nwhile a live card names it: `model_named`, with the cards. No lane's\nrepositories leave out one a live work card on it names: `repo_named`, with the\ncards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
+        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nOn a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe), the capacity of model and script lanes, the repositories a lane\nlists and `merge.after`. Other changes to kept lanes, and adding or dropping\n`triage` or `merge`, are refused with `epoch_exists`. Keep `owner`, `mac` and all\nreferenced gate and preflight lanes.\n\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\n\nTo replace a lane, add its successor under a new name, move planned cards\nwith `cm card edit --lane`, let work in flight finish, then omit the old lane.\n`lane_holds_cards` names the lanes and live cards still on them, including\ncards on merge whose home would be dropped. Closed cards keep their history.\nA dropped name cannot return in this epoch (`lane_was_dropped`).\n\nNo model is taken off a lane while a live card names it: `model_named`, with the\ncards. No lane's repositories leave out one a live work card on it names:\n`repo_named`, with the cards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
