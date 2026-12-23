@@ -1,0 +1,90 @@
+name: Dispatch release
+
+# The release loop dispatches this twice for each release: a preview, which shows the commit the
+# release would tag and pushes nothing, then a publish of that commit, which pushes the
+# cm-X.Y.Z tag that release.yml releases. A person dispatches it with the same inputs. The README's
+# "Release workflow contract" says what the loop reads back.
+run-name: Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit on main to release, in full
+        type: string
+        required: true
+      version:
+        description: X.Y.Z, not below Cargo.toml's at that commit
+        type: string
+        required: true
+      publish_commit:
+        description: The commit the preview showed, to tag it; empty for a preview
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SHA: ${{ inputs.sha }}
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  preview:
+    if: inputs.publish_commit == ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}
+          save-if: false
+      - name: Make the version commit
+        shell: bash
+        run: cargo run --locked --quiet -p cm-ci -- version-commit "$SHA" "$VERSION" | tee release-preview.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-preview
+          path: release-preview.json
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    if: inputs.publish_commit != ''
+    runs-on: ubuntu-24.04
+    env:
+      PUBLISH_COMMIT: ${{ inputs.publish_commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}
+          save-if: false
+      - name: Make the version commit again
+        run: cargo run --locked --quiet -p cm-ci -- version-commit "$SHA" "$VERSION" --expect "$PUBLISH_COMMIT"
+      # A tag pushed with this workflow's own token would start no release.yml run. The token is
+      # minted once nothing more is built.
+      - id: tag-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          owner: dekopon-agents
+          repositories: cm
+      - name: Push the tag
+        env:
+          GH_TOKEN: ${{ steps.tag-token.outputs.token }}
+        run: |
+          gh auth setup-git
+          git push "https://github.com/$GITHUB_REPOSITORY" "$PUBLISH_COMMIT:refs/tags/cm-$VERSION"

@@ -121,10 +121,8 @@ pub enum Error {
         lane: Id,
         reason: String,
     },
-    UsageHeld {
-        account: String,
-        detail: String,
-    },
+    /// Every account the start could use, and why each is held.
+    UsageHeld(Vec<(String, String)>),
     DirectPull {
         repository: String,
         pull: u64,
@@ -178,6 +176,8 @@ pub enum Error {
     ReplacementArgs,
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
+    /// `clobber scan` could not record these epochs' pairs, each with why.
+    Unscanned(Vec<(Id, Error)>),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
     /// Problems in a writer's local promise declaration.
@@ -236,7 +236,7 @@ impl Error {
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
-            | Self::UsageHeld { .. }
+            | Self::UsageHeld(_)
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -254,6 +254,7 @@ impl Error {
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
+            | Self::Unscanned(_)
             | Self::Why(_)
             | Self::Promises(_)
             | Self::PacketCard { .. }
@@ -382,7 +383,10 @@ impl fmt::Display for Error {
             Self::WorkerStartHeld { lane, reason } => {
                 write!(f, "cannot start lane {lane}: {reason}")
             }
-            Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
+            Self::UsageHeld(accounts) => {
+                let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
+                f.write_str(&accounts.iter().map(held).collect::<Vec<_>>().join(", "))
+            }
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,
@@ -465,6 +469,14 @@ impl fmt::Display for Error {
                 "give --file, --at and --on together for replace, and omit all three for other moves",
             ),
             Self::InProgress(busy) => busy.fmt(f),
+            Self::Unscanned(epochs) => {
+                f.write_str("not every pair was recorded, and scanning again records the rest: ")?;
+                let named: Vec<String> = epochs
+                    .iter()
+                    .map(|(epoch, why)| format!("epoch {epoch}: {why}"))
+                    .collect();
+                f.write_str(&named.join("; "))
+            }
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();

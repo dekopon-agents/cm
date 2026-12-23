@@ -396,6 +396,11 @@ impl fmt::Display for Stopped {
     }
 }
 
+/// Whether the API answered that it knows no such epoch.
+pub(crate) fn no_such_epoch(error: &Error) -> bool {
+    matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
+}
+
 /// `rest` after `prefix`, without regard to ASCII case.
 fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.get(..prefix.len())?;
@@ -415,8 +420,13 @@ fn is_stop(card: &str, line: &str) -> bool {
 
 /// The subject of a bug card `<card>~bug~N`.
 pub(crate) fn bug_subject(card: &str) -> Option<String> {
+    subject(card, "bug")
+}
+
+/// The subject of `<card>~<name>~N`, a card cm made on `<card>`.
+pub(crate) fn subject(card: &str, name: &str) -> Option<String> {
     let lower = card.to_ascii_lowercase();
-    let (subject, n) = lower.rsplit_once("~bug~")?;
+    let (subject, n) = lower.rsplit_once(&format!("~{name}~"))?;
     (!subject.is_empty() && digits(n)).then(|| subject.to_owned())
 }
 

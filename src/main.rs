@@ -18,6 +18,7 @@ mod compat;
 mod config;
 mod connector;
 mod error;
+mod floor;
 mod git;
 mod harness;
 mod id;
@@ -369,6 +370,15 @@ enum ApiCommand {
     /// it was built from with the API's /openapi.json on each route this cm has. Exits
     /// non-zero, naming the first route or schema it cannot read, when it does not.
     Check,
+    /// For cm's own CI: the least bump, patch or minor, that a release of the checked-out
+    /// commit needs over the newest cm-X.Y.Z tag here. A minor when the client at that tag
+    /// cannot read an answer this commit's document gives, or Cargo.toml already says one.
+    #[command(hide = true)]
+    Floor {
+        /// A folder in the checkout.
+        #[arg(default_value = ".")]
+        checkout: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -420,6 +430,12 @@ enum TokenCommand {
 enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
+    ///
+    /// The table is read at HEAD, and must be the one origin/main holds now. Before cm sends
+    /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
+    /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
+    /// no live card, and its name can't be used again in that epoch.
+    #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,
@@ -459,7 +475,8 @@ enum CardCommand {
     ///
     /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
-    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    /// judge's profile in settings, or the first of its profiles with room. Without a lane
+    /// table it uses [lanes.preflight].
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict
     /// without running the judge again. An incomplete run can leave findings there too.
@@ -947,6 +964,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
+        Command::Api(ApiCommand::Floor { checkout }) => floor::show(&ctx, &checkout),
         Command::Revision(RevisionCommand::Register {
             kind,
             id,

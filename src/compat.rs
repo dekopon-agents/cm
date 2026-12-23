@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use progenitor_client::ClientInfo;
 use serde_json::Value;
 
 use crate::Ctx;
@@ -40,7 +39,11 @@ const HOPS: usize = 32;
 pub async fn check(ctx: &Ctx) -> Result<(), Error> {
     let ours: Value =
         serde_json::from_str(api::DOCUMENT).map_err(|e| Error::Input(e.to_string()))?;
-    let live = live().await?;
+    let body = api::raw("GET /openapi.json", "/openapi.json").await?;
+    let live = serde_json::from_slice(&body).map_err(|e| Error::BadReply {
+        operation: "GET /openapi.json",
+        why: e.to_string(),
+    })?;
     let refusals = refusals(&ours, &live);
     if !refusals.is_empty() {
         return Err(Error::Incompatible(refusals));
@@ -50,30 +53,6 @@ pub async fn check(ctx: &Ctx) -> Result<(), Error> {
         &serde_json::json!({"accepted": true, "routes": routes}),
         || format!("this cm reads every answer the API sends on its {routes} routes"),
     )
-}
-
-async fn live() -> Result<Value, Error> {
-    const OPERATION: &str = "GET /openapi.json";
-    let client = api::client(None)?;
-    let url = format!("{}/openapi.json", client.baseurl());
-    let answer = (client.client().get(url).send().await)
-        .map_err(|e| Error::Unreachable(e.without_url().to_string()))?;
-    let status = answer.status();
-    let body =
-        (answer.bytes().await).map_err(|e| Error::Unreachable(e.without_url().to_string()))?;
-    if status.is_server_error() {
-        return Err(Error::Unavailable(format!("{OPERATION}: status {status}")));
-    }
-    if !status.is_success() {
-        return Err(Error::BadReply {
-            operation: OPERATION,
-            why: format!("status {status}"),
-        });
-    }
-    serde_json::from_slice(&body).map_err(|e| Error::BadReply {
-        operation: OPERATION,
-        why: e.to_string(),
-    })
 }
 
 /// Every reason `ours` cannot read what `live` sends, sorted, one line each; none when it can.
