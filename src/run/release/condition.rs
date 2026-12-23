@@ -158,6 +158,10 @@ impl Condition {
     pub(super) fn is(&self, name: &str) -> bool {
         self.name == name
     }
+
+    pub(super) fn since(&self) -> u64 {
+        self.since
+    }
 }
 
 /// The bytes of a file a setting names, its trailing newline trimmed.

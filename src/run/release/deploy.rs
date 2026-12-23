@@ -186,6 +186,12 @@ impl Settings {
             .map(|(at, after)| (Check::After(at, after.kind()), after))
     }
 
+    /// Every step of the live check, in order: Argo CD's, then the declared checks.
+    fn steps(&self) -> impl Iterator<Item = Check> {
+        let after = self.checks().map(|(check, _)| check);
+        Check::ARGO.into_iter().chain(after)
+    }
+
     fn turn(&self) -> Option<(Check, &condition::Turn)> {
         self.checks().find_map(|(check, after)| match after {
             After::Turn(turn) => Some((check, turn)),
@@ -592,10 +598,8 @@ impl Live {
     /// rest of the settings' own, which wait for these.
     fn stand(&mut self, s: &Settings, looks: &[(Check, Read)]) {
         let was = std::mem::take(&mut self.checks);
-        let after = s.checks().map(|(check, _)| check);
-        self.checks = Check::ARGO
-            .into_iter()
-            .chain(after)
+        self.checks = s
+            .steps()
             .map(|check| {
                 let name = check.to_string();
                 let was = was.iter().find(|was| was.is(&name));
@@ -618,6 +622,17 @@ impl Live {
         }
     }
 
+    /// The last checks to hold, when all do and the minutes ran out before they did.
+    fn late(&self, s: &Settings) -> Unmet {
+        let last = self.checks.iter().map(Condition::since).max();
+        let late = s
+            .steps()
+            .zip(&self.checks)
+            .filter(|(_, kept)| Some(kept.since()) == last)
+            .map(|(check, _)| (check, format!("it holds, but {}", ran_out())));
+        Unmet(late.collect())
+    }
+
     /// What is spent once `look` counts too, but no more of it than has passed since the merge.
     fn with(&self, look: Duration) -> Duration {
         self.spent + since(self.since, now(), look)
@@ -627,6 +642,14 @@ impl Live {
     fn left(&self, watch: &Watch) -> Duration {
         DEADLINE.saturating_sub(self.with(watch.time()))
     }
+}
+
+/// Why a live check fails with nothing left to wait for.
+fn ran_out() -> String {
+    format!(
+        "the {} minutes of looking from the merge ran out first",
+        DEADLINE.as_secs() / 60
+    )
 }
 
 /// A step of the live check.
@@ -2183,7 +2206,7 @@ impl Deployer {
             }
             Err(Unheld::State(problem)) => Some(problem),
         };
-        // The minutes are read after the checks, so a slow read carries no turn past them, and
+        // The minutes are read after the checks, so a slow read carries nothing past them, and
         // stay as they were when Argo CD or the forge did not answer.
         if !looks
             .iter()
@@ -2232,18 +2255,19 @@ impl Deployer {
             };
         }
 
-        // Every check but the turn holds, and its key was read when there is one: the one turn,
-        // held no longer than the minutes left.
+        // Every check but the turn holds, and its key was read when there is one. Holding once the
+        // minutes ran out is too late, with a turn or without.
+        if left.is_zero() {
+            let late = match s.turn() {
+                Some((check, _)) => Unmet::one(check, format!("not sent: {}", ran_out())),
+                None => live.late(s),
+            };
+            return store.fail(release, &tag, Failure::Live(late));
+        }
+        // The one turn, held no longer than the minutes left.
         let Some(((check, turn), key)) = s.turn().zip(key) else {
             return passed(release, store, flight, &live.merge);
         };
-        if left.is_zero() {
-            let saw = format!(
-                "not sent: the {} minutes of looking from the merge ran out first",
-                DEADLINE.as_secs() / 60
-            );
-            return store.fail(release, &tag, Failure::Live(Unmet::one(check, saw)));
-        }
         let sent = now();
         live.asked = match live.asked {
             Asked::Cut => Asked::Again { sent },

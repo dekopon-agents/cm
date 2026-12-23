@@ -2469,8 +2469,6 @@ fn a_deploy_with_no_after_passes_on_argo_and_the_pods_alone() {
             "step 3 (the pods): false"
         ]
     );
-    // Holding in the look that crosses the 30 minutes is holding.
-    ends_in(&rig, 0);
     *scene.argo.lock().unwrap() = live(&merge);
     let log = passes(&rig, &api, 1);
     let line = format!(
@@ -2482,6 +2480,96 @@ fn a_deploy_with_no_after_passes_on_argo_and_the_pods_alone() {
     assert_eq!(checks(&api), 0);
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     assert!(!calls.contains("probe.yml"), "{calls}");
+}
+
+/// Every step holds in a look that ends after the 30 minutes: with no turn to send, the deploy
+/// fails too, at the step that held last.
+#[test]
+fn a_check_that_holds_only_after_the_30_minutes_fails_without_a_turn() {
+    const LATE: &str = "it holds, but the 30 minutes of looking from the merge ran out first";
+    for (http, probe, step) in [
+        (false, false, "step 3 (the pods)"),
+        (true, false, "step 4 (the http check)"),
+        (false, true, "step 4 (the probe)"),
+        // The probe held in time: the late one is named alone.
+        (true, true, "step 4 (the http check)"),
+    ] {
+        let rig = Rig::new();
+        let (forge, opened, merge) = ready(&rig);
+        let mut argo = live(&merge);
+        if !http && !probe {
+            argo.tree = tree(&old(), &old());
+        }
+        if probe && !http {
+            let merged = Forge(opened.0.join("after"));
+            merged.answer(&probe_runs(&merge), json!({"workflow_runs": []}));
+        }
+        let (api, scene) = serve_deploy(&rig, argo);
+        let mut after = String::new();
+        if http {
+            after += &http_table(&api.url);
+            *scene.health.lock().unwrap() = Some((503, Value::Null));
+        }
+        if probe {
+            after += PROBE;
+        }
+        declare(&rig, &after);
+        let log = passes(&rig, &api, 4);
+        has(&log, &format!("waiting at {step}"));
+        // The steps that held did so before now.
+        restage(&rig, |stage| {
+            for check in stage["checks"].as_array_mut().unwrap() {
+                check["since"] = json!(5);
+            }
+        });
+        ends_in(&rig, 0);
+        *scene.argo.lock().unwrap() = live(&merge);
+        *scene.health.lock().unwrap() = Some((200, json!({"version": "0.123.0"})));
+        forge.probe(&merge, "success");
+        let log = passes(&rig, &api, 1);
+        has(
+            &log,
+            &format!("the deploy of v0.123.0 failed at {step}: {LATE}"),
+        );
+        assert!(!log.contains("deployed v0.123.0"), "{log}");
+    }
+}
+
+/// A read begun in time and answered after it is late too, and so is a rollback's own check.
+#[test]
+fn a_slow_read_that_crosses_the_30_minutes_fails_a_deploy_and_its_rollback() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    declare(&rig, PROBE);
+    let back = rollback_after(&rig, &merge);
+    passes(&rig, &api, 4);
+    // 4 seconds are left, and the probe takes 6 to read.
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    forge.slow(&probe_runs(&merge), 6);
+    ends_in(&rig, 4);
+    let log = passes(&rig, &api, 1);
+    has(&log, "the deploy of v0.123.0 failed at ");
+    has(&log, "step 4 (the probe): it holds, but the 30 minutes");
+
+    let mut argo = put_back(&back);
+    argo.tree = tree(&new(), &new());
+    *scene.argo.lock().unwrap() = argo;
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 3 (the pods)");
+    *scene.argo.lock().unwrap() = put_back(&back);
+    ends_in(&rig, 0);
+    passes(&rig, &api, 1);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let rolled = format!("Rolled back to v0.122.0, merged as {back}: its live check failed at ");
+    let (_, why) = told[0].split_once(&rolled).unwrap();
+    assert!(
+        why.contains("step 4 (the probe): it holds, but the 30 minutes"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -2587,6 +2675,7 @@ fn every_unmet_check_is_named_with_its_reason() {
     let (forge, opened, merge) = ready(&rig);
     let merged = Forge(opened.0.join("after"));
     merged.answer(&probe_runs(&merge), json!({"workflow_runs": []}));
+    let back = rollback_after(&rig, &merge);
     let (api, scene) = serve_deploy(&rig, live(&merge));
     declare(
         &rig,
@@ -2616,11 +2705,17 @@ fn every_unmet_check_is_named_with_its_reason() {
     fs::write(rig.path("state/cm/demo/deploy.json"), &before).unwrap();
     forge.probe(&merge, "failure");
     let log = passes(&rig, &api, 1);
-    has(
-        &log,
-        &format!("failed at step 5 (the probe): the probe run 610 ended failure; {http}"),
-    );
+    let failed = format!("failed at step 5 (the probe): the probe run 610 ended failure; {http}");
+    has(&log, &failed);
     assert_eq!(checks(&api), 0);
+    // So does the one line posted once the rollback ends.
+    *scene.health.lock().unwrap() = Some((200, json!({"version": "0.122.0"})));
+    *scene.argo.lock().unwrap() = put_back(&back);
+    passes(&rig, &api, 7);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&failed), "{told:?}");
+    assert!(told[0].ends_with("its live check passed."), "{told:?}");
 }
 
 #[test]

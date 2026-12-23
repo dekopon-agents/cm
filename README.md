@@ -857,8 +857,9 @@ After the merge, the live check, within 30 minutes of looking from the pull requ
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
 30 minutes are spent, the deploy fails, naming each step that does not hold with what it saw or
 why it could not read it. Steps 1 to 3 are read in order, each once the one before it holds, and the
-`after` checks once all three do, so a check not looked at yet is not named. A deploy whose steps all
-hold in the look that crosses the 30 minutes passes, except that no turn is sent by then.
+`after` checks once all three do, so a check not looked at yet is not named. Holding too late does not
+count: when the 30 minutes run out before the end of the first look in which every step holds, the
+deploy fails, naming the turn it did not send, or with no turn the steps that held last.
 
 Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
 or when Argo CD or the forge gave no answer at all (no connection, or no whole answer in time) is
