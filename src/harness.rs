@@ -48,7 +48,7 @@ pub struct Run {
     pub meter: Option<Meter>,
     /// Claude's `session_id` or the thread id from Codex's `thread.started`.
     pub session_id: Option<String>,
-    last_line: Vec<u8>,
+    pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
 }
 
@@ -128,6 +128,8 @@ pub(crate) enum Ends<'a> {
         kit: Option<&'a Kit>,
         retry_of: Option<&'a crate::Id>,
     },
+    /// A standalone review has no lease. Reserve stdout for its receipt.
+    Review { kit: &'a Kit, cancel: &'a Path },
     /// A draft check has no lease and reserves stdout for the verdict.
     Draft {
         cancel: &'a Path,
@@ -180,6 +182,8 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
+                // Review sets both destinations explicitly, including for wrappers.
+                Ends::Review { .. } => {}
                 Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
@@ -244,7 +248,7 @@ pub fn ran(
             ..
         } => (lease_until, cancel),
         Ends::WithWrite { until, .. } => (Some(until), None),
-        Ends::Draft { cancel, .. } => (None, Some(cancel)),
+        Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
@@ -261,7 +265,7 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if !matches!(ends, Ends::Draft { .. })
+            if !matches!(ends, Ends::Draft { .. } | Ends::Review { .. })
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -373,7 +377,9 @@ fn session(line: &[u8], ends: Ends<'_>) -> Option<String> {
 
     let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
     match line.r#type.as_deref() {
-        Some("thread.started") if matches!(ends, Ends::Draft { .. }) => line.thread_id,
+        Some("thread.started") if matches!(ends, Ends::Draft { .. } | Ends::Review { .. }) => {
+            line.thread_id
+        }
         _ => line.session_id,
     }
 }
@@ -609,12 +615,12 @@ struct Worked {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Judged {
-    verdict: VerdictWord,
-    findings: Vec<FindingBody>,
+pub(crate) struct Judged {
+    pub(crate) verdict: VerdictWord,
+    pub(crate) findings: Vec<FindingBody>,
     // Require the key even when null. Serde otherwise defaults a missing Option to None.
     #[serde(deserialize_with = "Option::deserialize")]
-    blocked: Option<String>,
+    pub(crate) blocked: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

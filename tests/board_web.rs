@@ -23,6 +23,7 @@ struct Epoch {
     broken: Vec<&'static str>,
     events: Vec<Value>,
     refused: bool,
+    ship_notes: Vec<Value>,
 }
 
 fn line(card: &str, lane: &str, state: &str) -> Value {
@@ -55,6 +56,7 @@ impl Epoch {
             broken: Vec::new(),
             events: Vec::new(),
             refused: false,
+            ship_notes: Vec::new(),
         };
         for card in cards {
             epoch.open(card);
@@ -97,13 +99,24 @@ impl Epoch {
         }
         let name = path.strip_prefix("cards/").unwrap();
         let line = self.cards.iter().find(|c| c["card"] == name).unwrap();
-        json!({"line": line, "history": [], "lineage": self.lineage, "detail": {
+        let mut view = json!({"line": line, "history": [], "lineage": self.lineage, "detail": {
             "generation": 1, "submissions": 1, "edits": 0, "notes": [],
             "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
             "seat": {"band": "work", "position": 1},
             "role": {"kind": "work", "commits": [], "moves": 0, "pin": 1, "relies_on": [],
                 "file": {"hash": "00", "reference": "file"}},
-            "standing": {"kind": "cancelled"}}})
+            "standing": {"kind": "cancelled"}}});
+        if line["lane"] == "ship" {
+            view["detail"]["notes"] = json!(self.ship_notes);
+            view["detail"]["role"] = json!({"kind":"after","gate":"land","stage":1,"submission":1,
+                "read":{"kind":"commit","commit":"feedface00"},"pin":1,"moves":0});
+            view["detail"]["standing"] = if finished(line) {
+                json!({"kind":"judged","verdict":"accept"})
+            } else {
+                json!({"kind":"planned"})
+            };
+        }
+        view
     }
 }
 
@@ -495,4 +508,39 @@ fn the_page_refreshes_while_seen_and_keeps_its_last_answer() {
         .unwrap();
     let (stdout, stderr) = common::text(&out);
     assert!(out.status.success(), "{stdout}{stderr}");
+}
+
+#[test]
+fn machine_wait_is_read_each_refresh_for_the_gate_and_its_subject() {
+    let mut garden = Epoch::new(
+        &["build", "ship"],
+        vec![
+            line("plant", "build", "submitted"),
+            on(line("plant~land~1", "ship", "working"), "PLANT"),
+        ],
+    );
+    garden.ship_notes = common::machine_notes().as_array().unwrap().clone();
+    let rig = Rig::new(vec![("garden", garden)]);
+    let check = |wait: Value| {
+        let answer = rig.refresh();
+        let work = &answer["epochs"][0]["last"]["lanes"][0]["cards"][0];
+        assert_eq!(work["machine_wait"], wait, "{answer}");
+        assert_eq!(work["made"][0]["machine_wait"], wait, "{answer}");
+    };
+    check(json!(common::MACHINE_WAIT));
+    rig.change("garden", |g| g.set("plant~land~1", "planned"));
+    check(json!(common::MACHINE_WAIT));
+    rig.change("garden", |g| {
+        g.ship_notes
+            .push(json!({"generation":2,"note":"retry used for head: rerun of runs 123, jobs 11"}))
+    });
+    check(Value::Null);
+    assert_eq!(rig.asked_for("/cards/"), 3);
+    rig.change("garden", |g| {
+        g.ship_notes.pop();
+        g.set("plant~land~1", "shipped");
+    });
+    check(Value::Null);
+    check(Value::Null);
+    assert_eq!(rig.asked_for("/cards/"), 4);
 }

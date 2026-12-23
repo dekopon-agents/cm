@@ -64,6 +64,7 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    Review(crate::review::Failure),
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
     /// The API made the connector and handed its secret back, and the secret is not at
@@ -120,7 +121,7 @@ pub enum Error {
     },
     WorkerStartHeld {
         lane: Id,
-        account: String,
+        reason: String,
     },
     UsageHeld {
         account: String,
@@ -169,6 +170,8 @@ pub enum Error {
     },
     /// The card line has been refused twice: nothing was registered.
     LineStopped(Box<crate::line::Stopped>),
+    /// The new version's arguments are all required, and only for replace.
+    ReplacementArgs,
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
@@ -207,6 +210,7 @@ impl Error {
             | Self::BadReply { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
+            | Self::Review(_)
             | Self::Input(_)
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
@@ -241,6 +245,7 @@ impl Error {
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
             | Self::LineStopped(_)
+            | Self::ReplacementArgs
             | Self::InProgress(_)
             | Self::Why(_)
             | Self::Promises(_)
@@ -260,6 +265,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Review(why) => write!(f, "review: {why}"),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
@@ -366,11 +372,8 @@ impl fmt::Display for Error {
             Self::WorkerSettings { lane, problems } => {
                 write!(f, "settings for lane {lane}: {}", problems.join(", "))
             }
-            Self::WorkerStartHeld { lane, account } => {
-                write!(
-                    f,
-                    "cannot start lane {lane}: {account} is held by the weekly gauge"
-                )
+            Self::WorkerStartHeld { lane, reason } => {
+                write!(f, "cannot start lane {lane}: {reason}")
             }
             Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
             Self::DirectPull { repository, pull } => {
@@ -448,6 +451,9 @@ impl fmt::Display for Error {
                 }
             }
             Self::LineStopped(stopped) => stopped.fmt(f),
+            Self::ReplacementArgs => f.write_str(
+                "give --file, --at and --on together for replace, and omit all three for other moves",
+            ),
             Self::InProgress(busy) => busy.fmt(f),
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;

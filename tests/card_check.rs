@@ -853,3 +853,56 @@ fn conflicting_final_kinds_keep_partial_usage_and_warn_once() {
         1
     );
 }
+
+#[test]
+fn fractional_weekly_reserve_prevents_a_draft_judge_launch() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    let settings = draft.read("settings.toml");
+    fs::write(
+        dir.join("settings.toml"),
+        format!("{settings}\n[reserve]\ncodex = {{ weekly = 66.6 }}\n"),
+    )
+    .unwrap();
+    let api = engine_api("codex-exec");
+    let out = draft
+        .command(&api, ACCEPT)
+        .env("USED", "33.4")
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("33.4% weekly") && err.contains("ceiling 33.4%"),
+        "{err}"
+    );
+    assert!(!dir.join("state/cm/attempts").exists());
+    assert!(!dir.join("checkout").exists());
+    draft.cleaned();
+}
+
+#[test]
+fn five_hour_hold_prevents_a_draft_judge_launch() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    let base = draft.read("settings.toml");
+    for (settings, script, detail) in common::five_hour_cases() {
+        let settings = settings.unwrap_or_default();
+        // Keep the top-level ledger key ahead of any tables.
+        let file = base.replace("[repositories]", &format!("{settings}\n[repositories]"));
+        fs::write(dir.join("settings.toml"), file).unwrap();
+        tool(dir, "codexbar", &script);
+        let api = engine_api("codex-exec");
+        let out = draft.command(&api, ACCEPT).output().unwrap();
+        let err = text(&out).1;
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(
+            err.contains(&detail) && !err.contains("weekly gauge"),
+            "{err}"
+        );
+        assert!(!dir.join("state/cm/attempts").exists());
+        assert!(!dir.join("checkout").exists());
+        assert_eq!(api.requests().len(), 1);
+        draft.cleaned();
+    }
+}

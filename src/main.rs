@@ -24,6 +24,7 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod review;
 mod run;
 mod setup;
 mod spawn;
@@ -165,12 +166,17 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
-    /// Check whether an account may start work under its weekly limit (no token or API).
+    /// Review a pull request or commit range in a fresh clone, without a claim.
+    Review(review::Args),
+    /// Check the 5-hour and weekly limits for an account (no token or API).
+    /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
+    /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
     /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Honor push_through and gauge_override entries from this runner settings file.
+        /// Read [reserve] (five_hour and weekly), weekly-only push_through and
+        /// gauge_override for unread gauges from this runner settings file.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
@@ -216,7 +222,7 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check weekly usage for model workers and start ships
+    /// With --loop, renew tokens, check 5-hour and weekly usage for model workers and start ships
     /// configured in [lanes.ship]. With --once, print the start counts and exit non-zero
     /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
@@ -274,19 +280,31 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         lane: Id,
     },
-    /// Take a move on a yield, with its why (adjudicate token; read for the packet).
+    /// Take a move on a yield with its why (adjudicate and read tokens).
     ///
-    /// Before anything is sent, every commit and `path:line@commit` the why's evidence cites
+    /// Before a move is sent, every commit and `path:line@commit` the why's evidence cites
     /// must resolve in a local checkout, and the packet `cm packet --card` builds now must
     /// still hash to --packet-sha256; otherwise each problem is named and nothing is sent. cm
     /// adds a `[provenance]` table: cm's version, the model and effort from CM_MODEL and
     /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
     /// SHA-256, and the full commit each citation resolved to.
+    #[command(
+        after_help = "Replace requires --file, --at and --on. Omit them for other moves.\n\
+        When cm moves lists replace, use the hash from cm packet\n  \
+        cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+        --why-file why.toml --packet-sha256 \"$hash\"\n\n\
+        Before checking the why, cm reads the published file and counts refusals on the subject's line.\n\
+        At two it prints the history and stops without filing a stop card.\n\
+        A refused replace wrote nothing on the yield. If the file was refused, correct it, push it and\n\
+        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`."
+    )]
     Decide {
         #[arg(long)]
         card: Id,
         #[arg(value_enum, value_name = "MOVE")]
         move_word: api::types::MoveWord,
+        #[command(flatten)]
+        replacement: adjudicate::ReplacementArgs,
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
@@ -420,7 +438,7 @@ enum CardCommand {
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
-    /// The runner's weekly gauge, push_through and gauge_override apply. For Claude, cm
+    /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
     /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
     ///
@@ -803,6 +821,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
+        Command::Review(args) => review::run(ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -842,10 +861,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Decide {
             card,
             move_word,
+            replacement,
             why,
-        } => adjudicate::take(&ctx, &card, move_word, why).await,
+        } => adjudicate::take(&ctx, &card, move_word, replacement, why).await,
         Command::Escalate { card, why } => {
-            adjudicate::take(&ctx, &card, api::types::MoveWord::Escalate, why).await
+            adjudicate::take(
+                &ctx,
+                &card,
+                api::types::MoveWord::Escalate,
+                Default::default(),
+                why,
+            )
+            .await
         }
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
@@ -908,6 +935,7 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::ShipWorker(_)
             | Command::AdjudicateWorker(_)
             | Command::Work(_)
+            | Command::Review(_)
             | Command::Claim(_)
             | Command::Answer(_)
             | Command::Submit(_)

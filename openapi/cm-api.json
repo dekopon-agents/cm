@@ -4121,8 +4121,11 @@
       },
       "MoveBody": {
         "additionalProperties": false,
-        "description": "A move on a yield, with its why: a TOML document, kept word for word as the text of\nthe event the move writes.\n\n```toml\nmove = \"drop\"              # escalate, drop or resume\ndependents = \"cancel\"      # a drop's: keep, cancel or drop; no other move names any\nrule = \"ruling 236: \\\"a round-two fix is the operator's\\\"\"\nconfidence = \"medium\"      # high, medium or low\nfalsifier = \"what would prove this wrong, and which check would see it\"\n\n[yield]\nepoch = \"demo\"             # optional: the path's\ncard = \"a~bug~1\"           # the yield\ngeneration = 0             # the yield's generation now\nrevision = 42              # the sequence of the write that opened it (`opened`)\n\n[[evidence]]               # at least one\nkind = \"event\"             # finding, commit, path, test, ci-run, ruling, event or card\nref = \"41\"                 # an event's sequence, or a card's id, which the epoch has\nsays = \"what it shows, in one sentence\"\n\n[[alternatives]]           # every other move the moves read lists; `[]` for none\nmove = \"escalate\"\nwhy_not = \"why not\"\n\n[[alternatives]]\nmove = \"drop\"\ndependents = \"drop\"\nwhy_not = \"why not\"\n\n[provenance]               # optional, kept and not read\n```",
+        "description": "A move on a yield, with its why: a TOML document, kept word for word as the text of\nthe event the move writes. Only `replace` takes `card`. Send a child with\n`front` true. The file path's stem names it, as in `cards/a-2.md` for `a-2`.\n\n```toml\nmove = \"drop\"              # escalate, drop, resume or replace\ndependents = \"cancel\"      # a drop's: keep, cancel or drop; no other move names any\nrule = \"ruling 236: \\\"a round-two fix is the operator's\\\"\"\nconfidence = \"medium\"      # high, medium or low\nfalsifier = \"what would prove this wrong, and which check would see it\"\n\n[yield]\nepoch = \"demo\"             # optional: the path's\ncard = \"a~bug~1\"           # the yield\ngeneration = 0             # the yield's generation now\nrevision = 42              # the sequence of the write that opened it (`opened`)\n\n[[evidence]]               # at least one\nkind = \"event\"             # finding, commit, path, test, ci-run, ruling, event or card\nref = \"41\"                 # an event's sequence, or a card's id, which the epoch has\nsays = \"what it shows, in one sentence\"\n\n[[alternatives]]           # every other move the moves read lists; `[]` for none\nmove = \"escalate\"\nwhy_not = \"why not\"\n\n[[alternatives]]\nmove = \"drop\"\ndependents = \"drop\"\nwhy_not = \"why not\"\n\n[provenance]               # optional, kept and not read\n```",
         "properties": {
+          "card": {
+            "$ref": "#/components/schemas/ChildBody"
+          },
           "why": {
             "type": "string"
           }
@@ -4163,7 +4166,7 @@
       },
       "MoveLine": {
         "additionalProperties": false,
-        "description": "A move that would go through now: the move, the route it is made through and the card\nthat route names, the dependents a drop is made with, and what the write would answer\nif it were made now.",
+        "description": "A move that would go through now: the move, the route it is made through and the card\nthat route names, the dependents a drop is made with, and what the write would answer\nif it were made now. For `replace`, `card` names the subject and `writes` previews\nthe claim. The create and ship are checked when the caller supplies the file.",
         "properties": {
           "card": {
             "type": "string"
@@ -4223,13 +4226,14 @@
         "enum": [
           "escalate",
           "drop",
-          "resume"
+          "resume",
+          "replace"
         ],
         "type": "string"
       },
       "Moves": {
         "additionalProperties": false,
-        "description": "A yield, what it is, the moves from its menu that would go through now, and those that\nwould be refused. A move with no step that works without a claim is in neither list.",
+        "description": "A yield, what it is, the moves from its menu that would go through now, and those that\nwould be refused. A move with no available step is in neither list.",
         "properties": {
           "card": {
             "type": "string"
@@ -4621,6 +4625,7 @@
             "pauses_lane": "#/components/schemas/Problem_Plain",
             "person_lane": "#/components/schemas/Problem_Plain",
             "preview_long": "#/components/schemas/Problem_Plain",
+            "provider_mismatch": "#/components/schemas/Problem_Plain",
             "relied_on": "#/components/schemas/Problem_Plain",
             "rely_on_cancelled": "#/components/schemas/Problem_Plain",
             "rely_on_child": "#/components/schemas/Problem_Plain",
@@ -4780,6 +4785,7 @@
               "no_such_candidate",
               "verdict_exists",
               "no_verdict",
+              "provider_mismatch",
               "no_such_connector",
               "connector_exists",
               "unregistered",
@@ -4902,6 +4908,161 @@
           "claimable"
         ],
         "title": "QueueLine",
+        "type": "object"
+      },
+      "QuotaAccount": {
+        "additionalProperties": false,
+        "description": "Registration and last change times are Unix seconds. The reading is\nomitted until the first usage read, or once history expires.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "changed": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "changed_by": {
+            "type": "string"
+          },
+          "made": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "made_by": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reading": {
+            "$ref": "#/components/schemas/QuotaReading"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reserves": {
+            "$ref": "#/components/schemas/QuotaReserves"
+          }
+        },
+        "required": [
+          "account",
+          "provider",
+          "reserves",
+          "made",
+          "made_by",
+          "changed",
+          "changed_by",
+          "reason"
+        ],
+        "title": "QuotaAccount",
+        "type": "object"
+      },
+      "QuotaAccountBody": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "description": "codex or claude:<profile>. Use [A-Za-z0-9._-]+ except memory in any case.",
+            "type": "string"
+          },
+          "provider": {
+            "description": "openai-chatgpt-subscription for codex, anthropic-subscription for claude.",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reserves": {
+            "$ref": "#/components/schemas/ReserveBody"
+          }
+        },
+        "required": [
+          "account",
+          "provider",
+          "reason"
+        ],
+        "title": "QuotaAccountBody",
+        "type": "object"
+      },
+      "QuotaAccounts": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts"
+        ],
+        "title": "QuotaAccounts",
+        "type": "object"
+      },
+      "QuotaReading": {
+        "additionalProperties": false,
+        "description": "Only the windows reported together at read_at (Unix seconds).",
+        "properties": {
+          "read_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaWindow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "read_at",
+          "windows"
+        ],
+        "title": "QuotaReading",
+        "type": "object"
+      },
+      "QuotaReserves": {
+        "additionalProperties": false,
+        "properties": {
+          "five_hour": {
+            "format": "double",
+            "type": "number"
+          },
+          "weekly": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "five_hour",
+          "weekly"
+        ],
+        "title": "QuotaReserves",
+        "type": "object"
+      },
+      "QuotaWindow": {
+        "additionalProperties": false,
+        "properties": {
+          "resets_at": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "used_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "window": {
+            "description": "five_hour, weekly, weekly:<model> or window:<seconds>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "window",
+          "used_percent",
+          "resets_at"
+        ],
+        "title": "QuotaWindow",
         "type": "object"
       },
       "ReadView": {
@@ -5645,6 +5806,22 @@
           "verdict"
         ],
         "type": "string"
+      },
+      "ReserveBody": {
+        "additionalProperties": false,
+        "description": "Percent of each window kept back, from 0 to 100 inclusive. Omit a\nwindow to keep its reserve. A reserve of 100 leaves nothing for starts.",
+        "properties": {
+          "five_hour": {
+            "format": "double",
+            "type": "number"
+          },
+          "weekly": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "title": "ReserveBody",
+        "type": "object"
       },
       "RestoreBody": {
         "additionalProperties": false,
@@ -6830,11 +7007,12 @@
         "type": "string"
       },
       "StepWord": {
-        "description": "The route a move is made through, by its operation id: `file_bug` for an escalation,\n`cancel_card` for a drop, `force_card` shipping with `resume` for a resume.",
+        "description": "The step a move takes. A single write names its operation. `replace_card` starts\nand claims the yield, creates a front child and ships the yield by force.",
         "enum": [
           "file_bug",
           "cancel_card",
-          "force_card"
+          "force_card",
+          "replace_card"
         ],
         "type": "string"
       },
@@ -10052,7 +10230,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back: nothing is written. A move with no step that works without\na claim is in neither list.",
+        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back. For `replace`, `card` names the subject and `writes`\nshows the claim after a fresh start. If the claim cannot take this yield,\n`replace` is in neither list. The file is checked when the move is taken.",
         "tags": [
           "Read"
         ]
@@ -10113,7 +10291,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on the owner's lane and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. A card that is not a yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
+        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on the owner's lane and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. Only `replace` takes `card`, a required\nchild with `front` true. In one transaction it starts and claims the yield on\nowner, registers the file, creates the child in front of the subject and ships\nthe yield by force with `replace`. It returns the ship receipt. A missing or\nmisplaced `card` or false `card.front` is `bad_why`. A non-yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
         "tags": [
           "Adjudicate"
         ]
@@ -10364,6 +10542,76 @@
           }
         },
         "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `owner` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/quota/accounts": {
+      "get": {
+        "operationId": "list_quota_accounts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaAccounts"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "List subscription accounts and their latest stored usage (read or admin).\nThis never polls a provider.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "put": {
+        "operationId": "put_quota_account",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaAccountBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaAccount"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Register a subscription or update its reserves (admin). For example,\n{\"account\":\"claude:demo\",\"provider\":\"anthropic-subscription\",\"reason\":\"reserve time\"}.\nNew accounts reserve 0% of five hours and 10% (Claude) or 5% (Codex)\nof the week. Registration makes no provider call.",
         "tags": [
           "Admin"
         ]
