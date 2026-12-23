@@ -138,14 +138,36 @@ fn a_failed_release_is_told_in_the_same_pass_until_a_later_one_succeeds() {
 }
 
 #[test]
-fn a_newer_tag_made_by_hand_clears_a_failed_release() {
+fn a_newer_tag_made_by_hand_clears_a_failed_release_once_its_jobs_passed() {
     let rig = Rig::new();
     let (forge, source, _) = previewed(&rig);
     forge.runs(&[preview_run(801, &source, Some("failure"))]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
-    assert_eq!(told_stuck(&rig).len(), 1);
+    let failed = told_stuck(&rig);
+    assert_eq!(failed.len(), 1);
     forge.tags("v", &[("v0.123.1", &source)]);
+    forge.tags("chart-", &[("chart-1.4.1", &source)]);
+    forge.tag_runs("v0.123.1", &[]);
+    forge.tag_runs("chart-1.4.1", &[]);
+    // The tag alone, then its runs with a job going, failed or missing, are no release.
+    let attest = ("attest", Some("success"));
+    let image = |conclusion| ("publish-image", conclusion);
+    passes(&rig, &api, 1);
+    assert_eq!(told_stuck(&rig), failed);
+    forge.tag_runs("v0.123.1", &[run(900, "Build", Some("failure"), 1)]);
+    for jobs in [
+        vec![attest, image(None)],
+        vec![attest, image(Some("failure"))],
+        vec![attest],
+    ] {
+        forge.jobs(900, &jobs);
+        passes(&rig, &api, 1);
+        assert_eq!(told_stuck(&rig), failed, "{jobs:?}");
+    }
+    // The chart's run has the other job.
+    forge.tag_runs("chart-1.4.1", &[run(901, "Chart", Some("success"), 1)]);
+    forge.jobs(901, &[image(Some("success"))]);
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
 }
@@ -172,6 +194,51 @@ fn a_release_two_hours_on_one_run_is_told_until_the_run_ends() {
     forge.runs(&[preview_run(801, &source, Some("success"))]);
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
+}
+
+#[test]
+fn an_outage_after_a_told_step_wakes_once_more() {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    forge.runs(&[preview_run(801, &source, None)]);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 1);
+    two_hours_on(&rig, 0, "step");
+    passes(&rig, &api, 1);
+    let step = "waiting for the preview run 801 of 0.123.0";
+    watched_once(&rig, step);
+    // The forge now refuses every read.
+    fs::remove_dir_all(&forge.0).unwrap();
+    passes(&rig, &api, 1);
+    assert_eq!(told_stuck(&rig).len(), 1);
+    two_hours_on(&rig, 0, "error");
+    passes(&rig, &api, 1);
+    let told = told_stuck(&rig);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], entry("release", "stalled", "0.123.0", step));
+    watched_once(&rig, "Not Found (HTTP 404)");
+}
+
+#[test]
+fn a_journal_that_does_not_read_for_two_hours_is_told() {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    forge.runs(&[preview_run(801, &source, None)]);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 1);
+    let journal = rig.path("state/cm/demo/release.json");
+    fs::write(&journal, "{").unwrap();
+    passes(&rig, &api, 1);
+    assert_eq!(told_stuck(&rig), Vec::<Value>::new());
+    two_hours_on(&rig, 0, "error");
+    passes(&rig, &api, 1);
+    let told = told_stuck(&rig);
+    let [stalled] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let what = stalled["what"].as_str().unwrap();
+    assert!(what.contains("release.json"), "{what}");
+    watched_once(&rig, "release.json");
 }
 
 #[test]

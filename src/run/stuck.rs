@@ -116,9 +116,15 @@ struct Clock {
 }
 
 impl Clock {
-    /// Moves on to where the pass left the part, and gives the standing that is ripe, if one is.
-    /// The step comes first: an outage does not tell a step already told a second time.
-    fn observe(&mut self, stood: Stood, version: &str, now: u64) -> Option<&Standing> {
+    /// Moves on to where the pass left the part, and gives each standing that is ripe. An
+    /// outage is told beside the step it hides: whoever was told of the step long ago has not
+    /// heard of it.
+    fn observe(
+        &mut self,
+        stood: Stood,
+        version: &str,
+        now: u64,
+    ) -> impl Iterator<Item = &Standing> {
         match stood {
             Stood::Idle => *self = Self::default(),
             Stood::Step { key, what } => {
@@ -144,7 +150,7 @@ impl Clock {
         [&self.step, &self.error]
             .into_iter()
             .flatten()
-            .find(|standing| standing.ripe(now))
+            .filter(move |standing| standing.ripe(now))
     }
 }
 
@@ -207,9 +213,38 @@ impl Releases {
                     .push(stuck(State::Failed, &failed.version, &what, since));
             }
             let version = report.version.as_deref().unwrap_or(UNKNOWN);
-            if let Some(ripe) = clock.observe(report.stood, version, now) {
+            for ripe in clock.observe(report.stood, version, now) {
                 self.stuck
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
+            }
+        }
+    }
+
+    /// A pass that could not reach any row, for an error of the settings or a journal: their
+    /// releases stand on it, and what failed stays told. `rows` are those the settings name;
+    /// when they name none that reads, the rows known.
+    pub(super) fn unprepared(&mut self, mut rows: Vec<String>, why: &str, now: u64) {
+        if rows.is_empty() {
+            rows.extend(self.clocks.keys().cloned());
+        }
+        for name in rows {
+            self.stuck.retain(|s| {
+                s.release != name || (s.part, s.state) != (Part::Release, State::Stalled)
+            });
+            let stood = Stood::Error {
+                key: "settings",
+                what: why.to_owned(),
+            };
+            let [release, _] = self.clocks.entry(name.clone()).or_default();
+            for ripe in release.observe(stood, UNKNOWN, now) {
+                self.stuck.push(Stuck {
+                    release: name.clone(),
+                    part: Part::Release,
+                    state: State::Stalled,
+                    version: ripe.version.clone(),
+                    what: ripe.what.clone(),
+                    since: ripe.since,
+                });
             }
         }
     }
@@ -262,11 +297,67 @@ mod tests {
         assert!(told(&releases).is_empty());
         releases.observe("app", step("a"), STALL);
         assert_eq!(told(&releases), [("0.2.0", "waiting at a", 0)]);
-        // An outage after it adds nothing, and the next step clears it.
-        releases.observe("app", error("down"), STALL + 1);
-        assert_eq!(told(&releases), [("0.2.0", "waiting at a", 0)]);
-        releases.observe("app", step("b"), STALL + 2);
+        // An outage after it adds nothing until it has lasted two hours itself. Then both are
+        // told, each as it was, until the next step clears them.
+        let began = STALL + 1;
+        for now in [began, began + STALL - 1] {
+            releases.observe("app", error("down"), now);
+            assert_eq!(told(&releases), [("0.2.0", "waiting at a", 0)]);
+        }
+        for later in [0, 60] {
+            releases.observe("app", error("down"), began + STALL + later);
+            let both = [("0.2.0", "waiting at a", 0), ("unknown", "down", began)];
+            assert_eq!(told(&releases), both);
+        }
+        releases.observe("app", step("b"), began + STALL + 120);
         assert!(told(&releases).is_empty());
+    }
+
+    #[test]
+    fn an_outage_is_told_beside_a_deploys_overdue_step_too() {
+        let deploy = |stood| Row {
+            deploy: Some(Report {
+                failed: None,
+                stood,
+                version: Some("0.2.0".to_owned()),
+            }),
+            ..row(Stood::Idle, None)
+        };
+        let mut releases = Releases::default();
+        for now in [0, STALL] {
+            releases.observe("app", deploy(step("a").release.stood), now);
+        }
+        for now in [STALL + 1, 2 * STALL + 1] {
+            releases.observe("app", deploy(error("down").release.stood), now);
+        }
+        assert!(releases.stuck.iter().all(|s| s.part == Part::Deploy));
+        let both = [("0.2.0", "waiting at a", 0), ("0.2.0", "down", STALL + 1)];
+        assert_eq!(told(&releases), both);
+    }
+
+    #[test]
+    fn a_pass_that_cannot_prepare_is_an_error_of_each_row_and_keeps_what_failed() {
+        let mut releases = Releases::default();
+        let mut failed = step("a");
+        failed.release.failed = Some(Failed {
+            version: "0.1.0".to_owned(),
+            what: "refused".to_owned(),
+            at: Some(5),
+        });
+        releases.observe("app", failed, 0);
+        let row = || vec!["app".to_owned()];
+        releases.unprepared(row(), "damaged", 10);
+        assert_eq!(told(&releases), [("0.1.0", "refused", 5)]);
+        // Once each: the settings naming no row stand for the rows known.
+        for (rows, now) in [(row(), 10 + STALL), (Vec::new(), 20 + STALL)] {
+            releases.unprepared(rows, "damaged", now);
+            let all = [
+                ("0.1.0", "refused", 5),
+                ("0.2.0", "waiting at a", 0),
+                ("unknown", "damaged", 10),
+            ];
+            assert_eq!(told(&releases), all);
+        }
     }
 
     #[test]

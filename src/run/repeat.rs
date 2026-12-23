@@ -138,6 +138,11 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             .ok()
             .and_then(|runner| runner.release.take());
         let no_release = runner.is_ok() && release_table.is_none();
+        let named: Vec<String> = (release_table.iter().flatten())
+            .filter(|(_, row)| row.is_table())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut unprepared = None;
         let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
         {
             match release::prepare(&dir, release_table) {
@@ -145,6 +150,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 Err(PrepareError::Invalid(error)) if starting => return Err(error),
                 Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
                     tracing::info!("cm run: release: {error}, trying again next pass");
+                    unprepared = Some(error.to_string());
                     None
                 }
             }
@@ -248,6 +254,9 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);
+            } else if let Some(why) = unprepared {
+                let now = tokens::now();
+                notices.status.releases.unprepared(named, &why, now);
             }
             notices.publish(&status, config.as_ref().ok().map(|c| &c.gauge_override))?;
         }

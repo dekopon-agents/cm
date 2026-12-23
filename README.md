@@ -539,13 +539,13 @@ After startup, a bad release table or an unreadable journal needed for a cut pau
 release work. The loop logs the error, keeps renewing tokens and retries on the next
 pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
-The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
-that is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to
-10,000 commits down. A card counts once for its commit on that line after the source: a pull
-request's merge commit when the head branch starts with `card_prefix`, or a direct landing, whose
-message has a `Card:` and a `Reviewed head:` line. A landing later reverted does not count. Other
-commits ride along in the release. When configured, the chart takes the next patch of the newest
-chart tag.
+The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
+is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
+commits down. A card counts once for its commit on that line after the source: a pull request's
+merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
+a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
+line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+When configured, the chart takes the next patch of the newest chart tag.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
@@ -557,8 +557,9 @@ With `paths`:
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
   push of several commits runs CI only on the last. While there is none, or a run on either commit
-  is going or red, the row waits. It never takes the next minor instead. A cancelled run is not
-  red, and gives no floor. Runs started by `workflow_dispatch` are not looked at.
+  is going or red, or that floor does not read, the row waits. It never takes the next minor
+  instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
+  Runs started by `workflow_dispatch` are not looked at.
 
 A cm older than `paths` refuses settings that have it, at startup.
 
@@ -619,9 +620,11 @@ the row's name, `release` or `deploy`, the version (`unknown` before one is chos
 and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A row is listed:
 
 - as `failed` while its newest release or deploy ended failed, a deploy that was rolled back
-  included, and no later version has succeeded;
+  included, and no later version has succeeded. A later tag the loop did not cut counts
+  once every job in `jobs` passed for it;
 - as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
-  hours. A row still counting cards has nothing to do.
+  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
+  has nothing to do.
 
 Both are kept across a restart and a handoff to a newer cm.
 

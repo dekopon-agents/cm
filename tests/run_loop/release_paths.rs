@@ -15,6 +15,8 @@ enum Did {
     Plain,
     /// Reverts the commit of this number, as ship does.
     Reverted(u32),
+    /// The same, as `git revert` writes it.
+    GitReverted(u32),
 }
 
 /// The commits `(number, what it did)`, newest first, down to `below`.
@@ -38,6 +40,13 @@ fn main_line(commits: &[(u32, Did)], below: u32) -> Vec<Value> {
                 Did::Reverted(landed) => (
                     format!(
                         "Revert {0}\n\nThis reverts commit {0}: run 9 of CI on it ended failure.",
+                        sha(*landed)
+                    ),
+                    json!([]),
+                ),
+                Did::GitReverted(landed) => (
+                    format!(
+                        "Revert \"A card (#5)\"\n\nThis reverts commit {}.",
                         sha(*landed)
                     ),
                     json!([]),
@@ -163,6 +172,26 @@ fn a_direct_landing_counts_once_and_neither_an_ordinary_commit_nor_a_reverted_on
         forge.files(107, &["src/main.rs"]);
         let log = passes(&rig, &api, 1);
         has_line(&log, "3 of 6 card merges since v0.122.0");
+    }
+}
+
+#[test]
+fn a_merged_card_that_was_reverted_cuts_nothing_until_the_revert_is_reverted() {
+    for paths in ["", OURS] {
+        let (rig, forge) = row(1, paths);
+        let line = [(102, Did::GitReverted(101)), (101, Did::Merged)];
+        forge.line_of(&line);
+        for n in [101, 102, 103] {
+            forge.files(n, &["src/main.rs"]);
+            forge.tested(n, 800 + u64::from(n), Some("success"), Some("patch"));
+        }
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 1);
+        has_line(&log, "0 of 1 card merges since v0.122.0");
+        assert!(writes(&rig).is_empty(), "{log}");
+        forge.line_of(&[(103, Did::GitReverted(102)), line[0], line[1]]);
+        passes(&rig, &api, 1);
+        assert_eq!(writes(&rig), [dispatch(103, "0.122.1")]);
     }
 }
 
@@ -297,11 +326,28 @@ fn a_red_run_beside_the_floor_holds_it_and_a_run_started_by_hand_does_not() {
         &format!("CI on {} is red: run 904 ended failure", sha(103)),
     );
     assert!(writes(&rig).is_empty());
-    // As a release's own dispatch is, on whatever commit is then `main`'s head.
+    // As a release's own dispatch is, on whatever commit is then `main`'s head. Neither its end
+    // nor a floor it uploaded says anything of the commit.
     other["event"] = json!("workflow_dispatch");
+    let mut by_hand = run(905, "CI", Some("success"), 1);
+    by_hand["event"] = json!("workflow_dispatch");
+    forge.floor(905, "minor");
+    forge.ci(&sha(101), &[by_hand]);
     forge.ci(&sha(103), &[other, run(903, "CI", Some("success"), 1)]);
     passes(&rig, &api, 1);
     assert_eq!(writes(&rig), [dispatch(101, "0.122.1")]);
+}
+
+#[test]
+fn a_floor_that_does_not_read_holds_the_row_and_names_its_run() {
+    let (rig, forge) = outside_on_top(1);
+    forge.tested(101, 901, Some("success"), Some("huge"));
+    forge.tested(103, 903, Some("success"), Some("patch"));
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 1);
+    let line = has_line(&log, "the semver-floor artifact of run 901: ");
+    assert!(line.contains("huge"), "{line}");
+    assert!(writes(&rig).is_empty(), "{log}");
 }
 
 #[test]

@@ -32,11 +32,13 @@ use crate::id::Id;
 use crate::plan::{call, with};
 use crate::spawn::Class;
 
+mod above;
 mod deploy;
 mod paths;
 mod state;
 mod turn;
 
+use above::{Above, Seen};
 use paths::{Paths, Touched};
 pub(super) use state::{PrepareError, prepare};
 
@@ -65,9 +67,6 @@ const ENDED: usize = 20;
 /// Pages of `main`'s history, 100 commits each, searched in one pass for the newest release's
 /// source. The commits read stay in memory, so a pass after the first reads only the new ones.
 const PAGES: usize = 100;
-/// A commit above a release's source that has shown no floor, and no run going or red, for this
-/// long is not read again: every read counts against the forge's hourly limit.
-const QUIET: Duration = Duration::from_secs(10 * 60);
 const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID!, \
 $cursor: String) { repository(owner: $owner, name: $name) { tag: object(oid: $tag) { ... on Commit { \
 parents(first: 1) { nodes { oid } } } } main: ref(qualifiedName: \"refs/heads/main\") { target { \
@@ -534,6 +533,8 @@ enum Unfloored {
         commit: String,
         runs: Vec<String>,
     },
+    /// The first one uploaded does not read: a later one may ask for less than it did.
+    Unread(String),
     Missing,
 }
 
@@ -985,6 +986,7 @@ impl fmt::Display for Step {
                     Unfloored::Red { commit, runs } => {
                         write!(f, "CI on {commit} is red: {}", runs.join(", "))
                     }
+                    Unfloored::Unread(why) => f.write_str(why),
                     Unfloored::Missing => f.write_str("no successful run has uploaded one"),
                 }
             }
@@ -1408,6 +1410,23 @@ impl Gh<'_> {
         Ok(Floored::Missing(why))
     }
 
+    /// What the runs that test `commit` say, for a release of `paths`. The floor of a `source`
+    /// that has not passed is not asked for.
+    fn seen(&self, commit: &str, source: bool, floor: &str) -> Result<Seen, Problem> {
+        let mut runs = self.runs_on(commit)?;
+        runs.retain(Run::tests);
+        let unsettled = unsettled(commit, &runs);
+        let uploaded = if source && unsettled.is_some() {
+            Uploaded::None(Vec::new())
+        } else {
+            self.uploaded(&runs, floor)?
+        };
+        Ok(Seen {
+            unsettled,
+            uploaded,
+        })
+    }
+
     /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
     fn preview(&self, run: u64) -> Result<Result<Preview, String>, Problem> {
         Ok(match self.artifact(run, ARTIFACT)? {
@@ -1473,7 +1492,7 @@ impl Gh<'_> {
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
     /// the line has it and otherwise its parent. A commit counts as a card when it merged a pull
-    /// request whose head branch starts with `prefix`, or ship landed it directly and no later
+    /// request whose head branch starts with `prefix`, or ship landed it directly, and no later
     /// commit on the way reverted it. `known` keeps the commits read, for the next pass.
     fn line(
         &self,
@@ -1527,8 +1546,8 @@ impl Gh<'_> {
                 if !reverted.contains(&at) {
                     reverted.extend(paths::reverts(&node.message).map(str::to_owned));
                 }
-                let landed = paths::landed(&node.message) && !reverted.contains(&at);
-                let card = node.merged(prefix) || landed;
+                let card = (node.merged(prefix) || paths::landed(&node.message))
+                    && !reverted.contains(&at);
                 let next = node.parents.nodes.first().ok_or_else(unreached)?;
                 commits.push(Commit {
                     oid: std::mem::replace(&mut at, next.oid.clone()),
@@ -1656,7 +1675,7 @@ struct Ended {
     at: Option<u64>,
     #[serde(default)]
     why: Option<String>,
-    /// A newer tag the loop did not cut took a failed one's place.
+    /// The listed jobs passed for a newer tag the loop did not cut, so a failed one is over.
     #[serde(default)]
     superseded: bool,
 }
@@ -1826,8 +1845,8 @@ pub(super) struct Releaser {
     previews: BTreeMap<u64, Preview>,
     /// The commits of `main` since the newest release.
     known: BTreeMap<String, Node>,
-    /// Since when each commit above the source has shown neither a floor nor a run going or red.
-    quiet: BTreeMap<String, u64>,
+    /// The commits above the source that showed no floor.
+    above: Above,
     deployer: deploy::Deployer,
 }
 
@@ -1980,10 +1999,9 @@ impl Releaser {
             }
         }
         *version = None;
-        if let Some(last) = store.kept.ended.last_mut()
-            && last.ending == Ending::Failed
-            && !last.superseded
-            && newest > last.version
+        if let Some(failed) = store.failed().map(|e| e.version)
+            && later_released(s, gh, failed, &core, &chart)?
+            && let Some(last) = store.kept.ended.last_mut()
         {
             last.superseded = true;
             store.save()?;
@@ -2036,7 +2054,8 @@ impl Releaser {
             }
         };
         let basis = if s.paths.is_some() {
-            match self.floor_above(gh, &s.floor, &from)? {
+            let read = |commit: &str| gh.seen(commit, commit == source, &s.floor);
+            match self.above.floor(&from, now(), read)? {
                 Ok(basis) => basis,
                 Err(why) => {
                     return Ok(Step::Unfloored {
@@ -2106,43 +2125,6 @@ impl Releaser {
             source,
             basis: basis.describe(&s.floor),
         })
-    }
-
-    /// The first floor a successful run uploaded on the source, `from`'s first, or on a commit
-    /// above it: CI runs only on a push's last commit. None while a run on the source, or on
-    /// the commit with the floor, is going or red.
-    fn floor_above(
-        &mut self,
-        gh: &Gh,
-        floor: &str,
-        from: &[String],
-    ) -> Result<Result<Basis, Unfloored>, Problem> {
-        self.quiet.retain(|commit, _| from.contains(commit));
-        for (i, commit) in from.iter().enumerate() {
-            let since = self.quiet.get(commit).copied();
-            if i > 0 && since.is_some_and(|at| now().saturating_sub(at) >= QUIET.as_secs()) {
-                continue;
-            }
-            let runs = gh.runs_on(commit)?;
-            let unsettled = unsettled(commit, &runs);
-            if i == 0
-                && let Some(why) = unsettled
-            {
-                return Ok(Err(why));
-            }
-            if let Uploaded::Read { bump, run } = gh.uploaded(&runs, floor)? {
-                return Ok(match unsettled {
-                    Some(why) => Err(why),
-                    None => Ok(Basis::Floor { bump, run }),
-                });
-            }
-            if unsettled.is_none() {
-                self.quiet.entry(commit.clone()).or_insert_with(now);
-            } else {
-                self.quiet.remove(commit);
-            }
-        }
-        Ok(Err(Unfloored::Missing))
     }
 
     fn progress(
@@ -2336,11 +2318,47 @@ impl Releaser {
     }
 }
 
-/// What on `commit` has not passed: runs still going, else red ones. A run that ended neither
-/// way, such as one a later push cancelled, only gives no floor.
+/// Whether a version after `failed` was released without the loop: a later tag for which every
+/// listed job passed, whoever pushed it. A tag alone is not a release.
+fn later_released(
+    s: &Release,
+    gh: &Gh,
+    failed: Version,
+    core: &BTreeMap<Version, Tag>,
+    chart: &BTreeMap<Version, Tag>,
+) -> Result<bool, Problem> {
+    for (_, tag) in core.range(failed..).filter(|(v, _)| **v > failed).rev() {
+        let mut tags = vec![&tag.name];
+        // A release tags its chart at the same commit.
+        if let Some((_, chart)) = chart.last_key_value()
+            && gh.peel(&chart.object)? == gh.peel(&tag.object)?
+        {
+            tags.push(&chart.name);
+        }
+        let mut runs = BTreeSet::new();
+        for tag in tags {
+            runs.extend(gh.tag_runs(tag)?.into_iter().map(|run| run.id));
+        }
+        let mut jobs = Vec::new();
+        for run in &runs {
+            jobs.extend(gh.jobs(*run)?);
+        }
+        let passed = |name: &String| {
+            let mut ended = jobs.iter().filter(|job| job.name == *name).peekable();
+            ended.peek().is_some() && ended.all(|job| job.conclusion.as_deref() == Some("success"))
+        };
+        if !runs.is_empty() && s.jobs.iter().all(passed) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What on `commit` has not passed, of the `runs` that test it: those still going, else red
+/// ones. A run that ended neither way, such as one a later push cancelled, only gives no floor.
 fn unsettled(commit: &str, runs: &[Run]) -> Option<Unfloored> {
-    let testing = || runs.iter().filter(|run| run.tests());
-    let going: Vec<u64> = testing()
+    let going: Vec<u64> = runs
+        .iter()
         .filter(|run| run.ended().is_none())
         .map(|run| run.id)
         .collect();
@@ -2351,7 +2369,8 @@ fn unsettled(commit: &str, runs: &[Run]) -> Option<Unfloored> {
             runs: going,
         });
     }
-    let red: Vec<String> = testing()
+    let red: Vec<String> = runs
+        .iter()
         .filter_map(|run| {
             let ended = run.ended()?;
             matches!(ended, "failure" | "timed_out" | "startup_failure")

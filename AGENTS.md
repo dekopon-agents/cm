@@ -49,11 +49,13 @@ gh run download <run id> -n release-preview   # its "commit" is what the tag wou
 gh workflow run dispatch-release.yml -f sha=<the same SHA> -f version=X.Y.Z -f publish_commit=<commit>
 ```
 
-The first run, the preview, pushes nothing. It refuses a version below `Cargo.toml`'s at that
-commit. The second makes the same commit again, refuses if it differs, and pushes the tag
-`cm-X.Y.Z`. `release.yml` then checks that the tag is on `main`, or on a commit that only puts its
-version on top of one that is, builds, publishes and updates the Homebrew tap. The tap follows the
-newest release.
+The first run, the preview, pushes nothing. But a loop with a row for this workflow takes up a
+preview of the newest release's version, its next patch or its next minor, and publishes it itself,
+however few cards have landed: while that loop runs, preview only what may be released. The preview
+refuses a version below `Cargo.toml`'s at that commit. The second makes the same commit again,
+refuses if it differs, and pushes the tag `cm-X.Y.Z`. `release.yml` then checks that the tag is on
+`main`, or on a commit that changes only `Cargo.toml` and `Cargo.lock` on top of one that is,
+builds, publishes and updates the Homebrew tap. The tap follows the newest release.
 
 `cm-ci-X.Y.Z` tags on `main` release `cm-ci` through `release-cm-ci.yml`, at the version
 `cm-ci/Cargo.toml` says there. The 0.19 line, which wrote campaign

@@ -42,8 +42,8 @@ enum Command {
         expect: Option<String>,
     },
     /// Checks that a cm-X.Y.Z tag at a commit is a release, and prints its version: Cargo.toml
-    /// there says it, and the commit is on origin/main or changes only the version in
-    /// Cargo.toml and Cargo.lock on top of one that is.
+    /// there says it, and the commit is on origin/main or changes no file but Cargo.toml and
+    /// Cargo.lock on top of one that is.
     CheckTag { tag: String, commit: String },
 }
 
