@@ -1,4 +1,4 @@
-//! Standalone weekly usage checks with only a local gauge and a temporary home.
+//! Standalone usage checks with only a local gauge and a temporary home.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -217,5 +217,166 @@ fn bad_accounts_and_invalid_settings_fail_before_the_read() {
         "refused Claude profile",
     ] {
         assert!(error.contains(problem), "{error}");
+    }
+}
+
+#[test]
+fn five_hour_usage_holds_with_defaults_push_through_and_reserve() {
+    for (settings, script, detail) in common::five_hour_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = gauge(dir.path(), "codex");
+        tool(
+            dir.path(),
+            "codexbar",
+            &format!("echo read >> calls\n{script}"),
+        );
+        if let Some(settings) = settings {
+            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
+            cmd.args(SETTINGS);
+        }
+        let line = check(&mut cmd, false, 1);
+        assert!(line.contains(&detail), "{line}");
+    }
+}
+
+fn check_fractional_reserve(
+    window: &str,
+    reads: usize,
+    setup: impl Fn(&mut Command, &str) -> String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    cmd.args(SETTINGS);
+    for (reserve, display, [below, at, above]) in [
+        ("66.6", "33.4", ["33.39", "33.4", "33.41"]),
+        (
+            "99.0000152587890625",
+            "0.999984741",
+            ["0.99", "0.9999847412109375", "0.999984741210939"],
+        ),
+    ] {
+        for (used, starts) in [(below, true), (at, false), (above, false)] {
+            let entry = setup(&mut cmd, used);
+            let settings = format!("{entry}\n[reserve]\ncodex = {{ {window} = {reserve} }}");
+            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
+            let line = check(&mut cmd, starts, reads);
+            if !starts {
+                assert!(line.contains(&format!("ceiling {display}%")), "{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_five_hour_reserve() {
+    check_fractional_reserve("five_hour", 1, |cmd, used| {
+        tool(
+            cmd.get_current_dir().unwrap(),
+            "codexbar",
+            r#"echo read >> calls
+printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":%s}}}]' "$USED""#,
+        );
+        cmd.env("USED", used);
+        String::new()
+    });
+}
+
+#[test]
+fn fractional_weekly_reserve() {
+    check_fractional_reserve("weekly", 1, |cmd, used| {
+        cmd.env("USED", used);
+        String::new()
+    });
+}
+
+#[test]
+fn fractional_weekly_reserve_on_override() {
+    check_fractional_reserve("weekly", 2, |cmd, used| {
+        cmd.env("USED", "null");
+        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let (hour, minute, second) = at.to_hms();
+        let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
+        format!("gauge_override = [{{ account = 'codex', used = {used}, until = '{until}' }}]")
+    });
+}
+
+#[test]
+fn unread_primary_reports_the_five_hour_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    tool(
+        dir.path(),
+        "codexbar",
+        r#"echo read >> calls
+echo '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":null}}}]'"#,
+    );
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "[reserve]\ncodex = { five_hour = 10 }",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 2);
+    for part in [
+        "5-hour gauge unread",
+        "usage.primary.usedPercent",
+        "ceiling 90%",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+    assert!(!line.contains("weekly"), "{line}");
+}
+
+#[test]
+fn invalid_run_and_reserve_settings_are_reported_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "run.adjudicate_tries = 0\n[reserve]\ncodex = { daily = 44, weekly = 200 }",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 0);
+    for part in [
+        "adjudicate_tries",
+        "codex",
+        "unknown key \"daily\"",
+        "weekly 200",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+#[test]
+fn reserve_names_are_checked_without_a_lane_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "[reserve]\nother = {weekly = 5}",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 0);
+    assert!(
+        line.contains("other") && line.contains("expected codex"),
+        "{line}"
+    );
+}
+
+#[test]
+fn settings_help_explains_both_reserves() {
+    for args in [&["usage"][..], &["work"], &["run"], &["card", "check"]] {
+        let out = cm_command().args(args).arg("--help").output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let help = text(&out).0;
+        for word in [
+            "--settings",
+            "[reserve]",
+            "five_hour",
+            "5-hour",
+            "weekly",
+            "push_through",
+        ] {
+            assert!(help.contains(word), "{word}: {help}");
+        }
     }
 }

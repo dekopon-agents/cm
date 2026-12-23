@@ -1,18 +1,18 @@
 use super::*;
 
-fn health(version: &str) -> (u16, String) {
+pub(super) fn health(version: &str) -> (u16, String) {
     let mut reply: Value = serde_json::from_str(HEALTH).unwrap();
     reply["version"] = json!(version);
     (200, reply.to_string())
 }
 
-fn live(cards: Value) -> (u16, String) {
+pub(super) fn live(cards: Value) -> (u16, String) {
     let mut reply = board(json!([]));
     reply["cards"] = cards;
     (200, reply.to_string())
 }
 
-fn card(name: &str, lane: &str) -> Value {
+pub(super) fn card(name: &str, lane: &str) -> Value {
     json!({"card":name, "lane":lane, "state":"planned", "waits_on":[], "stale":[]})
 }
 
@@ -989,4 +989,105 @@ fn unreadable_configuration_recovers_on_the_next_pass() {
         assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
         assert!(requests(&api, BOARD).len() >= 3, "{log}");
     }
+}
+
+#[test]
+fn a_five_hour_ceiling_ends_a_named_wait() {
+    let rig = Rig::new();
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100,"resetsAt":"bad"}}}]"#,
+    )
+    .unwrap();
+    let state = rig.basic(vec![lane("build", &["A", "B"], 2, 0)]);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "build"), card("B", "build")])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    logging::has(
+        &log,
+        &[
+            "cm run: A ",
+            "codex 5-hour gauge",
+            "100%",
+            "invalid resetsAt",
+        ],
+    );
+}
+
+#[test]
+fn a_named_wait_ends_only_when_every_listed_account_is_at_a_ceiling() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#);
+    rig.reads("two", "bad JSON");
+    let state = rig.basic(vec![lane("review", &["A", "B"], 2, 0)]);
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let pass = Cell::new(0);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        DEMAND => {
+            pass.set(pass.get() + 1);
+            if pass.get() == 4 {
+                let full = r#"[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100}}}]"#;
+                fs::write(&gauge, full).unwrap();
+            }
+            state.answer(req)
+        }
+        BOARD => live(json!([card("A", "review"), card("B", "review")])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    // Three passes with `two` only unread, then the matching pair that ends the wait.
+    assert_eq!(requests(&api, BOARD).len(), 5, "{log}");
+    logging::has(
+        &log,
+        &[
+            "cm run: A held by claude:one weekly gauge: 95% weekly",
+            "; claude:two 5-hour gauge: 100% 5-hour",
+        ],
+    );
+}
+
+#[test]
+fn a_named_wait_ends_at_the_ceilings_even_for_an_account_its_vendor_refused() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#);
+    gauges::refused_once_on(&rig, "two");
+    let state = rig.basic(vec![]);
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let busy = Cell::new(false);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        DEMAND => {
+            let row = lane("review", &["A", "B"], u32::from(!busy.get()), 0);
+            (200, json!({"lanes": [row]}).to_string())
+        }
+        BOARD => live(json!([card("A", "review"), card("B", "review")])),
+        path => {
+            if path.ends_with("/starts") {
+                busy.set(true);
+            } else if path.ends_with("/release") {
+                let full = r#"[{"usage":{"secondary":{"usedPercent":100}}}]"#;
+                fs::write(&gauge, full).unwrap();
+                busy.set(false);
+            }
+            state.answer(req)
+        }
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    logging::has(&log, &["claude:two held until", "the vendor refused"]);
+    logging::has(
+        &log,
+        &[
+            "cm run: A held by claude:one weekly gauge: 95% weekly",
+            "; claude:two weekly gauge: 100% weekly",
+        ],
+    );
 }

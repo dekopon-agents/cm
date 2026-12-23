@@ -11,12 +11,14 @@
 
 mod adjudicate;
 mod api;
+mod auth;
 mod board;
 mod clobber;
 mod compat;
 mod config;
 mod connector;
 mod error;
+mod floor;
 mod git;
 mod harness;
 mod id;
@@ -24,6 +26,8 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod reason;
+mod review;
 mod run;
 mod setup;
 mod spawn;
@@ -101,6 +105,9 @@ enum Command {
     /// <folder>/connectors/<name>.secret (admin token).
     #[command(subcommand)]
     Connector(connector::Command),
+    /// Subscription logins the API reads usage with, made on this machine (no token or API).
+    #[command(subcommand)]
+    Auth(auth::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -165,12 +172,17 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
-    /// Check whether an account may start work under its weekly limit (no token or API).
+    /// Review a pull request or commit range in a fresh clone, without a claim.
+    Review(review::Args),
+    /// Check the 5-hour and weekly limits for an account (no token or API).
+    /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
+    /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
     /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Honor push_through and gauge_override entries from this runner settings file.
+        /// Read [reserve] (five_hour and weekly), weekly-only push_through and
+        /// gauge_override for unread gauges from this runner settings file.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
@@ -216,7 +228,7 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check weekly usage for model workers and start ships
+    /// With --loop, renew tokens, check 5-hour and weekly usage for model workers and start ships
     /// configured in [lanes.ship]. With --once, print the start counts and exit non-zero
     /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
@@ -327,9 +339,15 @@ Example settings.toml prices in USD per million tokens
     /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
     Force(plan::ForceArgs),
     /// Put a daily copy back (admin token).
+    #[command(
+        after_help = "For example:\n  cm restore --copy <copy> --reason \"the store lost this morning's writes\""
+    )]
     Restore {
         #[arg(long)]
         copy: String,
+        /// Why the copy is put back, in one line. Required, and kept in the history.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Packet faults and the claims they touched.
     #[command(subcommand)]
@@ -344,6 +362,15 @@ enum ApiCommand {
     /// it was built from with the API's /openapi.json on each route this cm has. Exits
     /// non-zero, naming the first route or schema it cannot read, when it does not.
     Check,
+    /// For cm's own CI: the least bump, patch or minor, that a release of the checked-out
+    /// commit needs over the newest cm-X.Y.Z tag here. A minor when the client at that tag
+    /// cannot read an answer this commit's document gives, or Cargo.toml already says one.
+    #[command(hide = true)]
+    Floor {
+        /// A folder in the checkout.
+        #[arg(default_value = ".")]
+        checkout: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -432,9 +459,10 @@ enum CardCommand {
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
-    /// The runner's weekly gauge, push_through and gauge_override apply. For Claude, cm
+    /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
-    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    /// judge's profile in settings, or the first of its profiles with room. Without a lane
+    /// table it uses [lanes.preflight].
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict
     /// without running the judge again. An incomplete run can leave findings there too.
@@ -458,19 +486,14 @@ enum CardCommand {
     /// read token, and the file's folder and each folder beside it that the API knows as an
     /// epoch are read.
     ///
-    /// Next, before anything is pushed or registered, it lists every live work card of the
-    /// new card's repository (the `repo` of each one's file, read in this checkout at the
-    /// commit its reference pins, from `<cards folder>/<its epoch>/<card>.md`) in every lane of
-    /// those epochs; none for an owner-question or credential card, and no gate or bug card.
-    /// Each planned card never submitted, off the owner and mac lanes, is to answer: folded,
-    /// named in the new card's relies_on, or given --alone. Working and submitted cards,
-    /// planned ones with a pull request in flight, and owner and mac lane cards are shown for
-    /// information. While one is unanswered it stops, changing nothing, and says the ways on.
+    /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
+    /// card is refused, changing nothing.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
-    /// registered at main's tip; one main holds with other content is refused. That commit
-    /// is built from the file's bytes as read, so no Git hook or filter runs for it.
+    /// registered at the commit that last changed it, so running it again is safe; one main
+    /// holds with other content is refused. The commit cm makes is built from the file's
+    /// bytes as read, so no Git hook or filter runs for it.
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
@@ -481,14 +504,11 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
-        /// `<id>="<why>"`, or `<id>,<id>="<why>"`: register it beside these cards to answer,
-        /// saying why it goes alone. An id is `<card>`, or `<epoch>:<card>` for a card of
-        /// another epoch. Each answer is printed, and is in the body of the commit cm makes
-        /// without --at.
-        #[arg(long, value_parser = plan::alone)]
-        alone: Vec<plan::Alone>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    #[command(
+        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\""
+    )]
     Edit {
         #[arg(long)]
         card: Id,
@@ -496,6 +516,10 @@ enum CardCommand {
         lane: Option<Id>,
         #[arg(long)]
         swap: Option<Id>,
+        /// Why the card moves, in one line. Required with --lane, and kept in the card's
+        /// history. A swap takes none.
+        #[arg(long, conflicts_with = "swap")]
+        reason: Option<String>,
     },
     /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
     /// order, and print the cards it passed, the cards being worked on its lane and the
@@ -512,6 +536,9 @@ enum CardCommand {
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
+    #[command(
+        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\""
+    )]
     Repin {
         #[arg(long)]
         card: Id,
@@ -519,6 +546,10 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: String,
+        /// Why the card moves to this revision, in one line. Required, and kept in the
+        /// card's history.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
@@ -552,7 +583,12 @@ enum CardCommand {
         #[arg(long = "as", value_name = "NAME", default_value = "plan")]
         name: Id,
     },
-    /// One card with its history and notes in write order (read).
+    /// One card with its transitions, lanes and notes in write order (read).
+    ///
+    /// Each transition is a write that changed the card: when, who, from what state to what,
+    /// the counters it moved and why. The lane trail is each lane the card went down and why.
+    /// Both begin at the first write recorded with them, which is named: earlier writes are
+    /// only in the history that --json prints.
     Show {
         #[arg(long)]
         card: Id,
@@ -764,6 +800,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 format!("renewed {}: {}", names.len(), names.join(" "))
             })
         }
+        Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
@@ -780,20 +817,25 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             lane,
             file,
             at,
-            alone,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), &alone).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref()).await
         }
-        Command::Card(CardCommand::Edit { card, lane, swap }) => {
-            plan::edit(&ctx, &card, lane, swap).await
-        }
+        Command::Card(CardCommand::Edit {
+            card,
+            lane,
+            swap,
+            reason,
+        }) => plan::edit(&ctx, &card, lane, swap, reason).await,
         Command::Card(CardCommand::First { card, dry_run }) => {
             plan::first(&ctx, &card, dry_run).await
         }
-        Command::Card(CardCommand::Repin { card, file, at }) => {
-            plan::repin(&ctx, &card, &file, &at).await
-        }
+        Command::Card(CardCommand::Repin {
+            card,
+            file,
+            at,
+            reason,
+        }) => plan::repin(&ctx, &card, &file, &at, reason).await,
         Command::Card(CardCommand::Cancel {
             card,
             reason,
@@ -815,6 +857,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
+        Command::Review(args) => review::run(ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -870,6 +913,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
+        Command::Api(ApiCommand::Floor { checkout }) => floor::show(&ctx, &checkout),
         Command::Revision(RevisionCommand::Register {
             kind,
             id,
@@ -887,7 +931,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             first: _,
         }) => plan::accept_revision(&ctx, kind, &id, &file, &at, replaces).await,
         Command::Force(args) => plan::force(&ctx, args).await,
-        Command::Restore { copy } => plan::restore(&ctx, copy).await,
+        Command::Restore { copy, reason } => plan::restore(&ctx, copy, reason).await,
         Command::Taint(TaintCommand::Report(args)) => plan::taint(&ctx, args).await,
         Command::Taint(TaintCommand::List { bug, of }) => plan::tainted(&ctx, bug, of).await,
         Command::Upgrade { version } => {
@@ -928,6 +972,7 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::ShipWorker(_)
             | Command::AdjudicateWorker(_)
             | Command::Work(_)
+            | Command::Review(_)
             | Command::Claim(_)
             | Command::Answer(_)
             | Command::Submit(_)

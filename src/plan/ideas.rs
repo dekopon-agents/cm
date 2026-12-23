@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::PathBuf;
 
-use super::{call, neighbours::read_header, with};
+use super::{call, header::read_header, with};
 use crate::api::types::{FileBody, IdeaLine, IdeaView, MaturityView, MaturityWord, StateWord};
 use crate::error::Error;
 use crate::git;
