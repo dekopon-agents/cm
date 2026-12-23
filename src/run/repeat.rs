@@ -110,7 +110,11 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut clean = BTreeSet::new();
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
+    let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
+        // Counts a held pass too: a release watches only from one pass to the next.
+        pass += 1;
+        let tick = release::Tick { pass, every };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
                 if !held {
@@ -261,7 +265,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 releasers
                     .entry(release.name.clone())
                     .or_default()
-                    .pass(epoch, &release, Path::new("."), &mut files)
+                    .pass(tick, epoch, &release, Path::new("."), &mut files)
                     .instrument(tracing::info_span!("release", name = %release.name))
                     .await;
             }

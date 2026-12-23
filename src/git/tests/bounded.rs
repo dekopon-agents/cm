@@ -1,11 +1,15 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::repository;
 use crate::error::Error;
-use crate::git::{clone_command, command, git, remote_has, remote_tip_with, run_class, shown};
+use crate::git::{
+    Oid, clone_command, command, fetch_reload, git, main_tip, push_to, remote_has, remote_tip_with,
+    run_class, shown,
+};
 use crate::spawn::{Class, Mode, Spec};
 
 fn script(path: &Path, body: &str) {
@@ -40,7 +44,7 @@ exec sleep 30"#,
             return run_class(&work, args, class);
         }
         assert_eq!(class, Class::Network);
-        Ok(command(&work)?
+        Ok(command(&work, class)?
             .args(args)
             .env("WORK", &work)
             .env("PATH", path_with(dir.path()))
@@ -99,6 +103,36 @@ enum Ssh {
     EnvProgram,
     RepoConfig,
     Template,
+    OnlyRemote,
+}
+
+/// A local command starts one Git process. Each caller that reaches origin asks for the SSH
+/// choice, and carries the default or the configured one.
+fn only_remote(dir: &Path) {
+    let log = std::env::var_os("CM_TEST_GIT_LOG").unwrap();
+    git(dir, &["rev-parse", "--git-dir"]).unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+
+    let head = Oid::parse(&"1".repeat(40)).unwrap();
+    let carries = |expected: &str| {
+        let never = AtomicBool::new(false);
+        for (name, tried) in [
+            ("fetch", main_tip(dir).map(drop)),
+            ("reload", fetch_reload(dir, &never).map(drop)),
+            ("push", push_to(dir, ORIGIN, ORIGIN, "main", &head, None)),
+        ] {
+            let why = tried.unwrap_err().to_string();
+            assert!(why.contains(expected), "{name}: {why}");
+        }
+    };
+    carries("default with BatchMode");
+    git(
+        dir,
+        &["config", "core.sshCommand", "custom-ssh --repo-config"],
+    )
+    .unwrap();
+    carries("override repo-config as given");
 }
 
 /// The child gives every Git call the same isolated configuration without changing
@@ -108,6 +142,9 @@ fn ssh_case(test: &str, choice: Ssh) {
     if child.as_deref() == Ok(test) {
         let dir = std::env::var_os("CM_TEST_SSH_REPO").unwrap();
         let dir = Path::new(&dir);
+        if matches!(choice, Ssh::OnlyRemote) {
+            return only_remote(dir);
+        }
         let began = Instant::now();
         let why = match choice {
             Ssh::Template => {
@@ -133,6 +170,7 @@ fn ssh_case(test: &str, choice: Ssh) {
             Ssh::EnvProgram => "override env-program as given",
             Ssh::RepoConfig => "override repo-config as given",
             Ssh::Template => "override template as given",
+            Ssh::OnlyRemote => unreachable!("returned above"),
         };
         assert!(why.contains(expected), "{why}");
         assert!(began.elapsed() < Duration::from_secs(5));
@@ -214,6 +252,22 @@ exit 255"#,
             .unwrap();
             check.env("GIT_TEMPLATE_DIR", template);
         }
+        Ssh::OnlyRemote => {
+            // First in PATH and in a folder of its own, so the Git it runs still finds `ssh`.
+            let shim = dir.path().join("shim");
+            std::fs::create_dir(&shim).unwrap();
+            script(
+                &shim.join("git"),
+                r#"echo "$*" >>"$CM_TEST_GIT_LOG"
+PATH="${PATH#*:}" exec git "$@""#,
+            );
+            let mut path = shim.into_os_string();
+            path.push(":");
+            path.push(path_with(&bin));
+            check
+                .env("PATH", path)
+                .env("CM_TEST_GIT_LOG", dir.path().join("git.log"));
+        }
     }
     let out = check.output().unwrap();
     assert!(
@@ -259,5 +313,13 @@ fn clone_uses_the_new_repos_ssh_configuration() {
     ssh_case(
         "git::tests::bounded::clone_uses_the_new_repos_ssh_configuration",
         Ssh::Template,
+    );
+}
+
+#[test]
+fn only_a_command_that_reaches_a_remote_asks_for_the_ssh_choice() {
+    ssh_case(
+        "git::tests::bounded::only_a_command_that_reaches_a_remote_asks_for_the_ssh_choice",
+        Ssh::OnlyRemote,
     );
 }

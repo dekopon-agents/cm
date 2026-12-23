@@ -18,6 +18,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
+use crate::reason::{Decision, Flag, Reason};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
@@ -2147,6 +2148,9 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
+    /// Why, in one line. Required with resume or replace, and kept in the card's history.
+    #[arg(long, requires = "result")]
+    reason: Option<String>,
     /// For replace, optional and must match the newest front child's registered commit.
     /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
@@ -2160,6 +2164,7 @@ async fn replacement(
     epoch: &Id,
     bug: &str,
     supplied: Option<&str>,
+    reason: Reason,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
     let commit = crate::line::front_commit(epoch, bug).await?;
@@ -2170,8 +2175,9 @@ async fn replacement(
             "--commit {given} differs from the newest front child's registered commit {commit}"
         )));
     }
+    let word = types::RemedyWord::Replace;
     Ok(bug_report(
-        Some(types::RemedyWord::Replace),
+        Some(Decision { word, reason }),
         commit.into(),
         usage,
     ))
@@ -2179,11 +2185,15 @@ async fn replacement(
 
 async fn remedied(
     held: &Held,
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
-    if result == Some(types::RemedyWord::Replace) {
+    if let Some(Decision {
+        word: types::RemedyWord::Replace,
+        reason,
+    }) = decision
+    {
         let bug = held.claimed_bug().await?.ok_or_else(|| {
             Error::Input(format!(
                 "no working bug card on {} holds claim {}",
@@ -2191,7 +2201,7 @@ async fn remedied(
                 held.claim()
             ))
         })?;
-        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+        return replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await;
     }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
@@ -2204,17 +2214,21 @@ async fn remedied(
             ));
         }
     };
-    Ok(bug_report(result, commit, usage))
+    Ok(bug_report(decision, commit, usage))
 }
 
 fn bug_report(
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: String,
     usage: Option<types::Usage>,
 ) -> types::ResultBody {
+    let (result, reason) = decision
+        .map(|decision| (decision.word, decision.reason.into_text()))
+        .unzip();
     types::ResultBody::BugResult(types::ResultBodyBugResult {
         adopts: Vec::new(),
         kind: types::ResultBodyBugResultKind::Result,
+        reason,
         result,
         revision: commit_revision(commit),
         usage,
@@ -2222,9 +2236,16 @@ fn bug_report(
 }
 
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
+    let decision = match args.result {
+        Some(word) => Some(Decision {
+            word: word.into(),
+            reason: Reason::given(Flag::Reason, args.reason)?,
+        }),
+        None => None,
+    };
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
+    let body = remedied(&held, decision, args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2336,6 +2357,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     }
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
+        follows: None,
         front: args.front,
         lane: args.on.to_string(),
     };
@@ -2847,7 +2869,7 @@ async fn report_worker(
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+        Outcome::Result(decision) => remedied(held, decision, None, usage.clone())
             .await
             .map(Report::result),
     };
