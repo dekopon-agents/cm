@@ -123,9 +123,21 @@ pub enum AddressProblem {
     Scheme(String),
 }
 
+/// How what is sent to an address stays private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Private {
+    Https,
+    /// `http` to a loopback IP address: only while it goes there itself, not through a proxy.
+    Loopback,
+}
+
 /// The API's address: `CM_API`, else `api` in the user's cm config. An address that would
 /// carry a token in the clear is an error.
 pub fn base() -> Result<String, Error> {
+    address().map(|(base, _)| base)
+}
+
+fn address() -> Result<(String, Private), Error> {
     let (base, source) = match std::env::var("CM_API") {
         Ok(base) => (base, AddressSource::Environment),
         Err(std::env::VarError::NotPresent) => {
@@ -140,14 +152,14 @@ pub fn base() -> Result<String, Error> {
     };
     let base = base.trim_end_matches('/');
     match private(base) {
-        Ok(()) => Ok(base.to_owned()),
+        Ok(how) => Ok((base.to_owned(), how)),
         Err(why) => Err(Error::Address { source, why }),
     }
 }
 
-/// Whether what is sent to `base` stays private: over `https`, or over `http` to a loopback
+/// How what is sent to `base` stays private: over `https`, or over `http` to a loopback
 /// IP address. A name such as `localhost` can resolve to another machine, so it is not one.
-fn private(base: &str) -> Result<(), AddressProblem> {
+fn private(base: &str) -> Result<Private, AddressProblem> {
     let url = reqwest::Url::parse(base).map_err(|why| match why {
         NotAUrl::RelativeUrlWithoutBase => AddressProblem::NoScheme,
         why => AddressProblem::Unreadable {
@@ -164,8 +176,8 @@ fn private(base: &str) -> Result<(), AddressProblem> {
         })
         .is_some_and(|ip| ip.is_loopback());
     match url.scheme() {
-        "https" => Ok(()),
-        "http" if loopback => Ok(()),
+        "https" => Ok(Private::Https),
+        "http" if loopback => Ok(Private::Loopback),
         scheme => Err(AddressProblem::Scheme(scheme.to_owned())),
     }
 }
@@ -184,7 +196,7 @@ fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
 
 /// A client that sends `cm-version`, and the token's bearer header when given one.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
-    let base = base()?;
+    let (base, how) = address()?;
     let mut headers = HeaderMap::new();
     headers.insert("cm-version", HeaderValue::from_static(VERSION));
     if let Some(token) = token {
@@ -193,7 +205,11 @@ pub fn client(token: Option<&Token>) -> Result<Client, Error> {
         value.set_sensitive(true);
         headers.insert(AUTHORIZATION, value);
     }
-    let http = reqwest::Client::builder()
+    let http = match how {
+        Private::Https => reqwest::Client::builder(),
+        Private::Loopback => reqwest::Client::builder().no_proxy(),
+    };
+    let http = http
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
@@ -369,5 +385,26 @@ where
             }
             answer => return answer,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Private, private};
+
+    /// macOS answers only on 127.0.0.1, so a request to the rest of the range just times out.
+    #[test]
+    fn http_is_private_to_all_of_127_8_and_no_further() {
+        for loopback in [
+            "http://127.0.0.0",
+            "http://127.0.0.2:80",
+            "HTTP://127.255.255.254",
+        ] {
+            assert_eq!(private(loopback).unwrap(), Private::Loopback, "{loopback}");
+        }
+        for other in ["http://126.255.255.255", "http://128.0.0.0", "http://[::2]"] {
+            assert!(private(other).is_err(), "{other}");
+        }
+        assert_eq!(private("https://127.0.0.1").unwrap(), Private::Https);
     }
 }

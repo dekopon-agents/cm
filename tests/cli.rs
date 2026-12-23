@@ -222,12 +222,16 @@ fn the_api_address_comes_from_the_config_unless_cm_api_is_set() {
     assert_eq!(configured.requests().len(), 1);
 }
 
-/// Each address is tried with the stand-in as the proxy for every host, so a request to any
-/// of them, sent in the clear or as a `CONNECT`, is one the stand-in keeps.
+/// Each address is tried with a stand-in as the proxy for every host, so a request to any of
+/// them, sent in the clear or as a `CONNECT`, is one the proxy keeps. A loopback `http://`
+/// address is the exception: the proxy could be another machine, so only the API is sent it.
 #[test]
 fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_is_sent() {
-    let api = StandIn::start(|_, _| (404, problem("no_such_card", "no card")));
-    let port = api.url.rsplit(':').next().unwrap();
+    let answer = |_: &Request, _| Reply::Answer(404, problem("no_such_card", "no card"));
+    let proxy = StandIn::start_with(answer);
+    let v4 = StandIn::start_with(answer);
+    let v6 = StandIn::start_at("[::1]:0", answer);
+    let port = v4.url.rsplit(':').next().unwrap();
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "read", None);
     let config = dir.path().join("cm/config.toml");
@@ -237,8 +241,15 @@ fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_i
         for unset in ["CM_API", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
             command.env_remove(unset);
         }
-        for proxy in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-            command.env(proxy, &api.url);
+        for variable in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(variable, &proxy.url);
         }
         command
             .env("CM_TOKEN_DIR", dir.path())
@@ -247,20 +258,21 @@ fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_i
         command
     };
     let show = ["--epoch", "demo", "card", "show", "--card", "card-9"];
-    // What `address` came to from CM_API, then from the config: stderr, and what was sent.
+    // What `address` came to from CM_API, then from the config: how it ended, stderr, and
+    // the methods sent to the proxy, then to the API on either loopback address.
+    let sent = || {
+        [&proxy, &v4, &v6].map(|at| {
+            let seen = std::mem::take(&mut *at.seen.lock().unwrap());
+            seen.into_iter().map(|r| r.method).collect::<Vec<_>>()
+        })
+    };
     let tried = |address: &str| {
         std::fs::write(&config, "").unwrap();
         let given = command(&show).env("CM_API", address).output().unwrap();
-        let given = (
-            text(&given).1,
-            std::mem::take(&mut *api.seen.lock().unwrap()),
-        );
+        let given = (given.status.success(), text(&given).1, sent());
         std::fs::write(&config, format!("api = {address:?}\n")).unwrap();
         let configured = command(&show).output().unwrap();
-        let configured = (
-            text(&configured).1,
-            std::mem::take(&mut *api.seen.lock().unwrap()),
-        );
+        let configured = (configured.status.success(), text(&configured).1, sent());
         [
             ("CM_API", given),
             ("api in the user's cm config", configured),
@@ -287,23 +299,25 @@ fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_i
         ("https://", r#"has the scheme "https" and cannot be read"#),
         ("http://", r#"has the scheme "http" and cannot be read"#),
     ] {
-        for (source, (err, sent)) in tried(address) {
-            assert!(sent.is_empty(), "{address:?} from {source}: {sent:?}");
+        for (source, (succeeded, err, sent)) in tried(address) {
+            assert!(!succeeded, "{address:?} from {source}: {err}");
+            assert!(
+                sent.iter().all(Vec::is_empty),
+                "{address:?} from {source}: {sent:?}"
+            );
             let start = format!("cm: the API's address, from {source}, {why}");
             assert!(err.starts_with(&start), "{address:?}: {err}");
             assert!(err.contains("Use https://<host>"), "{address:?}: {err}");
         }
     }
-    for (address, method) in [
-        (&*format!("http://127.0.0.1:{port}"), "GET"),
-        ("http://127.255.255.254", "GET"),
-        (&format!("http://[::1]:{port}/"), "GET"),
-        ("https://cm.example.test", "CONNECT"),
+    for (address, to) in [
+        (&*v4.url, [&[][..], &["GET"], &[]]),
+        (&format!("{}/", v6.url), [&[], &[], &["GET"]]),
+        ("https://cm.example.test", [&["CONNECT"], &[], &[]]),
     ] {
-        for (source, (err, sent)) in tried(address) {
+        for (source, (_, err, sent)) in tried(address) {
             assert!(!err.contains("nothing was sent"), "{address:?}: {err}");
-            let sent: Vec<_> = sent.iter().map(|r| r.method.as_str()).collect();
-            assert_eq!(sent, [method], "{address:?} from {source}: {err}");
+            assert_eq!(sent, to, "{address:?} from {source}: {err}");
         }
     }
 
@@ -317,7 +331,7 @@ fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_i
         assert!(!out.status.success(), "{args:?}");
         assert!(err.contains(in_the_clear), "{args:?}: {err}");
     }
-    assert!(api.requests().is_empty());
+    assert!(sent().iter().all(Vec::is_empty));
 }
 
 #[test]
