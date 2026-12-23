@@ -632,17 +632,19 @@ After the merge, the live check, within 30 minutes of looking from the pull requ
 why it could not read it.
 
 Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
-or when Argo CD or the forge gave no answer at all (no connection, or none in time) is left out,
-and a pass with no answer never fails the deploy. An answer that refuses, such as a 403 or a 502,
-or that cannot be read still counts. Between two looks at most 5 minutes count, so a loop held
-from its deploys for longer, by a named run for one, does not use up the time.
+or when Argo CD or the forge gave no answer at all (no connection, or no whole answer in time) is
+left out, and a pass with no answer never fails the deploy. An answer that refuses, such as a 403
+or a 502, or that cannot be read still counts. The wait between two passes counts when both looked
+and were answered, up to `--every`. So a loop held from its deploys, by a named run or by settings
+that do not read, does not use up the time.
 
 1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
    line whose pin file still holds every pin line of the release. If this step still waits
    after a minute, the loop refreshes the parent once.
 2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
    For a chart, that operation must have used the new version. An operation still running on
-   the old chart while the spec names the new one for 2 minutes is terminated once.
+   the old chart while the spec names the new one for 2 minutes is terminated once. In an app of
+   several charts, the release's is the one whose version in the spec is the release's.
    An app that has sources, every one a chart, shows no commit. It must instead be Synced with
    its spec and its synced revision both at the release's chart version (its core version for a
    release without a chart), and `status.sync.comparedTo` must hold the sources the spec names
@@ -659,7 +661,8 @@ from its deploys for longer, by a named run for one, does not use up the time.
    comes back. The request runs beside the loop's passes, and the time it is open is not taken
    from the 30 minutes. A request cut off because the loop stopped or handed over to a newer `cm`
    is made once more, after steps 1 to 4 hold again; while the gateway answers that one `busy`, it
-   is tried again within the time left. A second cut fails the step as `no answer`.
+   is tried again within the time left, then fails the step. A second cut fails the step as
+   `no answer`.
 
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,

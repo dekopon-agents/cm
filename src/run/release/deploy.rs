@@ -44,16 +44,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
-use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, Unread, now, post};
+use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, Tick, UNSEEN, Unread, now, post};
 use crate::error::Error;
 use crate::id::Id;
 
 /// The live check, in time spent looking from the pull request's merge, and any wait for its
 /// render check.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
-/// The most that the time between two looks counts: a loop that ran without reaching the
-/// deploy for longer, held by a named run or by settings that do not read, was not looking.
-const GAP: Duration = Duration::from_secs(5 * 60);
 /// The parent app is refreshed once if its sync check has not passed by then.
 const REFRESH: Duration = Duration::from_secs(60);
 /// An operation on the old chart while the spec names the new one is terminated once after this.
@@ -438,11 +435,22 @@ struct Live {
     stuck: Option<u64>,
     /// Its one terminate was made.
     terminated: bool,
-    /// When the turn was sent.
-    sent: Option<u64>,
-    /// The loop stopped while a turn was open: the next one is the last.
     #[serde(default)]
-    cut: bool,
+    asked: Asked,
+}
+
+/// Where the check's one turn stands. Only a turn the loop's own stop cut off is asked again.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    #[default]
+    No,
+    /// Open since `sent`, in Unix seconds.
+    Once { sent: u64 },
+    /// The loop stopped while it was open: the next one is the last.
+    Cut,
+    /// The last one, open since `sent`.
+    Again { sent: u64 },
 }
 
 impl Live {
@@ -454,14 +462,18 @@ impl Live {
             refreshed: false,
             stuck: None,
             terminated: false,
-            sent: None,
-            cut: false,
+            asked: Asked::No,
         }
     }
 
-    /// What is left of the [`DEADLINE`] in a pass that began at `began`.
-    fn left(&self, began: Instant) -> Duration {
-        DEADLINE.saturating_sub(self.spent + began.elapsed())
+    /// What is spent once `look` counts too, but no more of it than has passed since the merge.
+    fn with(&self, look: Duration) -> Duration {
+        self.spent + since(self.since, now(), look)
+    }
+
+    /// What is left of the [`DEADLINE`] this far into the look `watch` times.
+    fn left(&self, watch: &Watch) -> Duration {
+        DEADLINE.saturating_sub(self.with(watch.time()))
     }
 }
 
@@ -1022,19 +1034,26 @@ struct Source {
 }
 
 impl Source {
-    fn is_chart(&self) -> bool {
-        self.chart.as_deref().is_some_and(|c| !c.is_empty())
+    /// The chart it names and the version of it; none for a source of another kind.
+    fn chart(&self) -> Option<(&str, &str)> {
+        let name = self.chart.as_deref().filter(|name| !name.is_empty())?;
+        Some((name, self.target_revision.as_deref().unwrap_or_default()))
     }
 }
 
-/// The version of the chart a source names: the first with a `chart`.
-fn chart<'a>(source: Option<&'a Source>, sources: &'a [Source]) -> Option<&'a str> {
-    source
-        .into_iter()
-        .chain(sources)
-        .find(|s| s.is_chart())?
-        .target_revision
-        .as_deref()
+/// Each chart `sources` name, with its version.
+fn charts(sources: &[Source]) -> impl Iterator<Item = (&str, &str)> {
+    sources.iter().filter_map(Source::chart)
+}
+
+/// The versions of the charts `sources` name, for a notice.
+fn versions(sources: &[Source]) -> String {
+    let versions: Vec<&str> = charts(sources).map(|(_, version)| version).collect();
+    if versions.is_empty() {
+        "none".to_owned()
+    } else {
+        versions.join(" and ")
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1070,11 +1089,15 @@ struct OperationState {
 }
 
 impl OperationState {
-    /// The chart version the operation runs on: its own sources, else its result's.
-    fn chart(&self) -> Option<&str> {
+    /// The sources the operation runs on: its own when they name a chart, else its result's.
+    fn sources(&self) -> &[Source] {
         let own = self.operation.as_ref().and_then(|o| o.sync.as_ref());
-        own.and_then(Sources::chart)
-            .or_else(|| self.sync_result.as_ref().and_then(Sources::chart))
+        let own = own.map_or(&[][..], Sources::all);
+        if charts(own).next().is_some() {
+            own
+        } else {
+            self.sync_result.as_ref().map_or(&[], Sources::all)
+        }
     }
 }
 
@@ -1098,10 +1121,6 @@ impl Sources {
             [] => self.source.as_slice(),
             sources => sources,
         }
-    }
-
-    fn chart(&self) -> Option<&str> {
-        chart(self.source.as_ref(), &self.sources)
     }
 }
 
@@ -1148,7 +1167,7 @@ impl App {
     /// It has sources and each is a chart, so Argo CD shows it synced at no commit.
     fn chart_only(&self) -> bool {
         let sources = self.spec.all();
-        !sources.is_empty() && sources.iter().all(Source::is_chart)
+        !sources.is_empty() && charts(sources).count() == sources.len()
     }
 
     /// Argo CD last compared it with the sources its spec names now.
@@ -1157,8 +1176,16 @@ impl App {
         compared.is_some_and(|to| to.all() == self.spec.all())
     }
 
-    /// Synced on chart `version`: a source of the spec names it, that source's synced revision
-    /// is it, and the comparison is of the sources as they are now.
+    /// The release's own charts: those the spec names at `version`, wherever it lists them.
+    fn own(&self, version: &str) -> Vec<&str> {
+        charts(self.spec.all())
+            .filter(|(_, at)| *at == version)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Synced on chart `version`: a source of the spec names it, the synced revision of each
+    /// that does is it, and the comparison is of the sources as they are now.
     fn synced_on(&self, version: &str) -> bool {
         let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
             return false;
@@ -1168,10 +1195,14 @@ impl App {
         } else {
             sync.revisions.as_slice()
         };
-        let on = |(source, revision): (&Source, &String)| {
-            source.target_revision.as_deref() == Some(version) && revision == version
-        };
-        self.compared() && self.spec.all().iter().zip(revisions).any(on)
+        let mut own = self
+            .spec
+            .all()
+            .iter()
+            .zip(revisions)
+            .filter(|(source, _)| source.chart().is_some_and(|(_, at)| at == version))
+            .peekable();
+        self.compared() && own.peek().is_some() && own.all(|(_, revision)| revision == version)
     }
 
     fn healthy(&self) -> bool {
@@ -1179,18 +1210,33 @@ impl App {
         health.is_some_and(|h| h.status == "Healthy")
     }
 
-    /// Its last operation succeeded, on the requested chart when there is one.
+    /// Its last operation succeeded, with the release's own charts at `chart` when it has one. A
+    /// spec that names no chart leaves the operation's to say it.
     fn ran(&self, chart: Option<&str>) -> bool {
         self.operation().is_some_and(|op| {
-            op.phase == "Succeeded" && chart.is_none_or(|v| op.chart() == Some(v))
+            let on = |version: &str| {
+                let ran = || charts(op.sources()).filter(|(_, at)| *at == version);
+                if charts(self.spec.all()).next().is_none() {
+                    return ran().next().is_some();
+                }
+                let own = self.own(version);
+                !own.is_empty() && own.iter().all(|own| ran().any(|(name, _)| name == *own))
+            };
+            op.phase == "Succeeded" && chart.is_none_or(on)
         })
     }
 
-    /// The chart an operation still running is stuck on while the spec names `chart`.
-    fn stuck(&self, chart: &str) -> Option<&str> {
-        let op = self.operation()?;
-        let on = op.chart()?;
-        (self.spec.chart() == Some(chart) && op.phase == "Running" && on != chart).then_some(on)
+    /// The version of the release's own chart that an operation still running is stuck on,
+    /// while the spec names it at `version`.
+    fn stuck(&self, version: &str) -> Option<&str> {
+        let op = self.operation().filter(|op| op.phase == "Running")?;
+        self.own(version).into_iter().find_map(|own| {
+            let on: Vec<&str> = charts(op.sources())
+                .filter(|(name, _)| *name == own)
+                .map(|(_, at)| at)
+                .collect();
+            (!on.contains(&version)).then(|| on.first().copied())?
+        })
     }
 
     /// What it shows, for a notice.
@@ -1211,8 +1257,8 @@ impl App {
             },
             health.map_or("no health", |h| h.status.as_str()),
             op.map_or("none", |o| o.phase.as_str()),
-            op.and_then(OperationState::chart).unwrap_or("none"),
-            self.spec.chart().unwrap_or("none"),
+            versions(op.map_or(&[], OperationState::sources)),
+            versions(self.spec.all()),
             if self.chart_only() && !self.compared() {
                 "; Argo CD has not compared it with the sources the spec names now"
             } else {
@@ -1310,20 +1356,18 @@ impl Argo {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder, path: &str) -> Result<Vec<u8>, Problem> {
-        let failed = |e: reqwest::Error| Problem::Argo(format!("{path}: {}", e.without_url()));
-        let response = request
-            .send()
-            .await
-            .map_err(|e| Problem::Silent(format!("Argo CD: {path}: {}", e.without_url())))?;
+        let silent =
+            |e: reqwest::Error| Problem::Silent(format!("Argo CD: {path}: {}", e.without_url()));
+        let response = request.send().await.map_err(silent)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(failed)?;
         if !status.is_success() {
             return Err(Problem::Argo(format!(
                 "{path} answered HTTP {}",
                 status.as_u16()
             )));
         }
-        Ok(body.to_vec())
+        // An answer that stops short, or does not end in time, is none.
+        Ok(response.bytes().await.map_err(silent)?.to_vec())
     }
 
     async fn get<T: DeserializeOwned + Serialize>(&self, path: &str) -> Result<T, Problem> {
@@ -1355,57 +1399,136 @@ impl Argo {
     }
 }
 
-/// The time this loop spent looking. It runs on [`Instant`], which stands still while the
-/// machine sleeps.
-#[derive(Default)]
-struct Watch {
-    /// When the loop last looked; none before its first look, and after one with no answer.
-    last: Option<Instant>,
-    /// What it has looked for since, on end.
-    looked: Duration,
+/// How much of the time `look`, which ended at `ended`, came after `merged`: both in Unix seconds.
+fn since(merged: u64, ended: u64, look: Duration) -> Duration {
+    look.min(Duration::from_secs(ended.saturating_sub(merged)))
 }
 
-impl Watch {
-    /// The time since the last look that counts, and a look made now.
-    fn look(&mut self) -> Duration {
-        let last = self.last.replace(Instant::now());
-        let since = last.map_or(Duration::ZERO, |last| last.elapsed().min(GAP));
-        self.looked += since;
-        since
+/// The time the loop spends looking at the deploy, one look a pass. A look counts from the end of
+/// the one before it when that was the pass before and was answered, else from its own start: a
+/// stop, a hold or a silence between them counts nothing. It runs on [`Instant`], which stands
+/// still while the machine sleeps.
+struct Watch {
+    /// The pass whose look was answered last, and when that look ended.
+    last: Option<(u64, Instant)>,
+    /// The wait before this look that counts with it.
+    waited: Duration,
+    /// When this look began, or was last taken.
+    began: Instant,
+    /// The looks at a merge run still going, for the time from its merge: when each ended, in
+    /// Unix seconds, and its time.
+    merging: Vec<(u64, Duration)>,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            last: None,
+            waited: Duration::ZERO,
+            began: Instant::now(),
+            merging: Vec::new(),
+        }
     }
 }
 
-/// What the loop keeps between passes besides `deploy.json`: the turn in flight, for the
+impl Watch {
+    /// Begins the look of `tick`. The wait before it counts up to the loop's own interval: for
+    /// anything past that the loop was busy elsewhere.
+    fn begin(&mut self, tick: Tick) {
+        self.waited = match self.last.take() {
+            Some((pass, ended)) if pass + 1 == tick.pass => ended.elapsed().min(tick.every),
+            _ => Duration::ZERO,
+        };
+        self.began = Instant::now();
+    }
+
+    /// The time of this look so far that is not taken yet.
+    fn time(&self) -> Duration {
+        self.waited + self.began.elapsed()
+    }
+
+    /// Takes the time of this look so far, to be counted.
+    fn take(&mut self) -> Duration {
+        let time = self.time();
+        self.waited = Duration::ZERO;
+        self.began = Instant::now();
+        time
+    }
+
+    /// Ends the look of `tick`. One with no answer counts nothing, and nor does the wait to the
+    /// next.
+    fn end(&mut self, tick: Tick, answered: bool, merging: bool) {
+        if !merging {
+            self.merging.clear();
+        }
+        if answered {
+            if merging {
+                let look = (now(), self.time());
+                self.merging.push(look);
+            }
+            self.last = Some((tick.pass, Instant::now()));
+        }
+    }
+
+    /// The time of the looks at the merge run that came after `merged`.
+    fn since_merge(&self, merged: u64) -> Duration {
+        let look = |&(ended, look)| since(merged, ended, look);
+        self.merging.iter().map(look).sum()
+    }
+}
+
+/// The turn this loop asked. An answer stays until `deploy.json` holds what it changed, so a
+/// write that fails is made again and the turn is not.
+enum Turn {
+    Open(JoinHandle<Heard>),
+    Ended(Heard),
+}
+
+/// What the loop keeps between passes besides `deploy.json`: the turn it asked, for the
 /// release's core tag, and the time it spent looking.
 #[derive(Default)]
 pub(super) struct Deployer {
-    turn: Option<(String, JoinHandle<Heard>)>,
+    turn: Option<(String, Turn)>,
     watch: Watch,
 }
 
 impl Deployer {
     /// One pass of the deploy of `released`, the newest release's core and chart tags: reads,
     /// at most one write, and a line in the log saying where it stopped. An ended deploy is
-    /// logged once and posted to the webhook until it takes it.
+    /// logged once and posted to the webhook until it takes it. With no
+    /// `[release.<name>.deploy]` enabled, nothing.
     pub(super) async fn pass(
         &mut self,
+        tick: Tick,
         epoch: &Id,
         release: &super::Release,
-        s: &Settings,
         dir: &Path,
         released: Option<&super::Tags>,
         file: &mut super::state::File<Kept>,
     ) {
+        let Some(s) = release.deploy.as_ref().filter(|s| s.enabled) else {
+            return;
+        };
+        self.watch.begin(tick);
         let repo = &release.repository;
         let name = &release.name;
         let kept = file.get(name).cloned().unwrap_or_default();
         let mut store = Store { file, name, kept };
         let stopped = self.step(release, s, dir, &mut store, released).await;
-        if let Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_)) = &stopped {
-            self.watch = Watch::default();
-        } else {
-            self.watch.look();
-        }
+        let silent = matches!(
+            stopped,
+            Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_))
+        );
+        let merging = store.kept.flight.as_ref().is_some_and(|flight| {
+            matches!(
+                flight.stage,
+                Stage::Run {
+                    action: Action::Merge,
+                    ..
+                }
+            )
+        });
+        self.watch.end(tick, !silent, merging);
         match stopped {
             Ok(Some(Step::Ended) | None) => {}
             Ok(Some(step)) => tracing::info!("cm run: deploy: {repo}: {step}"),
@@ -1498,10 +1621,8 @@ impl Deployer {
                                 return store.fail(release, &tag, failure).map(Some);
                             };
                             let since = merged_since(&s.repository, merged_at);
-                            // What this loop looked for before it saw the merge, from the merge.
-                            self.watch.look();
-                            let merged = Duration::from_secs(now().saturating_sub(since));
-                            Stage::Live(Live::new(merge, since, merged.min(self.watch.looked)))
+                            // This look counts with the live check's own, below.
+                            Stage::Live(Live::new(merge, since, self.watch.since_merge(since)))
                         }
                     };
                     store.keep(flight.clone())?;
@@ -1613,60 +1734,77 @@ impl Deployer {
         mut live: Live,
     ) -> Result<Step, Problem> {
         let tag = flight.core.clone();
+        if let Some((turn, Turn::Open(handle))) = &mut self.turn
+            && *turn == tag
+            && handle.is_finished()
+        {
+            let heard = handle
+                .await
+                .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
+            self.turn = Some((tag.clone(), Turn::Ended(heard)));
+        }
         // A turn's own limit bounds it: the time it is open is not taken from the minutes, so a
         // turn asked again has as long as the one cut off.
-        if let Some(sent) = live.sent {
-            let heard = match self.turn.take() {
-                Some((turn, handle)) if turn == tag => {
-                    if !handle.is_finished() {
-                        self.turn = Some((turn, handle));
-                        return Ok(Step::Answering {
-                            seconds: now().saturating_sub(sent),
-                        });
-                    }
-                    let heard = handle
-                        .await
-                        .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
-                    if live.cut && heard == Heard::Busy {
+        let asked = match live.asked {
+            Asked::Once { sent } => Some((sent, false)),
+            Asked::Again { sent } => Some((sent, true)),
+            Asked::No | Asked::Cut => None,
+        };
+        if let Some((sent, again)) = asked {
+            let turn = self.turn.as_ref().filter(|(turn, _)| *turn == tag);
+            match turn.map(|(_, turn)| turn) {
+                Some(Turn::Open(_)) => {
+                    return Ok(Step::Answering {
+                        seconds: now().saturating_sub(sent),
+                    });
+                }
+                Some(Turn::Ended(heard)) => {
+                    live.spent = live.with(self.watch.take());
+                    let step = if again && *heard == Heard::Busy && live.spent < DEADLINE {
                         // The gateway still runs the turn cut off, and did not take this one.
-                        live.sent = None;
-                        live.spent += self.watch.look();
+                        live.asked = Asked::Cut;
                         flight.stage = Stage::Live(live);
                         store.keep(flight)?;
-                        return Ok(Step::Waiting {
+                        Step::Waiting {
                             check: Check::Turn,
                             saw: format!("{heard} after the loop stopped while a turn was open"),
-                        });
-                    }
-                    Some(heard)
+                        }
+                    } else {
+                        ended(release, store, flight, &live.merge, heard)?
+                    };
+                    self.turn = None;
+                    return Ok(step);
                 }
-                _ if live.cut => Some(Heard::NoAnswer(
-                    "the loop stopped again while the turn was open".to_owned(),
-                )),
-                _ => None,
-            };
-            if let Some(heard) = heard {
-                return ended(release, store, flight, &live.merge, heard);
+                None if again => {
+                    let heard = Heard::NoAnswer(
+                        "the loop stopped again while the turn was open".to_owned(),
+                    );
+                    return ended(release, store, flight, &live.merge, &heard);
+                }
+                None => {
+                    tracing::info!(
+                        "cm run: deploy: {}: the loop stopped while the turn was open; asking it \
+                         once more",
+                        release.repository
+                    );
+                    live.asked = Asked::Cut;
+                    store.keep(Flight {
+                        stage: Stage::Live(live.clone()),
+                        ..flight.clone()
+                    })?;
+                }
             }
-            tracing::info!(
-                "cm run: deploy: {}: the loop stopped while the turn was open; asking it once more",
-                release.repository
-            );
-            live.sent = None;
-            live.cut = true;
-            store.keep(Flight {
-                stage: Stage::Live(live.clone()),
-                ..flight.clone()
-            })?;
         }
-        live.spent += self.watch.look();
-        let steps = Self::steps(release, s, gh, store, &mut flight, &mut live).await;
+        let steps = self
+            .steps(release, s, gh, store, &mut flight, &mut live)
+            .await;
+        // The minutes are read after the steps, so a slow read carries no turn past them, and
+        // stay as they were when nothing answered.
         if !matches!(steps, Err(Unheld::Unanswered { .. })) {
-            live.spent += self.watch.look();
+            live.spent = live.with(self.watch.take());
         }
         flight.stage = Stage::Live(live.clone());
         store.keep(flight.clone())?;
-        // Read after the steps: a slow read must not carry a write past the minutes.
         let left = DEADLINE.saturating_sub(live.spent);
         let unmet = |store: &mut Store<'_>, check, saw| {
             if left.is_zero() {
@@ -1675,8 +1813,8 @@ impl Deployer {
                 Ok(Step::Waiting { check, saw })
             }
         };
-        match steps {
-            Ok(()) => {}
+        let key = match steps {
+            Ok(key) => key,
             Err(Unheld::Unmet { check, saw }) => return unmet(store, check, saw),
             Err(Unheld::Unanswered { check, saw }) => return Ok(Step::Unanswered { check, saw }),
             Err(Unheld::Failed { check, saw }) => {
@@ -1684,24 +1822,21 @@ impl Deployer {
             }
             Err(Unheld::Wrote(step)) => return Ok(step),
             Err(Unheld::State(problem)) => return Err(problem),
-        }
+        };
 
         // Steps 1 to 4 hold: the one turn, held no longer than the minutes left.
-        let key = if left.is_zero() {
-            Err(format!(
-                "not sent: the {} minutes of looking from the merge ran out before steps 1 to 4 \
-                 held",
+        if left.is_zero() {
+            let saw = format!(
+                "not sent: the {} minutes of looking from the merge ran out first",
                 DEADLINE.as_secs() / 60
-            ))
-        } else {
-            key(&s.check_secret_file).map_err(|problem| problem.to_string())
-        };
-        let key = match key {
-            Ok(key) => key,
-            Err(saw) => return unmet(store, Check::Turn, saw),
-        };
+            );
+            return unmet(store, Check::Turn, saw);
+        }
         let sent = now();
-        live.sent = Some(sent);
+        live.asked = match live.asked {
+            Asked::Cut => Asked::Again { sent },
+            _ => Asked::Once { sent },
+        };
         flight.stage = Stage::Live(live);
         store.keep(flight)?;
         let handle = tokio::spawn(turn::ask(
@@ -1711,23 +1846,23 @@ impl Deployer {
             sent,
             left.min(turn::LIMIT),
         ));
-        self.turn = Some((tag, handle));
+        self.turn = Some((tag, Turn::Open(handle)));
         Ok(Step::Sent)
     }
 
-    /// Steps 1 to 4, read again each pass. Stops at the first that does not hold, with what it
+    /// Steps 1 to 4, read again each pass, then the key the turn is signed with. Stops at the first that does not hold, with what it
     /// showed or why it could not be read, or at the pass's one write: the parent's refresh or
     /// the stuck operation's terminate, neither made once the minutes ran out by the time it
     /// would be.
     async fn steps(
+        &self,
         release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
         flight: &mut Flight,
         live: &mut Live,
-    ) -> Result<(), Unheld> {
-        let began = Instant::now();
+    ) -> Result<Vec<u8>, Unheld> {
         let [parent_app, app_name] = &s.argo_apps;
         let argo = Argo::new(s).map_err(unread(Check::Parent, ""))?;
 
@@ -1741,7 +1876,7 @@ impl Deployer {
         {
             if !live.refreshed
                 && now().saturating_sub(live.since) >= REFRESH.as_secs()
-                && !live.left(began).is_zero()
+                && !live.left(&self.watch).is_zero()
             {
                 live.refreshed = true;
                 keep(store, flight, live)?;
@@ -1767,7 +1902,7 @@ impl Deployer {
         if let (Some(chart), Some(since)) = (stuck, since)
             && !live.terminated
             && now().saturating_sub(since) >= STUCK.as_secs()
-            && !live.left(began).is_zero()
+            && !live.left(&self.watch).is_zero()
         {
             live.terminated = true;
             keep(store, flight, live)?;
@@ -1816,7 +1951,7 @@ impl Deployer {
                 "the probe run {} is {}",
                 run.id, run.status
             ))),
-            Some("success") => Ok(()),
+            Some("success") => key(&s.check_secret_file).map_err(unread(Check::Turn, "")),
             Some(conclusion) => Err(Unheld::Failed {
                 check: Check::Probe,
                 saw: format!("the probe run {} ended {conclusion}", run.id),
@@ -1831,10 +1966,10 @@ fn ended(
     store: &mut Store<'_>,
     flight: Flight,
     merge: &str,
-    heard: Heard,
+    heard: &Heard,
 ) -> Result<Step, Problem> {
     let tag = &flight.core;
-    if heard != Heard::Answered {
+    if *heard != Heard::Answered {
         let failure = Failure::Live {
             check: Check::Turn,
             saw: heard.to_string(),
@@ -2329,14 +2464,138 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_gap_between_looks_counts_at_most_five_minutes_and_a_first_look_nothing() {
+    const EVERY: Duration = Duration::from_secs(30);
+
+    fn tick(pass: u64) -> Tick {
+        Tick { pass, every: EVERY }
+    }
+
+    /// A watch whose look at pass 1, `ago` before now, was answered or not.
+    fn looked(ago: Duration, answered: bool) -> Watch {
         let mut watch = Watch::default();
-        assert_eq!(watch.look(), Duration::ZERO);
-        watch.last = Instant::now().checked_sub(Duration::from_secs(60 * 60));
-        assert!(watch.last.is_some());
-        assert_eq!(watch.look(), GAP);
-        assert_eq!(watch.looked, GAP);
+        watch.begin(tick(1));
+        assert_eq!(watch.waited, Duration::ZERO);
+        watch.end(tick(1), answered, false);
+        if let Some((_, ended)) = &mut watch.last {
+            *ended = ended.checked_sub(ago).unwrap();
+        }
+        watch
+    }
+
+    #[test]
+    fn a_wait_counts_only_between_two_passes_in_a_row_the_first_answered() {
+        let waited = |ago, answered, pass| {
+            let mut watch = looked(Duration::from_secs(ago), answered);
+            watch.begin(tick(pass));
+            watch.waited
+        };
+        let ten = waited(10, true, 2);
+        assert!(ten >= Duration::from_secs(10) && ten < EVERY, "{ten:?}");
+        // The loop was busy elsewhere for the rest.
+        assert_eq!(waited(60 * 60, true, 2), EVERY);
+        // It ran a pass without looking, or got no answer.
+        assert_eq!(waited(10, true, 3), Duration::ZERO);
+        assert_eq!(waited(10, false, 2), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_long_look_counts_whole_and_once() {
+        let mut watch = looked(Duration::ZERO, true);
+        watch.begin(tick(2));
+        let hour = Duration::from_secs(60 * 60);
+        watch.began = watch.began.checked_sub(hour).unwrap();
+        assert!(watch.take() >= hour);
+        assert!(watch.time() < hour);
+    }
+
+    #[test]
+    fn of_the_looks_at_the_merge_run_only_what_came_after_the_merge_counts() {
+        let seconds = Duration::from_secs;
+        let mut watch = Watch {
+            // An hour before the merge at 5000, one across it, and one after it.
+            merging: vec![
+                (4000, seconds(3600)),
+                (5010, seconds(30)),
+                (5040, seconds(30)),
+            ],
+            ..Watch::default()
+        };
+        assert_eq!(watch.since_merge(5000), seconds(40));
+        watch.begin(tick(1));
+        watch.end(tick(1), false, true);
+        assert_eq!(watch.merging.len(), 3);
+        watch.end(tick(1), true, true);
+        assert_eq!(watch.merging.len(), 4);
+        watch.end(tick(1), true, false);
+        assert_eq!(watch.since_merge(0), Duration::ZERO);
+        // The look that first sees the merge counts from the merge too.
+        let live = Live::new(String::new(), now(), Duration::ZERO);
+        assert!(live.with(seconds(3600)) < seconds(60));
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_is_none_and_a_refusal_cut_short_is_an_answer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (status, silent) in [(200, true), (403, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let argo = Argo {
+                http: reqwest::Client::new(),
+                base: format!("http://{}", listener.local_addr().unwrap()),
+            };
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\n{{");
+                stream.write_all(head.as_bytes()).await.unwrap();
+            });
+            let read = argo.app("example").await;
+            server.await.unwrap();
+            assert_eq!(matches!(read, Err(Problem::Silent(_))), silent, "{status}");
+            assert_eq!(matches!(read, Err(Problem::Argo(_))), !silent, "{status}");
+        }
+    }
+
+    /// An app of two charts, its cache listed first, the spec at `spec` and the operation, in
+    /// `phase`, at `on`.
+    fn two_charts(spec: [&str; 2], phase: &str, on: [&str; 2]) -> App {
+        let sources = |[cache, app]: [&str; 2]| {
+            serde_json::json!([
+                {"chart": "example-cache", "targetRevision": cache},
+                {"chart": "example-app", "targetRevision": app}
+            ])
+        };
+        serde_json::from_value(serde_json::json!({
+            "spec": {"sources": sources(spec)},
+            "status": {
+                "sync": {"status": "Synced", "revisions": on,
+                    "comparedTo": {"sources": sources(spec)}},
+                "operationState": {"phase": phase,
+                    "operation": {"sync": {"sources": sources(on)}}}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_releases_chart_is_the_one_the_spec_names_at_its_version_wherever_listed() {
+        let new = ["7.0.0", "1.4.1"];
+        let done = two_charts(new, "Succeeded", new);
+        assert!(done.synced_on("1.4.1") && done.ran(Some("1.4.1")));
+        let old = two_charts(new, "Succeeded", ["7.0.0", "1.4.0"]);
+        assert!(!old.synced_on("1.4.1") && !old.ran(Some("1.4.1")));
+        assert_eq!(old.stuck("1.4.1"), None);
+        let running = two_charts(new, "Running", ["7.0.0", "1.4.0"]);
+        assert_eq!(running.stuck("1.4.1"), Some("1.4.0"));
+        assert_eq!(two_charts(new, "Running", new).stuck("1.4.1"), None);
+        // The cache's own version says nothing of the release's chart.
+        let cache = two_charts(new, "Succeeded", ["1.4.1", "1.4.0"]);
+        assert!(!cache.ran(Some("1.4.1")));
+        // Both at the release's version: both must have moved.
+        let both = two_charts(["1.4.1", "1.4.1"], "Succeeded", ["1.4.1", "1.4.0"]);
+        assert!(!both.synced_on("1.4.1") && !both.ran(Some("1.4.1")));
+        assert!(old.saw("example").contains(
+            "last operation Succeeded on chart 7.0.0 and 1.4.0; the spec names chart 7.0.0 and 1.4.1"
+        ));
     }
 
     #[test]

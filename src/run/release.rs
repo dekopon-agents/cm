@@ -1696,6 +1696,13 @@ struct Found<'a> {
     charted: Option<Version>,
 }
 
+/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+#[derive(Clone, Copy)]
+pub(super) struct Tick {
+    pub(super) pass: u64,
+    pub(super) every: Duration,
+}
+
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
 /// deploy's check in flight.
 #[derive(Default)]
@@ -1710,6 +1717,7 @@ impl Releaser {
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
     pub(super) async fn pass(
         &mut self,
+        tick: Tick,
         epoch: &Id,
         settings: &Release,
         dir: &Path,
@@ -1736,13 +1744,11 @@ impl Releaser {
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
         tell(settings, &mut store).await;
-        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled)
-            && let Some(file) = &mut files.deploys
-        {
+        if let Some(file) = &mut files.deploys {
             // The newest release that was ready: only a release ends with its tags.
             let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
             self.deployer
-                .pass(epoch, settings, deploy, dir, released, file)
+                .pass(tick, epoch, settings, dir, released, file)
                 .await;
         }
     }
