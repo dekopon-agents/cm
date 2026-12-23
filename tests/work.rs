@@ -679,6 +679,7 @@ fn run_to_cutoff(
     }
     let mut cm = command
         .env("CM_TEST_LEASE_CUTOFF", cutoff)
+        .env("CM_TEST_GRACE_MS", "200")
         .args(["perl", "-MPOSIX", "-MFcntl=:flock", "-e", &script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
