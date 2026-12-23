@@ -11,6 +11,7 @@
 
 mod adjudicate;
 mod api;
+mod auth;
 mod board;
 mod clobber;
 mod compat;
@@ -102,6 +103,9 @@ enum Command {
     /// <folder>/connectors/<name>.secret (admin token).
     #[command(subcommand)]
     Connector(connector::Command),
+    /// Subscription logins the API reads usage with, made on this machine (no token or API).
+    #[command(subcommand)]
+    Auth(auth::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -770,6 +774,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 format!("renewed {}: {}", names.len(), names.join(" "))
             })
         }
+        Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,

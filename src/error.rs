@@ -163,6 +163,8 @@ pub enum Error {
     Unsent(String),
     /// The live API can send an answer this cm cannot read: every reason, sorted.
     Incompatible(Vec<String>),
+    /// `auth login` stopped before the login was kept anywhere.
+    Auth(Box<crate::auth::Failure>),
     /// A named answer acquired a claim for another card.
     AnswerClaimMismatch {
         expected: String,
@@ -244,6 +246,7 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
+            | Self::Auth(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
@@ -450,6 +453,7 @@ impl fmt::Display for Error {
                     n => write!(f, " (and {} more)", n - 1),
                 }
             }
+            Self::Auth(failure) => failure.fmt(f),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",
