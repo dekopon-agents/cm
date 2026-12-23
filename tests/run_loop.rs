@@ -9,6 +9,8 @@ mod claude;
 #[path = "run_loop/cleanup.rs"]
 mod cleanup;
 mod common;
+#[path = "run_loop/ended.rs"]
+mod ended;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/idle.rs"]

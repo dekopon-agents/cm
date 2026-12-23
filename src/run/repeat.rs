@@ -4,6 +4,7 @@
 mod adjudicate;
 mod check;
 mod cleanup;
+mod ended;
 mod named;
 mod reload;
 
@@ -81,6 +82,19 @@ impl Drop for PassTimer {
     }
 }
 
+/// The time from one pass's start to the next, `--every` in seconds. Only a debug build, which
+/// the tests run, reads `CM_TEST_EVERY_MS`, so a test need not sleep whole seconds.
+fn interval(every: u64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_EVERY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(every)
+}
+
 pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
     let (Some(every), Some(key), Some(lanes), Some(settings)) = (
         args.every,
@@ -101,7 +115,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut interrupt = Interrupt::Listening(signal);
     let mut reload_from = args.reload_from;
     let mut reload = None;
-    let every = Duration::from_secs(every);
+    let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
@@ -145,6 +159,12 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             .as_mut()
             .ok()
             .and_then(|runner| runner.release.take());
+        let no_release = runner.is_ok() && release_table.is_none();
+        let named: Vec<String> = (release_table.iter().flatten())
+            .filter(|(_, row)| row.is_table())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut unprepared = None;
         let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
         {
             match release::prepare(&dir, release_table) {
@@ -152,6 +172,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 Err(PrepareError::Invalid(error)) if starting => return Err(error),
                 Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
                     tracing::info!("cm run: release: {error}, trying again next pass");
+                    unprepared = Some(error.to_string());
                     None
                 }
             }
@@ -247,31 +268,42 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
-        notices.publish(&status, |name| {
+        let overrides = |name: &str| {
             let accounts = &config.as_ref().ok()?.accounts;
             Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
-        })?;
+        };
+        notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;
         }
         refusals.refresh()?;
         setups.print_holds(&mut setup_holds);
-        // After the pass's starts, so the release never delays a worker.
-        if matches!(scope, Scope::Standing)
-            && config.is_ok()
-            && let Some((settings, mut files)) = releases
-        {
-            for release in settings {
-                if interrupt.wait(Duration::ZERO).await {
-                    break;
+        // After the pass's starts, so the release never delays a worker. The status is written
+        // again after it, so what the pass found is told now and not a pass later.
+        if matches!(scope, Scope::Standing) && config.is_ok() {
+            if let Some((settings, mut files)) = releases {
+                let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
+                notices.status.releases.keep(&names);
+                for release in &settings {
+                    if interrupt.wait(Duration::ZERO).await {
+                        break;
+                    }
+                    let row = releasers
+                        .entry(release.name.clone())
+                        .or_default()
+                        .pass(tick, epoch, release, Path::new("."), &mut files)
+                        .instrument(tracing::info_span!("release", name = %release.name))
+                        .await;
+                    let now = tokens::now();
+                    notices.status.releases.observe(&release.name, row, now);
                 }
-                releasers
-                    .entry(release.name.clone())
-                    .or_default()
-                    .pass(tick, epoch, &release, Path::new("."), &mut files)
-                    .instrument(tracing::info_span!("release", name = %release.name))
-                    .await;
+            } else if no_release {
+                notices.status.releases.keep(&[]);
+            } else if let Some(why) = unprepared {
+                let now = tokens::now();
+                notices.status.releases.unprepared(named, &why, now);
             }
+            notices.publish(&status, overrides)?;
         }
         drop(timer);
         drop(pass_lock);
@@ -573,6 +605,9 @@ impl<'p> Pass<'p> {
             self.history.target(launch)
         });
         self.history.stop_cancelled(&history);
+        // Before a pass can return early. A named run does this too: it keeps the standing loop
+        // from its passes.
+        self.close_ended(epoch, &events.lineage, &history).await;
         if self.standing() {
             self.clear_builds(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
@@ -1107,6 +1142,9 @@ struct Settings {
     #[serde(default)]
     reserve: BTreeMap<String, toml::Value>,
     adjudicate: Option<adjudicate::Table>,
+    /// Read by `cm clobber`, not by the loop: [`clobbers`].
+    #[serde(default)]
+    clobber: crate::clobber::Settings,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
@@ -1606,6 +1644,15 @@ fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
     }
 }
 
+/// `[clobber]` in the settings file `path`, and the origins `[repositories]` maps.
+pub(crate) fn clobbers(
+    path: &Path,
+) -> Result<(crate::clobber::Settings, BTreeMap<String, String>), Error> {
+    let settings = read_settings(path)?;
+    let origins = settings.repository_origins()?.unwrap_or_default();
+    Ok((settings.clobber, origins))
+}
+
 pub(crate) fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
@@ -1707,6 +1754,7 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     if settings.run.adjudicate_tries == 0 {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
+    problems.extend(settings.clobber.problems());
     if !problems.is_empty() {
         // Callers cannot validate their account entries after this refusal.
         if let Err(entries) = settings.named_account_entries() {

@@ -890,6 +890,17 @@ fn a_failing_render_check_stops_before_the_merge_and_says_so() {
     has(&log, &line);
     assert_eq!(deploy_writes(&rig), vec![dispatch("open", &sha(40))]);
     assert!(told(&api).iter().any(|t| t.starts_with(&line)));
+    let stuck = stuck::told_stuck(&rig);
+    let [entry] = stuck.as_slice() else {
+        panic!("{stuck:?}");
+    };
+    assert!(
+        entry["what"].as_str().unwrap().starts_with(&line),
+        "{entry}"
+    );
+    let named = ["release", "part", "state", "version"].map(|key| entry[key].as_str().unwrap());
+    assert_eq!(named, ["dekopon", "deploy", "failed", "0.123.0"]);
+    stuck::watched_once(&rig, "part=deploy");
 }
 
 #[test]
@@ -1602,12 +1613,12 @@ fn an_argo_that_refuses_every_read_still_fails_at_30_minutes() {
     let (api, _) = serve_deploy(&rig, argo);
     let cause = "step 1 (the parent app): Argo CD: /api/v1/applications/example-parent answered \
                  HTTP 403";
-    let log = passes(&rig, &api, 6);
+    let log = whole_second_passes(&rig, &api, 6);
     has(&log, &format!("waiting at {cause}"));
     // Its passes a second apart count, across a restart too.
     let first = spent(&rig);
     assert!(first >= Duration::from_secs(1), "{first:?}");
-    passes(&rig, &api, 4);
+    whole_second_passes(&rig, &api, 4);
     let second = spent(&rig);
     assert!(second >= first + Duration::from_secs(2), "{second:?}");
     ends_in(&rig, 0);
@@ -1704,7 +1715,7 @@ fn a_turn_whose_end_cannot_be_kept_at_once_is_not_asked_again() {
     let (_, _, merge) = ready(&rig);
     let (api, _) = serve_deploy(&rig, live(&merge));
     let kept = hold_the_turn(&rig, &api);
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     until(|| (kept.lock().unwrap().len() == 1).then_some(()));
     // Nothing can be written where `deploy.json` is staged while the turn ends.
     let part = rig.path("state/cm/demo/deploy.part");
@@ -1726,7 +1737,7 @@ fn a_gateway_still_busy_with_the_turn_cut_off_is_waited_for() {
     let (api, scene, settings, _) = cut_off(&rig);
     rig.settings(&settings);
     *scene.turn.lock().unwrap() = Turn::Busy;
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     until(|| (checks(&api) >= 2).then_some(()));
     *scene.turn.lock().unwrap() = Turn::Answered;
     until(|| {
@@ -1772,7 +1783,12 @@ fn the_turn_is_held_no_longer_than_the_minutes_left() {
     // Ten seconds are left when the pods come right.
     ends_in(&rig, 10);
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
-    let log = passes(&rig, &api, 14);
+    let log = whole_second_passes(&rig, &api, 14);
+    let began: Vec<u64> = run_lines(&log)
+        .filter(|line| line.starts_with(PASS_LINE))
+        .map(pass_time)
+        .collect();
+    assert!(began[14] - began[0] >= 13, "{log}");
     has(&log, "sent the check's turn; waiting for its answer");
     let line = has(
         &log,
@@ -1889,6 +1905,12 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     let kept = &journal(&rig, "deploy")["dekopon"];
     assert_eq!(kept["flight"], Value::Null);
     assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
+    // The app runs, and the deploy still needs someone.
+    let stuck = stuck::told_stuck(&rig);
+    assert_eq!(stuck.len(), 1, "{stuck:?}");
+    let named = ["part", "state", "version"].map(|key| stuck[0][key].as_str().unwrap());
+    assert_eq!(named, ["deploy", "failed", "0.123.0"]);
+    assert!(stuck[0]["what"].as_str().unwrap().contains("Rolled back"));
 }
 
 #[test]

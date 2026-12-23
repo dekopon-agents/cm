@@ -1,18 +1,18 @@
 use super::*;
 
-fn health(version: &str) -> (u16, String) {
+pub(super) fn health(version: &str) -> (u16, String) {
     let mut reply: Value = serde_json::from_str(HEALTH).unwrap();
     reply["version"] = json!(version);
     (200, reply.to_string())
 }
 
-fn live(cards: Value) -> (u16, String) {
+pub(super) fn live(cards: Value) -> (u16, String) {
     let mut reply = board(json!([]));
     reply["cards"] = cards;
     (200, reply.to_string())
 }
 
-fn card(name: &str, lane: &str) -> Value {
+pub(super) fn card(name: &str, lane: &str) -> Value {
     json!({"card":name, "lane":lane, "state":"planned", "waits_on":[], "stale":[]})
 }
 

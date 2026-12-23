@@ -5,6 +5,23 @@ use crate::error::Error;
 
 const SHORT: Duration = Duration::from_secs(1);
 
+/// A grace in which the group has nothing to do.
+const BRIEF: Duration = Duration::from_millis(200);
+/// A grace in which a child has to run its TERM handler, on a machine with every core busy. The
+/// handler starts no process: there, that alone can take longer.
+const HANDLED: Duration = Duration::from_secs(2);
+
+thread_local! {
+    /// The grace of the runs a test starts on this thread. A test that checks that a run did not
+    /// wait for the grace leaves the real one, so that waiting would show.
+    pub(super) static GRACE_HERE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn brief_grace() {
+    GRACE_HERE.set(Some(BRIEF));
+}
+
 fn options(shorter: Duration, stdin: Option<&[u8]>) -> Mode<'_> {
     Mode::Run {
         class: Class::Probe,
@@ -117,12 +134,13 @@ fn check_timeout(error: Failure, bound: Duration, code: Option<i32>) {
 
 fn check_elapsed(start: Instant, bound: Duration) {
     let elapsed = start.elapsed();
-    assert!(elapsed >= bound + GRACE, "{elapsed:?}");
-    assert!(elapsed <= bound + GRACE + REAP, "{elapsed:?}");
+    assert!(elapsed >= bound + grace(), "{elapsed:?}");
+    assert!(elapsed <= bound + grace() + REAP, "{elapsed:?}");
 }
 
 #[test]
 fn timeout_kills_the_child_and_its_grandchild() {
+    brief_grace();
     let tree = Tree::new();
     let start = Instant::now();
     let error = tree
@@ -146,6 +164,7 @@ impl Spec {
         class: Class,
         stdin: Option<&[u8]>,
     ) -> Result<Output, Failure> {
+        brief_grace();
         let mut child = self
             .command()
             .process_group(0)
@@ -202,6 +221,7 @@ fn shorter_equal_and_longer_bounds_are_capped() {
     std::thread::scope(|scope| {
         for (given, effective) in [(9, 9), (10, 10), (11, 10)] {
             scope.spawn(move || {
+                brief_grace();
                 let bound = Duration::from_secs(effective);
                 let start = Instant::now();
                 let error = shell("exec sleep 30")
@@ -216,8 +236,10 @@ fn shorter_equal_and_longer_bounds_are_capped() {
 
 #[test]
 fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
+    brief_grace();
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            brief_grace();
             let start = Instant::now();
             let error = shell("exit 0")
                 .start("fixture shell", options(Duration::ZERO, None))
@@ -282,6 +304,7 @@ fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
             ),
         ] {
             scope.spawn(move || {
+                brief_grace();
                 let tree = Tree::new();
                 let input = vec![b'x'; 2 * 1024 * 1024];
                 let start = Instant::now();
@@ -301,6 +324,7 @@ fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
 
 #[test]
 fn an_escaped_grandchild_cannot_hold_the_run_open() {
+    brief_grace();
     let tree = Tree::new();
     let start = Instant::now();
     let error = tree
@@ -392,6 +416,7 @@ fn broken_stdin_uses_the_completed_exit_without_signalling_the_group() {
 
 #[test]
 fn broken_stdin_with_stdout_held_is_a_timeout() {
+    brief_grace();
     let tree = Tree::new();
     let input = vec![b'x'; 2 * 1024 * 1024];
     let start = Instant::now();
@@ -417,6 +442,10 @@ fn failed_steps_end_the_group_except_for_echild() {
             (Step::Waiting, libc::ECHILD),
         ] {
             scope.spawn(move || {
+                // ECHILD must not wait at all: against the real grace, waiting would show.
+                if errno != libc::ECHILD {
+                    brief_grace();
+                }
                 let tree = Tree::new();
                 let mut child = tree.started("sleep 30 & echo $! > grandchild; touch ready; exec sleep 30");
                 let pid = child.id().to_string();
@@ -439,7 +468,7 @@ fn failed_steps_end_the_group_except_for_echild() {
                     assert!(elapsed < GRACE);
                 } else {
                     assert!(!leader && !grandchild);
-                    assert!((GRACE..=GRACE + REAP).contains(&elapsed), "{elapsed:?}");
+                    assert!((grace()..=grace() + REAP).contains(&elapsed), "{elapsed:?}");
                     assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
                 }
             });
@@ -495,6 +524,7 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
 
 #[test]
 fn a_running_harness_is_cut_when_the_clock_reaches_the_cutoff() {
+    brief_grace();
     let tree = Tree::new();
     let supervised = shell(": > ready; exec sleep 12")
         .current_dir(tree.path())
@@ -522,6 +552,7 @@ fn a_running_harness_is_cut_when_the_clock_reaches_the_cutoff() {
 
 #[test]
 fn a_cutoff_marks_the_bytes_already_queued_before_term() {
+    GRACE_HERE.set(Some(HANDLED));
     let tree = Tree::new();
     // The child ignores TERM so wait cannot return before the shell runs its trap.
     let supervised = shell(
@@ -560,6 +591,7 @@ fn a_failed_harness_start_reaps_the_watcher_and_leader() {
 
 #[test]
 fn a_stopped_watcher_cannot_block_shutdown() {
+    brief_grace();
     let tree = Tree::new();
     let supervised = shell("trap '' TERM; sleep 30 & echo $! > grandchild; touch ready; wait")
         .current_dir(tree.path())
@@ -695,6 +727,7 @@ fn readable(fd: libc::c_int, timeout_ms: libc::c_int) -> io::Result<()> {
 
 #[test]
 fn a_timeout_is_a_tool_error() {
+    brief_grace();
     let url = "https://fixture:example-password@example.invalid/repo";
     let shown = "git push https://example.invalid/repo";
     let error = shell(r#"printf 'trace: pushing to %s\n' "$1" >&2; exec sleep 30"#)
@@ -718,10 +751,11 @@ fn a_timeout_is_a_tool_error() {
 
 #[test]
 fn timeout_keeps_stderr_and_status_from_its_last_look() {
+    GRACE_HERE.set(Some(HANDLED));
     let tree = Tree::new();
     let error = tree
         .run(
-            "trap 'echo grace >&2; touch term; exit 7' TERM; echo before >&2; sleep 30 & wait",
+            "trap 'echo grace >&2; : > term; exit 7' TERM; echo before >&2; sleep 30 & wait",
             options(SHORT, None),
         )
         .unwrap_err();
@@ -773,6 +807,7 @@ fn inherited_sigchld_ignore_is_reset_before_running_tools() {
         return;
     }
     reset_sigchld().unwrap();
+    GRACE_HERE.set(Some(HANDLED));
     let tree = Tree::new();
     let error = tree.run(
         r#"perl -e '$SIG{TERM} = sub { open my $f, ">", "term" or die $! }; open my $f, ">", "ready" or die $!; close $f; sleep 30 while 1' &

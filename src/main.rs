@@ -18,6 +18,7 @@ mod compat;
 mod config;
 mod connector;
 mod error;
+mod floor;
 mod git;
 mod harness;
 mod id;
@@ -365,6 +366,15 @@ enum ApiCommand {
     /// it was built from with the API's /openapi.json on each route this cm has. Exits
     /// non-zero, naming the first route or schema it cannot read, when it does not.
     Check,
+    /// For cm's own CI: the least bump, patch or minor, that a release of the checked-out
+    /// commit needs over the newest cm-X.Y.Z tag here. A minor when the client at that tag
+    /// cannot read an answer this commit's document gives, or Cargo.toml already says one.
+    #[command(hide = true)]
+    Floor {
+        /// A folder in the checkout.
+        #[arg(default_value = ".")]
+        checkout: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -919,6 +929,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
+        Command::Api(ApiCommand::Floor { checkout }) => floor::show(&ctx, &checkout),
         Command::Revision(RevisionCommand::Register {
             kind,
             id,

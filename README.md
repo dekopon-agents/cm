@@ -7,7 +7,9 @@ give is an error naming it. `cm --help` lists the commands. The API's address is
 `api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
 key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
-the release the API asks for in place of this binary, after checking its sha256 file.
+the release the API asks for in place of this binary, after checking its sha256 file. It reads
+only `min_client` from `/health`, so an API whose answer this binary cannot otherwise read still
+names the release that can.
 
 A connector is one read-only secret for a hosted client, each revocable on its own. With the admin
 token, `cm connector add <name> --for 365d` makes one and writes the secret the API hands back
@@ -22,6 +24,7 @@ The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
 the epoch recorded with the claim when `--epoch` is omitted.
 
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
+The Homebrew tap follows the newest release.
 `main` merges through a merge queue.
 
 ## A subscription login for the API
@@ -628,6 +631,21 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
+A worker that is killed, or that ends with its report unsent, leaves its claim open. On each
+pass the loop looks at the open claims of the launches it started, ships included. If the
+launch's log is on this machine and no process holds its lock, the worker has ended: the loop
+sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
+the loop releases the claim with the reason, which spends an attempt, and the card can start
+again on the next pass. If the API doesn't answer, the claim and the report stay for the next
+pass. A launch with no log here is left alone, since another machine may be running it. The loop
+also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings
+don't give the lane's `worktrees`.
+
+A worker with a finished result reads `main` and the pull request before it pushes a branch. If
+`git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
+the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
+If the card is cancelled in the meantime, it pushes and reports nothing.
+
 When a loop pass sees a card cancellation, it asks that card's worker to stop, even
 after a loop restart. The harness gets the same five-second grace period as at lease
 cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
@@ -657,7 +675,7 @@ API has the history, the board also shows each lane's total setup releases.
 
 Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and
 hyphens for the name. The loop reads the settings each pass and uses `gh` on `PATH`
-after starting workers. Each asset cuts independently when `every` card merges have
+after starting workers. Each asset cuts independently when `every` cards have
 landed on its repository's `main` since its newest tag.
 
 ```toml
@@ -668,6 +686,7 @@ workflow = "release.yml"
 tag_prefix = "v"
 chart_tag_prefix = "chart-"       # optional, omit for a single tag
 floor = "semver-floor"           # default CI artifact name
+paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
@@ -690,13 +709,31 @@ After startup, a bad release table or an unreadable journal needed for a cut pau
 release work. The loop logs the error, keeps renewing tokens and retries on the next
 pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
-The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
-that is on `main`'s first-parent line, otherwise the commit's parent. A pull request counts
-when its merge commit is on that line after the source and its head branch starts with
-`card_prefix`. Other merges ride along in the release. When configured, the chart takes the next
-patch of the newest chart tag.
+The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
+is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
+commits down. A card counts once for its commit on that line after the source: a pull request's
+merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
+a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
+line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+When configured, the chart takes the next patch of the newest chart tag.
 
-The loop reads the runs on `main`'s head and takes the newest successful one that uploaded
+`paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
+leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
+under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
+With `paths`:
+
+- Only cards whose commit changes a selected path count.
+- The release is cut from the newest commit that changes a selected path, not from `main`'s head.
+  After a failed release, nothing more is tried until a newer commit does.
+- The floor is the first that a successful run uploaded on that commit or on one above it, since a
+  push of several commits runs CI only on the last. While there is none, or a run on either commit
+  is going or red, or that floor does not read, the row waits. It never takes the next minor
+  instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
+  Runs started by `workflow_dispatch` are not looked at.
+
+A cm older than `paths` refuses settings that have it, at startup.
+
+Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
 Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
@@ -732,7 +769,7 @@ A failed listed job is re-run, at most twice. Any other job that did
 not pass is named in the notice. Existing tags for the version, a failed run, a missing or
 mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
 a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
-past the failed attempt's source.
+past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
 
 Each release makes at most one write per pass and logs a `cm run: release:` line saying
 where it stopped. The loop reads the workflow runs, tags and tag runs again after a restart.
@@ -747,6 +784,19 @@ All tags must peel to that commit. If a listing omits the preview or dispatched 
 or shows an older attempt of a re-run, the pass waits. A finished or failed release is
 logged once and posted as one line to the webhook. `release.json` keeps the line until
 the webhook takes it, trying again each pass.
+
+The status file `<settings>.status.json` lists under `releases` each row that needs someone, with
+the row's name, `release` or `deploy`, the version (`unknown` before one is chosen), what is wrong
+and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A row is listed:
+
+- as `failed` while its newest release or deploy ended failed, a deploy that was rolled back
+  included, and no later version has succeeded. A later tag the loop did not cut counts
+  once every job in `jobs` passed for it;
+- as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
+  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
+  has nothing to do.
+
+Both are kept across a restart and a handoff to a newer cm.
 
 #### Deploying each release
 
@@ -1000,6 +1050,8 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   Each loop also reports its spend limit and each account held after two failed
   gauge reads. A live override below the ceiling clears that hold. The watch
   uses these reports without checking gauges itself.
+- A loop's release or deploy that failed, or has stood still for two hours, wakes
+  once with `kind=release`, the row, the version and the step or error.
 - Five consecutive failed API calls across epochs wake with the last error.
   The watch reports that outage once. It can report another after a successful
   poll of any epoch involved in those five failures.
@@ -1276,6 +1328,49 @@ by both usage windows and the spend limit like a lane's.
 
 ## Reviewing rewrites
 
+`cm clobber scan --repo owner/project` finds landed work that a later commit rewrote. It
+reads every shipped card of every epoch with a read token (using the command's epoch's
+token), and walks the first-parent commits of the repository's default branch after each
+card's merge. Blame gives each deleted or changed line back to the commit it came from.
+
+A pair of a card and a later commit is recorded when the commit rewrote enough of the
+card's lines, or says it reverts the card's commit. These don't count: blank and
+bracket-only lines, lines the commit adds back anywhere (whitespace aside), lockfiles,
+snapshots and the paths you ignore. The card's lines are counted the same way, so a line it
+only moved or reformatted is not its own. A commit of the card's own line, such as a later
+version or a fix written under its bug card, is never a pair.
+
+```sh
+cm clobber scan --repo owner/project --dry-run
+```
+
+`--dry-run` prints the pairs and records nothing. Without it, each epoch's pairs are sent in
+one request with that epoch's run token, and pairs already held are not sent again. An
+epoch that can't be written is named, and the others are still recorded. The last lines
+count the cards read, the commits walked, and the cards skipped with why.
+
+A card shipped by force has no merge commit in cm. Its last submission gives the pull
+request, which `gh` resolves, or the commit. `gh` also finds the pull request of a
+rewriting commit that no card made. The scan keeps a bare clone in
+`$XDG_STATE_HOME/cm/clobber/` (default `~/.local/state/cm/clobber/`), made from the
+repository's `[repositories]` origin in the runner settings, or else from GitHub.
+
+These settings, in the runner's `settings.toml` or the file `--settings` names, are optional.
+The values shown are the defaults, except for `ignore`, which has none.
+
+```toml
+[clobber]
+window_days = 30 # how long after a card's merge a commit counts
+min_share = 10   # percent of the card's lines
+min_lines = 10
+
+[clobber.ignore] # beside lockfiles and snapshots
+"owner/project" = ["openapi/api.json", "vendor/", "*.gen.rs"]
+```
+
+An ignored path is a whole path, a folder ending in `/`, or `*` and an ending. `packet` and
+`judge` read the same list, so give them the scan's `--settings`.
+
 `cm clobber list --epoch demo` shows each candidate and its current verdict. Add
 `--unjudged` for just the candidates awaiting a verdict, or `--json` to see the full
 records. Both list and packet use the read token.
@@ -1288,7 +1383,8 @@ or give its checkout explicitly. Both checkouts must have the relevant Git histo
 cm clobber packet --epoch demo --id 7 --checkout owner/project=/path/to/project
 ```
 
-The packet includes the card files at their registered commits, checked against their
+When the later card shipped in another epoch, the packet finds it there with the same read
+token. The packet includes the card files at their registered commits, checked against their
 hashes. It shows where the rewritten lines came from and where they were just before
 the later change, the corresponding diff hunks, the later commit message and the PR
 body (read with `gh` when a PR is recorded). Its last line gives the SHA-256 of all
@@ -1341,7 +1437,9 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
-private-package`. Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
+private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so
 `releases/latest` keeps serving `cm`. A workflow on either kind of Linux runner fetches a pinned

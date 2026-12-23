@@ -134,7 +134,8 @@ fn line(commits: &[(String, &str)], below: &str) -> Vec<Value> {
         .map(|(i, (oid, branch))| {
             let parent = commits.get(i + 1).map_or(below, |(p, _)| p.as_str());
             let number = u64::from_str_radix(&oid[32..], 16).unwrap();
-            json!({"oid": oid, "parents": {"nodes": [{"oid": parent}]},
+            json!({"oid": oid, "message": format!("Merge {branch}"),
+                "parents": {"nodes": [{"oid": parent}]},
                 "associatedPullRequests": {"nodes": [{"number": number, "headRefName": branch,
                     "baseRefName": "main", "mergeCommit": {"oid": oid}}]}})
         })
@@ -347,12 +348,53 @@ fn serve_hook(rig: &Rig, lanes: Vec<Value>, refusals: usize) -> StandIn {
     api
 }
 
-/// At least `n` whole passes of a loop, then its log.
+/// A loop whose passes start 50 ms apart, or one after another when each takes longer.
+fn start(rig: &Rig, api: &StandIn) -> Runner {
+    let mut command = rig.cmd(api);
+    command.env("CM_TEST_EVERY_MS", "50");
+    rig.run_with(command, "1")
+}
+
+/// At least `n` whole passes of a loop, then its log. A pass that finds the turn `api` answers
+/// still open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let answers = settings.contains(&format!("{}/webhooks/check", api.url));
+    let mut seen = requests(api, DEMAND).len();
+    let mut enough = seen + n + 1;
+    let runner = start(rig, api);
+    until(|| {
+        let now = requests(api, DEMAND).len();
+        if answers && turn_open(rig) {
+            enough += now - seen;
+        }
+        seen = now;
+        (seen >= enough).then_some(())
+    });
+    text(&runner.stop()).1
+}
+
+/// As `passes`, a real second from one pass to the next, as `--every 1` is in a release build:
+/// for a test of the time the passes take.
+fn whole_second_passes(rig: &Rig, api: &StandIn, n: usize) -> String {
     let before = requests(api, DEMAND).len();
     let runner = rig.run(api, "1");
     calls(api, DEMAND, before + n + 1);
     text(&runner.stop()).1
+}
+
+/// Whether `deploy.json` keeps a turn that was sent and whose answer no pass has read.
+fn turn_open(rig: &Rig) -> bool {
+    let Ok(kept) = fs::read(rig.path("state/cm/demo/deploy.json")) else {
+        return false;
+    };
+    let kept: Value = serde_json::from_slice(&kept).unwrap();
+    kept["releases"].as_object().is_some_and(|releases| {
+        releases.values().any(|release| {
+            let asked = &release["flight"]["stage"]["live"]["asked"];
+            asked["once"].is_object() || asked["again"].is_object()
+        })
+    })
 }
 
 fn release_lines(log: &str) -> Vec<&str> {
@@ -1080,7 +1122,7 @@ fn no_webhook_file_logs_the_release_and_posts_nothing() {
 fn every_is_read_again_on_each_pass() {
     let (rig, _forge, head) = counted(7, &SIX);
     let api = serve(&rig, vec![]);
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     let before = requests(&api, DEMAND).len();
     calls(&api, DEMAND, before + 2);
     assert_eq!(writes(&rig), Vec::<String>::new());
@@ -1132,7 +1174,7 @@ fn reload_after_damage(file: &str, broken: &str, diagnostic: &str) {
         }
         state.answer(req)
     });
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     calls(&api, DEMAND, 4);
     let log = text(&runner.stop()).1;
     has_line(&log, "6 of 7 card merges");
@@ -2056,7 +2098,7 @@ fn chartless_cut_sends_and_checks_only_the_core_tag_and_never_deploys() {
 
 fn boot_error(rig: &Rig, api: &StandIn) -> String {
     let before = api.requests().len();
-    let out = rig.run(api, "1").output();
+    let out = start(rig, api).output();
     assert!(!out.status.success());
     assert_eq!(before, api.requests().len());
     text(&out).1
@@ -2097,3 +2139,7 @@ fn boot_refuses_bare_release_bad_names_and_all_shared_selectors() {
 
 #[path = "deploy.rs"]
 mod deploy;
+#[path = "release_paths.rs"]
+mod release_paths;
+#[path = "stuck.rs"]
+mod stuck;

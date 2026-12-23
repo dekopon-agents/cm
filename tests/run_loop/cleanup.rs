@@ -1,7 +1,9 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+/// The clone of a launch whose claim no event has closed. The card, the launch and the claim
+/// share `name`.
+pub(super) fn open_claim(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
     let tree = rig.path(&format!("trees/{lane}/{name}"));
     let logs = rig.path(&format!("logs/{lane}"));
     create(&logs);
@@ -20,6 +22,17 @@ fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf 
     });
     fs::write(tree.join(".cm/claim.json"), claim.to_string()).unwrap();
     fs::write(logs.join(format!("{name}.log")), "log").unwrap();
+    tree
+}
+
+/// An [`open_claim`] that then reported, as each card that finishes does.
+fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+    let tree = open_claim(rig, service, lane, name);
+    service
+        .events
+        .push(json!({"seq": service.events.len() + 1, "at": rig.now,
+        "actor": "worker", "verb": "submit", "event": {"verb": "submit", "card": name,
+        "generation": 1, "revision": {"kind": "commit", "commit": service.base}, "adopts": []}}));
     tree
 }
 
@@ -97,11 +110,6 @@ fn only_finished_clones_lose_debug_after_the_worker_exits() {
         "no-log",
     ];
     clones(&rig, &mut service, finished.into_iter().chain(kept));
-    service
-        .events
-        .push(json!({"seq": service.events.len() + 1, "at": rig.now,
-        "actor": "worker", "verb": "submit", "event": {"verb": "submit", "card": "submitted",
-        "generation": 1, "revision": {"kind": "commit", "commit": service.base}, "adopts": []}}));
     fs::remove_file(log("no-log")).unwrap();
     fs::rename(tree("link/target/debug"), rig.path("cache")).unwrap();
     symlink(rig.path("cache"), tree("link/target/debug")).unwrap();

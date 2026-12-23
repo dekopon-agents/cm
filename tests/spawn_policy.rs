@@ -7,9 +7,11 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
-fn production_commands_have_one_construction_site() {
+fn production_commands_have_one_construction_site_in_each_crate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert_no_other_allowance(&root.join("src"), &root.join("src"));
+    assert_no_other_allowance(&root.join("src"), &root.join("src"), "spawn.rs");
+    let ci = root.join("cm-ci/src");
+    assert_no_other_allowance(&ci, &ci, "git.rs");
 
     let scratch = tempfile::tempdir().unwrap();
     let probe = scratch.path().join("production.rs");
@@ -47,13 +49,14 @@ fn production_commands_have_one_construction_site() {
     }
 }
 
-fn assert_no_other_allowance(dir: &Path, src: &Path) {
+/// No file below `src` but `site` allows itself a `Command`.
+fn assert_no_other_allowance(dir: &Path, src: &Path, site: &str) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         if entry.file_type().unwrap().is_dir() {
-            assert_no_other_allowance(&path, src);
-        } else if path.extension().is_some_and(|ext| ext == "rs") && path != src.join("spawn.rs") {
+            assert_no_other_allowance(&path, src, site);
+        } else if path.extension().is_some_and(|ext| ext == "rs") && path != src.join(site) {
             let text = fs::read_to_string(&path).unwrap();
             for line in text.lines() {
                 if path == src.join("main.rs")

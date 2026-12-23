@@ -17,7 +17,8 @@ check(trial["permissions"] == read && trial["env"] == ci["env"], "Permissions or
 check(!trial.to_s.include?("secrets."), "Trial uses a secret.")
 jobs = trial.fetch("jobs")
 baseline = ci.fetch("jobs").fetch("check")
-checkout, toolchain, cache, *validation = baseline.fetch("steps")
+# The floor's steps run on landed commits alone, never on a trial's branch.
+checkout, toolchain, cache, *validation = baseline.fetch("steps").reject { |s| s["name"]&.start_with?("Floor: ") }
 check(ci["jobs"].size == 1, "Check new CI jobs: #{ci['jobs'].keys.join(', ')}.")
 
 # The host build and smoke check have separate timers in the trial.
