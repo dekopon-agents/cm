@@ -1,7 +1,8 @@
-//! One named release in the loop: once `every` cards cm shipped have merged into its
-//! `main` since the newest release, it cuts the next one through the repository's dispatch
-//! workflow, a preview and then a publish. Nobody chooses when, which version or whether: the
-//! version is the bump the CI on the released commit says it needs, its configured floor.
+//! One named release in the loop: once `every` cards have landed on its `main` since the newest
+//! release, of those that change its `paths` if it has them, it cuts the next one through the
+//! repository's dispatch workflow, a preview and then a publish. Nobody chooses when, which
+//! version or whether: the version is the bump the CI on the released commit says it needs, its
+//! configured floor.
 //!
 //! Each pass reads where the release stands back from the forge: the workflow's runs, whose
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
@@ -23,17 +24,23 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use super::forge::{self, Failed};
+use super::stuck::{self, Report, Row, Stood};
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
+use crate::line::card_name;
 use crate::plan::{call, with};
 use crate::spawn::Class;
 
+mod above;
 mod deploy;
+mod paths;
 mod state;
 mod turn;
 
+use above::{Above, Seen};
+use paths::{Paths, Touched};
 pub(super) use state::{PrepareError, prepare};
 
 const MAIN: &str = "main";
@@ -58,13 +65,14 @@ const RUNS: &str = "50";
 const UNSEEN: Duration = Duration::from_secs(30 * 60);
 /// The ended attempts `release.json` keeps.
 const ENDED: usize = 20;
-/// Pages of `main`'s history, 100 commits each, searched for the newest release's source.
-const PAGES: usize = 10;
+/// Pages of `main`'s history, 100 commits each, searched in one pass for the newest release's
+/// source. The commits read stay in memory, so a pass after the first reads only the new ones.
+const PAGES: usize = 100;
 const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID!, \
 $cursor: String) { repository(owner: $owner, name: $name) { tag: object(oid: $tag) { ... on Commit { \
 parents(first: 1) { nodes { oid } } } } main: ref(qualifiedName: \"refs/heads/main\") { target { \
 ... on Commit { history(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { \
-oid parents(first: 1) { nodes { oid } } associatedPullRequests(first: 10) { nodes { number \
+oid message parents(first: 1) { nodes { oid } } associatedPullRequests(first: 10) { nodes { number \
 headRefName baseRefName mergeCommit { oid } } } } } } } } } }";
 
 /// Keep the table keys until validation so a bare table and shared selectors can
@@ -92,6 +100,8 @@ pub(super) struct Release {
     jobs: Vec<String>,
     /// The head branch of a pull request that counts starts with this.
     card_prefix: String,
+    /// The paths a card must change to count here. Left out, every card counts.
+    paths: Option<Paths>,
     /// A file holding a Slack incoming webhook's address.
     webhook_file: Option<PathBuf>,
     /// A folder in a checkout of the card files' repository, on its `main`: an owner card the
@@ -167,7 +177,7 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
-pub(super) struct Version {
+pub(crate) struct Version {
     major: u64,
     minor: u64,
     patch: u64,
@@ -182,7 +192,7 @@ impl Version {
         }
     }
 
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split('.').map(|part| {
             let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
             digits.then(|| part.parse().ok()).flatten()
@@ -198,6 +208,11 @@ impl Version {
     /// `X.Y.Z`, with or without `prefix`.
     fn loose(text: &str, prefix: &str) -> Option<Self> {
         Self::parse(text).or_else(|| Self::parse(text.strip_prefix(prefix)?))
+    }
+
+    /// Whether a minor or a major, not only a patch, lies between `older` and this.
+    pub(crate) fn minor_above(self, older: Self) -> bool {
+        (self.major, self.minor) > (older.major, older.minor)
     }
 
     fn next_minor(self) -> Self {
@@ -273,12 +288,19 @@ struct Run {
     status: String,
     conclusion: Option<String>,
     run_attempt: u32,
+    event: Option<String>,
 }
 
 impl Run {
     /// How it ended, once it has.
     fn ended(&self) -> Option<&str> {
         (self.status == "completed").then(|| self.conclusion.as_deref().unwrap_or("no conclusion"))
+    }
+
+    /// Whether it tests its commit. One started by hand does not, a release's own dispatch
+    /// among them: it runs on whatever `main`'s head is.
+    fn tests(&self) -> bool {
+        self.event.as_deref() != Some("workflow_dispatch")
     }
 }
 
@@ -488,6 +510,35 @@ enum Floored {
     Missing(String),
 }
 
+/// What the successful runs of a commit uploaded.
+enum Uploaded {
+    Read {
+        bump: Bump,
+        run: u64,
+    },
+    /// The newest run with a floor has one that does not read.
+    Unread(String),
+    /// Why each successful run has none.
+    None(Vec<String>),
+}
+
+/// Why a release of `paths` has no floor yet.
+enum Unfloored {
+    /// Runs on the source, or on the commit with the floor, have not finished.
+    Going {
+        commit: String,
+        runs: Vec<u64>,
+    },
+    /// They ended red, each as it says.
+    Red {
+        commit: String,
+        runs: Vec<String>,
+    },
+    /// The first one uploaded does not read: a later one may ask for less than it did.
+    Unread(String),
+    Missing,
+}
+
 /// A run's artifact of one name.
 enum Artifact<T> {
     Read(T),
@@ -546,6 +597,13 @@ impl fmt::Display for Write {
     }
 }
 
+/// The HTTP status in what `gh` said of a call that failed: none when it got no answer.
+fn status(said: &str) -> Option<u16> {
+    said.split("HTTP ")
+        .skip(1)
+        .find_map(|rest| rest.get(..3)?.parse().ok())
+}
+
 /// How the forge answered a write that did not succeed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
@@ -563,11 +621,7 @@ impl Answer {
             Failed::Auth(_) => return Self::Unmade,
             Failed::Other(said) => said,
         };
-        let code = said
-            .split("HTTP ")
-            .skip(1)
-            .find_map(|rest| rest.get(..3)?.parse::<u16>().ok());
-        match code {
+        match status(said) {
             Some(408 | 429) => Self::Unmade,
             Some(403) if said.to_ascii_lowercase().contains("rate limit") => Self::Unmade,
             Some(400..=499) => Self::Refused,
@@ -836,6 +890,12 @@ enum Step {
         source: String,
         runs: Vec<u64>,
     },
+    /// A release of `paths` has no floor to go by, and never takes the next minor instead.
+    Unfloored {
+        floor: String,
+        source: String,
+        why: Unfloored,
+    },
     Held(Held),
     /// The attempt in flight, which `release.json` keeps, has no run of this kind in the runs
     /// listed: its preview, or the publish the loop dispatched.
@@ -920,6 +980,20 @@ impl fmt::Display for Step {
                     runs.join(", ")
                 )
             }
+            Self::Unfloored { floor, source, why } => {
+                write!(f, "waiting for a {floor} on {source} or above it: ")?;
+                match why {
+                    Unfloored::Going { commit, runs } => {
+                        let runs: Vec<String> = runs.iter().map(u64::to_string).collect();
+                        write!(f, "CI run {} on {commit} is going", runs.join(", "))
+                    }
+                    Unfloored::Red { commit, runs } => {
+                        write!(f, "CI on {commit} is red: {}", runs.join(", "))
+                    }
+                    Unfloored::Unread(why) => f.write_str(why),
+                    Unfloored::Missing => f.write_str("no successful run has uploaded one"),
+                }
+            }
             Self::Held(held) => {
                 let floor = &held.floor;
                 write!(
@@ -966,6 +1040,24 @@ impl fmt::Display for Step {
     }
 }
 
+impl Step {
+    /// Where the release stands, for the status file.
+    fn stood(&self) -> Stood {
+        let key = match self {
+            Self::Counting { .. } | Self::Blocked { .. } => return Stood::Idle,
+            // `main` moving on changes the commit it waits on, not the wait.
+            Self::Checking { .. } | Self::Unfloored { .. } => "floor".to_owned(),
+            // Filing its card changes the text, not the hold.
+            Self::Held(_) => "held".to_owned(),
+            _ => self.to_string(),
+        };
+        Stood::Step {
+            key,
+            what: self.to_string(),
+        }
+    }
+}
+
 enum Progress {
     Step(Step),
     Done(Outcome),
@@ -1002,6 +1094,25 @@ impl From<Failed> for Problem {
     }
 }
 
+impl Problem {
+    fn stood(&self) -> Stood {
+        Stood::Error {
+            key: match self {
+                Self::Forge(_) => "forge",
+                Self::Unanswered { .. } => "unanswered",
+                Self::NoTag(_) => "no tag",
+                Self::NoMain => "no main",
+                Self::NotACommit { .. } => "not a commit",
+                Self::Repository(_) => "repository",
+                Self::Unreached(_) => "unreached",
+                Self::Floor { .. } => "floor",
+                Self::State(_) => "state",
+            },
+            what: self.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1032,11 +1143,17 @@ impl fmt::Display for Problem {
     }
 }
 
-/// The merges into `main` since the newest release's source.
-struct Merges {
-    head: String,
+/// `main`'s first-parent line since the newest release's source.
+struct Line {
     source: String,
-    cards: usize,
+    /// Newest first.
+    commits: Vec<Commit>,
+}
+
+struct Commit {
+    oid: String,
+    /// It landed a card, and no later commit reverted that landing.
+    card: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1094,14 +1211,27 @@ impl Parented {
 #[serde(rename_all = "camelCase")]
 struct Node {
     oid: String,
+    message: String,
     parents: Nodes<Oid>,
     associated_pull_requests: Nodes<Pull>,
+}
+
+impl Node {
+    /// Whether it merged a pull request into `main` from a branch that starts with `prefix`.
+    fn merged(&self, prefix: &str) -> bool {
+        self.associated_pull_requests.nodes.iter().any(|pull| {
+            pull.merge_commit
+                .as_ref()
+                .is_some_and(|m| m.oid == self.oid)
+                && pull.base_ref_name == MAIN
+                && pull.head_ref_name.starts_with(prefix)
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
-    number: u64,
     head_ref_name: String,
     base_ref_name: String,
     merge_commit: Option<Oid>,
@@ -1123,13 +1253,47 @@ struct Gh<'a> {
     repo: &'a str,
 }
 
+/// Why a read of the forge's REST API gave nothing.
+enum Unread {
+    /// `gh` ended with no HTTP status to show: the forge did not answer at all.
+    Silent(String),
+    /// The forge refused the read, or answered what does not read.
+    Failed(Failed),
+}
+
+impl From<Failed> for Unread {
+    fn from(failed: Failed) -> Self {
+        Self::Failed(failed)
+    }
+}
+
+impl From<Unread> for Failed {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Silent(why) => Self::Other(why),
+            Unread::Failed(failed) => failed,
+        }
+    }
+}
+
+impl From<Unread> for Problem {
+    fn from(unread: Unread) -> Self {
+        Self::Forge(unread.into())
+    }
+}
+
 impl Gh<'_> {
-    fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Failed> {
-        let text = forge::call(self.dir, Class::Local, &["api", path])?;
-        forge::read(&text, path)
+    fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Unread> {
+        let text =
+            forge::call(self.dir, Class::Local, &["api", path]).map_err(|failed| match failed {
+                Failed::Other(why) if status(&why).is_none() => Unread::Silent(why),
+                failed => Unread::Failed(failed),
+            })?;
+        Ok(forge::read(&text, path)?)
     }
 
-    fn pages<T: for<'de> Deserialize<'de> + Serialize>(
+    /// Every page of `path`.
+    fn slurp<T: for<'de> Deserialize<'de> + Serialize>(
         &self,
         path: &str,
     ) -> Result<Vec<T>, Failed> {
@@ -1138,7 +1302,14 @@ impl Gh<'_> {
             Class::Local,
             &["api", path, "--paginate", "--slurp"],
         )?;
-        let pages: Vec<Vec<T>> = forge::read(&text, path)?;
+        forge::read(&text, path)
+    }
+
+    fn pages<T: for<'de> Deserialize<'de> + Serialize>(
+        &self,
+        path: &str,
+    ) -> Result<Vec<T>, Failed> {
+        let pages: Vec<Vec<T>> = self.slurp(path)?;
         Ok(pages.into_iter().flatten().collect())
     }
 
@@ -1181,7 +1352,7 @@ impl Gh<'_> {
         }
     }
 
-    fn runs(&self, workflow: &str) -> Result<Vec<Run>, Failed> {
+    fn runs(&self, workflow: &str) -> Result<Vec<Run>, Unread> {
         let workflow = utf8_percent_encode(workflow, PART);
         let path = format!(
             "repos/{}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page={RUNS}",
@@ -1191,7 +1362,7 @@ impl Gh<'_> {
     }
 
     fn run(&self, run: u64) -> Result<Run, Failed> {
-        self.api(&format!("repos/{}/actions/runs/{run}", self.repo))
+        Ok(self.api(&format!("repos/{}/actions/runs/{run}", self.repo))?)
     }
 
     fn tag_runs(&self, tag: &str) -> Result<Vec<Run>, Failed> {
@@ -1203,12 +1374,7 @@ impl Gh<'_> {
     /// The jobs of the run's latest attempt.
     fn jobs(&self, run: u64) -> Result<Vec<Job>, Failed> {
         let path = format!("repos/{}/actions/runs/{run}/jobs?per_page=100", self.repo);
-        let text = forge::call(
-            self.dir,
-            Class::Local,
-            &["api", &path, "--paginate", "--slurp"],
-        )?;
-        let pages: Vec<Jobs> = forge::read(&text, &path)?;
+        let pages: Vec<Jobs> = self.slurp(&path)?;
         Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
     }
 
@@ -1223,10 +1389,9 @@ impl Gh<'_> {
         Ok(runs)
     }
 
-    /// What the CI on `sha` says its release must bump: the floor of the newest successful run
-    /// that uploaded one. A run that did not succeed counts as none.
-    fn floor(&self, sha: &str, floor: &str) -> Result<Floored, Problem> {
-        let runs = self.runs_on(sha)?;
+    /// The floor of the newest of `runs` that succeeded and uploaded one. A run that did not
+    /// succeed counts as none.
+    fn uploaded(&self, runs: &[Run], floor: &str) -> Result<Uploaded, Problem> {
         let mut gone = Vec::new();
         for run in runs.iter().filter(|run| run.ended() == Some("success")) {
             match self.artifact::<FloorFile>(run.id, floor)? {
@@ -1240,19 +1405,30 @@ impl Gh<'_> {
                     });
                 }
                 Artifact::Read(file) => {
-                    return Ok(Floored::Read {
+                    return Ok(Uploaded::Read {
                         bump: file.bump,
                         run: run.id,
                     });
                 }
                 Artifact::Unread(why) => {
-                    return Ok(Floored::Missing(format!(
+                    return Ok(Uploaded::Unread(format!(
                         "the {floor} artifact of run {}: {why}",
                         run.id
                     )));
                 }
             }
         }
+        Ok(Uploaded::None(gone))
+    }
+
+    /// What the CI on `sha` says its release must bump.
+    fn floor(&self, sha: &str, floor: &str) -> Result<Floored, Problem> {
+        let runs = self.runs_on(sha)?;
+        let gone = match self.uploaded(&runs, floor)? {
+            Uploaded::Read { bump, run } => return Ok(Floored::Read { bump, run }),
+            Uploaded::Unread(why) => return Ok(Floored::Missing(why)),
+            Uploaded::None(gone) => gone,
+        };
         let running: Vec<u64> = runs
             .iter()
             .filter(|run| run.ended().is_none())
@@ -1269,6 +1445,23 @@ impl Gh<'_> {
             why = format!("{why} ({})", gone.join("; "));
         }
         Ok(Floored::Missing(why))
+    }
+
+    /// What the runs that test `commit` say, for a release of `paths`. The floor of a `source`
+    /// that has not passed is not asked for.
+    fn seen(&self, commit: &str, source: bool, floor: &str) -> Result<Seen, Problem> {
+        let mut runs = self.runs_on(commit)?;
+        runs.retain(Run::tests);
+        let unsettled = unsettled(commit, &runs);
+        let uploaded = if source && unsettled.is_some() {
+            Uploaded::None(Vec::new())
+        } else {
+            self.uploaded(&runs, floor)?
+        };
+        Ok(Seen {
+            unsettled,
+            uploaded,
+        })
     }
 
     /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
@@ -1335,9 +1528,15 @@ impl Gh<'_> {
     }
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
-    /// the line has it and otherwise its parent, counting the pull requests merged on the way
-    /// whose head branch starts with `prefix`.
-    fn merges(&self, tag: &str, prefix: &str) -> Result<Merges, Problem> {
+    /// the line has it and otherwise its parent. A commit counts as a card when it merged a pull
+    /// request whose head branch starts with `prefix`, or ship landed it directly, and no later
+    /// commit on the way reverted it. `known` keeps the commits read, for the next pass.
+    fn line(
+        &self,
+        tag: &str,
+        prefix: &str,
+        known: &mut BTreeMap<String, Node>,
+    ) -> Result<Line, Problem> {
         let (owner, name) = self
             .repo
             .split_once('/')
@@ -1370,43 +1569,34 @@ impl Gh<'_> {
             Ok((parent, main.target.history))
         };
         let (parent, mut history) = page(None)?;
-        let head = history.nodes.first().ok_or_else(unreached)?.oid.clone();
-        let mut known: BTreeMap<String, Node> = BTreeMap::new();
+        let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
         let mut pages = 1;
-        let mut cards = BTreeSet::new();
-        let mut at = head.clone();
+        let mut commits = Vec::new();
+        let mut reverted = BTreeSet::new();
         loop {
             known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
             while at != tag && parent.as_deref() != Some(at.as_str()) {
                 let Some(node) = known.get(&at) else {
                     break;
                 };
-                cards.extend(
-                    node.associated_pull_requests
-                        .nodes
-                        .iter()
-                        .filter(|pull| {
-                            pull.merge_commit
-                                .as_ref()
-                                .is_some_and(|m| m.oid == node.oid)
-                                && pull.base_ref_name == MAIN
-                                && pull.head_ref_name.starts_with(prefix)
-                        })
-                        .map(|pull| pull.number),
-                );
-                at = node
-                    .parents
-                    .nodes
-                    .first()
-                    .ok_or_else(unreached)?
-                    .oid
-                    .clone();
+                // Newest first, so a revert that was itself reverted is known by now.
+                if !reverted.contains(&at) {
+                    reverted.extend(paths::reverts(&node.message).map(str::to_owned));
+                }
+                let card = (node.merged(prefix) || paths::landed(&node.message))
+                    && !reverted.contains(&at);
+                let next = node.parents.nodes.first().ok_or_else(unreached)?;
+                commits.push(Commit {
+                    oid: std::mem::replace(&mut at, next.oid.clone()),
+                    card,
+                });
             }
             if at == tag || parent.as_deref() == Some(at.as_str()) {
-                return Ok(Merges {
-                    head,
+                let walked: BTreeSet<&str> = commits.iter().map(|c| c.oid.as_str()).collect();
+                known.retain(|oid, _| walked.contains(oid.as_str()));
+                return Ok(Line {
                     source: at,
-                    cards: cards.len(),
+                    commits,
                 });
             }
             let cursor = match &history.page_info {
@@ -1471,6 +1661,9 @@ struct Kept {
     held: Option<Held>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
+    /// The commits since the newest release whose files a row with `paths` has read.
+    #[serde(default)]
+    touched: Option<Touched>,
 }
 
 /// What the loop asked for and saw of one attempt that the forge's reads may not carry, kept
@@ -1514,6 +1707,14 @@ struct Ended {
     tags: Option<Tags>,
     /// The line the webhook has not taken yet.
     untold: Option<String>,
+    /// When it ended, and why a failed one did.
+    #[serde(default)]
+    at: Option<u64>,
+    #[serde(default)]
+    why: Option<String>,
+    /// The listed jobs passed for a newer tag the loop did not cut, so a failed one is over.
+    #[serde(default)]
+    superseded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1549,6 +1750,14 @@ impl Store<'_> {
             .flight
             .as_ref()
             .filter(|f| f.version == version && f.source == source)
+    }
+
+    /// The newest attempt, when it failed and no later version is out.
+    fn failed(&self) -> Option<&Ended> {
+        self.kept
+            .ended
+            .last()
+            .filter(|e| e.ending == Ending::Failed && !e.superseded)
     }
 
     /// Keeps that a re-run of `run` took, reaching `attempt`; saved with the next save.
@@ -1601,6 +1810,12 @@ impl Store<'_> {
                 Outcome::Failed(_) => None,
             },
             untold: s.webhook_file.is_some().then_some(line),
+            at: Some(now()),
+            why: match outcome {
+                Outcome::Released { .. } => None,
+                Outcome::Failed(why) => Some(why.to_string()),
+            },
+            superseded: false,
         });
         let over = self.kept.ended.len().saturating_sub(ENDED);
         self.kept.ended.drain(..over);
@@ -1660,11 +1875,22 @@ struct Found<'a> {
     charted: Option<Version>,
 }
 
+/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+#[derive(Clone, Copy)]
+pub(super) struct Tick {
+    pub(super) pass: u64,
+    pub(super) every: Duration,
+}
+
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
 /// deploy's check in flight.
 #[derive(Default)]
 pub(super) struct Releaser {
     previews: BTreeMap<u64, Preview>,
+    /// The commits of `main` since the newest release.
+    known: BTreeMap<String, Node>,
+    /// The commits above the source that showed no floor.
+    above: Above,
     deployer: deploy::Deployer,
 }
 
@@ -1672,13 +1898,15 @@ impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
+    /// Returns where both stand.
     pub(super) async fn pass(
         &mut self,
+        tick: Tick,
         epoch: &Id,
         settings: &Release,
         dir: &Path,
         files: &mut state::Files,
-    ) {
+    ) -> Row {
         let repo = &settings.repository;
         let gh = Gh { dir, repo };
         let name = &settings.name;
@@ -1691,27 +1919,57 @@ impl Releaser {
             name,
             kept,
         };
-        match self.step(settings, &gh, &mut store) {
-            Ok(Step::Held(held)) if held.card.is_none() => {
-                let step = Step::Held(owner(epoch, settings, &mut store, held).await);
+        // Known before the first read when an attempt is in flight.
+        let pending = store.kept.pending.as_ref().map(|p| p.version);
+        let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
+        let stood = match self.step(settings, &gh, &mut store, &mut version) {
+            Ok(mut step) => {
+                if let Step::Held(held) = &step
+                    && held.card.is_none()
+                {
+                    step = Step::Held(owner(epoch, settings, &mut store, held.clone()).await);
+                }
                 tracing::info!("cm run: release: {repo}: {step}");
+                step.stood()
             }
-            Ok(step) => tracing::info!("cm run: release: {repo}: {step}"),
-            Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
-        }
+            Err(problem) => {
+                tracing::info!("cm run: release: {repo}: {problem}");
+                problem.stood()
+            }
+        };
         tell(settings, &mut store).await;
-        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled)
-            && let Some(file) = &mut files.deploys
-        {
+        let release = Report {
+            failed: store.failed().map(|e| stuck::Failed {
+                version: e.version.to_string(),
+                what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
+                at: e.at,
+            }),
+            stood,
+            version: version.map(|v| v.to_string()),
+        };
+        let mut deploy_report = None;
+        if let Some(file) = &mut files.deploys {
             // The newest release that was ready: only a release ends with its tags.
             let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
-            self.deployer
-                .pass(epoch, settings, deploy, dir, released, file)
-                .await;
+            let pass = self
+                .deployer
+                .pass(tick, epoch, settings, dir, released, file);
+            deploy_report = pass.await;
+        }
+        Row {
+            release,
+            deploy: deploy_report,
         }
     }
 
-    fn step(&mut self, s: &Release, gh: &Gh, store: &mut Store<'_>) -> Result<Step, Problem> {
+    /// `version` is set to the one the step is about, once there is one.
+    fn step(
+        &mut self,
+        s: &Release,
+        gh: &Gh,
+        store: &mut Store<'_>,
+        version: &mut Option<Version>,
+    ) -> Result<Step, Problem> {
         // The runs before the tags: a publish run seen finished has pushed its tags.
         let runs = gh.runs(&s.workflow)?;
         let core = gh.tags(&s.tag_prefix)?;
@@ -1770,6 +2028,7 @@ impl Releaser {
         if let Some(attempt) = attempt
             && !store.ended(attempt.version, attempt.source)
         {
+            *version = Some(attempt.version);
             let found = Found {
                 core: &core,
                 chart: &chart,
@@ -1782,37 +2041,85 @@ impl Releaser {
                 }
             }
         }
-        let merges = gh.merges(&gh.peel(&newest_tag.object)?, &s.card_prefix)?;
+        *version = None;
+        if let Some(failed) = store.failed().map(|e| e.version)
+            && later_released(s, gh, failed, &core, &chart)?
+            && let Some(last) = store.kept.ended.last_mut()
+        {
+            last.superseded = true;
+            store.save()?;
+        }
+        let tag = gh.peel(&newest_tag.object)?;
+        let line = gh.line(&tag, &s.card_prefix, &mut self.known)?;
+        // The commit to release, then with `paths` those above it, where its floor may be.
+        let (cards, from) = match &s.paths {
+            Some(paths) => {
+                let mut touched = Touched::kept(store.kept.touched.take(), paths, &line.commits);
+                let read = touched.len();
+                let selected = touched.select(gh, &line.commits);
+                let more = touched.len() > read;
+                store.kept.touched = Some(touched);
+                // Kept even when a later read failed: no commit's files are read twice.
+                if more {
+                    store.save()?;
+                }
+                let selected = selected?;
+                (selected.cards, selected.from)
+            }
+            None => {
+                let head = line.commits.first().map_or(&line.source, |c| &c.oid);
+                let cards = line.commits.iter().filter(|c| c.card).count();
+                (cards, vec![head.clone()])
+            }
+        };
+        let source = from.first();
         if let Some(failed) = store
             .kept
             .ended
             .iter()
             .rev()
-            .find(|e| e.ending == Ending::Failed && e.source == merges.head)
+            .find(|e| e.ending == Ending::Failed && Some(&e.source) == source)
         {
             return Ok(Step::Blocked {
                 version: failed.version,
                 source: failed.source.clone(),
             });
         }
-        if merges.cards < s.every.get() as usize {
-            return Ok(Step::Counting {
-                cards: merges.cards,
-                every: s.every,
-                tag: newest_tag.name.clone(),
-                source: merges.source,
-            });
-        }
-        let basis = match gh.floor(&merges.head, &s.floor)? {
-            Floored::Running(runs) => {
-                return Ok(Step::Checking {
-                    floor: s.floor.clone(),
-                    source: merges.head,
-                    runs,
+        let source = match source {
+            Some(source) if cards >= s.every.get() as usize => source.clone(),
+            _ => {
+                return Ok(Step::Counting {
+                    cards,
+                    every: s.every,
+                    tag: newest_tag.name.clone(),
+                    source: line.source,
                 });
             }
-            Floored::Read { bump, run } => Basis::Floor { bump, run },
-            Floored::Missing(why) => Basis::Fallback { why },
+        };
+        let basis = if s.paths.is_some() {
+            let read = |commit: &str| gh.seen(commit, commit == source, &s.floor);
+            match self.above.floor(&from, now(), read)? {
+                Ok(basis) => basis,
+                Err(why) => {
+                    return Ok(Step::Unfloored {
+                        floor: s.floor.clone(),
+                        source,
+                        why,
+                    });
+                }
+            }
+        } else {
+            match gh.floor(&source, &s.floor)? {
+                Floored::Running(runs) => {
+                    return Ok(Step::Checking {
+                        floor: s.floor.clone(),
+                        source,
+                        runs,
+                    });
+                }
+                Floored::Read { bump, run } => Basis::Floor { bump, run },
+                Floored::Missing(why) => Basis::Fallback { why },
+            }
         };
         let next = match basis.after(newest) {
             Choice::Release(next) => next,
@@ -1820,7 +2127,7 @@ impl Releaser {
                 let held = Held {
                     floor: s.floor.clone(),
                     after: newest,
-                    source: merges.head,
+                    source,
                     run,
                     card: None,
                 };
@@ -1829,35 +2136,36 @@ impl Releaser {
                 return Ok(Step::Held(held));
             }
         };
+        *version = Some(next);
         let chart_next = charted.map(Version::next_patch);
         let pending = Pending {
             write: Write::Dispatch(Kind::Preview),
             version: next,
-            source: merges.head.clone(),
+            source: source.clone(),
             at: now(),
         };
         // Saved with the pending dispatch: the artifact must name this chart version.
         let flight = Flight {
             version: next,
-            source: merges.head.clone(),
+            source: source.clone(),
             chart: chart_next,
             sent: None,
             attempts: BTreeMap::new(),
             basis: Some(basis.clone()),
         };
         if let Some(failure) = store.write(pending, Some(flight), || {
-            gh.cut(s, &merges.head, next, chart_next, "")
+            gh.cut(s, &source, next, chart_next, "")
         })? {
-            store.end(s, next, &merges.head, &Outcome::Failed(failure))?;
+            store.end(s, next, &source, &Outcome::Failed(failure))?;
             return Ok(Step::Blocked {
                 version: next,
-                source: merges.head,
+                source,
             });
         }
         Ok(Step::Cut {
             version: next,
             chart: chart_next,
-            source: merges.head,
+            source,
             basis: basis.describe(&s.floor),
         })
     }
@@ -2051,6 +2359,68 @@ impl Releaser {
         }
         ready(s, gh, store, attempt, tags)
     }
+}
+
+/// Whether a version after `failed` was released without the loop: a later tag for which every
+/// listed job passed, whoever pushed it. A tag alone is not a release.
+fn later_released(
+    s: &Release,
+    gh: &Gh,
+    failed: Version,
+    core: &BTreeMap<Version, Tag>,
+    chart: &BTreeMap<Version, Tag>,
+) -> Result<bool, Problem> {
+    for (_, tag) in core.range(failed..).filter(|(v, _)| **v > failed).rev() {
+        let mut tags = vec![&tag.name];
+        // A release tags its chart at the same commit.
+        if let Some((_, chart)) = chart.last_key_value()
+            && gh.peel(&chart.object)? == gh.peel(&tag.object)?
+        {
+            tags.push(&chart.name);
+        }
+        let mut runs = BTreeSet::new();
+        for tag in tags {
+            runs.extend(gh.tag_runs(tag)?.into_iter().map(|run| run.id));
+        }
+        let mut jobs = Vec::new();
+        for run in &runs {
+            jobs.extend(gh.jobs(*run)?);
+        }
+        let passed = |name: &String| {
+            let mut ended = jobs.iter().filter(|job| job.name == *name).peekable();
+            ended.peek().is_some() && ended.all(|job| job.conclusion.as_deref() == Some("success"))
+        };
+        if !runs.is_empty() && s.jobs.iter().all(passed) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What on `commit` has not passed, of the `runs` that test it: those still going, else red
+/// ones. A run that ended neither way, such as one a later push cancelled, only gives no floor.
+fn unsettled(commit: &str, runs: &[Run]) -> Option<Unfloored> {
+    let going: Vec<u64> = runs
+        .iter()
+        .filter(|run| run.ended().is_none())
+        .map(|run| run.id)
+        .collect();
+    let commit = commit.to_owned();
+    if !going.is_empty() {
+        return Some(Unfloored::Going {
+            commit,
+            runs: going,
+        });
+    }
+    let red: Vec<String> = runs
+        .iter()
+        .filter_map(|run| {
+            let ended = run.ended()?;
+            matches!(ended, "failure" | "timed_out" | "startup_failure")
+                .then(|| format!("run {} ended {ended}", run.id))
+        })
+        .collect();
+    (!red.is_empty()).then_some(Unfloored::Red { commit, runs: red })
 }
 
 /// Settles the write `release.json` holds: done once the forge shows it, failed once it has
@@ -2256,8 +2626,9 @@ async fn file_owner_card(epoch: &Id, s: &Release, held: &Held) -> Result<Id, Err
     file_card(epoch, s, card, &text).await
 }
 
-/// Writes `text` as the owner card `card`'s file in `owner_cards`, pushes it to its
-/// repository's `main` and creates the card on the `owner` lane.
+/// Writes `text`, headed as the card it is filed as, in `owner_cards` as the owner card
+/// `card`'s file, pushes it to its repository's `main` and creates the card on the `owner`
+/// lane.
 async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, Error> {
     let folder = s.owner_cards.as_ref().ok_or_else(|| {
         Error::Input(format!(
@@ -2268,14 +2639,27 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     // The client first: without a plan token, nothing is written or pushed.
     let plan = with(epoch, "plan")?;
     let file = folder.join(format!("{card}.md"));
-    write_new(&file, text)?;
+    write_new(&file, &headed(epoch, &card, text))?;
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
-        file: git::publish(&draft, None)?,
+        file: git::publish(&draft)?,
+        follows: None,
         lane: "owner".to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
     Ok(card)
+}
+
+/// `text` with the header lines every card needs and the loop's owner cards share, right under
+/// its opening `+++`: the `name` it is filed under, and that it relies on nothing. Written when
+/// the card is filed, so one an older cm left queued gets them too.
+fn headed(epoch: &Id, card: &Id, text: &str) -> String {
+    let name = card_name(epoch, card.as_str());
+    text.replacen(
+        "+++\n",
+        &format!("+++\nname = \"{name}\"\nrelies_on = []\n"),
+        1,
+    )
 }
 
 /// Creates `file` holding `text`. A file already there is taken only when it is a regular file
@@ -2365,6 +2749,7 @@ mod tests {
             status: "completed".to_owned(),
             conclusion: Some("success".to_owned()),
             run_attempt: 1,
+            event: None,
         }
     }
 

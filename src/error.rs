@@ -64,6 +64,8 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// A write that changes a card was given no usable reason: nothing was sent.
+    Reason(crate::reason::Problem),
     Review(crate::review::Failure),
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
@@ -87,10 +89,12 @@ pub enum Error {
         registered: Vec<String>,
         why: Box<Error>,
     },
-    /// `card create` found a planned card of the new card's repository beside it that is
-    /// unanswered, or an `--alone` that names no card to answer: nothing was pushed or
-    /// registered.
-    Neighbours(Box<crate::plan::Check>),
+    /// A child's file is on origin's main at `commit`, and its registration there failed.
+    ChildUnregistered {
+        path: String,
+        commit: String,
+        why: Box<Error>,
+    },
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -123,10 +127,8 @@ pub enum Error {
         lane: Id,
         reason: String,
     },
-    UsageHeld {
-        account: String,
-        detail: String,
-    },
+    /// Every account the start could use, and why each is held.
+    UsageHeld(Vec<(String, String)>),
     DirectPull {
         repository: String,
         pull: u64,
@@ -163,6 +165,8 @@ pub enum Error {
     Unsent(String),
     /// The live API can send an answer this cm cannot read: every reason, sorted.
     Incompatible(Vec<String>),
+    /// `auth login` stopped before the login was kept anywhere.
+    Auth(Box<crate::auth::Failure>),
     /// A named answer acquired a claim for another card.
     AnswerClaimMismatch {
         expected: String,
@@ -174,6 +178,10 @@ pub enum Error {
     ReplacementArgs,
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
+    /// `clobber scan` could not record these epochs' pairs, each with why.
+    Unscanned(Vec<(Id, Error)>),
+    /// `card repin --behind` went on past these cards, whose re-pins the API refused.
+    NotRepinned(Vec<String>),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
     /// Problems in a writer's local promise declaration.
@@ -210,13 +218,14 @@ impl Error {
             | Self::BadReply { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
+            | Self::Reason(_)
             | Self::Review(_)
             | Self::Input(_)
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
-            | Self::Neighbours(_)
+            | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -232,7 +241,7 @@ impl Error {
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
-            | Self::UsageHeld { .. }
+            | Self::UsageHeld(_)
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -244,9 +253,12 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
+            | Self::Auth(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
+            | Self::Unscanned(_)
+            | Self::NotRepinned(_)
             | Self::Why(_)
             | Self::Promises(_)
             | Self::PacketCard { .. }
@@ -265,6 +277,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Reason(problem) => problem.fmt(f),
             Self::Review(why) => write!(f, "review: {why}"),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
@@ -318,7 +331,6 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
-            Self::Neighbours(check) => write!(f, "{check}"),
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
@@ -375,7 +387,10 @@ impl fmt::Display for Error {
             Self::WorkerStartHeld { lane, reason } => {
                 write!(f, "cannot start lane {lane}: {reason}")
             }
-            Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
+            Self::UsageHeld(accounts) => {
+                let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
+                f.write_str(&accounts.iter().map(held).collect::<Vec<_>>().join(", "))
+            }
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,
@@ -450,11 +465,26 @@ impl fmt::Display for Error {
                     n => write!(f, " (and {} more)", n - 1),
                 }
             }
+            Self::Auth(failure) => failure.fmt(f),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",
             ),
             Self::InProgress(busy) => busy.fmt(f),
+            Self::Unscanned(epochs) => {
+                f.write_str("not every pair was recorded, and scanning again records the rest: ")?;
+                let named: Vec<String> = epochs
+                    .iter()
+                    .map(|(epoch, why)| format!("epoch {epoch}: {why}"))
+                    .collect();
+                f.write_str(&named.join("; "))
+            }
+            Self::NotRepinned(cards) => write!(
+                f,
+                "the API refused {} of the re-pins, each printed with its refusal: {}",
+                cards.len(),
+                cards.join(" ")
+            ),
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
@@ -472,6 +502,12 @@ impl fmt::Display for Error {
                     f.write_str(&registered.join(", "))
                 }
             }
+            Self::ChildUnregistered { path, commit, why } => write!(
+                f,
+                "{why}\norigin's main holds {path} at {commit}, but the child's registration did not finish. \
+                 If the file is right, run this again with --at {commit}. If it isn't, write the \
+                 corrected card under a new id: a file on main is never edited"
+            ),
             Self::Promises(problems) => {
                 f.write_str("invalid promise declaration")?;
                 for problem in problems {

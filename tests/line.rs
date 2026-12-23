@@ -48,6 +48,8 @@ struct World {
     work: PathBuf,
     /// Epochs whose reads the API refuses as closed.
     closed: Vec<String>,
+    /// Whether the API takes no `cm card create` for now.
+    down: bool,
 }
 
 impl World {
@@ -330,6 +332,12 @@ impl World {
             ("PUT", ["cards", card]) => {
                 let lane = req.json()["lane"].as_str().unwrap().to_owned();
                 let body = &req.json()["file"];
+                if let Some(refused) = misnamed(&name, card, body) {
+                    return refused;
+                }
+                if self.down {
+                    return (503, json!({"error": "unavailable"}).to_string());
+                }
                 let pin = body["commit"].as_str().unwrap();
                 let file = json!({"reference": format!("cmrn:{name}:card/{card}@{pin}"),
                     "hash": body["hash"]});
@@ -340,6 +348,9 @@ impl World {
             ("PUT", ["claims", _, "children", card]) => {
                 let lane = req.json()["lane"].as_str().unwrap().to_owned();
                 let body = &req.json()["file"];
+                if let Some(refused) = misnamed(&name, card, body) {
+                    return refused;
+                }
                 let pin = body["commit"].as_str().unwrap();
                 let file = json!({"reference": format!("cmrn:{name}:card/{card}@{pin}"),
                     "hash": body["hash"]});
@@ -360,8 +371,28 @@ struct Rig {
     api: StandIn,
 }
 
-const FILE: &str =
-    "+++\ntitle = \"x\"\nclasses = [\"change\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nbody\n";
+/// The file of the work card `id` of `epoch`.
+fn card_file(epoch: &str, id: &str) -> String {
+    format!(
+        "+++\nname = \"cmrn:{epoch}:card/{id}\"\ntitle = \"x\"\nclasses = [\"change\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nbody\n"
+    )
+}
+
+/// The API's refusal of a card file whose header has no `name`, or another card's.
+fn misnamed(epoch: &str, card: &str, file: &Value) -> Option<(u16, String)> {
+    let text = file["text"].as_str().unwrap();
+    let header = text.split("+++\n").nth(1).unwrap();
+    let header: toml::Table = header.parse().unwrap();
+    let wanted = format!("cmrn:{epoch}:card/{card}");
+    match header.get("name").and_then(|name| name.as_str()) {
+        None => Some((422, problem("header_fields", "the header has no name"))),
+        Some(name) if !name.eq_ignore_ascii_case(&wanted) => Some((
+            422,
+            problem("name_mismatch", &format!("{name} is not {wanted}")),
+        )),
+        Some(_) => None,
+    }
+}
 
 impl Rig {
     /// Card files `x`, `x-2`, `x-3`, `x-4`, `y`, `y-2`, `z` and `z-2` in `cards/demo/`, on origin's
@@ -374,12 +405,15 @@ impl Rig {
     /// As `new`, with `more` files on main too.
     fn with_files(more: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut files: Vec<(String, &str)> = ["x", "x-2", "x-3", "x-4", "y", "y-2", "z", "z-2"]
+        let mut files: Vec<(String, String)> = ["x", "x-2", "x-3", "x-4", "y", "y-2", "z", "z-2"]
             .iter()
-            .map(|id| (format!("cards/demo/{id}.md"), FILE))
+            .map(|id| (format!("cards/demo/{id}.md"), card_file("demo", id)))
             .collect();
-        files.extend(more.iter().map(|(p, t)| ((*p).to_owned(), *t)));
-        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+        files.extend(more.iter().map(|(p, t)| ((*p).to_owned(), (*t).to_owned())));
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
         let work = repository(dir.path(), &files);
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "read", None);
@@ -433,18 +467,19 @@ impl Rig {
     }
 
     /// `cm card create` of `cards/<epoch>/<id>.md` on `lane-a`, written now if new.
-    fn create_in(&self, epoch: &str, id: &str, tokens: &Path, more: &[&str]) -> Output {
-        self.create_file(epoch, &format!("cards/{epoch}/{id}.md"), tokens, more)
+    fn create_in(&self, epoch: &str, id: &str, tokens: &Path) -> Output {
+        self.create_file(epoch, &format!("cards/{epoch}/{id}.md"), tokens)
     }
 
     /// `cm card create` of `path` in the checkout on `lane-a`, written now if new.
-    fn create_file(&self, epoch: &str, path: &str, tokens: &Path, more: &[&str]) -> Output {
+    fn create_file(&self, epoch: &str, path: &str, tokens: &Path) -> Output {
         let file = self.work.join(path);
         if !file.exists() {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, FILE).unwrap();
+            let id = file.file_stem().unwrap().to_str().unwrap();
+            std::fs::write(&file, card_file(epoch, id)).unwrap();
         }
-        let mut args = vec![
+        let args = [
             "--epoch",
             epoch,
             "card",
@@ -454,40 +489,11 @@ impl Rig {
             "--file",
             file.to_str().unwrap(),
         ];
-        args.extend(more);
         self.run(tokens, &args)
     }
 
     fn create(&self, id: &str) -> Output {
-        self.create_in("demo", id, &self.tokens, &[])
-    }
-
-    /// As `create`, past the neighbour check: each planned work card off the people's lanes,
-    /// the line's versions among them, is a card to answer, its file at no pinned commit.
-    fn register(&self, id: &str) -> Output {
-        let given = self.alone(id);
-        let more: Vec<&str> = given.iter().flat_map(|g| ["--alone", g.as_str()]).collect();
-        self.create_in("demo", id, &self.tokens, &more)
-    }
-
-    /// The `--alone` that answers each card the neighbour check of `demo`'s `id` asks about,
-    /// if any.
-    fn alone(&self, id: &str) -> Option<String> {
-        let answer: Vec<String> = self.with(|w| {
-            w.epochs
-                .iter()
-                .flat_map(|(epoch, e)| e.cards.values().map(move |c| (epoch, c)))
-                .filter(|(epoch, c)| {
-                    c.why.is_none()
-                        && c.subject.is_none()
-                        && c.state == "planned"
-                        && !matches!(c.lane.as_str(), "owner" | "mac")
-                        && !(epoch.as_str() == "demo" && c.id.eq_ignore_ascii_case(id))
-                })
-                .map(|(epoch, c)| format!("{epoch}:{}", c.id))
-                .collect()
-        });
-        (!answer.is_empty()).then(|| format!("{}=a new version", answer.join(",")))
+        self.create_in("demo", id, &self.tokens)
     }
 
     /// The cards the stand-in was asked to create, as `<epoch>/<card> on <lane>`.
@@ -556,6 +562,14 @@ fn refused(out: &Output) -> String {
     stderr
 }
 
+/// The refusal ends with the command that records an answer on the stop card `card` of `epoch`.
+fn says_how_to_answer(stderr: &str, epoch: &str, card: &str) {
+    let how = format!(
+        "If the owner has already answered, the operator records it with: cm --epoch {epoch} answer --card {card} ship --commit <commit that holds the answer> --summary \"<the answer>\". Then register this version again."
+    );
+    assert!(stderr.trim_end().ends_with(&how), "{stderr}");
+}
+
 #[test]
 fn a_line_refused_once_registers_its_next_version() {
     let rig = Rig::new();
@@ -563,7 +577,7 @@ fn a_line_refused_once_registers_its_next_version() {
         w.create("demo", "x", "lane-a", None);
         w.refuse("demo", "x", 1);
     });
-    let out = rig.register("x-2");
+    let out = rig.create("x-2");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/x-2 on lane-a"]);
 }
@@ -580,10 +594,11 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
         stderr.contains("nobody writes another version until the owner answers x-stopped"),
         "{stderr}"
     );
+    says_how_to_answer(&stderr, "demo", "x-stopped");
     // No create for x-3; one stop card on owner.
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
     let stop = rig.stop_text();
-    assert!(stop.starts_with("+++\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n"), "{stop}");
+    assert!(stop.starts_with("+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n"), "{stop}");
     let rows: Vec<&str> = stop.lines().filter(|l| l.starts_with("- ")).collect();
     assert_eq!(rows.len(), 2, "{stop}");
     assert!(
@@ -602,7 +617,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
     );
     assert!(rows[1].ends_with("planned; unpriced"), "{stop}");
     assert!(
-        stop.contains("bug card x-2~bug~1 is open: answering this settles it too"),
+        stop.contains("Its newest version's bug card x-2~bug~1 is open.\n"),
         "{stop}"
     );
     assert!(stop.contains("## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change."), "{stop}");
@@ -625,6 +640,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
         stderr.contains("x-stopped is already waiting: nothing filed"),
         "{stderr}"
     );
+    says_how_to_answer(&stderr, "demo", "x-stopped");
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
 
     // Once the owner answers it, the next version registers and his answer is printed.
@@ -636,7 +652,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
         );
         w.card_note("demo", "x-stopped");
     });
-    let out = rig.register("x-3");
+    let out = rig.create("x-3");
     let (_, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert!(stderr.contains("The owner answered x-stopped, the stop card of this line: drop the second half and try once more"), "{stderr}");
@@ -695,7 +711,7 @@ fn replace_leaves_filing_to_writers_and_prints_the_answer_that_restarts_the_coun
 
 #[test]
 fn a_card_note_on_an_answered_stop_does_not_restart_the_count() {
-    let rig = Rig::with_files(&[("cards/demo/x-5.md", FILE)]);
+    let rig = Rig::with_files(&[("cards/demo/x-5.md", &card_file("demo", "x-5"))]);
     twice_refused(&rig);
     refused(&rig.create("x-3"));
     rig.with(|w| {
@@ -706,7 +722,7 @@ fn a_card_note_on_an_answered_stop_does_not_restart_the_count() {
         }
         w.card_note("demo", "x-stopped");
     });
-    let stderr = refused(&rig.register("x-5"));
+    let stderr = refused(&rig.create("x-5"));
     assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
     assert_eq!(
         rig.created(),
@@ -734,7 +750,7 @@ fn a_card_note_on_a_shipped_version_does_not_restart_the_count() {
         }
         w.card_note("demo", "x");
     });
-    refused(&rig.register("x-4"));
+    refused(&rig.create("x-4"));
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
 }
 
@@ -799,7 +815,7 @@ fn the_merge_lanes_cap_and_other_caps_are_not_refusals() {
             Some(("x-2~bug~2", "cap_asks")),
         );
     });
-    let out = rig.register("x-3");
+    let out = rig.create("x-3");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/x-3 on lane-a"]);
 }
@@ -826,7 +842,7 @@ fn asks_stalls_faults_and_releases_are_not_refusals() {
                 json!({"kind": "released", "card": card}), &[]);
         }
     });
-    let out = rig.register("x-3");
+    let out = rig.create("x-3");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/x-3 on lane-a"]);
 }
@@ -839,7 +855,7 @@ fn a_version_that_shipped_after_the_refusals_starts_the_count_again() {
         w.create("demo", "x-3", "lane-a", None);
         w.state("demo", "x-3", "shipped");
     });
-    let out = rig.register("x-4");
+    let out = rig.create("x-4");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/x-4 on lane-a"]);
 }
@@ -849,7 +865,7 @@ fn a_card_on_a_persons_lane_is_not_a_version_and_is_not_checked() {
     let rig = Rig::new();
     twice_refused(&rig);
     let file = rig.work.join("cards/demo/x-3.md");
-    std::fs::write(&file, FILE).unwrap();
+    std::fs::write(&file, card_file("demo", "x-3")).unwrap();
     let args = [
         "--epoch",
         "demo",
@@ -859,9 +875,6 @@ fn a_card_on_a_persons_lane_is_not_a_version_and_is_not_checked() {
         "owner",
         "--file",
         file.to_str().unwrap(),
-        // The neighbour check reads every lane: x-2 is a card to answer.
-        "--alone",
-        "x-2=not a version",
     ];
     let out = rig.run(&rig.tokens, &args);
     assert!(out.status.success(), "{:?}", text(&out));
@@ -924,7 +937,10 @@ fn a_version_of_a_child_counts_the_refusals_of_its_subjects_line() {
 
 #[test]
 fn refusals_in_two_epochs_stop_the_line_in_either() {
-    let rig = Rig::with_files(&[("cards/one/x.md", FILE), ("cards/two/x-2.md", FILE)]);
+    let rig = Rig::with_files(&[
+        ("cards/one/x.md", &card_file("one", "x")),
+        ("cards/two/x-2.md", &card_file("two", "x-2")),
+    ]);
     rig.with(|w| {
         w.create("one", "x", "lane-a", None);
         w.refuse("one", "x", 1);
@@ -935,11 +951,19 @@ fn refusals_in_two_epochs_stop_the_line_in_either() {
     let one = rig.dir.path().join("tokens-one");
     token(&one, "one", "read", None);
     token(&one, "one", "plan", None);
-    let out = rig.create_in("one", "x-3", &one, &[]);
-    refused(&out);
+    let out = rig.create_in("one", "x-3", &one);
+    says_how_to_answer(&refused(&out), "two", "x-stopped");
     // The stop card is filed in the epoch of the newest version.
     assert_eq!(rig.created(), ["two/x-stopped on owner"]);
-    assert!(rig.origin_holds("cards/two/x-stopped.md").is_some());
+    let stop = rig.origin_holds("cards/two/x-stopped.md").unwrap();
+    assert!(
+        stop.starts_with("+++\nname = \"cmrn:two:card/x-stopped\"\n"),
+        "{stop}"
+    );
+    // Waiting, it is answered in its own epoch, not the command's.
+    let stderr = refused(&rig.create_in("one", "x-3", &one));
+    assert!(stderr.contains("x-stopped is already waiting"), "{stderr}");
+    says_how_to_answer(&stderr, "two", "x-stopped");
     // Tokens for `two`, and a read token in `one`'s folder: `one` is read for its token
     // alone, since no folder of it is left beside `two`'s.
     std::fs::remove_dir_all(rig.work.join("cards/one")).unwrap();
@@ -947,7 +971,7 @@ fn refusals_in_two_epochs_stop_the_line_in_either() {
     token(&two, "two", "read", None);
     std::fs::create_dir_all(two.join("one")).unwrap();
     std::fs::copy(two.join("two/read.jwt"), two.join("one/read.jwt")).unwrap();
-    let out = rig.create_in("two", "x-3", &two, &[]);
+    let out = rig.create_in("two", "x-3", &two);
     let stderr = refused(&out);
     assert!(stderr.contains("x-stopped is already waiting"), "{stderr}");
     assert_eq!(rig.created(), ["two/x-stopped on owner"]);
@@ -964,7 +988,7 @@ fn without_a_plan_token_the_version_is_refused_and_the_stop_cards_text_printed()
     assert!(stderr.contains("could not file x-stopped: "), "{stderr}");
     assert!(stderr.contains("plan.jwt"), "{stderr}");
     assert!(
-        stderr.contains("title = \"The card line x stopped after 2 refusals: what next?\""),
+        stderr.contains("+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\""),
         "{stderr}"
     );
     assert!(stderr.contains("- x-2 (epoch demo)"), "{stderr}");
@@ -977,7 +1001,7 @@ fn an_epoch_that_cannot_be_read_stops_the_registration_and_is_named() {
     let rig = Rig::new();
     // A folder beside the epoch's that the API knows no epoch by is not one.
     std::fs::create_dir_all(rig.work.join("cards/ghost")).unwrap();
-    let out = rig.register("z-2");
+    let out = rig.create("z-2");
     assert!(out.status.success(), "{:?}", text(&out));
     // An epoch with a read token that the API refuses to read stops it.
     rig.with(|w| w.closed.push("shut".to_owned()));
@@ -987,7 +1011,7 @@ fn an_epoch_that_cannot_be_read_stops_the_registration_and_is_named() {
         rig.tokens.join("shut/read.jwt"),
     )
     .unwrap();
-    let out = rig.register("y-2");
+    let out = rig.create("y-2");
     let (_, stderr) = text(&out);
     assert!(!out.status.success());
     assert!(stderr.contains("epoch shut can't be read"), "{stderr}");
@@ -1023,7 +1047,7 @@ fn an_epoch_whose_events_were_pruned_stops_the_registration_and_is_named() {
 fn a_card_file_in_a_folder_that_names_no_epoch_registers_reading_the_folders_beside_it() {
     let rig = Rig::new();
     let file = rig.work.join("cards/topic.md");
-    std::fs::write(&file, FILE).unwrap();
+    std::fs::write(&file, card_file("demo", "topic")).unwrap();
     std::fs::create_dir_all(rig.work.join("notes")).unwrap();
     let args = [
         "--epoch",
@@ -1060,7 +1084,10 @@ fn a_card_file_in_a_folder_that_names_no_epoch_registers_reading_the_folders_bes
 /// `x` and `x-2` refused in epoch `old`, their files in `cards/old/`, and a new card file
 /// `cards/drafts/<id>.md`, a folder that names no epoch.
 fn refused_in_old(id: &str) -> (Rig, PathBuf) {
-    let rig = Rig::with_files(&[("cards/old/x.md", FILE), ("cards/old/x-2.md", FILE)]);
+    let rig = Rig::with_files(&[
+        ("cards/old/x.md", &card_file("old", "x")),
+        ("cards/old/x-2.md", &card_file("old", "x-2")),
+    ]);
     rig.with(|w| {
         w.create("old", "x", "lane-a", None);
         w.refuse("old", "x", 1);
@@ -1069,7 +1096,7 @@ fn refused_in_old(id: &str) -> (Rig, PathBuf) {
     });
     let file = rig.work.join(format!("cards/drafts/{id}.md"));
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, FILE).unwrap();
+    std::fs::write(&file, card_file("demo", id)).unwrap();
     (rig, file)
 }
 
@@ -1116,8 +1143,8 @@ fn a_child_in_a_folder_that_names_no_epoch_counts_the_refusals_in_the_folders_be
 
 #[test]
 fn a_stop_header_at_another_path_than_the_registered_file_answers_nothing() {
-    let stop = "+++\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nbody\n";
-    let other = FILE.replace("title = \"x\"", "title = \"x stopped\"");
+    let stop = "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nbody\n";
+    let other = card_file("demo", "x-stopped").replace("title = \"x\"", "title = \"x stopped\"");
     // One commit: the unrelated card's file, and a stop header where a stop card would be.
     let rig = Rig::with_files(&[
         ("cards/x-stopped.md", &other),
@@ -1180,7 +1207,7 @@ fn shipped_by(ship: impl FnOnce(&mut World)) {
         w.create("demo", "x-3", "lane-a", None);
         w.refuse("demo", "x-3", 1);
     });
-    let out = rig.register("x-4");
+    let out = rig.create("x-4");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/x-4 on lane-a"]);
 }
@@ -1206,7 +1233,7 @@ fn a_version_is_dated_shipped_by_a_forced_ship_of_its_ship_gate() {
 
 #[test]
 fn the_stop_cards_repo_is_read_from_a_newest_version_registered_from_a_flat_folder() {
-    let flat = FILE.replace("o/r", "flat/repo");
+    let flat = card_file("demo", "x-2").replace("o/r", "flat/repo");
     let rig = Rig::with_files(&[("cards/x-2.md", &flat)]);
     rig.with(|w| {
         w.create("demo", "x", "lane-a", None);
@@ -1215,7 +1242,7 @@ fn the_stop_cards_repo_is_read_from_a_newest_version_registered_from_a_flat_fold
         w.refuse("demo", "x-2", 1);
     });
     let file = rig.work.join("cards/x-3.md");
-    std::fs::write(&file, FILE).unwrap();
+    std::fs::write(&file, card_file("demo", "x-3")).unwrap();
     let args = [
         "--epoch",
         "demo",
@@ -1242,24 +1269,22 @@ fn the_stop_cards_repo_is_read_from_a_newest_version_registered_from_a_flat_fold
 fn a_flat_card_file_finds_the_line_and_its_stop_card_in_the_epochs_folder_under_it() {
     let rig = Rig::new();
     twice_refused(&rig);
-    let flat = |more: &[&str]| rig.create_file("demo", "cards/x-3.md", &rig.tokens, more);
+    let flat = || rig.create_file("demo", "cards/x-3.md", &rig.tokens);
     // x-2 is read at cards/demo/x-2.md, and the stop card is filed beside it.
-    refused(&flat(&[]));
+    refused(&flat());
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
     let stop = rig.stop_text();
     assert!(stop.contains("\nrepo = \"o/r\"\n"), "{stop}");
     assert_eq!(rig.origin_holds("cards/demo/x-stopped.md").unwrap(), stop);
     // Waiting, it is found from either layout.
-    let stderr = refused(&flat(&[]));
+    let stderr = refused(&flat());
     assert!(stderr.contains("x-stopped is already waiting"), "{stderr}");
     let stderr = refused(&rig.create("x-3"));
     assert!(stderr.contains("x-stopped is already waiting"), "{stderr}");
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
     // Answered, the flat file registers and the answer is printed.
     rig.with(|w| w.answer("demo", "x-stopped", "try once more"));
-    let given = rig.alone("x-3");
-    let more: Vec<&str> = given.iter().flat_map(|g| ["--alone", g.as_str()]).collect();
-    let out = flat(&more);
+    let out = flat();
     let (_, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert!(
@@ -1283,7 +1308,7 @@ fn a_flat_child_finds_the_line_in_the_epochs_folder_under_it() {
     });
     token(&rig.tokens, "demo", "work", Some("triage"));
     let file = rig.work.join("cards/y.md");
-    std::fs::write(&file, FILE).unwrap();
+    std::fs::write(&file, card_file("demo", "y")).unwrap();
     let at = rig.origin_main();
     let args = [
         "--epoch",
@@ -1310,11 +1335,17 @@ fn a_flat_child_finds_the_line_in_the_epochs_folder_under_it() {
 
 #[test]
 fn the_stop_cards_repo_is_the_newest_versions_at_its_current_pin() {
-    let rig = Rig::with_files(&[("cards/demo/x-2.md", &FILE.replace("o/r", "start/repo"))]);
+    let rig = Rig::with_files(&[(
+        "cards/demo/x-2.md",
+        &card_file("demo", "x-2").replace("o/r", "start/repo"),
+    )]);
     twice_refused(&rig);
     let current = commit(
         &rig.work,
-        &[("cards/demo/x-2.md", &FILE.replace("o/r", "current/repo"))],
+        &[(
+            "cards/demo/x-2.md",
+            &card_file("demo", "x-2").replace("o/r", "current/repo"),
+        )],
         "x-2 again",
     );
     rig.with(|w| w.repin("demo", "x-2", &current, "cards/demo/x-2.md"));
@@ -1343,6 +1374,49 @@ fn bare_child(rig: &Rig, tokens: &Path, on: &str) -> Output {
         &at,
     ];
     rig.run(tokens, &args)
+}
+
+/// The line check pushes a stop card's file, so what a child's file lacks is refused before it.
+#[test]
+fn a_child_file_that_is_not_the_cards_own_files_no_stop_card_for_a_line_refused_twice() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    let before = rig.origin_main();
+    let child = |path: &str, text: &str| {
+        let file = rig.work.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let mut args = vec!["--epoch", "demo", "child", "--lane", "triage"];
+        args.extend(["--claim", "claim-1", "--on", "lane-a", "--card", "x-9"]);
+        args.extend(["--file", file.to_str().unwrap()]);
+        rig.run(&rig.tokens, &args)
+    };
+    token(&rig.tokens, "demo", "work", Some("triage"));
+    let own = card_file("demo", "x-9");
+    for (path, file) in [
+        (".claude/settings.json", "{}\n".to_owned()),
+        ("drafts/demo/x-9.md", own.clone()),
+        ("cards/demo/x-8.md", own.clone()),
+        (
+            "cards/demo/x-9.md",
+            own.replace("name = \"cmrn:demo:card/x-9\"\n", ""),
+        ),
+    ] {
+        let out = child(path, &file);
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{path}");
+        assert!(
+            stderr.contains("nothing was pushed or registered"),
+            "{path}: {stderr}"
+        );
+        assert_eq!(rig.origin_main(), before, "{path}");
+        assert!(rig.api.writes().is_empty(), "{path}");
+    }
+    // The card's own file reaches the line check: the stop card is pushed and the child is not.
+    refused(&child("cards/demo/x-9.md", &own));
+    assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
+    assert!(rig.origin_holds("cards/demo/x-stopped.md").is_some());
+    assert_eq!(rig.origin_holds("cards/demo/x-9.md"), None);
 }
 
 #[test]
@@ -1379,7 +1453,7 @@ fn a_bare_child_on_a_persons_lane_reads_nothing_for_its_line() {
 
 #[test]
 fn an_owner_card_named_like_the_stop_card_that_is_not_one_neither_stops_nor_answers() {
-    let other = FILE.replace("title = \"x\"", "title = \"x stopped\"");
+    let other = card_file("demo", "x-stopped").replace("title = \"x\"", "title = \"x stopped\"");
     let rig = Rig::with_files(&[("cards/demo/x-stopped.md", &other)]);
     twice_refused(&rig);
     rig.with(|w| w.create("demo", "x-stopped", "owner", None));
@@ -1390,6 +1464,11 @@ fn an_owner_card_named_like_the_stop_card_that_is_not_one_neither_stops_nor_answ
         "{stderr}"
     );
     assert_eq!(rig.created(), ["demo/x-stopped-2 on owner"]);
+    let stop = rig.stop_text();
+    assert!(
+        stop.starts_with("+++\nname = \"cmrn:demo:card/x-stopped-2\"\n"),
+        "{stop}"
+    );
     // Shipping the other card answers nothing: x-stopped-2 still waits.
     rig.with(|w| w.answer("demo", "x-stopped", "unrelated"));
     let out = rig.create("x-3");
@@ -1399,6 +1478,123 @@ fn an_owner_card_named_like_the_stop_card_that_is_not_one_neither_stops_nor_answ
         "{stderr}"
     );
     assert!(!stderr.contains("unrelated"), "{stderr}");
+}
+
+/// The file of a stop card its writer titled their own way.
+fn own_title(id: &str) -> String {
+    card_file("demo", id)
+        .replace("title = \"x\"", "title = \"Is x worth another try?\"")
+        .replace("\"change\"", "\"owner-question\"")
+}
+
+#[test]
+fn a_stop_card_filed_by_hand_with_a_title_of_its_own_waits_and_answers() {
+    for id in ["x-stopped", "x-stopped-7"] {
+        let path = format!("cards/demo/{id}.md");
+        let rig = Rig::with_files(&[(&path, &own_title(id))]);
+        twice_refused(&rig);
+        rig.with(|w| w.create("demo", id, "owner", None));
+        let before = rig.origin_main();
+        let stderr = refused(&rig.create("x-3"));
+        assert!(
+            stderr.contains(&format!("{id} is already waiting: nothing filed")),
+            "{stderr}"
+        );
+        says_how_to_answer(&stderr, "demo", id);
+        assert!(rig.api.writes().is_empty());
+        assert_eq!(rig.origin_main(), before);
+        // Answered, it lets the next version register.
+        rig.with(|w| w.answer("demo", id, "try once more"));
+        let out = rig.create("x-3");
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(rig.created(), ["demo/x-3 on lane-a"]);
+    }
+}
+
+#[test]
+fn a_card_named_like_the_stop_card_on_another_lane_is_not_one() {
+    for lane in ["lane-a", "mac"] {
+        let rig = Rig::with_files(&[("cards/demo/x-stopped.md", &own_title("x-stopped"))]);
+        twice_refused(&rig);
+        rig.with(|w| w.create("demo", "x-stopped", lane, None));
+        let stderr = refused(&rig.create("x-3"));
+        assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+        says_how_to_answer(&stderr, "demo", "x-stopped-2");
+        assert_eq!(rig.created(), ["demo/x-stopped-2 on owner"]);
+    }
+}
+
+/// `x-3` refused while the API takes no card: `id`'s file is on main, unregistered. The same
+/// command again registers that file and pushes nothing.
+fn finishes_the_filing_of(rig: &Rig, id: &str) {
+    rig.with(|w| w.down = true);
+    let stderr = refused(&rig.create("x-3"));
+    assert!(
+        stderr.contains(&format!("could not file {id}: ")),
+        "{stderr}"
+    );
+    let pushed = rig.origin_main();
+    let held = rig.origin_holds(&format!("cards/demo/{id}.md")).unwrap();
+    let name = format!("+++\nname = \"cmrn:demo:card/{id}\"\n");
+    assert!(held.starts_with(&name), "{held}");
+    assert!(stderr.contains(&held), "{stderr}");
+
+    rig.with(|w| w.down = false);
+    let stderr = refused(&rig.create("x-3"));
+    assert!(
+        stderr.contains(&format!("filed {id} on owner in epoch demo")),
+        "{stderr}"
+    );
+    assert_eq!(rig.origin_main(), pushed);
+    let writes = rig.api.writes();
+    assert_eq!(writes.len(), 2);
+    let file = &writes[1].json()["file"];
+    assert_eq!(file["text"], held.as_str());
+    assert_eq!(file["commit"], pushed.as_str());
+}
+
+#[test]
+fn a_stop_card_pushed_but_not_registered_is_registered_by_the_next_run() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    finishes_the_filing_of(&rig, "x-stopped");
+}
+
+#[test]
+fn a_stop_card_pushed_under_a_later_id_is_registered_by_the_next_run() {
+    // Another card's file is at x-stopped: the filing is x-stopped-2's, both times.
+    let rig = Rig::with_files(&[("cards/demo/x-stopped.md", &card_file("demo", "x-stopped"))]);
+    twice_refused(&rig);
+    finishes_the_filing_of(&rig, "x-stopped-2");
+}
+
+#[test]
+fn a_card_or_child_whose_file_does_not_name_it_is_refused() {
+    let rig = Rig::new();
+    token(&rig.tokens, "demo", "work", Some("triage"));
+    // `cm card create` refuses another card's name itself, before the API is asked.
+    for (file, child, create) in [
+        (
+            card_file("demo", "z"),
+            "name_mismatch",
+            "its header names cmrn:demo:card/z",
+        ),
+        (
+            card_file("demo", "y").replace("name = \"cmrn:demo:card/y\"\n", ""),
+            "header_fields",
+            "header_fields",
+        ),
+    ] {
+        commit(&rig.work, &[("cards/demo/y.md", &file)], "y again");
+        for (out, why) in [
+            (bare_child(&rig, &rig.tokens, "owner"), child),
+            (rig.create("y"), create),
+        ] {
+            let (_, stderr) = text(&out);
+            assert!(!out.status.success());
+            assert!(stderr.contains(why), "{stderr}");
+        }
+    }
 }
 
 #[test]
@@ -1451,7 +1647,7 @@ fn the_stop_cards_repo_is_the_newest_versions_as_registered() {
     let rig = Rig::new();
     twice_refused(&rig);
     // The checkout's own copy of x-2 says otherwise, and x's is gone: neither is read.
-    let other = FILE.replace("o/r", "elsewhere/repo");
+    let other = card_file("demo", "x-2").replace("o/r", "elsewhere/repo");
     std::fs::write(rig.work.join("cards/demo/x-2.md"), &other).unwrap();
     std::fs::remove_file(rig.work.join("cards/demo/x.md")).unwrap();
     std::fs::write(rig.work.join("cards/demo/x-3.md"), &other).unwrap();
@@ -1483,7 +1679,7 @@ fn children_of_a_lanes_fault_bug_are_not_one_line() {
         w.create("demo", "z", "lane-a", Some("lane-a~bug~1"));
         w.refuse("demo", "z", 1);
     });
-    let out = rig.register("z-2");
+    let out = rig.create("z-2");
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.created(), ["demo/z-2 on lane-a"]);
 }
@@ -1500,7 +1696,7 @@ fn unreadable_run_records_block_no_registration_and_leave_the_stop_card_unpriced
         "{\"epoch\": \"demo\"\n",
     )
     .unwrap();
-    let out = rig.register("x-2");
+    let out = rig.create("x-2");
     assert!(out.status.success(), "{:?}", text(&out));
     rig.with(|w| w.refuse("demo", "x-2", 1));
     refused(&rig.create("x-3"));

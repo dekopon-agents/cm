@@ -68,7 +68,7 @@ class TestCIPolicy < Minitest::Test
     assert_equal linux[2]["uses"], cache["uses"]
     assert_equal({ "shared-key" => "cm-mac", "save-if" => linux[2].dig("with", "save-if") }, cache["with"])
 
-    targets = "--bin cm --test work --test reap"
+    targets = "--bin cm --test work"
     [[build, "Build", "test --locked #{targets} --no-run"], [run, "Tests", "test --locked #{targets}"]].each do |step, label, args|
       assert_equal %w[name run], step.keys.sort
       [0, 101].each { |status| assert_timed_step(step["run"], label, args, status) }
@@ -228,9 +228,11 @@ class TestCIPolicy < Minitest::Test
   end
 
   def test_version_first_against_real_shell_steps
-    head = IO.popen(%w[git rev-parse origin/main], &:read).strip
+    # On main, with this tree's versions: main itself may have moved on.
+    head = IO.popen(%w[git merge-base HEAD origin/main], &:read).strip
     RELEASES.each do |package, (file, manifest)|
-      script = YAML.safe_load_file(".github/workflows/#{file}").dig("jobs", "version", "steps", 1, "run")
+      steps = YAML.safe_load_file(".github/workflows/#{file}").dig("jobs", "version", "steps")
+      script = steps.find { |step| step["id"] == "version" }.fetch("run")
       tag = release(package)
       version = tag["checkout"][manifest]
       [[version, head, true], ["999.999.999", head, false], ["1.2.3-extra", head, false],
@@ -252,5 +254,66 @@ class TestCIPolicy < Minitest::Test
       assert_equal "reject", report(tag)[:decision]
     end
     assert_equal "ignore", report(@sample.merge("ref" => "refs/tags/cm-dev"))[:decision]
+  end
+
+  # The tag's own CI must run: no queue run was ever on the version commit.
+  def test_a_version_commit_on_top_of_main_is_a_release_of_cm_alone
+    main = "b" * 40
+    made = lambda do |package, change = {}|
+      tag = release(package, @sample.except("runs"))
+      tag["checkout"].merge!("merge_base_with_main" => main, "parents" => [main],
+                             "changed_files" => %w[Cargo.lock Cargo.toml], **change)
+      report(tag)[:decision]
+    end
+    assert_equal "call", made.call("cm")
+    assert_equal "reject", made.call("cm-ci")
+    [{ "changed_files" => %w[Cargo.toml src/main.rs] }, { "parents" => ["c" * 40] },
+     { "parents" => [main, "c" * 40] }].each { |change| assert_equal "reject", made.call("cm", change), change }
+  end
+
+  FLOOR = "github.event_name == 'merge_group' || " \
+          "(github.event_name == 'push' && github.ref == 'refs/heads/main')"
+
+  def test_the_floor_is_measured_last_and_only_on_a_landed_commit
+    steps = @ci.dig("jobs", "check", "steps")
+    floor = steps.last(3)
+    assert(floor.all? { |s| s["name"].start_with?("Floor: ") && s["if"] == FLOOR })
+    assert(steps[0...-3].none? { |s| s.key?("if") })
+    fetch, measure, upload = floor
+    assert_includes fetch["run"], "refs/tags/cm-*:refs/tags/cm-*"
+    assert_equal "target/debug/cm api floor > semver-floor.json", measure["run"]
+    assert_match(%r{\Aactions/upload-artifact@\h{40}\z}, upload["uses"])
+    assert_equal %w[semver-floor semver-floor.json], upload["with"].values_at("name", "path")
+  end
+
+  # What the loop dispatches and reads back, as the README's contract has it.
+  def test_dispatch_release_meets_the_loops_contract
+    workflow = YAML.safe_load_file(".github/workflows/dispatch-release.yml")
+    inputs = (workflow["on"] || workflow[true]).fetch("workflow_dispatch").fetch("inputs")
+    assert_equal %w[publish_commit sha version], inputs.keys.sort
+    assert_equal "", inputs.dig("publish_commit", "default")
+    assert_equal "Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || " \
+                 "'publish' }} ${{ inputs.sha }}", workflow["run-name"]
+    assert_equal({ "contents" => "read" }, workflow["permissions"])
+    preview, publish = workflow["jobs"].fetch_values("preview", "publish")
+    assert_equal %w[preview publish], workflow["jobs"].keys
+    assert_equal "inputs.publish_commit == ''", preview["if"]
+    assert_equal "inputs.publish_commit != ''", publish["if"]
+    upload = preview["steps"].last.fetch("with")
+    assert_equal %w[release-preview release-preview.json], upload.values_at("name", "path")
+    refute_match(/git push|secrets\./, preview.to_s)
+    make, token, push = publish["steps"].last(3)
+    assert_match(/version-commit "\$SHA" "\$VERSION" --expect "\$PUBLISH_COMMIT"\z/, make["run"])
+    assert_includes token["uses"], "actions/create-github-app-token@"
+    assert_includes push.dig("env", "GH_TOKEN"), "steps.#{token['id']}.outputs.token"
+    assert_includes push["run"], '"$PUBLISH_COMMIT:refs/tags/cm-$VERSION"'
+  end
+
+  # A release row lists this job alone in `jobs`, so its success must mean every other's.
+  def test_the_tap_waits_for_every_other_release_job
+    jobs = YAML.safe_load_file(".github/workflows/release.yml").fetch("jobs")
+    assert_equal "update the Homebrew tap", jobs.dig("tap", "name")
+    needs = ->(job) { [*jobs.dig(job, "needs")].flat_map { |need| [need, *needs.call(need)] } }
+    assert_equal (jobs.keys - ["tap"]).sort, needs.call("tap").uniq.sort
   end
 end

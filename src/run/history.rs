@@ -176,6 +176,13 @@ impl History {
         self.launches.get(launch).map(|(card, _)| card.as_str())
     }
 
+    /// The card and generation of a launch's claim that no event has closed.
+    pub(super) fn working(&self, launch: &str) -> Option<&Claim> {
+        self.launches
+            .get(&launch.to_ascii_lowercase())
+            .filter(|claim| self.outcomes.get(claim) == Some(&Outcome::Working))
+    }
+
     pub(super) fn cancelled(&self) -> impl Iterator<Item = &str> {
         self.launches.iter().filter_map(|(launch, claim)| {
             (self.outcomes.get(claim) == Some(&Outcome::Cancelled)).then_some(launch.as_str())

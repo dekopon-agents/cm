@@ -11,12 +11,14 @@
 
 mod adjudicate;
 mod api;
+mod auth;
 mod board;
 mod clobber;
 mod compat;
 mod config;
 mod connector;
 mod error;
+mod floor;
 mod git;
 mod harness;
 mod id;
@@ -24,6 +26,7 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod reason;
 mod review;
 mod run;
 mod setup;
@@ -102,6 +105,9 @@ enum Command {
     /// <folder>/connectors/<name>.secret (admin token).
     #[command(subcommand)]
     Connector(connector::Command),
+    /// Subscription logins the API reads usage with, made on this machine (no token or API).
+    #[command(subcommand)]
+    Auth(auth::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -195,6 +201,16 @@ Example settings.toml prices in USD per million tokens
     /// Write a child card under a bug or carding card's claim (work and read tokens; plan to
     /// file a stopped line's stop card). A child joins its line, and a line refused twice
     /// registers nothing, as `card create`.
+    ///
+    /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
+    /// commit on main's tip holding that file alone, whatever else the checkout changed. The
+    /// checkout may be detached or a second clone, and does not move. The file must be
+    /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
+    /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
+    /// is refused before anything is pushed.
+    #[command(
+        after_help = "For example, under a bug card's claim:\n  cm child --worktree . --launch <launch id> --on build --file cards/rain/topic-2.md --front"
+    )]
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
     Demand,
@@ -333,9 +349,15 @@ Example settings.toml prices in USD per million tokens
     /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
     Force(plan::ForceArgs),
     /// Put a daily copy back (admin token).
+    #[command(
+        after_help = "For example:\n  cm restore --copy <copy> --reason \"the store lost this morning's writes\""
+    )]
     Restore {
         #[arg(long)]
         copy: String,
+        /// Why the copy is put back, in one line. Required, and kept in the history.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Packet faults and the claims they touched.
     #[command(subcommand)]
@@ -350,6 +372,15 @@ enum ApiCommand {
     /// it was built from with the API's /openapi.json on each route this cm has. Exits
     /// non-zero, naming the first route or schema it cannot read, when it does not.
     Check,
+    /// For cm's own CI: the least bump, patch or minor, that a release of the checked-out
+    /// commit needs over the newest cm-X.Y.Z tag here. A minor when the client at that tag
+    /// cannot read an answer this commit's document gives, or Cargo.toml already says one.
+    #[command(hide = true)]
+    Floor {
+        /// A folder in the checkout.
+        #[arg(default_value = ".")]
+        checkout: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -401,6 +432,12 @@ enum TokenCommand {
 enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
+    ///
+    /// The table is read at HEAD, and must be the one origin/main holds now. Before cm sends
+    /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
+    /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
+    /// no live card, and its name can't be used again in that epoch.
+    #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,
@@ -440,7 +477,8 @@ enum CardCommand {
     ///
     /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
-    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    /// judge's profile in settings, or the first of its profiles with room. Without a lane
+    /// table it uses [lanes.preflight].
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict
     /// without running the judge again. An incomplete run can leave findings there too.
@@ -464,19 +502,14 @@ enum CardCommand {
     /// read token, and the file's folder and each folder beside it that the API knows as an
     /// epoch are read.
     ///
-    /// Next, before anything is pushed or registered, it lists every live work card of the
-    /// new card's repository (the `repo` of each one's file, read in this checkout at the
-    /// commit its reference pins, from `<cards folder>/<its epoch>/<card>.md`) in every lane of
-    /// those epochs; none for an owner-question or credential card, and no gate or bug card.
-    /// Each planned card never submitted, off the owner and mac lanes, is to answer: folded,
-    /// named in the new card's relies_on, or given --alone. Working and submitted cards,
-    /// planned ones with a pull request in flight, and owner and mac lane cards are shown for
-    /// information. While one is unanswered it stops, changing nothing, and says the ways on.
+    /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
+    /// card is refused, changing nothing.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
-    /// registered at main's tip; one main holds with other content is refused. That commit
-    /// is built from the file's bytes as read, so no Git hook or filter runs for it.
+    /// registered at the commit that last changed it, so running it again is safe; one main
+    /// holds with other content is refused. The commit cm makes is built from the file's
+    /// bytes as read, so no Git hook or filter runs for it.
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
@@ -487,14 +520,11 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
-        /// `<id>="<why>"`, or `<id>,<id>="<why>"`: register it beside these cards to answer,
-        /// saying why it goes alone. An id is `<card>`, or `<epoch>:<card>` for a card of
-        /// another epoch. Each answer is printed, and is in the body of the commit cm makes
-        /// without --at.
-        #[arg(long, value_parser = plan::alone)]
-        alone: Vec<plan::Alone>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    #[command(
+        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\""
+    )]
     Edit {
         #[arg(long)]
         card: Id,
@@ -502,6 +532,10 @@ enum CardCommand {
         lane: Option<Id>,
         #[arg(long)]
         swap: Option<Id>,
+        /// Why the card moves, in one line. Required with --lane, and kept in the card's
+        /// history. A swap takes none.
+        #[arg(long, conflicts_with = "swap")]
+        reason: Option<String>,
     },
     /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
     /// order, and print the cards it passed, the cards being worked on its lane and the
@@ -513,18 +547,45 @@ enum CardCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Move a card to a newer revision of its file (plan, read).
+    /// Move a card to a newer revision of its file, or with --behind every planned card whose
+    /// file changed on main (plan, read).
+    ///
+    /// After pushing corrected card files, run it once with --behind. It fetches the cards
+    /// checkout's origin/main and, in every epoch folder main holds, re-pins each planned work
+    /// card whose file there differs from its pin, printing a line for each. The tokens are
+    /// --epoch's. It only prints a working or submitted card whose file moved, a card whose
+    /// file is gone from main and a folder the API knows no epoch by. A refused re-pin is
+    /// printed and the rest go on, and then it exits non-zero. Cards already at main's text are
+    /// left alone, so nothing printed means nothing was behind. A re-pin cancels the card's
+    /// preflight, starts a new one, and drops the accepts it had.
     ///
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
+    #[command(
+        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\"\n  cm card repin --behind --cards cards --dry-run"
+    )]
     Repin {
+        #[arg(long, required_unless_present = "behind")]
+        card: Option<Id>,
+        #[arg(long, required_unless_present = "behind")]
+        file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "behind")]
+        at: Option<String>,
+        /// Why the card moves to this revision, in one line, kept in the card's history.
+        /// Required, except with --behind, which by default names the commit that changed
+        /// the file.
         #[arg(long)]
-        card: Id,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
+        reason: Option<String>,
+        /// Re-pin every planned work card whose file on origin/main differs from its pin.
+        #[arg(long, conflicts_with_all = ["card", "file", "at"])]
+        behind: bool,
+        /// Cards folder containing <epoch>/<card>.md. Defaults to CM_CARDS_DIR.
+        #[arg(long, value_name = "FOLDER", requires = "behind")]
+        cards: Option<PathBuf>,
+        /// Print the same lines and send nothing (read).
+        #[arg(long, requires = "behind")]
+        dry_run: bool,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
@@ -558,7 +619,12 @@ enum CardCommand {
         #[arg(long = "as", value_name = "NAME", default_value = "plan")]
         name: Id,
     },
-    /// One card with its history and notes in write order (read).
+    /// One card with its transitions, lanes and notes in write order (read).
+    ///
+    /// Each transition is a write that changed the card: when, who, from what state to what,
+    /// the counters it moved and why. The lane trail is each lane the card went down and why.
+    /// Both begin at the first write recorded with them, which is named: earlier writes are
+    /// only in the history that --json prints.
     Show {
         #[arg(long)]
         card: Id,
@@ -774,6 +840,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 format!("renewed {}: {}", names.len(), names.join(" "))
             })
         }
+        Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
@@ -790,20 +857,36 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             lane,
             file,
             at,
-            alone,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), &alone).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref()).await
         }
-        Command::Card(CardCommand::Edit { card, lane, swap }) => {
-            plan::edit(&ctx, &card, lane, swap).await
-        }
+        Command::Card(CardCommand::Edit {
+            card,
+            lane,
+            swap,
+            reason,
+        }) => plan::edit(&ctx, &card, lane, swap, reason).await,
         Command::Card(CardCommand::First { card, dry_run }) => {
             plan::first(&ctx, &card, dry_run).await
         }
-        Command::Card(CardCommand::Repin { card, file, at }) => {
-            plan::repin(&ctx, &card, &file, &at).await
-        }
+        Command::Card(CardCommand::Repin {
+            card,
+            file,
+            at,
+            reason,
+            behind,
+            cards,
+            dry_run,
+        }) => match (behind, card, file, at) {
+            (true, ..) => plan::repin_behind(&ctx, cards, reason, dry_run).await,
+            (false, Some(card), Some(file), Some(at)) => {
+                plan::repin(&ctx, &card, &file, &at, reason).await
+            }
+            (false, ..) => Err(Error::Input(
+                "give --card, --file and --at, or --behind".to_owned(),
+            )),
+        },
         Command::Card(CardCommand::Cancel {
             card,
             reason,
@@ -881,6 +964,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
+        Command::Api(ApiCommand::Floor { checkout }) => floor::show(&ctx, &checkout),
         Command::Revision(RevisionCommand::Register {
             kind,
             id,
@@ -898,7 +982,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             first: _,
         }) => plan::accept_revision(&ctx, kind, &id, &file, &at, replaces).await,
         Command::Force(args) => plan::force(&ctx, args).await,
-        Command::Restore { copy } => plan::restore(&ctx, copy).await,
+        Command::Restore { copy, reason } => plan::restore(&ctx, copy, reason).await,
         Command::Taint(TaintCommand::Report(args)) => plan::taint(&ctx, args).await,
         Command::Taint(TaintCommand::List { bug, of }) => plan::tainted(&ctx, bug, of).await,
         Command::Upgrade { version } => {
