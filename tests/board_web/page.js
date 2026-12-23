@@ -132,4 +132,22 @@ const give = answer => () => ({ ok: true, json: async () => answer });
   assert.equal(asks.length, before + 4);
   await pass(30);
   assert.equal(asks.length, before + 5);
+
+  const waiting = board();
+  const work = waiting.epochs[0].last.lanes[1].cards[1];
+  const wait = "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";
+  work.machine_wait = wait;
+  work.made = [card("plant~land~1", { lane: "ship", of: "plant", machine_wait: wait })];
+  reply = give(waiting);
+  await pass(30);
+  function lights(node) {
+    if (!(node instanceof Node)) return [];
+    if (node.className === "machine") return [node.textContent];
+    return node.parts.flatMap(lights);
+  }
+  assert.deepEqual(lights(ids.epochs), [wait, wait]);
+  assert.match(page, /\.machine \{ color: light-dark\(#895500, #ffc04d\)/);
+  reply = give(board());
+  await pass(30);
+  assert.deepEqual(lights(ids.epochs), []);
 })().catch(error => { console.error(error); process.exit(1); });
