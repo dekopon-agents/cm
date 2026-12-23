@@ -363,21 +363,19 @@ impl<'a, R: BufRead, W: Write> Login<'a, R, W> {
                 ),
             };
             let answer = send(request).await.map_err(UsageError::Read)?;
-            let status = answer.status;
-            if !status.is_success() {
-                let refused = answer.refused();
-                self.say(format_args!("usage: {refused}"))?;
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    limited.get_or_insert(refused);
+            let head = answer.head.clone();
+            if !head.status.is_success() {
+                self.say(format_args!("usage: {head}"))?;
+                if head.status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    limited.get_or_insert(head);
                     continue;
                 }
-                return Err(UsageError::Read(refused).into());
+                return Err(UsageError::Read(AnswerError::Refused(head)).into());
             }
             let windows = windows(&answer.json().map_err(UsageError::Read)?);
             let names: Vec<&str> = windows.iter().map(|w| w.name.as_str()).collect();
             self.say(format_args!(
-                "usage: HTTP {}, windows: {}",
-                status.as_u16(),
+                "usage: {head}, windows: {}",
                 if names.is_empty() {
                     "none".to_owned()
                 } else {
@@ -389,7 +387,7 @@ impl<'a, R: BufRead, W: Write> Login<'a, R, W> {
             }
         }
         match limited {
-            Some(refused) => Err(UsageError::Read(refused).into()),
+            Some(head) => Err(UsageError::Read(AnswerError::Refused(head)).into()),
             None => Ok(()),
         }
     }
@@ -412,10 +410,11 @@ impl<'a, R: BufRead, W: Write> Login<'a, R, W> {
         )
         .await
         .map_err(DenialError::Unanswered)?;
-        match answer.status.as_u16() {
-            401 | 403 => Ok(answer.status),
-            _ if answer.status.is_success() => Err(DenialError::Allowed(answer.status)),
-            _ => Err(DenialError::NotShown(answer.status)),
+        let status = answer.head.status;
+        match status.as_u16() {
+            401 | 403 => Ok(status),
+            _ if status.is_success() => Err(DenialError::Allowed(status)),
+            _ => Err(DenialError::NotShown(status)),
         }
     }
 
@@ -592,37 +591,41 @@ fn recorded<T: Record>(path: &Path) -> Result<T, IdentityError> {
     Ok(record)
 }
 
-struct Answer {
+/// What is shown of any answer.
+#[derive(Clone, Debug)]
+pub struct Head {
     status: reqwest::StatusCode,
     retry_after: Option<String>,
+}
+
+struct Answer {
+    head: Head,
     body: Vec<u8>,
 }
 
 impl Answer {
-    fn refused(&self) -> AnswerError {
-        AnswerError::Refused {
-            status: self.status,
-            retry_after: self.retry_after.clone(),
-        }
-    }
-
     /// A vendor's error can echo the token it was sent, so the body of one is never shown.
     fn json(self) -> Result<Value, AnswerError> {
-        if !self.status.is_success() {
-            return Err(self.refused());
+        if !self.head.status.is_success() {
+            return Err(AnswerError::Refused(self.head));
         }
-        serde_json::from_slice(&self.body).map_err(AnswerError::NotJson)
+        serde_json::from_slice(&self.body).map_err(|cause| AnswerError::NotJson {
+            head: self.head,
+            cause,
+        })
     }
 }
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Answer, AnswerError> {
     let response = request.send().await.map_err(AnswerError::Unanswered)?;
     Ok(Answer {
-        status: response.status(),
-        retry_after: response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .map(|value| value.as_bytes().escape_ascii().to_string()),
+        head: Head {
+            status: response.status(),
+            retry_after: response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .map(|value| value.as_bytes().escape_ascii().to_string()),
+        },
         body: response
             .bytes()
             .await
@@ -700,11 +703,11 @@ pub enum StoreError {
 #[derive(Debug)]
 pub enum AnswerError {
     Unanswered(reqwest::Error),
-    Refused {
-        status: reqwest::StatusCode,
-        retry_after: Option<String>,
+    Refused(Head),
+    NotJson {
+        head: Head,
+        cause: serde_json::Error,
     },
-    NotJson(serde_json::Error),
 }
 
 impl From<Failure> for Error {
@@ -848,17 +851,20 @@ impl fmt::Display for AnswerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unanswered(cause) => f.write_str(&chain(cause)),
-            Self::Refused {
-                status,
-                retry_after,
-            } => {
-                write!(f, "HTTP {}", status.as_u16())?;
-                match retry_after {
-                    Some(value) => write!(f, ", Retry-After: {value}"),
-                    None => Ok(()),
-                }
+            Self::Refused(head) => head.fmt(f),
+            Self::NotJson { head, cause } => {
+                write!(f, "{head}: the answer is not JSON: {cause}")
             }
-            Self::NotJson(cause) => write!(f, "the answer is not JSON: {cause}"),
+        }
+    }
+}
+
+impl fmt::Display for Head {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP {}", self.status.as_u16())?;
+        match &self.retry_after {
+            Some(value) => write!(f, ", Retry-After: {value}"),
+            None => Ok(()),
         }
     }
 }

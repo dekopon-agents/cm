@@ -261,6 +261,8 @@ impl Case {
 /// One `op` process, as it saw itself.
 struct Call {
     argv: String,
+    /// `clean`, or `secret` if a variable held one. The environment itself is the caller's,
+    /// with whatever credentials their shell exports, so it is never kept.
     env: String,
     stdin: Vec<u8>,
 }
@@ -292,33 +294,43 @@ const PROFILE: &str = "GET api.anthropic.com/api/oauth/profile";
 const USAGE: &str = "GET api.anthropic.com/api/oauth/usage";
 const MESSAGES: &str = "POST api.anthropic.com/v1/messages";
 
-fn put(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
+/// What the account's own CLIs left in `home`.
+fn records(case: &Case, home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let Some(id) = case.record else {
+        return BTreeMap::new();
+    };
+    [
+        (
+            ".claude-example/.claude.json",
+            json!({"oauthAccount": {"organizationUuid": id}}),
+        ),
+        (".codex/auth.json", json!({"tokens": {"account_id": id}})),
+    ]
+    .map(|(path, record)| (home.join(path), record.to_string().into_bytes()))
+    .into()
 }
 
-/// Runs `case` with its home at `home`, keeping the stand-in's records in `scratch`.
-async fn play(case: Case, home: &Path, scratch: &Path) -> Ran {
-    if let Some(id) = case.record {
-        put(
-            &home.join(".claude-example/.claude.json"),
-            &json!({"oauthAccount": {"organizationUuid": id}}).to_string(),
-        );
-        put(
-            &home.join(".codex/auth.json"),
-            &json!({"tokens": {"account_id": id}}).to_string(),
-        );
-    }
-    let calls = scratch.join("calls");
+/// Writes the stand-in `op`, which keeps a record of each call in a folder under `calls`.
+fn stand_in(scratch: &Path, exit: u8) -> (PathBuf, PathBuf) {
+    let (op, calls) = (scratch.join("op"), scratch.join("calls"));
     std::fs::create_dir_all(&calls).unwrap();
-    let op = scratch.join("op");
-    // Written by a child, so that no other test's fork holds it open for writing.
+    let secrets = secrets().map(|secret| format!("*'{secret}'*")).join("|");
     let script = format!(
-        "#!/bin/sh\nd=$(mktemp -d '{}/XXXXXX')\nprintf '%s\\n' \"$@\" > \"$d/argv\"\nenv > \"$d/env\"\n\
-         cat > \"$d/stdin\"\ncat \"$d/stdin\"\ncat \"$d/stdin\" >&2\nexit {}\n",
+        r#"#!/bin/sh
+d=$(mktemp -d '{}/XXXXXX')
+printf '%s\n' "$@" > "$d/argv"
+case $(env) in
+    {secrets}) echo secret > "$d/env" ;;
+    *) echo clean > "$d/env" ;;
+esac
+cat > "$d/stdin"
+cat "$d/stdin"
+cat "$d/stdin" >&2
+exit {exit}
+"#,
         calls.display(),
-        case.op_exit
     );
+    // Written by a child, so that no other test's fork holds it open for writing.
     let mut child = Process::new("sh")
         .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
         .arg(&op)
@@ -332,7 +344,31 @@ async fn play(case: Case, home: &Path, scratch: &Path) -> Ran {
         .write_all(script.as_bytes())
         .unwrap();
     assert!(child.wait().unwrap().success());
+    (op, calls)
+}
 
+fn calls_in(calls: &Path) -> Vec<Call> {
+    std::fs::read_dir(calls)
+        .unwrap()
+        .map(|entry| {
+            let call = entry.unwrap().path();
+            let text = |name| std::fs::read_to_string(call.join(name)).unwrap();
+            Call {
+                argv: text("argv"),
+                env: text("env"),
+                stdin: text("stdin").into_bytes(),
+            }
+        })
+        .collect()
+}
+
+/// Runs `case` with its home at `home`, keeping the stand-in's records in `scratch`.
+async fn play(case: Case, home: &Path, scratch: &Path) -> Ran {
+    for (path, record) in records(&case, home) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, record).unwrap();
+    }
+    let (op, calls) = stand_in(scratch, case.op_exit);
     let (result, printed, seen) = tokio::task::LocalSet::new()
         .run_until(async {
             let server = serve(case.vendor).await;
@@ -360,23 +396,11 @@ async fn play(case: Case, home: &Path, scratch: &Path) -> Ran {
             (result, printed, seen)
         })
         .await;
-    let op = std::fs::read_dir(&calls)
-        .unwrap()
-        .map(|entry| {
-            let call = entry.unwrap().path();
-            let text = |name| std::fs::read_to_string(call.join(name)).unwrap();
-            Call {
-                argv: text("argv"),
-                env: text("env"),
-                stdin: text("stdin").into_bytes(),
-            }
-        })
-        .collect();
     Ran {
         result,
         printed,
         seen,
-        op,
+        op: calls_in(&calls),
     }
 }
 
@@ -596,6 +620,30 @@ async fn a_rate_limit_among_the_six_reads_fails_with_its_retry_after() {
 }
 
 #[tokio::test]
+async fn a_read_that_passes_shows_its_retry_after() {
+    let ran = ran(Case::claude().with(|c| c.vendor.usage[0].2 = Some("300"))).await;
+    assert!(ran.result.is_ok(), "{}", ran.printed);
+    let shown = "usage: HTTP 200, Retry-After: 300, windows: five_hour, seven_day\n";
+    assert!(ran.printed.contains(shown), "{}", ran.printed);
+}
+
+#[test]
+fn an_answer_that_is_not_json_shows_its_status() {
+    let answer = Answer {
+        head: Head {
+            status: reqwest::StatusCode::OK,
+            retry_after: Some("300".to_owned()),
+        },
+        body: b"<html>".to_vec(),
+    };
+    let error = answer.json().unwrap_err().to_string();
+    assert!(
+        error.starts_with("HTTP 200, Retry-After: 300: the answer is not JSON"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn an_op_that_fails_fails_the_command() {
     let ran = ran(Case::claude().with(|c| c.op_exit = 3)).await;
     assert_eq!(ran.op.len(), 1, "op is not tried again");
@@ -639,13 +687,59 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
+fn secrets() -> [String; 6] {
+    let [access, refresh, code, organisation, chatgpt] =
+        [ACCESS, REFRESH, CODE, ORGANISATION, CHATGPT].map(str::to_owned);
+    [
+        access,
+        refresh,
+        code,
+        organisation,
+        chatgpt,
+        chatgpt_access(),
+    ]
+}
+
 #[track_caller]
 fn no_secret(text: &str, place: &str) {
-    for secret in [ACCESS, REFRESH, CODE, ORGANISATION, CHATGPT] {
-        assert!(!text.contains(secret), "{secret} in {place}: {text}");
+    for secret in secrets() {
+        assert!(!text.contains(&secret), "{secret} in {place}: {text}");
     }
-    let token = chatgpt_access();
-    assert!(!text.contains(&token), "an access token in {place}: {text}");
+}
+
+/// Stands for a credential the shell that runs the tests exports.
+const EXPORTED: (&str, &str) = ("CM_TEST_EXPORTED", "exported-credential");
+
+#[track_caller]
+fn no_exported_value(root: &Path) {
+    for (path, bytes) in files(root) {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(EXPORTED.1), "in {}", path.display());
+    }
+}
+
+#[test]
+fn the_stand_in_op_tells_a_secret_in_its_environment_and_keeps_none_of_it() {
+    for (held, seen) in secrets()
+        .into_iter()
+        .map(|secret| (secret, "secret\n"))
+        .chain([("nothing of the login's".to_owned(), "clean\n")])
+    {
+        let scratch = tempfile::tempdir().unwrap();
+        let (op, calls) = stand_in(scratch.path(), 0);
+        let out = Process::new(op)
+            .env("HELD", format!("a {held} b"))
+            .env(EXPORTED.0, EXPORTED.1)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let [call] = &calls_in(&calls)[..] else {
+            panic!("one call");
+        };
+        assert_eq!(call.env, seen, "{held}");
+        no_exported_value(scratch.path());
+    }
 }
 
 const AUDIT: &str = "CM_TEST_AUTH_AUDIT";
@@ -669,6 +763,7 @@ fn a_login_goes_nowhere_but_ops_stdin() {
         // No setting of the owner's can send a login elsewhere.
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env(EXPORTED.0, EXPORTED.1)
         .output()
         .unwrap();
     let printed = [out.stdout, out.stderr].concat();
@@ -678,6 +773,7 @@ fn a_login_goes_nowhere_but_ops_stdin() {
     // The library's own prompt, on the real stderr.
     assert!(printed.contains("Enter code: ABCD-EFGH"), "{printed}");
     no_secret(&printed, "the process's output");
+    no_exported_value(scratch.path());
     assert_eq!(files(&tmp), BTreeMap::new());
 }
 
@@ -700,26 +796,21 @@ async fn audited() {
         .chain([limited_on_the_fifth()])
         .chain(failures().into_iter().map(|(_, case)| case));
     let mut spawned = 0;
+    let mut expected = BTreeMap::new();
     for (number, case) in cases.enumerate() {
         let home = home.join(number.to_string());
-        let records = usize::from(case.record.is_some()) * 2;
+        expected.extend(records(&case, &home));
         let ran = play(case, &home, &scratch.join(number.to_string())).await;
-        // The two records are the test's own: no third file, and neither is changed.
-        std::fs::create_dir_all(&home).unwrap();
-        let left = files(&home);
-        assert_eq!(left.len(), records, "{:?}", left.keys());
-        for text in left.values() {
-            let text = String::from_utf8_lossy(text);
-            assert!(!text.contains(ACCESS) && !text.contains(REFRESH), "{text}");
-        }
         no_secret(&ran.printed, "what cm printed");
         for call in &ran.op {
             no_secret(&call.argv, "op's argv");
-            no_secret(&call.env, "op's environment");
+            assert_eq!(call.env, "clean\n", "op's environment");
             spawned += 1;
         }
     }
     assert_eq!(spawned, 4, "two stored and two refused by op");
+    // The home is the working directory too. It holds the CLIs' records, unchanged, alone.
+    assert_eq!(files(&home), expected);
 }
 
 /// The library's reqwest brings ring and cm's brings aws-lc-rs. rustls panics when it must
