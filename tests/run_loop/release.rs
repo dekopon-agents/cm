@@ -5,7 +5,8 @@
 //! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
-//! seconds, is answered that much later.
+//! seconds, is answered that much later. While `silent` exists no read is answered, as when
+//! `gh` cannot connect.
 
 use super::*;
 
@@ -72,6 +73,11 @@ case "$1 $2" in
     cat "$d/graphql-$owner-$name$page.json"
     exit 0 ;;
 "api "*)
+    if [ -f "$d/silent" ]; then
+        echo "error connecting to api.example.net" >&2
+        echo "check your internet connection or https://status.example.net" >&2
+        exit 1
+    fi
     f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
     if [ -f "${f%.json}.slow" ]; then
         sleep "$(cat "${f%.json}.slow")"

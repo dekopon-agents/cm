@@ -24,6 +24,43 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## A subscription login for the API
+
+The API reads each subscription's usage with a login of its own, never the one the `claude` or
+`codex` CLI uses. `cm auth login <account>` makes that login in cm's own process, checks it and
+stores it in 1Password. It needs no token and no API, and starts no vendor program. Run it
+yourself in a terminal. It refuses without one on stdin and stderr.
+
+```sh
+cm auth login claude:example --no-store
+cm auth login claude:example
+cm auth login codex
+```
+
+For `claude:<profile>`, open the address cm prints and paste back the code. The login asks for
+the scope `user:profile` alone. For `codex`, enter the code cm prints on the page it names. cm
+then checks, in this order:
+
+1. Scopes (Claude): the vendor granted exactly what was asked.
+2. Identity: the login is in the organisation the account's own CLI is logged in to, read from
+   `~/.claude-<profile>/.claude.json` or `~/.codex/auth.json`.
+3. Usage: one read, with the User-Agent the API sends, answers with a five-hour or a weekly
+   window. cm prints the windows' names and no numbers.
+4. Denial (Claude): a one-token model request is refused with 401 or 403.
+
+The first check that fails is named, the login is dropped and cm exits non-zero. No token,
+organisation id or account id is printed.
+
+`--no-store` starts no `op` and drops the login at the end. It reads usage six times, ten
+seconds apart, and fails if any read is rate limited.
+
+Otherwise cm starts `op item edit cm-api-login-<name> --vault cm-api` once, which asks for one
+Touch ID, with the whole item as JSON on its stdin. In the name `:` becomes `-`, so
+`claude:example` is `cm-api-login-claude-example`. The item, a Secure Note whose concealed field
+`credential` holds the login, must already exist. cm keeps no copy. It prints the first 8 hex
+digits of the stored document's SHA-256 and the reload command to run next. The reload's answer
+shows the same digits once the API holds the login.
+
 ## Ideas
 
 `cm idea register --at <commit> <file>...` reads the files at a commit on `origin/main` with
@@ -698,25 +735,43 @@ if `main` moved, then `merge` at the head. A run of the same dispatch already ma
 queued or running for the branch, is followed instead of dispatching. A failed render check (a
 release that needs a config change in the deploy repository) stops the deploy there.
 
-After the merge, the live check, within 30 minutes of the pull request's `merged_at`. A step
-that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
-deploy fails at the first step that does not hold, with what it saw or why it could not read it.
+After the merge, the live check, within 30 minutes of looking from the pull request's
+`merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
+30 minutes are spent, the deploy fails at the first step that does not hold, with what it saw or
+why it could not read it.
+
+Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
+or when Argo CD or the forge gave no answer at all (no connection, or no whole answer in time) is
+left out, and a pass with no answer never fails the deploy. An answer that refuses, such as a 403
+or a 502, or that cannot be read still counts. The wait between two passes counts when both looked
+and were answered, up to `--every`. So a loop held from its deploys, by a named run or by settings
+that do not read, does not use up the time.
 
 1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
    line whose pin file still holds every pin line of the release. If this step still waits
    after a minute, the loop refreshes the parent once.
 2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
    For a chart, that operation must have used the new version. An operation still running on
-   the old chart while the spec names the new one for 2 minutes is terminated once.
-3. Every image of every pod in the deployed app's resource tree is the pinned digest.
+   the old chart while the spec names the new one for 2 minutes is terminated once. In an app of
+   several charts, the release's is the one whose version in the spec is the release's.
+   An app that has sources, every one a chart, shows no commit. It must instead be Synced with
+   its spec and its synced revision both at the release's chart version (its core version for a
+   release without a chart), and `status.sync.comparedTo` must hold the sources the spec names
+   now, values included.
+3. In the deployed app's resource tree, every pod image from the repository that `image` names is
+   the pinned digest, and at least one pod runs it. Images from other repositories, such as an
+   init container's or a scheduled job's, are ignored. Repositories are compared as written.
 4. The probe workflow's push run for the merge commit succeeded.
 5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
    body `{"text": check_text, "timestamp": <Unix seconds>}`, answers
    exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. Any other
    answer, a redirect included (neither Argo CD's nor the check's is followed), fails the step,
    and the notice names the status and the body's `outcome` and `errorType`; the reply's text never
-   comes back. The request runs beside the loop's passes, and a loop stopped while it is open
-   fails the step as `no answer`.
+   comes back. The request runs beside the loop's passes, and the time it is open is not taken
+   from the 30 minutes. A request cut off because the loop stopped or handed over to a newer `cm`
+   is made once more, after steps 1 to 4 hold again; while the gateway answers that one `busy`, it
+   is tried again within the time left, then fails the step. A second cut fails the step as
+   `no answer`.
 
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
@@ -926,25 +981,6 @@ progress. A cancel is refused when the card, or with `--dependents cancel` a car
 it, is working, submitted, or planned with an earlier submission; a bug, which closes the open
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
-
-### The cards beside a new card
-
-Before `cm card create` pushes or registers anything, it lists every live work card of the new
-card's repository, in every lane of every epoch the line check above reads. An epoch whose
-board can't be read stops the registration. Each card's repository is the `repo` of its file,
-read at the commit its reference pins from `<cards folder>/<its epoch>/<card>.md`; a file that
-can't be read lists the card as "repository unknown". Gate and bug cards are not listed, and an
-`owner-question` or `credential` card is not checked.
-
-A planned card that was never submitted, off the `owner` and `mac` lanes, is one to answer,
-marked with the facts that usually decide it (another epoch or lane, waits on a bug card, moved
-ahead, a triage child, a takeover, relied on by other cards). Fold it, name it in the new card's
-`relies_on`, or answer it with `--alone <id>="<why>"` (`--alone <id>,<id>="<why>"` for several,
-`<epoch>:<card>` for a card of another epoch). Working and submitted cards, planned cards with a
-pull request in flight, and `owner` and `mac` lane cards are shown and need no answer. While one
-card to answer is unanswered, or an `--alone` names none of them, nothing is registered. A
-registration that goes ahead prints both groups in full first, and the commit cm makes lists
-each answer and the ids of the cards shown.
 
 ### Traces
 
