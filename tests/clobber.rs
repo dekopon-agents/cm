@@ -179,6 +179,7 @@ impl History {
                 format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
             )
             .env("CM_CARDS_DIR", root.join("ledger/work/cards"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
             .env("CM_MODEL", "test-model")
             .env("CM_SKILL_REVISION", "revision-2")
             .args([
@@ -290,6 +291,85 @@ fn packet_traces_only_rewritten_hunks_and_pinned_cards() {
             .iter()
             .all(|r| r.method == "GET" && claims(r)["scope"] == "read")
     );
+}
+
+#[test]
+fn packet_reads_the_later_card_in_the_epoch_it_shipped_in() {
+    let h = History::new();
+    let ledger = h.dir.path().join("ledger/work");
+    let pin = commit(
+        &ledger,
+        &[("cards/next/second.md", "The next epoch's request")],
+        "next epoch",
+    );
+    let (first, list) = (h.first.clone(), listed(&h.row));
+    let mut shipped = card("second", &pin, "The next epoch's request");
+    shipped["merge_commit"] = h.row["candidate"]["clobbering_commit"].clone();
+    // The same id in the landed card's own epoch, moved on, shipped as another commit, or
+    // shipped by force, which leaves no commit in cm.
+    for (state, merge) in [
+        ("cancelled", Value::Null),
+        ("shipped", json!("1".repeat(40))),
+        ("shipped", Value::Null),
+    ] {
+        let mut other = h.second.clone();
+        other["line"]["state"] = json!(state);
+        if !merge.is_null() {
+            other["merge_commit"] = merge;
+        }
+        token(&h.dir.path().join("tokens"), "next", "read", None);
+        let (list, first, shipped) = (list.clone(), first.clone(), shipped.clone());
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            LIST => (200, list.to_string()),
+            "/v1/epochs/demo/cards/first" => (200, first.to_string()),
+            "/v1/epochs/demo/cards/second" => (200, other.to_string()),
+            "/v1/epochs/next/cards/second" => (200, shipped.to_string()),
+            _ => (404, problem("no_such_card", "missing")),
+        });
+        let value = h.packet(&api);
+        let packet = value["packet"].as_str().unwrap();
+        assert!(packet.contains("The next epoch's request"), "{packet}");
+        assert!(!packet.contains("Replacement request"), "{packet}");
+    }
+}
+
+#[test]
+fn packet_leaves_out_the_paths_the_scan_ignores() {
+    let h = History::new();
+    let config = h.dir.path().join("config/cm");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings.toml"),
+        "[clobber.ignore]\n\"o/r\" = [\"new name\"]\n",
+    )
+    .unwrap();
+    let out = h.run(&h.api(200), "packet", &[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("no rewritten lines"),
+        "{:?}",
+        text(&out)
+    );
+}
+
+#[test]
+fn packet_leaves_out_lines_the_card_only_moved() {
+    let mut h = History::new();
+    let base = std::fs::read_to_string(h.work.join("new name")).unwrap();
+    let moved = "context 8\ncontext 9\ncontext 10\n";
+    let landed = commit(
+        &h.work,
+        &[
+            ("new name", &base.replace(moved, "")),
+            ("split", &format!("{moved}fresh one\nfresh two\n")),
+        ],
+        "split",
+    );
+    let later = commit(&h.work, &[("split", "unlike\n")], "rewrite");
+    h.row = record(&landed, &later);
+    let value = h.packet(&h.api(200));
+    let packet = value["packet"].as_str().unwrap();
+    assert!(packet.contains(&format!("\nsplit:4-5@{landed}\nsplit:4-5@{landed}\n")));
 }
 
 #[test]

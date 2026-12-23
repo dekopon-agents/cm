@@ -107,13 +107,13 @@ fn a_matching_release_replaces_the_binary() {
 }
 
 #[test]
-fn with_no_version_the_api_names_the_oldest_it_accepts() {
+fn with_no_version_the_api_names_the_oldest_it_accepts_whatever_else_it_answers() {
     let (archive, name, listed) = release("0.20.4", b"#!/bin/sh\necho min\n");
     let releases = serve(archive, name, listed);
     let api = StandIn::start(|_, _| {
         (
             200,
-            r#"{"version":"0.1.3","schema":1,"open":[],"min_client":"0.20.4"}"#.to_owned(),
+            r#"{"version":2,"schema":1,"a_newer_key":{},"min_client":"0.20.4"}"#.to_owned(),
         )
     });
     let (_dir, binary) = installed();

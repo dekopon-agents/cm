@@ -38,6 +38,14 @@ pub fn version(text: &str) -> Result<String, Error> {
     }
 }
 
+/// All `cm upgrade` reads of the API's health. The check of an answer against the document,
+/// which every other read keeps, would stop the old cm that needs the upgrade at the first
+/// key added since it was built.
+#[derive(serde::Deserialize)]
+struct Oldest {
+    min_client: String,
+}
+
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, Error> {
     let answer = http
         .get(url)
@@ -88,9 +96,13 @@ pub async fn upgrade(version: Option<String>) -> Result<(String, PathBuf), Error
     let version = match version {
         Some(v) => self::version(&v)?,
         None => {
-            let client = crate::api::client(None)?;
-            let health = crate::api::call("get_health", client.get_health()).await?;
-            self::version(&health.min_client)?
+            const OPERATION: &str = "GET /health";
+            let body = crate::api::raw(OPERATION, "/health").await?;
+            let oldest: Oldest = serde_json::from_slice(&body).map_err(|e| Error::BadReply {
+                operation: OPERATION,
+                why: e.to_string(),
+            })?;
+            self::version(&oldest.min_client)?
         }
     };
     let releases = std::env::var("CM_RELEASES").unwrap_or_else(|_| RELEASES.to_owned());

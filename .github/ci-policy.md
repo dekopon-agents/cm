@@ -36,6 +36,12 @@ only earlier queued or running CI runs of that PR with a different head. For tha
 supply `number`, `run_number`, `head_sha` and `active_runs` from the same repository.
 A direct-main repository must continue validating pushes.
 
+The [Mac tests](workflows/mac.yml) are outside this comparison. They run on pull requests and
+main, and are skipped in the queue, so a queue run proves nothing about them. Keep them out of
+`ci.yml`: a release calls it, and GitHub can skip every job that needs a called workflow when
+[one job inside it was skipped](https://github.com/orgs/community/discussions/189172). Omitting
+the main CI run leaves the Mac run on main, the only one that saves the Mac cache.
+
 ## Evidence to collect before deciding
 
 Use a trusted operator export for one event at a time. The fixture shows the normalized fields.
@@ -48,6 +54,8 @@ section. A later successful rerun cannot justify an earlier skip.
    to a commit. In `checkout`, record that SHA, its merge base with origin/main and the version
    string under the package's manifest path. For example, `refs/tags/cm-ci-0.1.0` requires
    `"cm-ci/Cargo.toml": "0.1.0"`. A `cm-0.22.0` tag requires `"Cargo.toml": "0.22.0"`.
+   A `cm` tag may sit on a commit that only puts the version on top of main. Record that
+   commit's `parents` and `changed_files` too.
    The candidate runs the existing checkout and version job first. Bad versions or ancestry
    stop there. A valid tag needs only the queue proof below to omit the callable job.
    Otherwise the build needs both version and successful callable CI. Each build still checks

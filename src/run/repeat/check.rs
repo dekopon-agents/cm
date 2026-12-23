@@ -7,9 +7,7 @@ use std::process::ExitCode;
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use super::{
-    Account, AccountEntries, Gate, Profile, WorkerGate, profile, read_lanes, read_settings,
-};
+use super::{AccountEntries, Login, WorkerGate, logins, read_lanes, read_settings};
 use crate::api::{
     self,
     types::{
@@ -38,6 +36,9 @@ pub(crate) struct CheckDraft {
     base: Option<Oid>,
     /// Runner settings. [repositories] maps the card's repo to its origin. cm fills
     /// {model} and {effort} in the [harnesses] command selected by the API.
+    /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
+    /// and weekly windows.
+    /// push_through affects only the weekly limit.
     #[arg(long)]
     settings: PathBuf,
 }
@@ -48,7 +49,7 @@ struct Judge {
     pins: Vec<Pin>,
     lane: Id,
     command: Vec<String>,
-    profile: Option<Profile<String>>,
+    logins: Vec<Login<String>>,
     overrides: AccountEntries,
 }
 
@@ -182,29 +183,21 @@ impl CheckDraft {
         } else {
             "preflight".parse().map_err(Error::Input)?
         };
-        let name = settings
-            .lane(lane.as_str())
-            .and_then(|l| l.profile.as_deref());
         let command = settings.command(&engine.harness, &engine.model, &engine.effort);
-        let profile = Account::for_harness(&engine.harness, name)
-            .map_err(|error| Error::Input(error.to_string()))
-            .and_then(profile::<String>);
+        let logins = logins(&engine.harness, settings.named(lane.as_str()));
         let overrides = settings.overrides(&self.settings);
-        let (command, profile, overrides) = match (command, profile, overrides) {
-            (Some(command), Ok(profile), Ok(overrides)) => (command, profile, overrides),
-            (command, profile, overrides) => {
+        let (command, logins, overrides) = match (command, logins, overrides) {
+            (Some(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
+            (command, logins, overrides) => {
                 return Err(Error::WorkerSettings {
                     lane,
-                    problems: [
-                        command.is_none().then(|| {
-                            format!("harness {} has no command in settings", engine.harness)
-                        }),
-                        profile.err().map(|e| e.to_string()),
-                        overrides.err().map(|e| e.to_string()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                    problems: command
+                        .is_none()
+                        .then(|| format!("harness {} has no command in settings", engine.harness))
+                        .into_iter()
+                        .chain(logins.err().into_iter().flatten())
+                        .chain(overrides.err().map(|e| e.to_string()))
+                        .collect(),
                 });
             }
         };
@@ -214,7 +207,7 @@ impl CheckDraft {
             pins: made.pins,
             lane,
             command,
-            profile,
+            logins,
             overrides,
         };
         worktree::lay_out_packet(dir, CardKind::Preflight, &made.packet)?;
@@ -280,39 +273,33 @@ impl Judge {
             pins,
             lane,
             command,
-            profile,
+            logins,
             overrides,
         } = self;
-        let account = super::account_for(profile.as_ref());
-        let key = account.to_string();
-        let path = profile.as_ref().map(|p| p.path.as_path());
+        let gate = WorkerGate::open(&logins, &overrides);
+        if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
+            return Err(Error::Input("draft check interrupted".into()));
+        }
+        // Skip capture for checks already held. Recheck the same reading
+        // just before spawn since capture and watcher setup can block.
+        let Some(login) = gate.login() else {
+            return Err(gate.refusal(&lane));
+        };
+        let account = login.account().to_string();
         let launch = Launch {
             epoch: epoch.as_str(),
             lane: lane.as_str(),
             card_kind: Some(CardKind::Preflight),
             id: None,
             card: None,
-            account: Some(&key),
+            account: Some(&account),
         };
         let trace = Span::new("cm.card.check", launch);
-        let mut gate = WorkerGate {
-            account,
-            until: overrides.push_through.get(&key),
-            gate: Gate::manual(account, path, overrides.gauge_override.get(&key)),
-        };
-        if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
-            return Err(Error::Input("draft check interrupted".into()));
-        }
-        // Skip capture for checks already held. Recheck the same reading
-        // just before spawn since capture and watcher setup can block.
-        if matches!(gate.permission(), super::Permission::Hold) {
-            return Err(gate.held(&lane));
-        }
         let mut announce = None;
         let run = harness::ran(
             dir,
             &command,
-            path,
+            login.dir(),
             &trace,
             launch,
             Ends::Draft {

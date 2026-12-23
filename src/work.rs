@@ -4,9 +4,12 @@
 //! `work` is one worker start to finish: the claim, the worker's command, and the report.
 
 pub(crate) mod answer;
+pub(crate) mod ended;
 
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +20,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
+use crate::reason::{Decision, Flag, Reason};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
@@ -41,9 +45,6 @@ pub struct ClaimArgs {
     /// Put this worktree on the card's commit and lay out `.cm/` there.
     #[arg(long, requires = "card")]
     worktree: Option<PathBuf>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long, requires = "worktree")]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long, requires = "worktree")]
@@ -236,11 +237,11 @@ impl Report {
         }
     }
 
-    pub(crate) fn setup_release(reason: String) -> Self {
+    pub(crate) fn setup_release(reason: String, usage: Option<types::Usage>) -> Self {
         Self::Release {
             body: types::ReleaseBody {
                 reason,
-                usage: None,
+                usage,
                 setup: Some(true),
             },
         }
@@ -300,6 +301,34 @@ impl Unsent {
             .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
+    /// Sends the report as it was kept, for up to `patience`. A receipt or an
+    /// [`Error::Refused`] is the API's final answer; on any other error it stays kept.
+    async fn send(&self, patience: Duration) -> Result<types::Written, Error> {
+        let held = Held::Bare {
+            epoch: self.epoch.clone(),
+            lane: self.lane.clone(),
+            claim: self.claim.clone(),
+            launch: Some(self.launch.clone()),
+            card_kind: self.card_kind,
+        };
+        let launch = telemetry::Launch {
+            card: Some(&self.card),
+            ..held.launch(self.account.as_deref())
+        };
+        // The span is reserved inside the saved trace, so it continues that trace.
+        let sent = async {
+            let trace = Reserved::new();
+            answered(&held, self.signer, &self.report, launch, &trace, patience).await
+        };
+        self.trace.scope(sent).await
+    }
+
+    /// Removes the report from `dir` once its answer is final.
+    fn remove(dir: &Path) -> Result<(), Error> {
+        let path = dir.join(worktree::UNSENT);
+        std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))
+    }
+
     /// Writes the report beside its place, then publishes the synced file without replacing
     /// a prior report. A partial write does not stop the folder from being used again.
     fn keep(&self, dir: &Path) -> Result<PathBuf, Error> {
@@ -350,7 +379,7 @@ fn left(card: &str, report: &Report) {
     eprintln!("cm: card {card}: {said}");
 }
 
-/// Sends `report` until the API answers it, each call for up to the patience. A submission
+/// Sends `report` until the API answers it, each call for up to `patience`. A submission
 /// naming adopted files the store was not given is answered `unregistered`, which the API
 /// gives only to the card's open claim and which writes nothing: each file is registered under
 /// the claim, and the same body is sent again. A registration refused `not_holder` means the
@@ -362,8 +391,11 @@ async fn answered(
     report: &Report,
     launch: telemetry::Launch<'_>,
     trace: &Reserved,
+    patience: Duration,
 ) -> Result<types::Written, Error> {
-    let result = trace.scope(send_report(held, signer, report)).await;
+    let result = trace
+        .scope(send_report(held, signer, report, patience))
+        .await;
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
             types::Receipt::Released(receipt) => Some(receipt.card.as_str()),
@@ -426,8 +458,9 @@ async fn send_report(
     held: &Held,
     signer: Signer,
     report: &Report,
+    patience: Duration,
 ) -> Result<types::Written, Error> {
-    let once = || api::patiently(|| report.send(held, signer));
+    let once = || api::within(patience, || report.send(held, signer));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],
@@ -437,7 +470,7 @@ async fn send_report(
             if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
         {
             for adopted in files {
-                let registered = api::patiently(|| {
+                let registered = api::within(patience, || {
                     let work = held.client(Signer::Lane)?;
                     Ok(async move {
                         call!(
@@ -485,7 +518,8 @@ pub(crate) async fn deliver_ship(
         card: Some(card),
         ..held.launch(None)
     };
-    answered(held, Signer::Lane, &report, launch, &Reserved::new()).await
+    let trace = Reserved::new();
+    answered(held, Signer::Lane, &report, launch, &trace, api::patience()).await
 }
 
 /// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
@@ -499,9 +533,9 @@ async fn delivered(
     let Held::Worktree { dir, file } = held else {
         let account = telemetry::account();
         let launch = held.launch(account.as_deref());
-        return answered(held, signer, &report, launch, &Reserved::new()).await;
+        let trace = Reserved::new();
+        return answered(held, signer, &report, launch, &trace, api::patience()).await;
     };
-    worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
         dir: Some(dir),
         launch: &file.launch,
@@ -530,7 +564,7 @@ async fn delivered_in(
         ..held.launch(account.as_deref())
     };
     let trace = Reserved::new();
-    let error = match answered(held, signer, &report, launch, &trace).await {
+    let error = match answered(held, signer, &report, launch, &trace, api::patience()).await {
         Err(error) => error,
         answer => return answer,
     };
@@ -814,11 +848,10 @@ impl CloneOrigins {
         self.origin(self.base_repository.as_deref())
     }
 
-    fn check_base(&self, repository: Option<&str>) -> Result<(), Error> {
+    fn check_base(&self, repository: Option<&str>, base_origin: &str) -> Result<(), Error> {
         let Some(repository) = repository else {
             return Ok(());
         };
-        let base_origin = self.base_origin();
         let origin = self.origin(Some(repository));
         if origin != base_origin {
             return Err(Error::BaseOriginMismatch {
@@ -836,7 +869,8 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
-    account: Option<&'a str>,
+    /// A manual worker's, whose account is picked only as its first request is sent.
+    plan: Option<&'a WorkerPlan>,
     trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
     status: Option<&'a Path>,
@@ -892,6 +926,10 @@ impl ClaimRequest<'_> {
                 })
             }))
             .await;
+        let account = self
+            .plan
+            .and_then(WorkerPlan::configured_account)
+            .or_else(telemetry::account);
         self.trace.answered(
             telemetry::Launch {
                 epoch: epoch.as_str(),
@@ -899,7 +937,7 @@ impl ClaimRequest<'_> {
                 card: None,
                 card_kind: None,
                 lane: lane.as_str(),
-                account: self.account,
+                account: account.as_deref(),
             },
             body.card.as_deref(),
             &reply,
@@ -976,35 +1014,109 @@ impl ClaimRequest<'_> {
         stopped(&held, error, Stop::Work(None)).await
     }
 
+    /// A prior claim is authoritative. For a new preflight, only change the
+    /// usual claim order when its pinned subject maps to another origin.
+    async fn preflight_origin<'a>(
+        &self,
+        origins: &'a CloneOrigins,
+        mode: Take<'_>,
+    ) -> Result<Option<&'a str>, Error> {
+        let (Take::LoopWorker, Some(card), Some(ledger)) =
+            (mode, self.card, origins.ledger.as_deref())
+        else {
+            return Ok(None);
+        };
+        // A custom lane can serve preflight gates too. Confirm the role
+        // in the view before following the subject.
+        if origins.base_repository.is_some()
+            || !(same(self.lane.as_str(), "preflight")
+                || card.as_str().to_ascii_lowercase().contains("~pre~"))
+        {
+            return Ok(None);
+        }
+        let gate = crate::plan::view(self.epoch, card).await?;
+        let types::RoleView::PreflightView(preflight) = gate.detail.role else {
+            return Ok(None);
+        };
+        let subject: Id = gate
+            .line
+            .subject
+            .ok_or_else(|| Error::BadReply {
+                operation: "get_card",
+                why: format!("preflight {card} has no subject"),
+            })?
+            .parse()
+            .map_err(Error::Input)?;
+        let view = crate::plan::view(self.epoch, &subject).await?;
+        let types::RoleView::WorkView(work) = view.detail.role else {
+            return Ok(None);
+        };
+        if work.pin != preflight.pin {
+            return Ok(None);
+        }
+        let repo = pinned_repository(
+            origins.origin(Some(ledger)),
+            self.epoch,
+            &subject,
+            &work.file,
+        )?;
+        let origin = origins.origin(repo.as_deref());
+        Ok((origin != origins.fallback).then_some(origin))
+    }
+
+    /// Keep the origin with the tip we sent so the claim's actual target
+    /// is checked against the clone, even if the subject changed meanwhile.
+    async fn send_for_clone<'a>(
+        &mut self,
+        dir: &Path,
+        origins: &'a CloneOrigins,
+        mode: Take<'_>,
+    ) -> Result<(Option<types::ClaimReply>, Option<(&'a str, Oid)>), Error> {
+        let preflight = self
+            .preflight_origin(origins, mode)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "cm: launch {}: cannot determine preflight origin: {error}",
+                    self.launch
+                );
+                None
+            });
+        let origin = match preflight {
+            Some(origin) => origin,
+            None => match self.send(None, None).await {
+                Err(Error::Refused(types::Problem::Plain(problem)))
+                    if problem.code == types::ProblemPlainCode::NoBase
+                        && !same(self.lane.as_str(), worktree::MERGE) =>
+                {
+                    // The refusal wrote nothing. Keep the launch and retry with a client base.
+                    eprintln!(
+                        "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
+                        self.launch,
+                        types::Problem::Plain(problem)
+                    );
+                    origins.base_origin()
+                }
+                reply => return Ok((reply?, None)),
+            },
+        };
+        let (main, fresh) = mode
+            .clone_into(dir, origin)
+            .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
+            .inspect_err(|error| {
+                setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
+            })?;
+        let reply = self.send(Some(main.to_string()), fresh).await?;
+        Ok((reply, Some((origin, main))))
+    }
+
     async fn claim_then_clone(
         &mut self,
         dir: &Path,
-        reap: &[String],
         origins: &CloneOrigins,
         mode: Take<'_>,
-        status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, client_tip) = match self.send(None, None).await {
-            Err(Error::Refused(types::Problem::Plain(problem)))
-                if problem.code == types::ProblemPlainCode::NoBase
-                    && !same(self.lane.as_str(), worktree::MERGE) =>
-            {
-                // The refusal wrote nothing. Keep the launch and retry with a client base.
-                eprintln!(
-                    "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
-                    self.launch,
-                    types::Problem::Plain(problem)
-                );
-                let (main, fresh) = mode
-                    .clone_into(dir, origins.base_origin())
-                    .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
-                    .inspect_err(|error| {
-                        setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
-                    })?;
-                (self.send(Some(main.to_string()), fresh).await?, Some(main))
-            }
-            reply => (reply?, None),
-        };
+        let (reply, client_tip) = self.send_for_clone(dir, origins, mode).await?;
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
@@ -1030,12 +1142,12 @@ impl ClaimRequest<'_> {
                     why: Box::new(why),
                 };
                 match client_tip {
-                    Some(main) => origins
-                        .check_base(repository)
+                    Some((base_origin, main)) => origins
+                        .check_base(repository, base_origin)
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
                     None => match clone_after_claim(dir, origin, mode) {
-                        Ok(()) => ready_tip(dir, reap, mode)
+                        Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
                             .map_err(|why| (clone_setup(why), Some(dir))),
                         Err((why, site)) => Err((clone_setup(why), site)),
@@ -1056,7 +1168,7 @@ impl ClaimRequest<'_> {
                     },
                     _ => Setup::failed(Stage::AfterClaim, &error),
                 };
-                setup::publish(status, &outcome);
+                setup::publish(self.status, &outcome);
                 let held = Held::Bare {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
@@ -1073,6 +1185,60 @@ impl ClaimRequest<'_> {
             }
         }
     }
+}
+
+/// The ledger setting names an origin, not the cards directory. Find the
+/// subject in the pinned tree and only trust the bytes the API registered.
+fn pinned_repository(
+    ledger: &str,
+    epoch: &Id,
+    subject: &Id,
+    pin: &types::Pin,
+) -> Result<Option<String>, Error> {
+    let (_, commit) = pin
+        .reference
+        .rsplit_once('@')
+        .ok_or_else(|| Error::BadReply {
+            operation: "get_card",
+            why: format!("the file pin {} names no commit", pin.reference),
+        })?;
+    let commit = Oid::parse(commit).map_err(Error::Input)?;
+    let scratch;
+    let root = if Path::new(ledger).is_absolute() {
+        PathBuf::from(ledger)
+    } else {
+        scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+        let dir = scratch.path().join("ledger");
+        worktree::clone_for_work(&dir, ledger)?;
+        dir
+    };
+    let names = crate::git::bytes(
+        &root,
+        &[
+            "ls-tree",
+            "-rz",
+            "--full-tree",
+            "--name-only",
+            commit.as_str(),
+        ],
+    )?;
+    let suffix = format!("{epoch}/{subject}.md");
+    for name in names.split(|b| *b == 0) {
+        let path = Path::new(std::ffi::OsStr::from_bytes(name));
+        if !path.ends_with(&suffix) {
+            continue;
+        }
+        let path = std::str::from_utf8(name).map_err(|e| Error::Input(e.to_string()))?;
+        let file = crate::git::revision(&root, path, &commit)?;
+        if file.hash.eq_ignore_ascii_case(&pin.hash) {
+            return crate::plan::Header::read(&file.text)
+                .map(|header| header.repo)
+                .map_err(|why| Error::Input(format!("{path} at {commit}: {why}")));
+        }
+    }
+    Err(Error::Input(format!(
+        "no {suffix} at {commit} matches its registered hash"
+    )))
 }
 
 /// Whether a claim reviews a bug card's `replace`. Its commit holds the successor's card
@@ -1120,8 +1286,8 @@ fn clone_after_claim<'a>(
     })
 }
 
-fn ready_tip(dir: &Path, reap: &[String], mode: Take<'_>) -> Result<Oid, Error> {
-    worktree::ready(dir, reap, mode.manual())?;
+fn ready_tip(dir: &Path) -> Result<Oid, Error> {
+    worktree::ready(dir)?;
     crate::git::main_tip(dir)
 }
 
@@ -1194,7 +1360,7 @@ async fn take(
         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
     };
     let pending_checkout = match existing {
-        Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
+        Some(dir) => worktree::ready(dir).inspect_err(before_claim)?,
         None => manual && clone.is_some(),
     };
     // Both a printed retry and a hand claim can reach a pending clone while
@@ -1211,7 +1377,6 @@ async fn take(
             .inspect_err(before_claim)
     };
     let mut tip = if manual { None } else { main_tip()? };
-    let account = telemetry::account();
     let start = if let Launch::New(_) = launch {
         let trace = Reserved::new();
         if let Err(error) = trace.scope(launch.record(epoch, &args.lane, mode)).await {
@@ -1231,12 +1396,11 @@ async fn take(
     if manual {
         tip = main_tip()?;
     }
-    let resume = match (launch, mode) {
-        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan)) => {
-            Some(plan)
-        }
-        _ => None,
+    let plan = match mode {
+        Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan) => Some(plan),
+        Take::Claim | Take::LoopWorker => None,
     };
+    let resume = plan.filter(|_| matches!(launch, Launch::Recorded(_)));
     let launch = launch.id();
     let mut request = ClaimRequest {
         trace: telemetry::Claim::new(start),
@@ -1247,14 +1411,10 @@ async fn take(
         lane: &args.lane,
         launch,
         card: args.card.as_ref(),
-        account: account.as_deref(),
+        plan,
     };
     let acquired = match clone {
-        Some((dir, origins)) => {
-            request
-                .claim_then_clone(dir, &args.reap, origins, mode, status)
-                .await
-        }
+        Some((dir, origins)) => request.claim_then_clone(dir, origins, mode).await,
         None => {
             let base = tip
                 .as_ref()
@@ -1289,7 +1449,7 @@ async fn take(
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
-            reap: args.reap.clone(),
+            reap: Vec::new(),
             tip: main.clone(),
             direct: args.direct,
             card: claimed.card.clone(),
@@ -1325,7 +1485,10 @@ async fn take(
                     && let Some(WorkerClone::Pending(origins)) = &plan.clone
                 {
                     origins
-                        .check_base(file.target.as_ref().map(|t| t.repository.as_str()))
+                        .check_base(
+                            file.target.as_ref().map(|t| t.repository.as_str()),
+                            origins.base_origin(),
+                        )
                         .map_err(Preparation::Setup)?;
                 }
                 // Main may have moved since this launch first sent its client base.
@@ -1369,11 +1532,6 @@ async fn take(
             if !already_laid {
                 merge_tip =
                     worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
-                if pending {
-                    args.reap
-                        .iter()
-                        .try_for_each(|path| worktree::reapable(dir, path))?;
-                }
                 worktree::lay_out(dir, &file, packet)?;
             }
             if pending {
@@ -1395,7 +1553,7 @@ async fn take(
                 }
                 Preparation::Setup(error) => {
                     setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
-                    let report = Report::setup_release(reason(&error));
+                    let report = Report::setup_release(reason(&error), None);
                     (error, report)
                 }
             };
@@ -1403,8 +1561,6 @@ async fn take(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
             );
-            // Setup may not have written the claim file. Leave any existing work alone.
-            file.reap.clear();
             let held = Held::Worktree {
                 dir: dir.clone(),
                 file: Box::new(file),
@@ -1417,7 +1573,11 @@ async fn take(
             delivered(&held, Signer::Lane, report, kept).await?;
             return Err(error);
         }
-        setup::publish(status, &Setup::Ready);
+        let setup = match file.card_kind {
+            CardKind::Preflight | CardKind::Review | CardKind::Ship => Setup::Reading,
+            _ => Setup::Ready,
+        };
+        setup::publish(status, &setup);
     }
     Ok(Taken {
         merge_tip,
@@ -1552,7 +1712,12 @@ fn pin(adopted: &Adopted) -> types::Pin {
 /// push of `head` may have landed, saying so with the one command that finishes.
 enum Pushing {
     Stop(Error),
-    Unsure { said: Error, head: Oid },
+    /// The card was cancelled, so nothing is pushed or reported.
+    Cancelled,
+    Unsure {
+        said: Error,
+        head: Oid,
+    },
 }
 
 impl From<Error> for Pushing {
@@ -1569,17 +1734,71 @@ type Worked = (types::RevisionBody, Vec<Adopted>, Option<Oid>);
 /// on main.
 type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 
+/// What `cm work` knows of a push. A `cm submit` by hand knows none of it.
+#[derive(Clone, Copy, Default)]
+struct Bounds<'a> {
+    /// Where a merge card's branch stood when its clone was made.
+    merge_tip: Option<&'a Oid>,
+    /// When the reads before the push are no longer tried again. With none they are made once.
+    until: Option<u64>,
+    /// The file the loop makes once the card is cancelled.
+    cancellation: Option<&'a Path>,
+}
+
+impl Bounds<'_> {
+    /// Stops a push for a card that was cancelled since its harness ended.
+    fn uncancelled(&self) -> Result<(), Pushing> {
+        match cancelled(self.cancellation)? {
+            true => Err(Pushing::Cancelled),
+            false => Ok(()),
+        }
+    }
+
+    /// Makes a read the push waits on again while its command fails, as it does without a
+    /// network, up to `until` or the card's cancellation. What the read answered is final, a
+    /// refusal cm makes of it included.
+    async fn reread<T>(&self, read: impl Fn() -> Result<T, Error>) -> Result<T, Pushing> {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            let answer = read();
+            self.uncancelled()?;
+            match answer {
+                Err(error @ Error::Tool { .. })
+                    if self
+                        .until
+                        .is_some_and(|end| crate::tokens::now() + wait.as_secs() < end) =>
+                {
+                    eprintln!("cm: {error}; trying again in {}s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    self.uncancelled()?;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
+                answer => return Ok(answer?),
+            }
+        }
+    }
+}
+
+/// Whether the loop has made the file that says the card was cancelled.
+fn cancelled(marker: Option<&Path>) -> Result<bool, Error> {
+    match marker {
+        Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
+        None => Ok(false),
+    }
+}
+
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
 /// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
 /// comes before the push. Once a direct push may have landed, a failure ends with the one
-/// command that finishes; a plain submit never picks up from an earlier one.
-fn worked(
+/// command that finishes; a plain submit never picks up from an earlier one. On a pull-request
+/// card the reads of main and of the pull request are tried again ([`Bounds::reread`]).
+async fn worked(
     dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: Vec<Adopt>,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> Result<Worked, Pushing> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
@@ -1595,7 +1814,9 @@ fn worked(
     public(summary)?;
     let place = file.place()?;
     let merge = match &place {
-        Place::Merge(_, accepted) => Some((accepted, merge_tip.ok_or(Error::MergeNeedsLoop)?)),
+        Place::Merge(_, accepted) => {
+            Some((accepted, bounds.merge_tip.ok_or(Error::MergeNeedsLoop)?))
+        }
         _ => None,
     };
     let branch = match &place {
@@ -1613,7 +1834,7 @@ fn worked(
             }
             worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
-            let tip = crate::git::main_tip(dir)?;
+            let tip = bounds.reread(|| crate::git::main_tip(dir)).await?;
             if let Some((accepted, _)) = merge
                 && !worktree::merge_history(dir, accepted, &head, &tip)?
             {
@@ -1624,16 +1845,19 @@ fn worked(
             }
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
-            let listed = match target.pull {
-                Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
-                None => worktree::proposed(dir, &repo.shown, name, &head)?,
-            };
+            let listed = bounds
+                .reread(|| match target.pull {
+                    Some(number) => worktree::adopted(dir, &repo.shown, number, name).map(Some),
+                    None => worktree::proposed(dir, &repo.shown, name, &head),
+                })
+                .await?;
             if merge.is_some() && listed.is_none() {
                 return Err(Error::Input(format!(
                     "the merge branch {name} has no open pull request"
                 ))
                 .into());
             }
+            // `reread` has just looked for a cancellation, so the push needs no look of its own.
             worktree::push_to(dir, &repo, name, &head, merge.map(|(_, start)| start))?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
@@ -1656,7 +1880,7 @@ fn worked(
                 )
                 .into());
             }
-            let pushed = push_to_main(dir, file, &adopts, args)?;
+            let pushed = push_to_main(dir, file, &adopts, args, bounds)?;
             let files = read(dir, adopts, &pushed)
                 .map_err(|e| Pushing::Stop(on_main(e, dir, file, &pushed, args)))?;
             Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
@@ -1726,6 +1950,7 @@ fn push_to_main(
     file: &ClaimFile,
     adopts: &[Adopt],
     args: &SubmitArgs,
+    bounds: Bounds<'_>,
 ) -> Result<Oid, Pushing> {
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
@@ -1768,6 +1993,7 @@ fn push_to_main(
                 ))
             })?;
         }
+        bounds.uncancelled()?;
         match crate::git::push_main(dir, &head) {
             Ok(crate::git::Pushed::Landed) => return Ok(head),
             Ok(crate::git::Pushed::Moved) => {}
@@ -1805,11 +2031,11 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
-fn prepared(
+async fn prepared(
     held: &Held,
     args: &SubmitArgs,
     usage: Option<types::Usage>,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> Result<Ready, Pushing> {
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
@@ -1829,7 +2055,7 @@ fn prepared(
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, args, adopts, merge_tip)?
+            worked(dir, file, args, adopts, bounds).await?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
@@ -1884,9 +2110,12 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     if same(held.lane().as_str(), worktree::MERGE) {
         return Err(Error::MergeNeedsLoop);
     }
-    match prepared(&held, &args, usage, None) {
+    match prepared(&held, &args, usage, Bounds::default()).await {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
+        Err(Pushing::Cancelled) => Err(Error::Input(
+            "the card was cancelled: nothing was pushed".to_owned(),
+        )),
     }
 }
 
@@ -2010,6 +2239,9 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
+    /// Why, in one line. Required with resume or replace, and kept in the card's history.
+    #[arg(long, requires = "result")]
+    reason: Option<String>,
     /// For replace, optional and must match the newest front child's registered commit.
     /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
@@ -2023,6 +2255,7 @@ async fn replacement(
     epoch: &Id,
     bug: &str,
     supplied: Option<&str>,
+    reason: Reason,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
     let commit = crate::line::front_commit(epoch, bug).await?;
@@ -2033,8 +2266,9 @@ async fn replacement(
             "--commit {given} differs from the newest front child's registered commit {commit}"
         )));
     }
+    let word = types::RemedyWord::Replace;
     Ok(bug_report(
-        Some(types::RemedyWord::Replace),
+        Some(Decision { word, reason }),
         commit.into(),
         usage,
     ))
@@ -2042,11 +2276,15 @@ async fn replacement(
 
 async fn remedied(
     held: &Held,
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
-    if result == Some(types::RemedyWord::Replace) {
+    if let Some(Decision {
+        word: types::RemedyWord::Replace,
+        reason,
+    }) = decision
+    {
         let bug = held.claimed_bug().await?.ok_or_else(|| {
             Error::Input(format!(
                 "no working bug card on {} holds claim {}",
@@ -2054,7 +2292,7 @@ async fn remedied(
                 held.claim()
             ))
         })?;
-        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+        return replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await;
     }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
@@ -2067,17 +2305,21 @@ async fn remedied(
             ));
         }
     };
-    Ok(bug_report(result, commit, usage))
+    Ok(bug_report(decision, commit, usage))
 }
 
 fn bug_report(
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: String,
     usage: Option<types::Usage>,
 ) -> types::ResultBody {
+    let (result, reason) = decision
+        .map(|decision| (decision.word, decision.reason.into_text()))
+        .unzip();
     types::ResultBody::BugResult(types::ResultBodyBugResult {
         adopts: Vec::new(),
         kind: types::ResultBodyBugResultKind::Result,
+        reason,
         result,
         revision: commit_revision(commit),
         usage,
@@ -2085,9 +2327,16 @@ fn bug_report(
 }
 
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
+    let decision = match args.result {
+        Some(word) => Some(Decision {
+            word: word.into(),
+            reason: Reason::given(Flag::Reason, args.reason)?,
+        }),
+        None => None,
+    };
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
+    let body = remedied(&held, decision, args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2199,6 +2448,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     }
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
+        follows: None,
         front: args.front,
         lane: args.on.to_string(),
     };
@@ -2244,6 +2494,10 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
+    /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
+    /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
+    /// A Claude lane names its account with profile = "a", or several with
+    /// profiles = ["a", "b"]: cm starts on the first with room and names each if all are held.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
@@ -2251,9 +2505,6 @@ pub struct Worker {
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
-    /// A folder inside the worktree to delete when the claim ends. Repeatable.
-    #[arg(long)]
-    reap: Vec<String>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
     #[arg(long)]
@@ -2269,6 +2520,8 @@ pub struct Worker {
     /// The runner's per-launch setup outcome file.
     #[arg(long, hide = true)]
     setup_status: Option<PathBuf>,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<run::Watch>>(s))]
+    refusal: Option<Box<run::Watch>>,
     /// With --launch, overrides the configured harness. Reads the packet on stdin and
     /// leaves its result in `.cm/result.json` following `.cm/result.schema.json`.
     #[arg(last = true)]
@@ -2311,12 +2564,6 @@ impl WorkerConfig {
         if worker.direct {
             command.push("--direct".to_owned());
         }
-        command.extend(
-            worker
-                .reap
-                .iter()
-                .map(|path| format!("--reap={}", shell_word(path))),
-        );
         Ok(command.join(" "))
     }
 }
@@ -2348,7 +2595,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.meter_supplied_command(worker.settings.as_deref())?;
-        // Only a model command can use --settings for push_through or gauge_override without a table.
+        // Only a model command can use --settings for account limits without a table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
             return Ok((plan, None));
         }
@@ -2369,6 +2616,7 @@ fn plan(
         launch,
         &table,
         settings.as_deref(),
+        worker.settings.is_some(),
         checkout,
         worker.command.clone(),
     )?;
@@ -2431,7 +2679,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         card: worker.card,
         base: None,
         worktree: Some(dir.clone()),
-        reap: worker.reap,
         direct: worker.direct || plan.adopts,
     };
     if loop_worker {
@@ -2475,9 +2722,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let account = plan.configured_account().or_else(telemetry::account);
     let launch = held.launch(account.as_deref());
     let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
-    let check_cancellation = || match &cancellation {
-        Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
-        None => Ok(false),
+    let bounds = Bounds {
+        merge_tip: merge_tip.as_ref(),
+        // The harness is cut at the same time, so what is left is for the report.
+        until: lease_until.map(|end| end.saturating_sub(harness::LEFT)),
+        cancellation: cancellation.as_deref(),
     };
     enum OnRefusal {
         Retry,
@@ -2490,8 +2739,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             trace.text("gen_ai.request.model", &kit.model);
             trace.text("cm.effort", &kit.effort);
         }
-        let cancelled =
-            || check_cancellation().inspect_err(|_| trace.failed(Failure::CancellationCheck));
+        let cancelled = || {
+            cancelled(bounds.cancellation).inspect_err(|_| trace.failed(Failure::CancellationCheck))
+        };
+        let left_alone = || {
+            trace.outcome("cancelled");
+            eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+        };
         if cancelled()? {
             trace.outcome("cancelled");
             return Ok(());
@@ -2551,8 +2805,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         let ended = match run.status {
             Ran::Cancelled => {
-                trace.outcome("cancelled");
-                eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+                left_alone();
                 return Ok(());
             }
             Ran::Exited(status) if !status.success() => {
@@ -2565,6 +2818,18 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ran::Exited(status) => format!("the worker's command ended with {status}"),
         };
         let mut outcome = harness::said(dir, kind);
+        // The final event can refuse the account even after a valid result was written.
+        // Only a missing or invalid result needs a release reason in report_worker.
+        let refusal = if let Some(account) = account.as_deref()
+            && let Some(message) = run.usage_refusal(account)
+        {
+            if loop_worker && let Some(watch) = &worker.refusal {
+                watch.refused(run.used_tokens);
+            }
+            (!run.used_tokens).then(|| format!("{account}: {message}"))
+        } else {
+            None
+        };
         let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
             && let Some(kit) = &plan.kit
             && kit.harness == "codex-exec"
@@ -2595,18 +2860,29 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 Outcome::Result(_) => Ok("bug_result"),
             }
         };
+        if matches!(
+            kind,
+            CardKind::Preflight | CardKind::Review | CardKind::Ship
+        ) {
+            let setup = match &outcome {
+                Outcome::Blocked(reason) => Setup::Blocked {
+                    reason: reason.clone(),
+                },
+                _ => Setup::Ready,
+            };
+            setup::publish(worker.setup_status.as_deref(), &setup);
+        }
         let result = trace
             .in_scope(report_worker(
-                &held,
-                run.status,
-                usage,
-                outcome,
-                ended,
-                merge_tip.as_ref(),
+                &held, run.status, usage, outcome, refusal, ended, bounds,
             ))
             .await;
         let written = match result {
-            Ok(written) => written,
+            Ok(Some(written)) => written,
+            Ok(None) => {
+                left_alone();
+                return Ok(());
+            }
             Err((failure, error)) => {
                 trace.failed(ending.err().unwrap_or(failure));
                 return Err(error);
@@ -2635,16 +2911,18 @@ fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
 }
 
 // A preparation error can lead to a successful release. Keep the worker's
-// failure separate from the outcome of sending that release.
-type WorkerReport = Result<types::Written, (Failure, Error)>;
+// failure separate from the outcome of sending that release. There is no receipt when the card
+// was cancelled before its push: nothing is reported.
+type WorkerReport = Result<Option<types::Written>, (Failure, Error)>;
 
 async fn report_worker(
     held: &Held,
     ran: Ran,
     usage: Option<types::Usage>,
     outcome: Outcome,
+    refusal: Option<String>,
     ended: String,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> WorkerReport {
     let closing = |reason: String| types::Closing {
         reason,
@@ -2652,31 +2930,37 @@ async fn report_worker(
     };
     let report = match outcome {
         Outcome::Missing(problem) | Outcome::Invalid(problem) => {
-            let mut reason = format!("{ended}, and {problem}");
-            if let Ran::Cut { cutoff, program } = ran {
-                reason.push_str(&format!(
-                    ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
-                ));
+            if let Some(reason) = refusal {
+                Ok(Report::setup_release(reason, usage.clone()))
+            } else {
+                let mut reason = format!("{ended}, and {problem}");
+                if let Ran::Cut { cutoff, program } = ran {
+                    reason.push_str(&format!(
+                        ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
+                    ));
+                }
+                Ok(Report::release(closing(reason)))
             }
-            Ok(Report::release(closing(reason)))
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
-            return submitted(held, summary, adopt, usage, merge_tip).await;
+            return submitted(held, summary, adopt, usage, bounds).await;
         }
-        Outcome::Blocked(why) => Ok(Report::release(closing(format!(
-            "the reader could not check the subject: {why}"
-        )))),
+        Outcome::Blocked(why) => Ok(Report::setup_release(
+            format!("the reader could not check the subject: {why}"),
+            usage.clone(),
+        )),
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+        Outcome::Result(decision) => remedied(held, decision, None, usage.clone())
             .await
             .map(Report::result),
     };
     match report {
         Ok(report) => delivered(held, Signer::Lane, report, Error::unfinal)
             .await
+            .map(Some)
             .map_err(|error| (Failure::Report, error)),
         Err(stop) => stopped(held, stop, Stop::Work(usage))
             .await
@@ -2691,7 +2975,7 @@ async fn submitted(
     summary: String,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> WorkerReport {
     let mut args = SubmitArgs {
         holder: Holder::default(),
@@ -2705,18 +2989,20 @@ async fn submitted(
             )
         }),
     };
-    let ready = match prepared(held, &args, usage.clone(), merge_tip) {
+    let ready = match prepared(held, &args, usage.clone(), bounds).await {
         Err(Pushing::Unsure { said, head }) => {
             eprintln!("cm: {said}");
             args.commit = Some(head.to_string());
-            prepared(held, &args, usage.clone(), merge_tip)
+            prepared(held, &args, usage.clone(), bounds).await
         }
         ready => ready,
     };
     match ready {
         Ok(ready) => sent(held, ready, &args, Error::unfinal)
             .await
+            .map(Some)
             .map_err(|error| (Failure::Report, error)),
+        Err(Pushing::Cancelled) => Ok(None),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
             stopped(held, stop, Stop::Work(usage))
                 .await
@@ -2734,7 +3020,7 @@ enum Stop<'a> {
 async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Error> {
     let reason = stop.to_string();
     let (report, site) = match phase {
-        Stop::Setup(site) => (Report::setup_release(reason), Some(site)),
+        Stop::Setup(site) => (Report::setup_release(reason, None), Some(site)),
         Stop::Work(usage) => (Report::release(types::Closing { reason, usage }), None),
     };
     match site {
@@ -2754,33 +3040,18 @@ async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Erro
 /// newer cm may change, the file stays.
 async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
     let kept = Unsent::read(dir)?;
-    let held = Held::Bare {
-        epoch: kept.epoch,
-        lane: kept.lane,
-        claim: kept.claim,
-        launch: Some(kept.launch),
-        card_kind: kept.card_kind,
-    };
     let path = dir.join(worktree::UNSENT);
-    let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
-    let launch = telemetry::Launch {
-        card: Some(&kept.card),
-        ..held.launch(kept.account.as_deref())
-    };
-    let answer = kept
-        .trace
-        .scope(async { answered(&held, kept.signer, &kept.report, launch, &Reserved::new()).await })
-        .await;
+    let answer = kept.send(api::patience()).await;
     if answer.is_err() {
         left(&kept.card, &kept.report);
     }
     match answer {
         Ok(written) => {
-            remove()?;
+            Unsent::remove(dir)?;
             ctx.answer(&written)
         }
         Err(Error::Refused(problem)) => {
-            remove()?;
+            Unsent::remove(dir)?;
             Err(Error::Input(format!(
                 "refused {problem}: the answer is final, so {} is removed",
                 path.display(),

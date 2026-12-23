@@ -63,7 +63,8 @@ end
 raise "compiler change lost" unless keys.first == keys.last && keys.first.uniq.size == 2
 
 # A miss and an exact restore must both reach the same fallible validation steps.
-validation = host.drop(3)
+# The floor's steps come after them, on landed commits alone.
+validation = host.drop(3).reject { |s| s["name"]&.start_with?("Floor: ") }
 raise "conditional validation" unless validation.all? { |s| (s.keys - %w[name run env]).empty? }
 raise "missing host checks" unless validation.take(3).map { |s| s["run"] } == [
   "cargo fmt --all --check", "cargo clippy --workspace --all-targets --locked -- -D warnings",

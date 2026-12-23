@@ -3,18 +3,52 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
-use super::gauge::{Account, Standing};
+use serde::{Deserialize, Serialize};
+
+use super::gauge::{Account, Override, Reserve, Standing, Why, Window};
 use super::stamp;
+use super::stuck::Releases;
 use crate::api::types;
-use crate::id::same;
+use crate::error::Error;
+use crate::id::{Id, same};
+use crate::{setup, tokens};
 
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    Weekly(String),
+    /// Every account the lane lists, and what holds each.
+    Accounts(Vec<(String, Cause)>),
     Fault,
     MissingShip,
+}
+
+#[derive(PartialEq, Eq)]
+enum Cause {
+    Refused,
+    /// The only account's, read or not: its own notes say which.
+    Gauge(Window),
+    Ceiling(Window),
+    Unread(Window),
+}
+
+/// One held line for every account, and its reason without the readings, which change.
+fn accounts_held(held: &[(Account<'_>, Why<'_>)]) -> (Vec<(String, Cause)>, String) {
+    let reason = held.iter().map(|(account, why)| {
+        let cause = match why {
+            Why::Refused => Cause::Refused,
+            Why::Gauge(only) if held.len() == 1 => Cause::Gauge(only.window),
+            Why::Gauge(held) if held.read => Cause::Ceiling(held.window),
+            Why::Gauge(held) => Cause::Unread(held.window),
+        };
+        (account.to_string(), cause)
+    });
+    let detail: Vec<_> = held
+        .iter()
+        .map(|(account, why)| format!("{account} {why}"))
+        .collect();
+    (reason.collect(), detail.join("; "))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,18 +61,48 @@ pub(super) enum Read {
     Spend,
 }
 
-#[derive(Default)]
+/// One loop serves one epoch. Keep its last successful read across restarts,
+/// including the beginning of the wait if it has never reached the API.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Status {
+    pub epoch: Id,
+    pub since: u64,
+    pub demand_at: Option<u64>,
+    pub running: Vec<Running>,
+    pub held_since_reset: Option<u64>,
+    pub unread: BTreeSet<String>,
+    #[serde(flatten)]
+    pub releases: Releases,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Running {
+    pub card: String,
+    pub opened: Option<u64>,
+}
+
+impl Status {
+    pub fn path(settings: &Path) -> PathBuf {
+        settings.with_added_extension("status.json")
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum DutyHold {
+    Other(String),
+    Accounts(Vec<(String, Cause)>),
+}
+
 pub(super) struct Notices {
+    pub status: Status,
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     // What we last announced about the gauge_override of each account with an unread gauge.
-    unread: BTreeMap<String, String>,
-    // The reset position for which we already announced the hold.
-    held_since_reset: Option<u64>,
+    unread: BTreeMap<String, (Window, String)>,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
-    adjudication: Option<String>,
+    adjudication: Option<DutyHold>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -51,9 +115,58 @@ fn one_line(detail: impl Display) -> String {
 }
 
 impl Notices {
+    pub(super) fn new(epoch: &Id, path: &Path) -> Result<Self, Error> {
+        let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
+        let (since, demand_at, releases) = match previous {
+            Some((_, s)) => (s.since, s.demand_at, s.releases),
+            None => (tokens::now(), None, Releases::default()),
+        };
+        Ok(Self {
+            status: Status {
+                epoch: epoch.clone(),
+                since,
+                demand_at,
+                running: Vec::new(),
+                held_since_reset: None,
+                unread: BTreeSet::new(),
+                releases,
+            },
+            unread: BTreeMap::new(),
+            spend_limit: None,
+            lanes: BTreeMap::new(),
+            failed: BTreeSet::new(),
+            adjudication: None,
+        })
+    }
+
+    /// An override can expire during a pass, even between a gauge read and
+    /// the start it was to allow. Use the same standing as the start check.
+    pub(super) fn publish<'a>(
+        &mut self,
+        path: &Path,
+        lookup: impl Fn(&str) -> Option<(&'a Override, Reserve)>,
+    ) -> Result<(), Error> {
+        let now = time::OffsetDateTime::now_utc();
+        self.status.unread.clear();
+        for name in self.unread.keys() {
+            if let Some((owner, reserve)) = lookup(name) {
+                let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
+                let ceiling = reserve.weekly_ceiling(account);
+                if matches!(owner.standing(&ceiling, now), Standing::BelowCeiling(_)) {
+                    continue;
+                }
+            }
+            self.status.unread.insert(name.clone());
+        }
+        setup::write(path, &self.status)
+    }
+
     pub(super) fn read<T, E: Display>(&mut self, read: Read, result: &Result<T, E>) {
         match result {
             Ok(_) => {
+                if read == Read::Demand {
+                    self.status.demand_at = Some(tokens::now());
+                }
                 self.failed.remove(&read);
             }
             Err(error) if self.failed.insert(read) => {
@@ -74,7 +187,7 @@ impl Notices {
     pub(super) fn refresh_spend(&mut self, limit: Option<f64>) {
         self.spend_limit = None;
         let Some(limit) = limit else {
-            self.held_since_reset = None;
+            self.status.held_since_reset = None;
             self.failed.remove(&Read::Spend);
             return;
         };
@@ -84,12 +197,12 @@ impl Notices {
             return;
         };
         if amount < limit {
-            self.held_since_reset = None;
+            self.status.held_since_reset = None;
             return;
         }
         self.spend_limit = Some((amount, limit));
-        if self.held_since_reset != Some(reset) {
-            self.held_since_reset = Some(reset);
+        if self.status.held_since_reset != Some(reset) {
+            self.status.held_since_reset = Some(reset);
             // Keep the literal prefix while respecting the loop's log filter.
             if tracing::enabled!(tracing::Level::INFO) {
                 eprintln!(
@@ -100,7 +213,7 @@ impl Notices {
     }
 
     pub(super) fn spend_held(&self) -> bool {
-        self.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
+        self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
     /// An unread gauge, with the error and the account's override, is said once until the
@@ -108,12 +221,12 @@ impl Notices {
     pub(super) fn gauge(
         &mut self,
         account: Account<'_>,
-        unread: Option<(impl Display, Standing<'_>)>,
+        unread: Option<(Window, impl Display, Standing<'_>)>,
     ) {
         let account = account.to_string();
-        let Some((error, standing)) = unread else {
-            if self.unread.remove(&account).is_some() {
-                tracing::info!(account, "cm run: {account} weekly gauge reads again");
+        let Some((window, error, standing)) = unread else {
+            if let Some((window, _)) = self.unread.remove(&account) {
+                tracing::info!(account, "cm run: {account} {window} gauge reads again");
             }
             return;
         };
@@ -127,7 +240,11 @@ impl Notices {
             }
             Standing::Ended(owner) => format!(" gauge_override ended at {}.", owner.until),
         };
-        if self.unread.get(&account) == Some(&owner) {
+        if self
+            .unread
+            .get(&account)
+            .is_some_and(|(_, last)| last == &owner)
+        {
             return;
         }
         let held = match standing {
@@ -138,10 +255,10 @@ impl Notices {
         };
         tracing::info!(
             account,
-            "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}).{owner}{held}",
+            "cm run: owner note: codexbar failed to read the {account} {window} gauge twice ({}).{owner}{held}",
             one_line(error)
         );
-        self.unread.insert(account, owner);
+        self.unread.insert(account, (window, owner));
     }
 
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
@@ -159,7 +276,12 @@ impl Notices {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
             let account = match &reason {
-                Reason::Weekly(account) => Some(account.as_str()),
+                Reason::Accounts(held) => Some(
+                    held.iter()
+                        .map(|(account, _)| account.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
                 _ => None,
             };
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
@@ -169,12 +291,27 @@ impl Notices {
 
     /// What holds the adjudication duty this pass, said once until it changes; none clears it.
     pub(super) fn adjudication(&mut self, hold: Option<String>) {
-        if let Some(detail) = &hold
-            && self.adjudication.as_ref() != Some(detail)
-        {
-            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+        match hold {
+            None => self.adjudication = None,
+            Some(detail) => self.say_adjudication(DutyHold::Other(detail.clone()), detail),
         }
-        self.adjudication = hold;
+    }
+
+    pub(super) fn adjudication_accounts(&mut self, held: &[(Account<'_>, Why<'_>)]) {
+        // The refusal's own line already says it for a list of one.
+        if let [(_, Why::Refused)] = held {
+            self.adjudication = None;
+            return;
+        }
+        let (reason, detail) = accounts_held(held);
+        self.say_adjudication(DutyHold::Accounts(reason), detail);
+    }
+
+    fn say_adjudication(&mut self, reason: DutyHold, detail: String) {
+        if self.adjudication.as_ref() != Some(&reason) {
+            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+            self.adjudication = Some(reason);
+        }
     }
 
     pub(super) fn missing_ship(&mut self, lane: &str) {
@@ -189,12 +326,13 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn weekly(&mut self, lane: &str, account: impl Display, detail: &str) {
-        self.say(
-            lane,
-            Reason::Weekly(account.to_string()),
-            format_args!("{account} weekly gauge: {detail}"),
-        );
+    pub(super) fn accounts_hold(&mut self, lane: &str, held: &[(Account<'_>, Why<'_>)]) {
+        // The refusal's own line already says it for a list of one.
+        if let [(_, Why::Refused)] = held {
+            return;
+        }
+        let (reason, detail) = accounts_held(held);
+        self.say(lane, Reason::Accounts(reason), detail);
     }
 
     pub(super) fn ceiling(&mut self, lane: &str, limit: NonZeroUsize, until: u64) {

@@ -52,7 +52,7 @@ impl LaneRow {
     }
 
     /// The harness and model of each engine its kit names: the first, then those in `also`.
-    pub(crate) fn engines(&self) -> Vec<(&str, &str)> {
+    fn engines(&self) -> Vec<(&str, &str)> {
         let (harness, model, also) = match self {
             Self::ModelLane(LaneRowModelLane { kit, .. }) => (&kit.harness, &kit.model, &kit.also),
             Self::ScriptLane(LaneRowScriptLane { kit: Some(kit), .. }) => {

@@ -5,8 +5,11 @@
 
 pub mod telemetry;
 
+use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -269,8 +272,90 @@ pub fn sh(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// A checkout with a bare `origin`, `files` committed and pushed to main.
+/// A folder made once and written out for each test that wants its own. It is held in memory: a
+/// `TempDir` in a static is never dropped, so it would be left behind. Nothing in it is run, or
+/// the write could fail that run as `executable` says.
+pub struct Snapshot {
+    made: PathBuf,
+    entries: Vec<(PathBuf, u32, Option<Vec<u8>>)>,
+}
+
+impl Snapshot {
+    /// What `make` leaves in the empty folder it is given.
+    pub fn of(make: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path());
+        let mut entries = Vec::new();
+        keep(dir.path(), Path::new(""), &mut entries);
+        Self {
+            made: dir.path().to_owned(),
+            entries,
+        }
+    }
+
+    /// Writes the folder's contents into `to`. A Git `config` that names the folder it was made
+    /// in, as a clone names its origin, names `to` instead.
+    pub fn write(&self, to: &Path) {
+        for (path, mode, bytes) in &self.entries {
+            let path = to.join(path);
+            let Some(bytes) = bytes else {
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("making {path:?}: {e}"),
+                }
+                std::fs::set_permissions(&path, Permissions::from_mode(*mode)).unwrap();
+                continue;
+            };
+            if path.ends_with("config") {
+                let text = std::str::from_utf8(bytes).unwrap();
+                let text = text.replace(self.made.to_str().unwrap(), to.to_str().unwrap());
+                std::fs::write(&path, text).unwrap();
+            } else {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            std::fs::set_permissions(&path, Permissions::from_mode(*mode)).unwrap();
+        }
+    }
+}
+
+/// Adds what the folder `under` holds, itself in `root`, each folder before what is in it.
+fn keep(root: &Path, under: &Path, entries: &mut Vec<(PathBuf, u32, Option<Vec<u8>>)>) {
+    for entry in std::fs::read_dir(root.join(under)).unwrap() {
+        let entry = entry.unwrap();
+        let path = under.join(entry.file_name());
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        if entry.file_type().unwrap().is_dir() {
+            entries.push((path.clone(), mode, None));
+            keep(root, &path, entries);
+        } else {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            entries.push((path, mode, Some(bytes)));
+        }
+    }
+}
+
+/// A checkout with a bare `origin`, `files` committed and pushed to main. Git makes it once for
+/// each set of `files` in a test binary, and each test has its own copy.
 pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+    type Files = Vec<(String, String)>;
+    static MADE: Mutex<BTreeMap<Files, Arc<Snapshot>>> = Mutex::new(BTreeMap::new());
+    let key = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+        .collect();
+    let made = MADE
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_insert_with(|| Arc::new(Snapshot::of(|dir| make_repository(dir, files))))
+        .clone();
+    std::fs::create_dir_all(dir).unwrap();
+    made.write(dir);
+    dir.join("work")
+}
+
+fn make_repository(dir: &Path, files: &[(&str, &str)]) {
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
     sh(dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
@@ -287,7 +372,6 @@ pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
         ],
     );
     commit(&work, files, "start");
-    work
 }
 
 pub const DIRECT_GRANT: (&str, &str) = (".cm-direct.toml", "repository = \"o/r\"\n");
@@ -470,3 +554,45 @@ pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, us
     writer.set_nonblocking(false).unwrap();
     (OwnedFd::from(writer).into(), reader, written)
 }
+
+/// Codex with room for the week, including a weekly reset matching the live exception.
+pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, String)> {
+    const PUSH: &str = "push_through = [{ account = 'codex', until = '2099-06-01T00:00:00Z' }]";
+    const RESERVED: &str = "[reserve]\ncodex = { five_hour = 12.5 }";
+    const FRACTIONAL: &str = "[reserve]\ncodex = { five_hour = 66.6 }";
+    [
+        (None, 100.0),
+        (Some(PUSH), 100.0),
+        (Some(RESERVED), 87.5),
+        (Some(FRACTIONAL), 33.4),
+    ]
+    .into_iter()
+    .map(|(settings, used)| {
+        let reset = "2099-05-29T03:00:00Z";
+        let reading = serde_json::json!([{"usage":{
+            "primary":{"windowMinutes":300,"usedPercent":used,"resetsAt":reset},
+            "secondary":{"usedPercent":31,"resetsAt":"2099-06-01T00:00:00Z"}
+        }}]);
+        let script = format!("printf '%s\\n' '{reading}'");
+        let detail = format!("codex held ({used}% 5-hour, reset {reset}, ceiling {used}%)");
+        (settings, script, detail)
+    })
+}
+
+/// The ship note read by a takeover, why and the web board.
+pub fn machine_request(head: &str, tries: u32, job: u32) -> String {
+    format!(
+        r#"waiting for a machine: {{"head":"{head}","tries":{tries},"runs":{{"123":{tries}}},"checks":[{{"name":"CI result","run":"123","job":"{job}","behind":["macOS"]}}]}}"#
+    )
+}
+
+pub fn machine_notes() -> serde_json::Value {
+    serde_json::json!([
+        {"generation":1, "at":1, "note":machine_request("old", 1, 8)},
+        {"generation":1, "at":60, "note":machine_request("head", 1, 9)},
+        {"generation":2, "at":960, "note":machine_request("head", 2, 10)}
+    ])
+}
+
+pub const MACHINE_WAIT: &str =
+    "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";

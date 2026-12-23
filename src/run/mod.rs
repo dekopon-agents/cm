@@ -1,19 +1,29 @@
 //! One pass of starts, faults, stalls and the daily copy. A one-off pass prints
 //! counts and optionally works the ship lane. The loop launches workers.
 
-mod forge;
+pub(crate) mod forge;
 mod gauge;
 mod history;
 pub(crate) mod logging;
+mod refusal;
 mod release;
 mod repeat;
 mod reviews;
 mod setup;
 mod ship;
+mod stuck;
 mod wait;
 
-pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
+pub(crate) use gauge::Account;
+pub(crate) use refusal::Watch;
+pub(crate) use release::Version;
+pub(crate) use repeat::{
+    AdjudicateWorker, CheckDraft, WorkerPlan, clobbers, manual, read_lanes, review_plan, usage,
+};
 pub(crate) use setup::wait_for_claims;
+pub(crate) use ship::machine_wait;
+pub(crate) use stuck::Stuck;
+pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -62,7 +72,7 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted or the named work ends.
-    /// Read each account's weekly usage gauge before starts.
+    /// Read each account's 5-hour and weekly usage gauge before starts.
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
@@ -70,7 +80,7 @@ pub struct RunArgs {
     pub(crate) loop_mode: bool,
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
     /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
-    /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
+    /// including by the spend limit or either account ceiling. Wait for capacity and
     /// hourly ceilings. Incompatible with --reload-from.
     #[arg(
         long,
@@ -94,6 +104,10 @@ pub struct RunArgs {
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
     ///
+    /// A Claude lane or adjudicator's kit names its account with profile = "a", or several with
+    /// profiles = ["a", "b"], first choice first: a later one starts work only while every
+    /// earlier one is held or needs push_through.
+    ///
     /// Set `ceiling` under `[lanes.<name>]` to limit wasted starts per hour (default: 6).
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
@@ -110,9 +124,21 @@ pub struct RunArgs {
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
     /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
     /// workflow names whose runs on that commit to wait for]; direct_wait_minutes under
-    /// [lanes.ship] bounds the wait (default: 45). With --once, only these are read.
+    /// [lanes.ship] bounds the wait (default: 45). For a queued repository, set summary to
+    /// the check whose failure reports other jobs. With --once, only ship settings apply.
     ///
-    /// To allow starts past the Codex weekly ceiling until reset, set
+    /// Give each asset its own [release.<name>] with repository, every, workflow, tag_prefix,
+    /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
+    /// for a chart and [release.<name>.deploy] to configure deployment. Set paths, such as
+    /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
+    /// a leading ! excludes one.
+    ///
+    /// Under [reserve], set percentages per account, for example
+    /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at
+    /// 100 minus its reserve (0 to 100). The 5-hour default is 0. Weekly defaults are
+    /// 10 for Claude and 5 for Codex. A missing window holds nothing.
+    ///
+    /// push_through affects only the weekly window. To allow Codex starts until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
     /// For claude:<profile>, set until to your RFC 3339 cutoff. Starts are allowed
     /// only before that time, even if the week resets earlier.
@@ -149,7 +175,9 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
-        return repeat::run(ctx, epoch, args).await;
+        // The loop carries the worker and release passes. Keep its future off the
+        // command's stack, which also holds the tracing context in debug builds.
+        return Box::pin(repeat::run(ctx, epoch, args)).await;
     }
     let directs = match &args.settings {
         Some(settings) => repeat::directs(settings)?,
@@ -280,6 +308,12 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     };
     // Confirmed launches can finish setup even when either API read fails.
     mode.refresh_setups(events.as_ref().map_or(&[], |e| e.entries.as_slice()));
+    // One reading of each account serves the whole pass, taken before its first start.
+    let mut gates = repeat::Gates::new();
+    let sessions = match &mut mode {
+        Mode::Loop(pass) if pass.standing() => pass.sessions(epoch, &mut gates).await,
+        _ => None,
+    };
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
     let mut faulted = Vec::new();
@@ -317,7 +351,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err((span, error)) = pass.work(ctx, epoch, lanes, events, demand_time).await {
+            if let Err((span, error)) = pass
+                .work(ctx, epoch, lanes, events, demand_time, &mut gates)
+                .await
+            {
                 span.in_scope(|| fail("stalls", error));
             }
         }
@@ -330,7 +367,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         if !pass.standing() {
             return Ok(());
         }
-        pass.adjudicate(ctx, epoch).await;
+        if let Some(sessions) = sessions {
+            pass.adjudicate(ctx, epoch, sessions, &mut gates).await;
+        }
         if pass.interrupted().await {
             return Ok(());
         }
@@ -797,7 +836,7 @@ pub(crate) struct ShipWorker {
     repositories: Option<BTreeMap<String, String>>,
     #[arg(long)]
     setup_status: PathBuf,
-    /// The repositories landed directly, as [lanes.ship] names them, in JSON.
+    /// Direct landings and queue summaries from [lanes.ship], in JSON.
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<ship::Directs>(arg))]
     direct: Option<ship::Directs>,
 }
@@ -940,7 +979,8 @@ async fn claim_ship(
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
-        End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
+        End::Waiting(why) => (Report::setup_release(why, None), None),
+        End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => {
             if !file_faults {

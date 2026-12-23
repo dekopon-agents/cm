@@ -7,14 +7,14 @@
 //! rule of its own into the menu: what to escalate is the session's, by the skill.
 //!
 //! Each start leaves `<logs>/<launch>.log`, locked by its worker for as long as it runs,
-//! and `<launch>.yield.json` beside it, naming the yield and its epoch. The two are the
-//! duty's whole memory, so a restarted loop counts running, stalled and recent starts as the
-//! last did. A pass holds `<logs>/adjudicate.lock` from reading them to writing its own, so
+//! and `<launch>.yield.json` beside it, naming the yield and its epoch. A restarted loop
+//! checks those logs and the usage refusals before counting stalls. A pass holds
+//! `<logs>/adjudicate.lock` from reading them to writing its own, so
 //! two loops sharing the folder never both start a session for one yield, or both take the
 //! last start the hourly ceiling leaves.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions, TryLockError};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,9 +22,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::super::gauge::{Account, Gate, Permission};
+use super::super::gauge::{Account, Named, Permission};
+use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
-use super::{Config, Pass, Profile, detach, fill, profile, worker_command};
+use super::{
+    Config, Gates, Login, Pass, Pick, Refusals, Watch, all_held, detach, fill, logins,
+    worker_command,
+};
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
@@ -74,6 +78,26 @@ pub(super) struct EpochKit {
     model: String,
     effort: String,
     profile: Option<String>,
+    /// The profiles its sessions may start on, first choice first, in place of `profile`.
+    profiles: Option<Vec<String>>,
+}
+
+impl EpochKit {
+    fn named(&self) -> Named<'_> {
+        Named {
+            profile: self.profile.as_deref(),
+            profiles: self.profiles.as_deref(),
+        }
+    }
+}
+
+impl Table {
+    /// Each epoch's kit: its harness and the profiles it names.
+    pub(super) fn kits(&self) -> impl Iterator<Item = (&str, &str, Named<'_>)> {
+        self.epochs
+            .iter()
+            .map(|(epoch, kit)| (epoch.as_str(), kit.harness.as_str(), kit.named()))
+    }
 }
 
 /// The duty as this pass's settings give it for the epoch.
@@ -85,7 +109,7 @@ struct Duty<'a> {
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
     command: Vec<String>,
-    profile: Option<Profile<&'a str>>,
+    logins: Vec<Login<&'a str>>,
     tries: usize,
     ceiling: usize,
 }
@@ -116,9 +140,7 @@ impl<'a> Duty<'a> {
                     .collect()
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
-        let profile = Account::for_harness(&kit.harness, kit.profile.as_deref())
-            .map_err(|error| error.to_string())
-            .and_then(|account| profile(account).map_err(|error| error.to_string()));
+        let logins = logins(&kit.harness, kit.named());
         // An alias is to be replaced, so its missing price is not worth a word.
         let model = lanes::alias(&kit.harness, &kit.model)
             .or_else(|| config.runner.unpriced(&kit.model))
@@ -130,10 +152,10 @@ impl<'a> Duty<'a> {
             given(&table.logs, "logs"),
             given(&table.sessions, "sessions"),
             command,
-            profile,
+            logins,
             model,
         ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(profile), Ok(())) => {
+            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins), Ok(())) => {
                 Some(Ok(Self {
                     skill,
                     logs,
@@ -141,31 +163,28 @@ impl<'a> Duty<'a> {
                     kit,
                     priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
                     command,
-                    profile,
+                    logins,
                     tries: config.runner.run.adjudicate_tries,
                     ceiling: config.runner.run.ceiling,
                 }))
             }
-            (skill, logs, sessions, command, profile, model) => Some(Err([
+            (skill, logs, sessions, command, logins, model) => Some(Err([
                 skill.err(),
                 logs.err(),
                 sessions.err(),
                 command.err(),
-                profile.err(),
                 model.err(),
             ]
             .into_iter()
             .flatten()
+            .chain(logins.err().into_iter().flatten())
             .collect::<Vec<_>>()
             .join(", "))),
         }
     }
 
-    fn account(&self) -> Account<'a> {
-        match &self.profile {
-            Some(profile) => Account::Claude(profile.name),
-            None => Account::Codex,
-        }
+    fn accounts(&self) -> Vec<Account<'a>> {
+        self.logins.iter().map(|login| login.account()).collect()
     }
 }
 
@@ -206,6 +225,12 @@ struct Started {
 
 const RECORD: &str = ".yield.json";
 
+/// Loops sharing adjudication logs count the same stalls, even though each
+/// loop applies account holds only for its own launches.
+fn exemption(logs: &Path, launch: &str) -> PathBuf {
+    logs.join(format!("{launch}.refused"))
+}
+
 /// Every start the logs hold. Read before the yields are, so a session that ended before
 /// the read and left its yield listed made no move.
 fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
@@ -241,86 +266,186 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
 /// Whether a worker holds the log: its worker locks it before it starts and holds it until it
 /// exits. A start with no log never ran.
 fn locked(log: &Path) -> Result<bool, Error> {
-    let file = match OpenOptions::new().read(true).write(true).open(log) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(Error::io(log, error)),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    match super::super::setup::lock_log(log) {
+        Ok(lock) => Ok(lock.is_none()),
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
-/// What holds the duty's starts this pass, said once until it changes.
-enum Hold {
-    Ceiling { limit: usize, frees: Option<u64> },
-    Weekly(String),
+impl Table {
+    /// Only a recorded launch can own a session. Its name becomes a path component.
+    pub(super) fn sessions(&self, epoch: &Id) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
+        let (Some(logs), Some(root)) = (&self.logs, &self.sessions) else {
+            return Ok(Vec::new());
+        };
+        if logs.as_os_str().is_empty() || root.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for start in starts(logs)? {
+            if !start.running && same(&start.record.epoch, epoch.as_str()) {
+                let launch = start.launch.parse::<Id>().map_err(Error::Input)?;
+                sessions.push((
+                    root.join(launch.as_str()),
+                    super::log_path(logs, &launch),
+                    start.record.card,
+                ));
+            }
+        }
+        Ok(sessions)
+    }
 }
 
-impl Pass<'_> {
-    /// The duty, once a pass. It reads its own settings: none for this epoch, and it does
-    /// nothing.
-    pub(in crate::run) async fn adjudicate(&mut self, ctx: &Ctx, epoch: &Id) {
+/// A yield with no session running, and its starts that stalled.
+struct Due {
+    line: types::YieldLine,
+    stalled: Vec<String>,
+}
+
+/// What the duty has to do this pass, read before the pass's first start of any kind so
+/// that its gauges are too.
+pub(in crate::run) struct Sessions<'a> {
+    config: &'a Config,
+    duty: Duty<'a>,
+    /// When each start the logs hold was made.
+    starts: Vec<u64>,
+    due: Vec<Due>,
+    /// The account this pass's sessions start on.
+    picked: Option<Login<&'a str>>,
+    /// Held until every record the pass writes is there.
+    _pass: fs::File,
+}
+
+/// The starts that still hold a slot of the hourly ceiling.
+fn recent(starts: &[u64], now: u64) -> impl Iterator<Item = u64> {
+    let recent = move |at: &u64| now.saturating_sub(*at) < HOUR;
+    starts.iter().copied().filter(recent)
+}
+
+impl<'p> Pass<'p> {
+    /// Reads the duty's yields, and the gauges its sessions need. It reads its own settings:
+    /// none for this epoch, and there is nothing to do.
+    pub(in crate::run) async fn sessions(
+        &mut self,
+        epoch: &Id,
+        gates: &mut Gates<'p, 'p>,
+    ) -> Option<Sessions<'p>> {
         let Ok(config) = self.config else {
-            return;
+            return None;
         };
         let duty = match Duty::read(config, epoch) {
             None => {
+                self.notices.status.running.clear();
                 self.notices.adjudication(None);
-                return;
+                return None;
             }
             Some(Err(problems)) => {
                 self.notices
                     .adjudication(Some(format!("settings: {problems}")));
-                return;
+                return None;
             }
             Some(Ok(duty)) => duty,
         };
-        if let Err(error) = self.adjudicate_with(ctx, epoch, config, &duty).await {
-            tracing::info!("cm run: {ADJUDICATE}: {error}");
-        }
+        self.sessions_with(epoch, config, duty, gates)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::info!("cm run: {ADJUDICATE}: {error}");
+                None
+            })
     }
 
-    async fn adjudicate_with(
+    async fn sessions_with(
+        &mut self,
+        epoch: &Id,
+        config: &'p Config,
+        duty: Duty<'p>,
+        gates: &mut Gates<'p, 'p>,
+    ) -> Result<Option<Sessions<'p>>, Error> {
+        let Some(lock) = super::named::hold_pass(duty.logs, PASS_LOCK)? else {
+            tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
+            return Ok(None);
+        };
+        let started = starts(duty.logs)?;
+        self.notices.status.running = started
+            .iter()
+            .filter(|s| s.running && same(&s.record.epoch, epoch.as_str()))
+            .map(|s| Running {
+                card: s.record.card.clone(),
+                opened: s.record.opened,
+            })
+            .collect();
+        let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
+        let mut due = Vec::new();
+        for line in listed.yields {
+            let mine = started.iter().filter(|s| s.record.of(epoch, &line));
+            if mine.clone().any(|start| start.running) {
+                continue;
+            }
+            // Refused starts still count toward the hourly ceiling. Only stalls
+            // on this yield enter the escalation and its evidence.
+            let mut stalled = Vec::new();
+            for start in mine {
+                let marker = exemption(duty.logs, &start.launch);
+                if !marker.try_exists().map_err(|e| Error::io(&marker, e))? {
+                    stalled.push(start.launch.clone());
+                }
+            }
+            due.push(Due { line, stalled });
+        }
+        let starts: Vec<u64> = started.iter().map(|start| start.record.at).collect();
+        let wanted = due.iter().any(|due| due.stalled.len() < duty.tries)
+            && recent(&starts, tokens::now()).count() < duty.ceiling
+            && !self.spend_held();
+        let picked = if wanted {
+            match self.pick(&duty.logins, &config.accounts, gates).await {
+                Pick::Start(login) => Some(login),
+                Pick::Held => None,
+                Pick::Interrupted => return Ok(None),
+            }
+        } else {
+            None
+        };
+        Ok(Some(Sessions {
+            config,
+            duty,
+            starts,
+            due,
+            picked,
+            _pass: lock,
+        }))
+    }
+
+    /// The duty's moves, once a pass: a session for each yield, or its escalation.
+    pub(in crate::run) async fn adjudicate(
         &mut self,
         ctx: &Ctx,
         epoch: &Id,
-        config: &Config,
-        duty: &Duty<'_>,
-    ) -> Result<(), Error> {
-        // Released when the pass ends, after every record it wrote.
-        let Some(_pass) = super::named::hold_pass(duty.logs, PASS_LOCK)? else {
-            tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
-            return Ok(());
-        };
-        let mut started = starts(duty.logs)?;
-        let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
-        let account = duty.account();
-        let mut gate = None;
+        sessions: Sessions<'p>,
+        gates: &mut Gates<'p, 'p>,
+    ) {
+        let Sessions {
+            config,
+            duty,
+            mut starts,
+            due,
+            picked,
+            _pass,
+        } = sessions;
         let mut hold = None;
-        for line in &listed.yields {
+        for Due { line, stalled } in &due {
             if self.interrupt.wait(Duration::ZERO).await {
-                return Ok(());
+                return;
             }
-            let mine: Vec<&Started> = started
-                .iter()
-                .filter(|s| s.record.of(epoch, line))
-                .collect();
-            if mine.iter().any(|start| start.running) {
-                continue;
-            }
-            if mine.len() >= duty.tries {
-                let launches: Vec<&str> = mine.iter().map(|start| start.launch.as_str()).collect();
-                match escalate(epoch, self.key, line, &launches, duty.tries).await {
+            if stalled.len() >= duty.tries {
+                match escalate(epoch, self.key, line, stalled, duty.tries).await {
                     Ok(written) => {
                         tracing::info!(
                             card = line.card,
                             "cm run: {ADJUDICATE}: escalated {} after {} starts ended without a move: {}",
                             line.card,
-                            launches.len(),
-                            launches.join(" ")
+                            stalled.len(),
+                            stalled.join(" ")
                         );
                         if let Err(error) = ctx.answer(&written) {
                             tracing::info!("cm run: {ADJUDICATE}: {error}");
@@ -338,63 +463,60 @@ impl Pass<'_> {
                 break;
             }
             let now = tokens::now();
-            let recent: Vec<u64> = started
-                .iter()
-                .map(|start| start.record.at)
-                .filter(|at| now.saturating_sub(*at) < HOUR)
-                .collect();
-            if recent.len() >= duty.ceiling {
-                hold = Some(Hold::Ceiling {
-                    limit: duty.ceiling,
-                    frees: recent.iter().min().map(|at| at + HOUR),
+            if recent(&starts, now).count() >= duty.ceiling {
+                hold = Some(match duty.ceiling {
+                    0 => "run.ceiling = 0 pauses starts".to_owned(),
+                    limit => {
+                        let frees = recent(&starts, now).min().map(|at| at + HOUR);
+                        format!(
+                            "hourly ceiling {limit} for adjudicator starts, frees by {}",
+                            frees.map_or_else(|| "-".to_owned(), stamp)
+                        )
+                    }
                 });
                 break;
             }
-            if gate.is_none() {
-                let profile_dir = duty.profile.as_ref().map(|p| p.path.as_path());
-                let wait = self.interrupt.wait(Duration::ZERO);
-                let gauge_override = config.gauge_override.get(&account.to_string());
-                let read = Gate::read(account, profile_dir, gauge_override, self.notices, wait);
-                let Some(read) = read.await else {
-                    return Ok(());
+            let login = picked.as_ref().filter(|login| {
+                let account = login.account();
+                let key = account.to_string();
+                let Some(gauge) = gates
+                    .get_mut(&account)
+                    .filter(|_| !self.refused(Some(&key)))
+                else {
+                    return false;
                 };
-                gate = Some(read);
-            }
-            // The gauge can take a while: what it held up is read again after it, and the
-            // start is timed from then.
-            if self.interrupt.wait(Duration::ZERO).await {
-                return Ok(());
-            }
-            if self.spend_held() {
-                break;
-            }
-            // Later than the ceiling's reading, so the hour it holds a slot starts no early.
-            let now = tokens::now();
-            let Some(gauge) = gate.as_mut() else {
+                let until = config.accounts.push_through.get(&key);
+                match gauge.permission(account, until, OffsetDateTime::now_utc()) {
+                    Permission::Start | Permission::Override(_) => true,
+                    Permission::PushThrough(until) => {
+                        gauge.announce(account, until);
+                        true
+                    }
+                    Permission::Hold => false,
+                }
+            });
+            let Some(login) = login else {
+                if let Some(held) = all_held(self.refusals, gates, &duty.accounts()) {
+                    self.notices.adjudication_accounts(&held);
+                    return;
+                }
                 break;
             };
-            let until = config.push_through.get(&account.to_string());
-            match gauge.permission(account, until, OffsetDateTime::now_utc()) {
-                Permission::Start | Permission::Override(_) => {}
-                Permission::PushThrough(until) => gauge.announce(account, until),
-                Permission::Hold => {
-                    hold = gauge.hold().map(|detail| Hold::Weekly(detail.to_owned()));
-                    break;
-                }
-            }
-            match start(epoch, self.key, duty, line, now) {
+            match start(epoch, self.key, (&duty, login), line, now, self.refusals) {
                 Ok(launch) => {
+                    let account = login.account().to_string();
                     tracing::info!(
                         card = line.card,
                         %launch,
-                        "cm run: {ADJUDICATE}: started {launch} for {}",
+                        account,
+                        "cm run: {ADJUDICATE}: started {launch} for {} on {account}",
                         line.card
                     );
-                    started.push(Started {
-                        launch: launch.to_string(),
-                        record: Record::new(epoch, line, now),
-                        running: true,
+                    self.notices.status.running.push(Running {
+                        card: line.card.clone(),
+                        opened: line.opened,
                     });
+                    starts.push(now);
                 }
                 Err(error) => tracing::info!(
                     card = line.card,
@@ -403,15 +525,7 @@ impl Pass<'_> {
                 ),
             }
         }
-        self.notices.adjudication(hold.map(|hold| match hold {
-            Hold::Ceiling { limit: 0, .. } => "run.ceiling = 0 pauses starts".to_owned(),
-            Hold::Ceiling { limit, frees } => format!(
-                "hourly ceiling {limit} for adjudicator starts, frees by {}",
-                frees.map_or_else(|| "-".to_owned(), stamp)
-            ),
-            Hold::Weekly(detail) => format!("{account} weekly gauge: {detail}"),
-        }));
-        Ok(())
+        self.notices.adjudication(hold);
     }
 }
 
@@ -421,9 +535,10 @@ impl Pass<'_> {
 fn start(
     epoch: &Id,
     key: &Path,
-    duty: &Duty<'_>,
+    (duty, login): (&Duty<'_>, &Login<&str>),
     line: &types::YieldLine,
     now: u64,
+    refusals: &Refusals,
 ) -> Result<Id, Error> {
     let launch = Id::random().map_err(|e| Error::Input(format!("no launch randomness: {e}")))?;
     let absolute = |path: PathBuf| std::path::absolute(&path).map_err(|e| Error::io(&path, e));
@@ -471,6 +586,10 @@ fn start(
             "--card",
             &line.card,
         ])
+        .arg("--logs")
+        .arg(absolute(duty.logs.to_owned())?)
+        .arg("--refusal")
+        .arg(refusals.watch(&launch, login.account()).argument()?)
         .arg("--skill")
         .arg(&duty.skill)
         .args([
@@ -484,11 +603,8 @@ fn start(
         command.arg("--opened").arg(opened.to_string());
     }
     command.arg("--").args(&duty.command);
-    match &duty.profile {
-        Some(profile) => command.env("CLAUDE_CONFIG_DIR", &profile.path),
-        None => command.env_remove("CLAUDE_CONFIG_DIR"),
-    };
-    let account = duty.account().to_string();
+    login.give(&mut command);
+    let account = login.account().to_string();
     detach(
         command,
         "cm adjudicate-worker",
@@ -506,7 +622,7 @@ async fn escalate(
     epoch: &Id,
     key: &Path,
     line: &types::YieldLine,
-    launches: &[&str],
+    launches: &[String],
     tries: usize,
 ) -> Result<types::Written, Error> {
     let card: Id = line.card.parse().map_err(Error::Input)?;
@@ -543,7 +659,7 @@ fn stalled_why(
     opened: u64,
     built: &Built,
     moves: &types::Moves,
-    launches: &[&str],
+    launches: &[String],
     tries: usize,
 ) -> Result<String, Error> {
     use toml::Value::{Array, Integer, String as Text, Table};
@@ -636,6 +752,10 @@ pub(crate) struct AdjudicateWorker {
     /// The harness, model, effort and price its spend is recorded with.
     #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
     kit: Box<Kit>,
+    #[arg(long, hide = true)]
+    logs: PathBuf,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
+    refusal: Watch,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -693,6 +813,22 @@ impl AdjudicateWorker {
             },
             || Ok(()),
         )?;
+        if account
+            .as_deref()
+            .and_then(|name| run.usage_refusal(name))
+            .is_some()
+        {
+            self.refusal.refused(run.used_tokens);
+            if !run.used_tokens {
+                let marker = exemption(&self.logs, self.launch.as_str());
+                if let Err(error) = fs::write(&marker, []) {
+                    eprintln!(
+                        "cm adjudicate-worker: cannot record stall exemption {}: {error}",
+                        marker.display()
+                    );
+                }
+            }
+        }
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
             epoch,
@@ -729,8 +865,9 @@ fn prompt(epoch: &Id, card: &Id, path: &Path, skill: &str, built: &Built) -> Str
     let version = crate::CLI_VERSION;
     let (packet, hash) = (&built.packet, &built.hash);
     format!(
-        "You adjudicate one yield of epoch {epoch}: {card}. Make one write on it, with `cm decide` \
-         or `cm escalate`, and then end the session. Make no other write.
+        "You adjudicate one yield of epoch {epoch}: {card}. Make one successful write on it, with \
+         `cm decide` or `cm escalate`, and then end the session. The only other write allowed is \
+         publishing a replacement as described below.
 
 The `cm` on your PATH is cm {version}, reading this session's tokens. Wherever the skill below \
 shows another form of a command, use these:
@@ -740,7 +877,15 @@ started. Its last line is the SHA-256 a write is given. Read it again before you
 have changed, and decide on what it shows.
 - `cm moves --card {card}` lists the moves that would go through now, and those refused.
 - `cm decide --card {card} <drop|resume> --why-file <file> --packet-sha256 <sha256>` takes a move.
+- `cm decide --card {card} replace --file <path> --at <commit> --on <lane> --why-file <file> --packet-sha256 <sha256>` \
+replaces the subject when `cm moves` lists replace.
 - `cm escalate --card {card} --why-file <file> --packet-sha256 <sha256>` escalates the yield.
+
+For replace, you may first commit and push the new card's file and its why to main in the \
+repository that holds the cards. This does not count as your one write on the yield. A refused \
+replace wrote nothing on the yield. If the new file was refused, correct it, push it and run \
+replace again with the new commit. If the line is stopped or replace is not listed, escalate \
+the yield.
 
 The why file is the TOML document the skill describes, without a `[provenance]` table: cm adds \
 that. No command here takes `--generation` or `--reason`. Give `--checkout <owner>/<name>=<folder>` \

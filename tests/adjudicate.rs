@@ -8,7 +8,7 @@ mod common;
 #[path = "adjudicate/why.rs"]
 mod why_card;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use base64::Engine;
@@ -126,12 +126,25 @@ const FILED: &str = r#"{"repeated":false,"receipt":{"kind":"filed","bug":"a~bug~
 /// The stand-in an adjudicator's commands read and write: the cards' views, and a move,
 /// answered with `written`.
 fn api_answering(written: &'static str) -> StandIn {
+    with_events(Vec::new(), (200, written.to_owned()))
+}
+
+fn with_events(events: Vec<Value>, answer: (u16, String)) -> StandIn {
     StandIn::start(move |req: &Request, _| {
+        if common::events_read(req) {
+            return (
+                200,
+                json!({"lineage":"l-1", "page":"all", "entries":events}).to_string(),
+            );
+        }
+        if common::board_read(req) {
+            return (200, common::empty_board());
+        }
         let path = req.path.as_str();
         let viewed = path.strip_prefix("/v1/epochs/demo/cards/").and_then(card);
         match (req.method.as_str(), path, viewed) {
             ("GET", _, Some(view)) => (200, view.to_string()),
-            ("POST", "/v1/epochs/demo/yields/a~bug~1/moves", _) => (200, written.to_owned()),
+            ("POST", "/v1/epochs/demo/yields/a~bug~1/moves", _) => answer.clone(),
             _ => (404, problem("unknown_card", path)),
         }
     })
@@ -175,6 +188,26 @@ fn help_lists_the_six_commands() {
             "{command} missing from:\n{help}"
         );
     }
+}
+
+#[test]
+fn decide_help_explains_replace_and_refusals() {
+    let api = api();
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["-h", "--help"] {
+        let out = cm(&api.url, dir.path(), &["decide", flag]);
+        let (help, _) = text(&out);
+        assert!(out.status.success(), "{help}");
+        for part in [
+            "replace --file a-2.md --at HEAD --on build",
+            "counts refusals on the subject's line",
+            "retry with the new commit",
+            "stopped line or unlisted move, use `cm escalate`",
+        ] {
+            assert!(help.contains(part), "{help}");
+        }
+    }
+    assert!(api.requests().is_empty());
 }
 
 #[test]
@@ -248,6 +281,8 @@ fn moves_lists_the_enabled_and_the_refused() {
         "moves": [
             {"move": "drop", "step": "cancel_card", "card": "a", "dependents": "cancel",
                 "writes": serde_json::from_str::<Value>(WRITTEN).unwrap()},
+            {"move": "replace", "step": "replace_card", "card": "a",
+                "writes": {"repeated": false, "receipt": {"kind": "claimed", "card": YIELD, "generation": 1}, "opened": []}},
             {"move": "escalate", "step": "file_bug", "card": YIELD,
                 "writes": {"repeated": false, "receipt": {"kind": "filed", "bug": "a~bug~1~bug~1"}, "opened": ["a~bug~1~bug~1"]}}],
         "refused": [{"move": "resume", "step": "force_card", "card": YIELD, "code": "not_closed"}]});
@@ -264,6 +299,7 @@ fn moves_lists_the_enabled_and_the_refused() {
         text(&out).0,
         "a~bug~1 round_cap\n\
          move drop (dependents cancel): cancel_card a\n\
+         move replace: replace_card a\n\
          move escalate: file_bug a~bug~1\n\
          refused resume: force_card a~bug~1: not_closed\n"
     );
@@ -433,6 +469,7 @@ fn decide(url: &str, tokens: &Path, cwd: &Path, args: &[&str]) -> Output {
         .current_dir(cwd)
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_STATE_HOME", cwd.join("state"))
         .env("CM_MODEL", "opus")
         .env("CM_EFFORT", "high")
         .env("CLAUDE_CODE_SESSION_ID", "session-1")
@@ -518,6 +555,237 @@ fn decide_sends_the_why_with_its_provenance() {
     assert_eq!(resolved.len(), 3, "the event is no commit: {resolved:?}");
 
     assert_eq!(provenance["packet_sha256"].as_str(), Some(hash.as_str()));
+}
+
+const NEW_PATH: &str = "cards/demo/renamed.md";
+const NEW_TEXT: &str = "+++\ntitle = \"Cover the empty lane\"\nclasses = [\"change\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n";
+
+struct Replacement {
+    work: PathBuf,
+    tokens: PathBuf,
+    at: String,
+}
+
+impl Replacement {
+    fn new(dir: &Path) -> Self {
+        let work = repository(
+            dir,
+            &[
+                (NEW_PATH, NEW_TEXT),
+                ("why.toml", "rule = 'add the test'\n"),
+            ],
+        );
+        let at = common::sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.join("tokens");
+        token(&tokens, "demo", "read", None);
+        token(&tokens, "demo", "adjudicate", None);
+        Self { work, tokens, at }
+    }
+
+    fn run(&self, api: &StandIn, at: &str, hash: &str) -> Output {
+        decide(
+            &api.url,
+            &self.tokens,
+            &self.work,
+            &[
+                "--epoch",
+                "demo",
+                "--json",
+                "decide",
+                "--card",
+                YIELD,
+                "replace",
+                "--file",
+                NEW_PATH,
+                "--at",
+                at,
+                "--on",
+                "build",
+                "--why-file",
+                "why.toml",
+                "--packet-sha256",
+                hash,
+            ],
+        )
+    }
+}
+
+fn created_subject() -> Value {
+    json!({"seq":1, "at":60, "actor":"planner", "verb":"create", "opened":[],
+        "event":{"verb":"create", "lane":"build", "file":subject_view()["detail"]["role"]["file"]},
+        "receipt":{"kind":"created", "card":"a"}})
+}
+
+#[test]
+fn replace_sends_the_published_front_child_and_why_after_one_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = Replacement::new(dir.path());
+    std::fs::write(new.work.join(NEW_PATH), "uncommitted").unwrap();
+    let shipped = json!({"repeated":false, "opened":[], "receipt":{"kind":"forced",
+        "card":YIELD, "generation":1, "counters":yield_view()["detail"]["counters"],
+        "state":{"kind":"forced","submission":{"adopts":[],"result":"replace"}}}});
+    let api = with_events(
+        vec![created_subject(), filing()],
+        (200, shipped.to_string()),
+    );
+    let hash = read_hash(&api.url, &new.tokens);
+    let before = api.requests().len();
+    assert_eq!(json_of(&new.run(&api, &new.at, &hash)), shipped);
+    let requests = api.requests();
+    assert!(common::events_read(&requests[before]));
+    for read in &requests[before..requests.len() - 1] {
+        assert_eq!(read.method, "GET");
+        assert_eq!(bearer(read)["scope"], "read");
+    }
+    let sent = requests.last().unwrap();
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.path, "/v1/epochs/demo/yields/a~bug~1/moves");
+    assert_eq!(bearer(sent)["scope"], "adjudicate");
+    let body = sent.json();
+    assert_eq!(
+        body["card"],
+        json!({"front":true, "lane":"build", "file":{
+            "commit":new.at, "path":NEW_PATH, "hash":sha256(NEW_TEXT), "text":NEW_TEXT
+        }})
+    );
+    let why: toml::Table = toml::from_str(body["why"].as_str().unwrap()).unwrap();
+    assert_eq!(why["move"].as_str(), Some("replace"));
+    assert_eq!(why["rule"].as_str(), Some("add the test"));
+    assert_eq!(
+        why["provenance"]["packet_sha256"].as_str(),
+        Some(hash.as_str())
+    );
+    assert_eq!(why["provenance"]["session"].as_str(), Some("session-1"));
+}
+
+#[test]
+fn replace_counts_the_subject_even_when_renamed_and_never_files_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = Replacement::new(dir.path());
+    let pre = verdict(2, "a~pre~1", "fix", "fizzle: missing example", &[]);
+    let api = with_events(
+        vec![created_subject(), pre, filing()],
+        (200, WRITTEN.to_owned()),
+    );
+    // The line stops before even reading the why.
+    std::fs::write(new.work.join("why.toml"), "move = 'drop'").unwrap();
+    let out = new.run(&api, &new.at, "stale");
+    assert!(!out.status.success());
+    let (_, err) = text(&out);
+    for part in [
+        "- a (epoch demo): registered",
+        "preflight a~pre~1 refused it: fizzle: missing example",
+        "round cap: verdict a~peer~2, bug card a~bug~1",
+        "planned; unpriced",
+        "It is the owner's",
+        "cm escalate",
+        "No stop card was filed",
+    ] {
+        assert!(err.contains(part), "{err}");
+    }
+    assert!(api.writes().is_empty());
+    assert_eq!(
+        common::sh(&new.work, &["ls-remote", "origin", "refs/heads/main"]),
+        format!("{}\trefs/heads/main", new.at)
+    );
+}
+
+#[test]
+fn only_replace_takes_the_three_file_arguments_and_it_needs_all_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api();
+    let reject = |command: &[&str], flags: &[&str], expected: &str| {
+        let args: Vec<_> = [
+            &["--epoch", "demo"][..],
+            command,
+            &[
+                "--card",
+                YIELD,
+                "--why-file",
+                "missing",
+                "--packet-sha256",
+                "missing",
+            ],
+            flags,
+        ]
+        .concat();
+        let out = cm(&api.url, dir.path(), &args);
+        let (_, err) = text(&out);
+        assert!(
+            !out.status.success() && err.contains(expected),
+            "{args:?}: {err}"
+        );
+    };
+    let flags = [("--file", NEW_PATH), ("--at", "HEAD"), ("--on", "build")];
+    for (flag, value) in flags {
+        reject(&["escalate"], &[flag, value], "unexpected argument");
+        for word in ["drop", "resume", "escalate"] {
+            reject(&["decide", word], &[flag, value], "omit all three");
+        }
+        let rest: Vec<_> = flags
+            .iter()
+            .filter(|(name, _)| *name != flag)
+            .flat_map(|&(name, value)| [name, value])
+            .collect();
+        reject(&["decide", "replace"], &rest, flag);
+    }
+    reject(
+        &["decide", "replace"],
+        &[],
+        "give --file, --at and --on together",
+    );
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn replace_checks_publication_before_reads_then_the_why_and_packet_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = Replacement::new(dir.path());
+    let api = api();
+    common::sh(&new.work, &["commit", "--allow-empty", "-m", "local"]);
+    let out = new.run(&api, "HEAD", "stale");
+    assert!(
+        text(&out).1.contains("is not on origin/main"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+
+    let out = new.run(&api, &new.at, "stale");
+    assert!(
+        text(&out).1.contains("read the packet again"),
+        "{:?}",
+        text(&out)
+    );
+    std::fs::write(new.work.join("why.toml"), "move = 'resume'").unwrap();
+    let out = new.run(&api, &new.at, "stale");
+    assert!(
+        text(&out).1.contains("but the command takes replace"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.writes().is_empty());
+}
+
+#[test]
+fn a_refused_replace_prints_the_code_and_is_not_resent() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = Replacement::new(dir.path());
+    let api = with_events(
+        vec![],
+        (409, problem("not_listed", "replace is not listed now")),
+    );
+    let hash = read_hash(&api.url, &new.tokens);
+    let out = new.run(&api, &new.at, &hash);
+    assert!(!out.status.success());
+    assert!(
+        text(&out)
+            .1
+            .contains("refused not_listed: replace is not listed now"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.writes().len(), 1);
 }
 
 /// A packet that changed after it was read is not decided on: the why is not sent, and the

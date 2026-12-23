@@ -3,13 +3,17 @@
 //! request pinning the release, `update` it when `main` moved, and `merge` it at its head once
 //! its render check passed. cm only dispatches it and reads the forge back.
 //!
-//! After the merge, the live check, all within [`DEADLINE`] of the pull request's merge, the
-//! turn held no longer than what is left of it: the parent Argo app is Synced at
-//! the merge commit (refreshed once after a minute); the deployed app is Synced there, Healthy
-//! and its last operation ran on the new chart (an operation stuck on the old chart for two
-//! minutes is terminated once); every pod in its resource tree runs the pinned digest; the
-//! probe workflow's push run for the merge commit succeeded; and one signed turn through the
-//! gateway's check transport answered. Only then is the release deployed.
+//! The live check has [`DEADLINE`] from the pull request's merge, counting only the time the
+//! loop spent looking: not while it was stopped, nor while Argo CD or the forge gave no answer
+//! at all. Each Argo app must be Synced at the merge or a later first-parent commit of `main`
+//! that still holds the pin lines; a deployed app whose every source is a chart must instead be
+//! Synced on the pinned chart version, last compared with the sources its spec names now.
+//! The parent is refreshed once after a minute if needed. The deployed app must be Healthy
+//! and its last operation must have succeeded, on the new chart if any. An operation stuck on the old
+//! chart for two minutes is terminated once. Every pod image from the release's own repository
+//! must be the pinned digest, with at least one, and the probe workflow's push run for the merge
+//! commit must have succeeded. Finally, the gateway's check transport must answer one signed turn
+//! within the time left. A turn cut off because the loop stopped is asked once more.
 //!
 //! A live check that fails puts the previous release back by itself, and tells the owner after
 //! in one line. The previous release is the one whose pin lines the failed deploy's merge
@@ -28,7 +32,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -40,19 +44,24 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
-use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, now, post};
+use super::{
+    Answer, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread, now, post,
+    stuck,
+};
+use crate::error::Error;
 use crate::id::Id;
 
-/// The live check, from the pull request's merge, and any wait for its render check.
+/// The live check, in time spent looking from the pull request's merge, and any wait for its
+/// render check.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
-/// The parent app is refreshed once if it is not Synced at the merge commit by then.
+/// The parent app is refreshed once if its sync check has not passed by then.
 const REFRESH: Duration = Duration::from_secs(60);
 /// An operation on the old chart while the spec names the new one is terminated once after this.
 const STUCK: Duration = Duration::from_secs(2 * 60);
 /// The ended deploys `deploy.json` keeps.
 const ENDED: usize = 20;
 
-/// The `[release.deploy]` table. Off unless `enabled = true`.
+/// The `[release.<name>.deploy]` table. Off unless `enabled = true`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
@@ -92,18 +101,13 @@ pub(super) struct Settings {
     check_text: String,
     /// The file in the release repository, at a core tag, naming the store schema that release
     /// runs on. A rollback crosses no schema move.
-    #[serde(default = "store_schema")]
-    store_schema: String,
-}
-
-fn store_schema() -> String {
-    "crates/dekopon-gatewayd/store-schema".to_owned()
+    store_schema: Option<String>,
 }
 
 /// What the deploy fills its templates with.
 struct Pins<'a> {
     core: &'a str,
-    chart: &'a str,
+    chart: Option<&'a str>,
     digest: &'a str,
 }
 
@@ -111,8 +115,18 @@ impl Pins<'_> {
     fn fill(&self, template: &str) -> String {
         template
             .replace("{core}", self.core)
-            .replace("{chart}", self.chart)
+            .replace("{chart}", self.chart.unwrap_or_default())
             .replace("{digest}", self.digest)
+    }
+}
+
+/// The repository an image reference names, without its tag and digest. A colon before the last
+/// slash is a registry's port.
+fn repository(image: &str) -> &str {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
     }
 }
 
@@ -158,15 +172,17 @@ struct Pinned {
     /// Its core tag.
     tag: String,
     /// What the templates were filled with: the core and chart versions and the digest.
-    holes: [String; 3],
+    core: String,
+    chart: Option<String>,
+    digest: String,
 }
 
 /// The holes the pin file `text` fills through `templates`, in [`HOLES`] order: each template
 /// matches one of its lines, trimmed, and every hole reads the same wherever it is. A template
 /// that matches lines reading two ways takes the ones not also in `unchanged`, the pin file the
 /// other release left: a line both hold is not a pin either of them wrote. None when a template
-/// matches no line, or still reads two ways, or a hole is in none of them, or reads two ways.
-fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[String; 3]> {
+/// matches no line or the pins still read two ways. A missing hole stays empty.
+fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[Option<String>; 3]> {
     let mut holes: [Option<String>; 3] = Default::default();
     for template in templates {
         let matches = |left: Option<&str>| {
@@ -191,28 +207,31 @@ fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[String; 
             }
         }
     }
-    let [Some(core), Some(chart), Some(digest)] = holes else {
-        return None;
-    };
-    Some([core, chart, digest])
+    Some(holes)
 }
 
 impl Pinned {
     /// The release the pin file `text` pins, as [`pinned`] reads it.
-    fn read(release: &super::Settings, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
-        let holes = pinned(&s.lines, text, unchanged)?;
+    fn read(release: &super::Release, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
+        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, unchanged)? else {
+            return None;
+        };
+        if chart.is_some() != release.chart_tag_prefix.is_some() {
+            return None;
+        }
         Some(Self {
-            tag: format!("{}{}", release.tag_prefix, holes[0]),
-            holes,
+            tag: format!("{}{core}", release.tag_prefix),
+            core,
+            chart,
+            digest,
         })
     }
 
     fn pins(&self) -> Pins<'_> {
-        let [core, chart, digest] = &self.holes;
         Pins {
-            core,
-            chart,
-            digest,
+            core: &self.core,
+            chart: self.chart.as_deref(),
+            digest: &self.digest,
         }
     }
 
@@ -221,7 +240,7 @@ impl Pinned {
         let pins = self.pins();
         Flight {
             core: self.tag.clone(),
-            chart_version: pins.chart.to_owned(),
+            chart_version: pins.chart.map(str::to_owned),
             digest: pins.digest.to_owned(),
             branch: pins.fill(&s.branch),
             lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
@@ -325,7 +344,8 @@ struct Flight {
     /// The release's core tag.
     core: String,
     /// The chart version the deployed app must run on.
-    chart_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart_version: Option<String>,
     /// `sha256:<hex>`, the image the pods must run.
     digest: String,
     branch: String,
@@ -407,28 +427,56 @@ enum Stage {
 #[derive(Clone, Deserialize, Serialize)]
 struct Live {
     merge: String,
-    /// When the pull request merged: the live check's [`DEADLINE`] runs from here.
+    /// When the pull request merged.
     since: u64,
+    /// The time from the merge the loop spent looking: it ends at [`DEADLINE`].
+    #[serde(default)]
+    spent: Duration,
     /// The parent app's one refresh was made.
     refreshed: bool,
     /// Since when the deployed app's operation was seen stuck on the old chart.
     stuck: Option<u64>,
     /// Its one terminate was made.
     terminated: bool,
-    /// When the turn was sent.
-    sent: Option<u64>,
+    #[serde(default)]
+    asked: Asked,
+}
+
+/// Where the check's one turn stands. Only a turn the loop's own stop cut off is asked again.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    #[default]
+    No,
+    /// Open since `sent`, in Unix seconds.
+    Once { sent: u64 },
+    /// The loop stopped while it was open: the next one is the last.
+    Cut,
+    /// The last one, open since `sent`.
+    Again { sent: u64 },
 }
 
 impl Live {
-    fn new(merge: String, since: u64) -> Self {
+    fn new(merge: String, since: u64, spent: Duration) -> Self {
         Self {
             merge,
             since,
+            spent,
             refreshed: false,
             stuck: None,
             terminated: false,
-            sent: None,
+            asked: Asked::No,
         }
+    }
+
+    /// What is spent once `look` counts too, but no more of it than has passed since the merge.
+    fn with(&self, look: Duration) -> Duration {
+        self.spent + since(self.since, now(), look)
+    }
+
+    /// What is left of the [`DEADLINE`] this far into the look `watch` times.
+    fn left(&self, watch: &Watch) -> Duration {
+        DEADLINE.saturating_sub(self.with(watch.time()))
     }
 }
 
@@ -567,6 +615,11 @@ enum Step {
         check: Check,
         saw: String,
     },
+    /// Argo CD or the forge gave no answer: the pass saw nothing, and its time does not count.
+    Unanswered {
+        check: Check,
+        saw: String,
+    },
     Refreshed(String),
     Terminated {
         app: String,
@@ -612,6 +665,10 @@ impl fmt::Display for Step {
             Self::Running { action, run } => write!(f, "waiting for the {action} run {run}"),
             Self::Render { head } => write!(f, "waiting for the render check on {head}"),
             Self::Waiting { check, saw } => write!(f, "waiting at {check}: {saw}"),
+            Self::Unanswered { check, saw } => write!(
+                f,
+                "no answer at {check}, and the time until there is one does not count: {saw}"
+            ),
             Self::Refreshed(app) => write!(f, "refreshed the parent app {app}"),
             Self::Terminated { app, chart } => {
                 write!(
@@ -640,6 +697,8 @@ impl fmt::Display for Step {
 /// Why a pass could not tell where the deploy stands, or could not move it.
 enum Problem {
     Forge(Failed),
+    /// Argo CD or the forge gave no answer at all.
+    Silent(String),
     /// A dispatch that may have been made: its run is waited for.
     Unanswered {
         action: Action,
@@ -648,10 +707,7 @@ enum Problem {
     Argo(String),
     /// A file the settings name.
     File(String),
-    State {
-        path: PathBuf,
-        why: String,
-    },
+    State(Box<Error>),
 }
 
 impl From<Failed> for Problem {
@@ -660,9 +716,52 @@ impl From<Failed> for Problem {
     }
 }
 
+impl From<Unread> for Problem {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Silent(why) => Self::Silent(why),
+            Unread::Failed(failed) => Self::Forge(failed),
+        }
+    }
+}
+
+impl Step {
+    fn stood(&self) -> Stood {
+        let what = self.to_string();
+        match self {
+            // The pass saw nothing, so the step's clock goes on behind the outage.
+            Self::Unanswered { .. } => Stood::Error {
+                key: "silent",
+                what,
+            },
+            _ => Stood::Step {
+                key: what.clone(),
+                what,
+            },
+        }
+    }
+}
+
+impl Problem {
+    fn stood(&self) -> Stood {
+        Stood::Error {
+            key: match self {
+                Self::Forge(_) => "forge",
+                Self::Silent(_) => "silent",
+                Self::Unanswered { .. } => "unanswered",
+                Self::Argo(_) => "argo",
+                Self::File(_) => "file",
+                Self::State(_) => "state",
+            },
+            what: self.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Silent(why) => f.write_str(why),
             Self::Forge(failed) => write!(f, "{failed}"),
             Self::Unanswered { action, failed } => write!(
                 f,
@@ -670,14 +769,14 @@ impl fmt::Display for Problem {
             ),
             Self::Argo(why) => write!(f, "Argo CD: {why}"),
             Self::File(why) => f.write_str(why),
-            Self::State { path, why } => write!(f, "{}: {why}", path.display()),
+            Self::State(error) => write!(f, "{error}"),
         }
     }
 }
 
 /// What `deploy.json` in the state directory keeps.
-#[derive(Default, Deserialize, Serialize)]
-struct Kept {
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct Kept {
     flight: Option<Flight>,
     /// The newest deploys that ended, newest last.
     #[serde(default)]
@@ -688,62 +787,48 @@ struct Kept {
 }
 
 /// An owner card to file in `owner_cards`.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct OwnerCard {
     card: Id,
+    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
     text: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Ended {
     /// The core tag of the release.
     tag: String,
     /// The line the webhook has not taken yet.
     untold: Option<String>,
+    /// How a deploy that did not leave this release running ended, a rolled back one included.
+    #[serde(default)]
+    failed: Option<Fallen>,
 }
 
-struct Store {
-    path: PathBuf,
+#[derive(Clone, Deserialize, Serialize)]
+struct Fallen {
+    line: String,
+    at: u64,
+}
+
+/// How a deploy ended, for `deploy.json`.
+#[derive(Clone, Copy)]
+enum Ending {
+    Deployed,
+    Failed,
+}
+
+struct Store<'a> {
+    file: &'a mut super::state::File<Kept>,
+    name: &'a str,
     kept: Kept,
 }
 
-impl Store {
-    fn open(epoch: &Id) -> Result<Self, Problem> {
-        let path = crate::setup::state_dir(epoch)
-            .map_err(|e| Problem::State {
-                path: PathBuf::from("the state directory"),
-                why: e.to_string(),
-            })?
-            .join("deploy.json");
-        let kept = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| Problem::State {
-                path: path.clone(),
-                why: e.to_string(),
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
-            Err(e) => {
-                return Err(Problem::State {
-                    path,
-                    why: e.to_string(),
-                });
-            }
-        };
-        Ok(Self { path, kept })
-    }
-
-    fn save(&self) -> Result<(), Problem> {
-        let state = |e: &dyn fmt::Display| Problem::State {
-            path: self.path.clone(),
-            why: e.to_string(),
-        };
-        let text = serde_json::to_string_pretty(&self.kept).map_err(|e| state(&e))?;
-        let part = self.path.with_extension("part");
-        self.path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&part, text))
-            .and_then(|()| fs::rename(&part, &self.path))
-            .map_err(|e| state(&e))
+impl Store<'_> {
+    fn save(&mut self) -> Result<(), Problem> {
+        self.file
+            .put(self.name, self.kept.clone())
+            .map_err(|e| Problem::State(Box::new(e)))
     }
 
     fn keep(&mut self, flight: Flight) -> Result<(), Problem> {
@@ -752,11 +837,24 @@ impl Store {
     }
 
     /// Ends the deploy of `tag`: logs its line, and keeps it for the webhook when there is one.
-    fn end(&mut self, release: &super::Settings, tag: &str, line: String) -> Result<Step, Problem> {
+    fn end(
+        &mut self,
+        release: &super::Release,
+        tag: &str,
+        ending: Ending,
+        line: String,
+    ) -> Result<Step, Problem> {
         tracing::info!("cm run: deploy: {line}");
         self.kept.flight = None;
         self.kept.ended.push(Ended {
             tag: tag.to_owned(),
+            failed: match ending {
+                Ending::Deployed => None,
+                Ending::Failed => Some(Fallen {
+                    line: line.clone(),
+                    at: now(),
+                }),
+            },
             untold: release.webhook_file.is_some().then_some(line),
         });
         let over = self.kept.ended.len().saturating_sub(ENDED);
@@ -770,7 +868,7 @@ impl Store {
     /// again.
     fn fail(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         tag: &str,
         failure: Failure,
     ) -> Result<Step, Problem> {
@@ -794,7 +892,12 @@ impl Store {
                         flight.core, back.core
                     ),
                 };
-                return self.end(release, &back.core, back.told(repo, &outcome));
+                return self.end(
+                    release,
+                    &back.core,
+                    Ending::Failed,
+                    back.told(repo, &outcome),
+                );
             }
             if let (Some(merge), Failure::Live { .. }) = (merged, &failure) {
                 let failed = failure.to_string();
@@ -817,7 +920,7 @@ impl Store {
             }
             other => format!("{repo}: the deploy of {tag} failed: {other}"),
         };
-        self.end(release, tag, line)
+        self.end(release, tag, Ending::Failed, line)
     }
 }
 
@@ -902,28 +1005,28 @@ struct CheckRun {
 
 impl Gh<'_> {
     /// The body of the GitHub release of `tag`.
-    fn published(&self, tag: &str) -> Result<String, Failed> {
+    fn published(&self, tag: &str) -> Result<String, Unread> {
         let tag = utf8_percent_encode(tag, PART);
         let path = format!("repos/{}/releases/tags/{tag}", self.repo);
         Ok(self.api::<Published>(&path)?.body.unwrap_or_default())
     }
 
-    fn main(&self) -> Result<String, Failed> {
+    fn main(&self) -> Result<String, Unread> {
         let path = format!("repos/{}/git/ref/heads/{}", self.repo, super::MAIN);
         Ok(self.api::<GitRef>(&path)?.object.sha)
     }
 
     /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
     /// no such file there.
-    fn file(&self, path: &str, at: &str) -> Result<Option<String>, Failed> {
+    fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
         let at = utf8_percent_encode(at, PART);
         let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
         let contents: Contents = match self.api(&path) {
             Ok(contents) => contents,
-            Err(Failed::Other(why)) if why.contains("HTTP 404") => return Ok(None),
+            Err(Unread::Failed(Failed::Other(why))) if why.contains("HTTP 404") => return Ok(None),
             Err(failed) => return Err(failed),
         };
-        let unread = |why: &dyn fmt::Display| Failed::Other(format!("{path}: {why}"));
+        let unread = |why: &dyn fmt::Display| Unread::from(Failed::Other(format!("{path}: {why}")));
         if contents.encoding != "base64" {
             return Err(unread(&format!("encoded {}", contents.encoding)));
         }
@@ -933,7 +1036,7 @@ impl Gh<'_> {
     }
 
     /// The first parent of `sha`: `main` before a pull request's merge.
-    fn parent(&self, sha: &str) -> Result<String, Failed> {
+    fn parent(&self, sha: &str) -> Result<String, Unread> {
         let path = format!("repos/{}/commits/{sha}", self.repo);
         let commit: Commit = self.api(&path)?;
         commit
@@ -941,11 +1044,11 @@ impl Gh<'_> {
             .into_iter()
             .next()
             .map(|parent| parent.sha)
-            .ok_or_else(|| Failed::Other(format!("{path}: the commit has no parent")))
+            .ok_or_else(|| Failed::Other(format!("{path}: the commit has no parent")).into())
     }
 
     /// The newest pull requests from `branch`, open or not.
-    fn pulls(&self, branch: &str) -> Result<Vec<Pull>, Failed> {
+    fn pulls(&self, branch: &str) -> Result<Vec<Pull>, Unread> {
         let owner = self
             .repo
             .split_once('/')
@@ -959,7 +1062,7 @@ impl Gh<'_> {
     }
 
     /// The newest check run named `name` on `sha`.
-    fn check_run(&self, sha: &str, name: &str) -> Result<Option<CheckRun>, Failed> {
+    fn check_run(&self, sha: &str, name: &str) -> Result<Option<CheckRun>, Unread> {
         let encoded = utf8_percent_encode(name, PART);
         let path = format!(
             "repos/{}/commits/{sha}/check-runs?check_name={encoded}&per_page=100",
@@ -974,7 +1077,7 @@ impl Gh<'_> {
     }
 
     /// The newest push run of `workflow` for `sha`.
-    fn push_run(&self, workflow: &str, sha: &str) -> Result<Option<Run>, Failed> {
+    fn push_run(&self, workflow: &str, sha: &str) -> Result<Option<Run>, Unread> {
         let workflow = utf8_percent_encode(workflow, PART);
         let path = format!(
             "repos/{}/actions/workflows/{workflow}/runs?event=push&head_sha={sha}&per_page=10",
@@ -987,38 +1090,41 @@ impl Gh<'_> {
 
 #[derive(Deserialize, Serialize)]
 struct App {
-    spec: Spec,
+    spec: Sources,
     status: Option<Status>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Spec {
-    source: Option<Source>,
-    #[serde(default)]
-    sources: Vec<Source>,
-}
-
-impl Spec {
-    fn chart(&self) -> Option<&str> {
-        chart(self.source.as_ref(), &self.sources)
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Source {
     chart: Option<String>,
     target_revision: Option<String>,
+    /// Every other key, its values included, to tell one source from another.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The version of the chart a source names: the first with a `chart`.
-fn chart<'a>(source: Option<&'a Source>, sources: &'a [Source]) -> Option<&'a str> {
-    source
-        .into_iter()
-        .chain(sources)
-        .find(|s| s.chart.as_deref().is_some_and(|c| !c.is_empty()))?
-        .target_revision
-        .as_deref()
+impl Source {
+    /// The chart it names and the version of it; none for a source of another kind.
+    fn chart(&self) -> Option<(&str, &str)> {
+        let name = self.chart.as_deref().filter(|name| !name.is_empty())?;
+        Some((name, self.target_revision.as_deref().unwrap_or_default()))
+    }
+}
+
+/// Each chart `sources` name, with its version.
+fn charts(sources: &[Source]) -> impl Iterator<Item = (&str, &str)> {
+    sources.iter().filter_map(Source::chart)
+}
+
+/// The versions of the charts `sources` name, for a notice.
+fn versions(sources: &[Source]) -> String {
+    let versions: Vec<&str> = charts(sources).map(|(_, version)| version).collect();
+    if versions.is_empty() {
+        "none".to_owned()
+    } else {
+        versions.join(" and ")
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1030,8 +1136,11 @@ struct Status {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Sync {
     status: String,
+    /// The sources Argo CD last compared the app with.
+    compared_to: Option<Sources>,
     revision: Option<String>,
     #[serde(default)]
     revisions: Vec<String>,
@@ -1051,11 +1160,15 @@ struct OperationState {
 }
 
 impl OperationState {
-    /// The chart version the operation runs on: its own sources, else its result's.
-    fn chart(&self) -> Option<&str> {
+    /// The sources the operation runs on: its own when they name a chart, else its result's.
+    fn sources(&self) -> &[Source] {
         let own = self.operation.as_ref().and_then(|o| o.sync.as_ref());
-        own.and_then(Sources::chart)
-            .or_else(|| self.sync_result.as_ref().and_then(Sources::chart))
+        let own = own.map_or(&[][..], Sources::all);
+        if charts(own).next().is_some() {
+            own
+        } else {
+            self.sync_result.as_ref().map_or(&[], Sources::all)
+        }
     }
 }
 
@@ -1064,6 +1177,7 @@ struct Operation {
     sync: Option<Sources>,
 }
 
+/// One source or several, as the spec, a comparison and an operation each give them.
 #[derive(Deserialize, Serialize)]
 struct Sources {
     source: Option<Source>,
@@ -1072,8 +1186,12 @@ struct Sources {
 }
 
 impl Sources {
-    fn chart(&self) -> Option<&str> {
-        chart(self.source.as_ref(), &self.sources)
+    /// The sources in effect: Argo CD reads the one only when the list is empty.
+    fn all(&self) -> &[Source] {
+        match self.sources.as_slice() {
+            [] => self.source.as_slice(),
+            sources => sources,
+        }
     }
 }
 
@@ -1086,12 +1204,76 @@ impl App {
         self.status.as_ref()?.operation_state.as_ref()
     }
 
-    fn synced_at(&self, commit: &str) -> bool {
-        self.sync().is_some_and(|sync| {
-            sync.status == "Synced"
-                && (sync.revision.as_deref() == Some(commit)
-                    || sync.revisions.iter().any(|r| r == commit))
-        })
+    /// A later sync counts only if its own pin file still holds the release's lines.
+    /// Walk from main all the way to the merge to prove the revision is between them.
+    fn synced_at(
+        &self,
+        merge: &str,
+        gh: &Gh,
+        file: &str,
+        lines: &[String],
+    ) -> Result<bool, Unread> {
+        let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
+            return Ok(false);
+        };
+        let at = |sha: &str| {
+            sync.revision.as_deref() == Some(sha) || sync.revisions.iter().any(|r| r == sha)
+        };
+        if at(merge) {
+            return Ok(true);
+        }
+        let mut commit = gh.main()?;
+        let mut pinned = false;
+        while commit != merge {
+            if !pinned && at(&commit) {
+                pinned = gh
+                    .file(file, &commit)?
+                    .is_some_and(|text| holds(&text, lines));
+            }
+            commit = gh.parent(&commit)?;
+        }
+        Ok(pinned)
+    }
+
+    /// It has sources and each is a chart, so Argo CD shows it synced at no commit.
+    fn chart_only(&self) -> bool {
+        let sources = self.spec.all();
+        !sources.is_empty() && charts(sources).count() == sources.len()
+    }
+
+    /// Argo CD last compared it with the sources its spec names now.
+    fn compared(&self) -> bool {
+        let compared = self.sync().and_then(|sync| sync.compared_to.as_ref());
+        compared.is_some_and(|to| to.all() == self.spec.all())
+    }
+
+    /// The release's own charts: those the spec names at `version`, wherever it lists them.
+    fn own(&self, version: &str) -> Vec<&str> {
+        charts(self.spec.all())
+            .filter(|(_, at)| *at == version)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Synced on chart `version`: a source of the spec names it, the synced revision of each
+    /// that does is it, and the comparison is of the sources as they are now.
+    fn synced_on(&self, version: &str) -> bool {
+        let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
+            return false;
+        };
+        let revisions = if self.spec.sources.is_empty() {
+            sync.revision.as_slice()
+        } else {
+            sync.revisions.as_slice()
+        };
+        let mut own = self
+            .spec
+            .all()
+            .iter()
+            .zip(revisions)
+            .filter(|(source, _)| source.chart().is_some_and(|(_, at)| at == version))
+            .peekable();
+        self.compared() && own.peek().is_some() && own.all(|(_, revision)| revision == version)
     }
 
     fn healthy(&self) -> bool {
@@ -1099,17 +1281,33 @@ impl App {
         health.is_some_and(|h| h.status == "Healthy")
     }
 
-    /// Its last operation succeeded on `chart`.
-    fn ran(&self, chart: &str) -> bool {
-        self.operation()
-            .is_some_and(|op| op.phase == "Succeeded" && op.chart() == Some(chart))
+    /// Its last operation succeeded, with the release's own charts at `chart` when it has one. A
+    /// spec that names no chart leaves the operation's to say it.
+    fn ran(&self, chart: Option<&str>) -> bool {
+        self.operation().is_some_and(|op| {
+            let on = |version: &str| {
+                let ran = || charts(op.sources()).filter(|(_, at)| *at == version);
+                if charts(self.spec.all()).next().is_none() {
+                    return ran().next().is_some();
+                }
+                let own = self.own(version);
+                !own.is_empty() && own.iter().all(|own| ran().any(|(name, _)| name == *own))
+            };
+            op.phase == "Succeeded" && chart.is_none_or(on)
+        })
     }
 
-    /// The chart an operation still running is stuck on while the spec names `chart`.
-    fn stuck(&self, chart: &str) -> Option<&str> {
-        let op = self.operation()?;
-        let on = op.chart()?;
-        (self.spec.chart() == Some(chart) && op.phase == "Running" && on != chart).then_some(on)
+    /// The version of the release's own chart that an operation still running is stuck on,
+    /// while the spec names it at `version`.
+    fn stuck(&self, version: &str) -> Option<&str> {
+        let op = self.operation().filter(|op| op.phase == "Running")?;
+        self.own(version).into_iter().find_map(|own| {
+            let on: Vec<&str> = charts(op.sources())
+                .filter(|(name, _)| *name == own)
+                .map(|(_, at)| at)
+                .collect();
+            (!on.contains(&version)).then(|| on.first().copied())?
+        })
     }
 
     /// What it shows, for a notice.
@@ -1121,7 +1319,7 @@ impl App {
         let health = self.status.as_ref().and_then(|s| s.health.as_ref());
         let op = self.operation();
         format!(
-            "{name} is {} at {}, {}; its last operation {} on chart {}; the spec names chart {}",
+            "{name} is {} at {}, {}; its last operation {} on chart {}; the spec names chart {}{}",
             sync.map_or("unsynced", |s| s.status.as_str()),
             if revisions.is_empty() {
                 "no revision".to_owned()
@@ -1130,8 +1328,13 @@ impl App {
             },
             health.map_or("no health", |h| h.status.as_str()),
             op.map_or("none", |o| o.phase.as_str()),
-            op.and_then(OperationState::chart).unwrap_or("none"),
-            self.spec.chart().unwrap_or("none"),
+            versions(op.map_or(&[], OperationState::sources)),
+            versions(self.spec.all()),
+            if self.chart_only() && !self.compared() {
+                "; Argo CD has not compared it with the sources the spec names now"
+            } else {
+                ""
+            },
         )
     }
 }
@@ -1151,21 +1354,25 @@ struct Node {
 }
 
 impl Tree {
-    /// What runs other than `digest`, in the first pod that does; none when every pod, and
-    /// at least one, runs only it.
-    fn unpinned(&self, app: &str, digest: &str) -> Option<String> {
+    /// Why the pods do not run the release: the first image from `repository` that is not at
+    /// `digest`, or that no pod runs one. None when they do. Images from elsewhere, a helper's
+    /// or a job's, say nothing of the release.
+    fn unpinned(&self, app: &str, repository: &str, digest: &str) -> Option<String> {
         let pinned = format!("@{digest}");
-        let mut pods = self.nodes.iter().filter(|n| n.kind == "Pod").peekable();
-        if pods.peek().is_none() {
-            return Some(format!("{app}'s resource tree has no pods"));
+        let mut own = self
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "Pod")
+            .flat_map(|pod| pod.images.iter().map(move |image| (pod, image)))
+            .filter(|(_, image)| self::repository(image) == repository)
+            .peekable();
+        if own.peek().is_none() {
+            return Some(format!(
+                "no pod in {app}'s resource tree runs an image from {repository}"
+            ));
         }
-        pods.find_map(
-            |pod| match pod.images.iter().find(|i| !i.ends_with(&pinned)) {
-                Some(image) => Some(format!("pod {} runs {image}, not {digest}", pod.name)),
-                None if pod.images.is_empty() => Some(format!("pod {} lists no images", pod.name)),
-                None => None,
-            },
-        )
+        own.find(|(_, image)| !image.ends_with(&pinned))
+            .map(|(pod, image)| format!("pod {} runs {image}, not {digest}", pod.name))
     }
 }
 
@@ -1220,17 +1427,18 @@ impl Argo {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder, path: &str) -> Result<Vec<u8>, Problem> {
-        let failed = |e: reqwest::Error| Problem::Argo(format!("{path}: {}", e.without_url()));
-        let response = request.send().await.map_err(failed)?;
+        let silent =
+            |e: reqwest::Error| Problem::Silent(format!("Argo CD: {path}: {}", e.without_url()));
+        let response = request.send().await.map_err(silent)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(failed)?;
         if !status.is_success() {
             return Err(Problem::Argo(format!(
                 "{path} answered HTTP {}",
                 status.as_u16()
             )));
         }
-        Ok(body.to_vec())
+        // An answer that stops short, or does not end in time, is none.
+        Ok(response.bytes().await.map_err(silent)?.to_vec())
     }
 
     async fn get<T: DeserializeOwned + Serialize>(&self, path: &str) -> Result<T, Problem> {
@@ -1262,49 +1470,179 @@ impl Argo {
     }
 }
 
-/// What the loop keeps between passes besides `deploy.json`: the turn in flight, for the
-/// release's core tag.
+/// How much of the time `look`, which ended at `ended`, came after `merged`: both in Unix seconds.
+fn since(merged: u64, ended: u64, look: Duration) -> Duration {
+    look.min(Duration::from_secs(ended.saturating_sub(merged)))
+}
+
+/// The time the loop spends looking at the deploy, one look a pass. A look counts from the end of
+/// the one before it when that was the pass before and was answered, else from its own start: a
+/// stop, a hold or a silence between them counts nothing. It runs on [`Instant`], which stands
+/// still while the machine sleeps.
+struct Watch {
+    /// The pass whose look was answered last, and when that look ended.
+    last: Option<(u64, Instant)>,
+    /// The wait before this look that counts with it.
+    waited: Duration,
+    /// When this look began, or was last taken.
+    began: Instant,
+    /// The looks at a merge run still going, for the time from its merge: when each ended, in
+    /// Unix seconds, and its time.
+    merging: Vec<(u64, Duration)>,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            last: None,
+            waited: Duration::ZERO,
+            began: Instant::now(),
+            merging: Vec::new(),
+        }
+    }
+}
+
+impl Watch {
+    /// Begins the look of `tick`. The wait before it counts up to the loop's own interval: for
+    /// anything past that the loop was busy elsewhere.
+    fn begin(&mut self, tick: Tick) {
+        self.waited = match self.last.take() {
+            Some((pass, ended)) if pass + 1 == tick.pass => ended.elapsed().min(tick.every),
+            _ => Duration::ZERO,
+        };
+        self.began = Instant::now();
+    }
+
+    /// The time of this look so far that is not taken yet.
+    fn time(&self) -> Duration {
+        self.waited + self.began.elapsed()
+    }
+
+    /// Takes the time of this look so far, to be counted.
+    fn take(&mut self) -> Duration {
+        let time = self.time();
+        self.waited = Duration::ZERO;
+        self.began = Instant::now();
+        time
+    }
+
+    /// Ends the look of `tick`. One with no answer counts nothing, and nor does the wait to the
+    /// next.
+    fn end(&mut self, tick: Tick, answered: bool, merging: bool) {
+        if !merging {
+            self.merging.clear();
+        }
+        if answered {
+            if merging {
+                let look = (now(), self.time());
+                self.merging.push(look);
+            }
+            self.last = Some((tick.pass, Instant::now()));
+        }
+    }
+
+    /// The time of the looks at the merge run that came after `merged`.
+    fn since_merge(&self, merged: u64) -> Duration {
+        let look = |&(ended, look)| since(merged, ended, look);
+        self.merging.iter().map(look).sum()
+    }
+}
+
+/// The turn this loop asked. An answer stays until `deploy.json` holds what it changed, so a
+/// write that fails is made again and the turn is not.
+enum Turn {
+    Open(JoinHandle<Heard>),
+    Ended(Heard),
+}
+
+/// What the loop keeps between passes besides `deploy.json`: the turn it asked, for the
+/// release's core tag, and the time it spent looking.
 #[derive(Default)]
 pub(super) struct Deployer {
-    turn: Option<(String, JoinHandle<Heard>)>,
+    turn: Option<(String, Turn)>,
+    watch: Watch,
 }
 
 impl Deployer {
     /// One pass of the deploy of `released`, the newest release's core and chart tags: reads,
     /// at most one write, and a line in the log saying where it stopped. An ended deploy is
-    /// logged once and posted to the webhook until it takes it.
+    /// logged once and posted to the webhook until it takes it. With no
+    /// `[release.<name>.deploy]` enabled, nothing.
     pub(super) async fn pass(
         &mut self,
+        tick: Tick,
         epoch: &Id,
-        release: &super::Settings,
-        s: &Settings,
+        release: &super::Release,
         dir: &Path,
-        released: Option<&[String; 2]>,
-    ) {
+        released: Option<&super::Tags>,
+        file: &mut super::state::File<Kept>,
+    ) -> Option<Report> {
+        let s = release.deploy.as_ref().filter(|s| s.enabled)?;
+        self.watch.begin(tick);
         let repo = &release.repository;
-        let mut store = match Store::open(epoch) {
-            Ok(store) => store,
+        let name = &release.name;
+        let kept = file.get(name).cloned().unwrap_or_default();
+        let mut store = Store { file, name, kept };
+        let bare = |tag: &str| {
+            let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
+            version.to_owned()
+        };
+        // A rollback is still the deploy of the release that failed.
+        let version = match &store.kept.flight {
+            Some(flight) => Some(flight.back.as_ref().map_or(&flight.core, |back| &back.core)),
+            None => released.and_then(|tags| tags.names().first()),
+        }
+        .map(|tag| bare(tag));
+        let stopped = self.step(release, s, dir, &mut store, released).await;
+        let silent = matches!(
+            stopped,
+            Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_))
+        );
+        let merging = store.kept.flight.as_ref().is_some_and(|flight| {
+            matches!(
+                flight.stage,
+                Stage::Run {
+                    action: Action::Merge,
+                    ..
+                }
+            )
+        });
+        self.watch.end(tick, !silent, merging);
+        let stood = match stopped {
+            Ok(Some(Step::Ended) | None) => Stood::Idle,
+            Ok(Some(step)) => {
+                tracing::info!("cm run: deploy: {repo}: {step}");
+                step.stood()
+            }
             Err(problem) => {
                 tracing::info!("cm run: deploy: {repo}: {problem}");
-                return;
+                problem.stood()
             }
         };
-        match self.step(release, s, dir, &mut store, released).await {
-            Ok(Some(Step::Ended) | None) => {}
-            Ok(Some(step)) => tracing::info!("cm run: deploy: {repo}: {step}"),
-            Err(problem) => tracing::info!("cm run: deploy: {repo}: {problem}"),
-        }
         tell(release, &mut store).await;
         file_cards(epoch, release, &mut store).await;
+        let failed = store.kept.ended.last().and_then(|e| {
+            let failed = e.failed.as_ref()?;
+            Some(stuck::Failed {
+                version: bare(&e.tag),
+                what: failed.line.clone(),
+                at: Some(failed.at),
+            })
+        });
+        Some(Report {
+            failed,
+            stood,
+            version,
+        })
     }
 
     async fn step(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         s: &Settings,
         dir: &Path,
-        store: &mut Store,
-        released: Option<&[String; 2]>,
+        store: &mut Store<'_>,
+        released: Option<&super::Tags>,
     ) -> Result<Option<Step>, Problem> {
         let gh = Gh {
             dir,
@@ -1315,8 +1653,10 @@ impl Deployer {
             repo: &release.repository,
         };
         let Some(mut flight) = store.kept.flight.clone() else {
-            let Some([core, chart]) = released else {
-                return Ok(None);
+            let (core, chart) = match released {
+                Some(super::Tags::Core([core])) => (core, None),
+                Some(super::Tags::WithChart([core, chart])) => (core, Some(chart.as_str())),
+                None => return Ok(None),
             };
             if store.kept.ended.iter().any(|e| e.tag == *core) {
                 return Ok(None);
@@ -1378,7 +1718,9 @@ impl Deployer {
                                 };
                                 return store.fail(release, &tag, failure).map(Some);
                             };
-                            Stage::Live(Live::new(merge, merged_since(&s.repository, merged_at)))
+                            let since = merged_since(&s.repository, merged_at);
+                            // This look counts with the live check's own, below.
+                            Stage::Live(Live::new(merge, since, self.watch.since_merge(since)))
                         }
                     };
                     store.keep(flight.clone())?;
@@ -1482,84 +1824,117 @@ impl Deployer {
     /// the one turn.
     async fn live(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
-        store: &mut Store,
+        store: &mut Store<'_>,
         mut flight: Flight,
         mut live: Live,
     ) -> Result<Step, Problem> {
         let tag = flight.core.clone();
-        if let Some(sent) = live.sent {
-            let heard = match self.turn.take() {
-                Some((turn, handle)) if turn == tag => {
-                    if !handle.is_finished() {
-                        self.turn = Some((turn, handle));
-                        return Ok(Step::Answering {
-                            seconds: now().saturating_sub(sent),
-                        });
-                    }
-                    handle
-                        .await
-                        .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")))
-                }
-                _ => Heard::NoAnswer("the loop stopped while the turn was open".to_owned()),
-            };
-            if heard != Heard::Answered {
-                let failure = Failure::Live {
-                    check: Check::Turn,
-                    saw: heard.to_string(),
-                };
-                return store.fail(release, &tag, failure);
-            }
-            if let Some(back) = &flight.back {
-                let outcome = format!("{}: its live check passed.", back.put(&tag, &live.merge));
-                let line = back.told(&release.repository, &outcome);
-                return store.end(release, &back.core, line);
-            }
-            let line = format!(
-                "{}: deployed {tag} (chart {}, {}) at {}",
-                release.repository, flight.chart_version, flight.digest, live.merge
-            );
-            return store.end(release, &tag, line);
+        if let Some((turn, Turn::Open(handle))) = &mut self.turn
+            && *turn == tag
+            && handle.is_finished()
+        {
+            let heard = handle
+                .await
+                .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
+            self.turn = Some((tag.clone(), Turn::Ended(heard)));
         }
-        // The minutes left are read again at each write and at each step that does not hold:
-        // a slow read must not carry a write past them.
-        let since = live.since;
-        let unmet = |store: &mut Store, check, saw| {
-            if left(since).is_zero() {
+        // A turn's own limit bounds it: the time it is open is not taken from the minutes, so a
+        // turn asked again has as long as the one cut off.
+        let asked = match live.asked {
+            Asked::Once { sent } => Some((sent, false)),
+            Asked::Again { sent } => Some((sent, true)),
+            Asked::No | Asked::Cut => None,
+        };
+        if let Some((sent, again)) = asked {
+            let turn = self.turn.as_ref().filter(|(turn, _)| *turn == tag);
+            match turn.map(|(_, turn)| turn) {
+                Some(Turn::Open(_)) => {
+                    return Ok(Step::Answering {
+                        seconds: now().saturating_sub(sent),
+                    });
+                }
+                Some(Turn::Ended(heard)) => {
+                    live.spent = live.with(self.watch.take());
+                    let step = if again && *heard == Heard::Busy && live.spent < DEADLINE {
+                        // The gateway still runs the turn cut off, and did not take this one.
+                        live.asked = Asked::Cut;
+                        flight.stage = Stage::Live(live);
+                        store.keep(flight)?;
+                        Step::Waiting {
+                            check: Check::Turn,
+                            saw: format!("{heard} after the loop stopped while a turn was open"),
+                        }
+                    } else {
+                        ended(release, store, flight, &live.merge, heard)?
+                    };
+                    self.turn = None;
+                    return Ok(step);
+                }
+                None if again => {
+                    let heard = Heard::NoAnswer(
+                        "the loop stopped again while the turn was open".to_owned(),
+                    );
+                    return ended(release, store, flight, &live.merge, &heard);
+                }
+                None => {
+                    tracing::info!(
+                        "cm run: deploy: {}: the loop stopped while the turn was open; asking it \
+                         once more",
+                        release.repository
+                    );
+                    live.asked = Asked::Cut;
+                    store.keep(Flight {
+                        stage: Stage::Live(live.clone()),
+                        ..flight.clone()
+                    })?;
+                }
+            }
+        }
+        let steps = self
+            .steps(release, s, gh, store, &mut flight, &mut live)
+            .await;
+        // The minutes are read after the steps, so a slow read carries no turn past them, and
+        // stay as they were when nothing answered.
+        if !matches!(steps, Err(Unheld::Unanswered { .. })) {
+            live.spent = live.with(self.watch.take());
+        }
+        flight.stage = Stage::Live(live.clone());
+        store.keep(flight.clone())?;
+        let left = DEADLINE.saturating_sub(live.spent);
+        let unmet = |store: &mut Store<'_>, check, saw| {
+            if left.is_zero() {
                 store.fail(release, &tag, Failure::Live { check, saw })
             } else {
                 Ok(Step::Waiting { check, saw })
             }
         };
-        match Self::steps(s, gh, store, &mut flight, &mut live).await {
-            Ok(()) => {}
+        let key = match steps {
+            Ok(key) => key,
             Err(Unheld::Unmet { check, saw }) => return unmet(store, check, saw),
+            Err(Unheld::Unanswered { check, saw }) => return Ok(Step::Unanswered { check, saw }),
             Err(Unheld::Failed { check, saw }) => {
                 return store.fail(release, &tag, Failure::Live { check, saw });
             }
             Err(Unheld::Wrote(step)) => return Ok(step),
             Err(Unheld::State(problem)) => return Err(problem),
-        }
+        };
 
-        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left as it is sent.
-        let key = key(&s.check_secret_file).map_err(|problem| problem.to_string());
-        let left = left(since);
-        let key = if left.is_zero() {
-            Err(format!(
-                "not sent: the {} minutes from the merge ran out before steps 1 to 4 held",
+        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left.
+        if left.is_zero() {
+            let saw = format!(
+                "not sent: the {} minutes of looking from the merge ran out first",
                 DEADLINE.as_secs() / 60
-            ))
-        } else {
-            key
-        };
-        let key = match key {
-            Ok(key) => key,
-            Err(saw) => return unmet(store, Check::Turn, saw),
-        };
+            );
+            return unmet(store, Check::Turn, saw);
+        }
         let sent = now();
-        live.sent = Some(sent);
+        live.asked = match live.asked {
+            Asked::Cut => Asked::Again { sent },
+            _ => Asked::Once { sent },
+        };
         flight.stage = Stage::Live(live);
         store.keep(flight)?;
         let handle = tokio::spawn(turn::ask(
@@ -1569,42 +1944,54 @@ impl Deployer {
             sent,
             left.min(turn::LIMIT),
         ));
-        self.turn = Some((tag, handle));
+        self.turn = Some((tag, Turn::Open(handle)));
         Ok(Step::Sent)
     }
 
-    /// Steps 1 to 4, read again each pass. Stops at the first that does not hold, with what it
+    /// Steps 1 to 4, read again each pass, then the key the turn is signed with. Stops at the first that does not hold, with what it
     /// showed or why it could not be read, or at the pass's one write: the parent's refresh or
     /// the stuck operation's terminate, neither made once the minutes ran out by the time it
     /// would be.
     async fn steps(
+        &self,
+        release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
-        store: &mut Store,
+        store: &mut Store<'_>,
         flight: &mut Flight,
         live: &mut Live,
-    ) -> Result<(), Unheld> {
+    ) -> Result<Vec<u8>, Unheld> {
         let [parent_app, app_name] = &s.argo_apps;
-        let argo = Argo::new(s).map_err(at(Check::Parent))?;
+        let argo = Argo::new(s).map_err(unread(Check::Parent, ""))?;
 
-        let parent = argo.app(parent_app).await.map_err(at(Check::Parent))?;
-        if !parent.synced_at(&live.merge) {
+        let parent = argo
+            .app(parent_app)
+            .await
+            .map_err(unread(Check::Parent, ""))?;
+        if !parent
+            .synced_at(&live.merge, gh, &s.file, &flight.lines)
+            .map_err(unread(Check::Parent, ""))?
+        {
             if !live.refreshed
                 && now().saturating_sub(live.since) >= REFRESH.as_secs()
-                && !left(live.since).is_zero()
+                && !live.left(&self.watch).is_zero()
             {
                 live.refreshed = true;
                 keep(store, flight, live)?;
                 argo.refresh(parent_app)
                     .await
-                    .map_err(|e| at(Check::Parent)(format!("the refresh failed: {e}")))?;
+                    .map_err(unread(Check::Parent, "the refresh failed: "))?;
                 return Err(Unheld::Wrote(Step::Refreshed(parent_app.clone())));
             }
             return Err(at(Check::Parent)(parent.saw(parent_app)));
         }
 
-        let app = argo.app(app_name).await.map_err(at(Check::App))?;
-        let stuck = app.stuck(&flight.chart_version).map(str::to_owned);
+        let app = argo.app(app_name).await.map_err(unread(Check::App, ""))?;
+        let stuck = flight
+            .chart_version
+            .as_deref()
+            .and_then(|v| app.stuck(v))
+            .map(str::to_owned);
         let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
         if since != live.stuck {
             live.stuck = since;
@@ -1613,31 +2000,44 @@ impl Deployer {
         if let (Some(chart), Some(since)) = (stuck, since)
             && !live.terminated
             && now().saturating_sub(since) >= STUCK.as_secs()
-            && !left(live.since).is_zero()
+            && !live.left(&self.watch).is_zero()
         {
             live.terminated = true;
             keep(store, flight, live)?;
             argo.terminate(app_name)
                 .await
-                .map_err(|e| at(Check::App)(format!("the terminate failed: {e}")))?;
+                .map_err(unread(Check::App, "the terminate failed: "))?;
             return Err(Unheld::Wrote(Step::Terminated {
                 app: app_name.clone(),
                 chart,
             }));
         }
-        if !(app.synced_at(&live.merge) && app.healthy() && app.ran(&flight.chart_version)) {
+        let core = flight.core.strip_prefix(&release.tag_prefix);
+        let pins = Pins {
+            core: core.unwrap_or(&flight.core),
+            chart: flight.chart_version.as_deref(),
+            digest: &flight.digest,
+        };
+        let synced = if app.chart_only() {
+            app.synced_on(pins.chart.unwrap_or(pins.core))
+        } else {
+            app.synced_at(&live.merge, gh, &s.file, &flight.lines)
+                .map_err(unread(Check::App, ""))?
+        };
+        if !(synced && app.healthy() && app.ran(flight.chart_version.as_deref())) {
             return Err(at(Check::App)(app.saw(app_name)));
         }
 
-        let tree = argo.tree(app_name).await.map_err(at(Check::Pods))?;
-        if let Some(saw) = tree.unpinned(app_name, &flight.digest) {
+        let tree = argo.tree(app_name).await.map_err(unread(Check::Pods, ""))?;
+        let image = pins.fill(&s.image);
+        if let Some(saw) = tree.unpinned(app_name, repository(&image), &flight.digest) {
             return Err(at(Check::Pods)(saw));
         }
 
         let probe = &s.probe_workflow;
         let run = gh
             .push_run(probe, &live.merge)
-            .map_err(|e| at(Check::Probe)(format!("reading {probe}: {e}")))?;
+            .map_err(unread(Check::Probe, &format!("reading {probe}: ")))?;
         let Some(run) = run else {
             return Err(at(Check::Probe)(format!(
                 "no push run of {probe} for {}",
@@ -1649,7 +2049,7 @@ impl Deployer {
                 "the probe run {} is {}",
                 run.id, run.status
             ))),
-            Some("success") => Ok(()),
+            Some("success") => key(&s.check_secret_file).map_err(unread(Check::Turn, "")),
             Some(conclusion) => Err(Unheld::Failed {
                 check: Check::Probe,
                 saw: format!("the probe run {} ended {conclusion}", run.id),
@@ -1658,15 +2058,47 @@ impl Deployer {
     }
 }
 
-/// What is left now of the [`DEADLINE`] from `since`, the merge.
-fn left(since: u64) -> Duration {
-    DEADLINE.saturating_sub(Duration::from_secs(now().saturating_sub(since)))
+/// Ends a live check whose turn ended as `heard`.
+fn ended(
+    release: &super::Release,
+    store: &mut Store<'_>,
+    flight: Flight,
+    merge: &str,
+    heard: &Heard,
+) -> Result<Step, Problem> {
+    let tag = &flight.core;
+    if *heard != Heard::Answered {
+        let failure = Failure::Live {
+            check: Check::Turn,
+            saw: heard.to_string(),
+        };
+        return store.fail(release, tag, failure);
+    }
+    if let Some(back) = &flight.back {
+        let outcome = format!("{}: its live check passed.", back.put(tag, merge));
+        let line = back.told(&release.repository, &outcome);
+        return store.end(release, &back.core, Ending::Failed, line);
+    }
+    let chart = flight
+        .chart_version
+        .map(|v| format!("chart {v}, "))
+        .unwrap_or_default();
+    let line = format!(
+        "{}: deployed {tag} ({chart}{}) at {merge}",
+        release.repository, flight.digest
+    );
+    store.end(release, tag, Ending::Deployed, line)
 }
 
 /// Why steps 1 to 4 do not all hold this pass, or the write the pass made instead.
 enum Unheld {
     /// A step does not hold yet, or could not be read: waited for until the minutes run out.
     Unmet {
+        check: Check,
+        saw: String,
+    },
+    /// A step that could not be read because Argo CD or the forge gave no answer at all.
+    Unanswered {
         check: Check,
         saw: String,
     },
@@ -1679,16 +2111,25 @@ enum Unheld {
     State(Problem),
 }
 
-/// A step not holding, with what it showed or why it could not be read.
-fn at<E: fmt::Display>(check: Check) -> impl FnOnce(E) -> Unheld {
-    move |saw| Unheld::Unmet {
-        check,
-        saw: saw.to_string(),
+/// A step not holding, with what it showed.
+fn at(check: Check) -> impl FnOnce(String) -> Unheld {
+    move |saw| Unheld::Unmet { check, saw }
+}
+
+/// A step that could not be read, or whose write failed, with why after `doing`.
+fn unread<E: Into<Problem>>(check: Check, doing: &str) -> impl FnOnce(E) -> Unheld {
+    move |why| {
+        let why = why.into();
+        let saw = format!("{doing}{why}");
+        match why {
+            Problem::Silent(_) => Unheld::Unanswered { check, saw },
+            _ => Unheld::Unmet { check, saw },
+        }
     }
 }
 
 /// Keeps the live check as it stands, before a write.
-fn keep(store: &mut Store, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
+fn keep(store: &mut Store<'_>, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
     flight.stage = Stage::Live(live.clone());
     store.keep(flight.clone()).map_err(Unheld::State)
 }
@@ -1696,19 +2137,19 @@ fn keep(store: &mut Store, flight: &mut Flight, live: &Live) -> Result<(), Unhel
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
 /// dispatches `open` at `main`'s head.
 fn start(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     source: &Gh,
     gh: &Gh,
-    store: &mut Store,
+    store: &mut Store<'_>,
     core: &str,
-    chart: &str,
+    chart: Option<&str>,
 ) -> Result<Step, Problem> {
     let pins = Pins {
         core: core.strip_prefix(&release.tag_prefix).unwrap_or(core),
         chart: chart
-            .strip_prefix(&release.chart_tag_prefix)
-            .unwrap_or(chart),
+            .zip(release.chart_tag_prefix.as_deref())
+            .map(|(tag, prefix)| tag.strip_prefix(prefix).unwrap_or(tag)),
         digest: "",
     };
     let image = pins.fill(&s.image);
@@ -1726,7 +2167,7 @@ fn start(
     let head = gh.main()?;
     let flight = Flight {
         core: core.to_owned(),
-        chart_version: pins.chart.to_owned(),
+        chart_version: pins.chart.map(str::to_owned),
         digest: digest.clone(),
         branch: pins.fill(&s.branch),
         lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
@@ -1757,11 +2198,11 @@ fn start(
 /// lines do not read as a release, and the failed release stays up. Reads only until the one
 /// write, so a pass cut short decides again.
 fn roll_back(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh<'_>,
     source: &Gh<'_>,
-    store: &mut Store,
+    store: &mut Store<'_>,
     flight: Flight,
     back: Back,
 ) -> Result<Step, Problem> {
@@ -1783,11 +2224,16 @@ fn roll_back(
                 back.core
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     };
-    let was = source.file(&s.store_schema, &previous.tag)?;
-    let is = source.file(&s.store_schema, &back.core)?;
-    if let Some(moved) = schema_move(&previous.tag, was.as_deref(), &back.core, is.as_deref()) {
+    let moved = if let Some(path) = &s.store_schema {
+        let was = source.file(path, &previous.tag)?;
+        let is = source.file(path, &back.core)?;
+        schema_move(&previous.tag, was.as_deref(), &back.core, is.as_deref())
+    } else {
+        None
+    };
+    if let Some(moved) = moved {
         // The deploy ends now and its line goes out; the card is filed on its own, after.
         let card = match owner_card(release, &back, &moved) {
             Ok(owner) => {
@@ -1805,7 +2251,7 @@ fn roll_back(
                 back.core
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     }
     tracing::info!(
         "cm run: deploy: {repo}: putting back {} after {}",
@@ -1834,10 +2280,10 @@ fn roll_back(
 /// `main`, at `main` and pinning `pinned`, no longer pins the release that failed as `back`
 /// says: the release it pins is checked from `main`'s head, and nothing is opened.
 fn found(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh<'_>,
-    store: &mut Store,
+    store: &mut Store<'_>,
     main: String,
     pinned: &str,
     back: Back,
@@ -1855,10 +2301,10 @@ fn found(
                  nothing was checked, and the app needs the owner."
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     };
     let tag = found.tag.clone();
-    let live = Stage::Live(Live::new(main.clone(), now()));
+    let live = Stage::Live(Live::new(main.clone(), now(), Duration::ZERO));
     store.keep(found.flight(s, live, back))?;
     Ok(Step::Found { main, tag })
 }
@@ -1879,12 +2325,25 @@ fn schema_move(was_tag: &str, was: Option<&str>, is_tag: &str, is: Option<&str>)
     }
 }
 
+// The dot separates the release name from the tag. Escape bytes such as
+// '/' with '~' and two hex digits. Git refs cannot contain a literal '~'.
+fn schema_card_id(name: &str, tag: &str) -> Result<Id, String> {
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.');
+    let tag = utf8_percent_encode(tag, ESCAPE)
+        .to_string()
+        .replace('%', "~");
+    format!("deploy-{name}.{tag}-stays-up-across-a-schema-move").parse()
+}
+
 /// The owner card for a failed release that stays up because its rollback would cross a store
 /// schema move.
-fn owner_card(release: &super::Settings, back: &Back, moved: &str) -> Result<OwnerCard, String> {
+fn owner_card(release: &super::Release, back: &Back, moved: &str) -> Result<OwnerCard, String> {
     let repo = &release.repository;
     let core = &back.core;
-    let card: Id = format!("deploy-of-{core}-stays-up-across-a-schema-move").parse()?;
+    let card = schema_card_id(&release.name, core)?;
     let text = format!(
         "+++\ntitle = \"Decide what runs after the failed deploy of {repo} {core}\"\n\
          repo = \"{repo}\"\nclasses = [\"owner-question\"]\n+++\n\n\
@@ -1898,7 +2357,7 @@ fn owner_card(release: &super::Settings, back: &Back, moved: &str) -> Result<Own
 
 /// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
 /// else waits for it.
-async fn file_cards(epoch: &Id, release: &super::Settings, store: &mut Store) {
+async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>) {
     let repo = &release.repository;
     if store.kept.cards.is_empty() {
         return;
@@ -1927,10 +2386,10 @@ async fn file_cards(epoch: &Id, release: &super::Settings, store: &mut Store) {
 /// running. The write is kept before it is made; one not made is taken back.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh,
-    store: &mut Store,
+    store: &mut Store<'_>,
     mut flight: Flight,
     action: Action,
     head: String,
@@ -2021,7 +2480,7 @@ fn dispatch(
 
 /// Posts each ended deploy's line the webhook has not taken yet; one it refuses is tried again
 /// next pass.
-async fn tell(release: &super::Settings, store: &mut Store) {
+async fn tell(release: &super::Release, store: &mut Store<'_>) {
     let repo = &release.repository;
     let mut changed = false;
     for ended in &mut store.kept.ended {
@@ -2049,6 +2508,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schema_cards_escape_tag_paths_without_colliding_with_flat_tags() {
+        let nested = schema_card_id("app", "service/v1.2.3").unwrap();
+        assert_eq!(
+            nested.as_str(),
+            "deploy-app.service~2Fv1.2.3-stays-up-across-a-schema-move"
+        );
+        assert_ne!(nested, schema_card_id("app", "service-v1.2.3").unwrap());
+    }
+
+    #[test]
     fn the_digest_is_the_one_for_the_whole_image_tag() {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let body = format!(
@@ -2070,6 +2539,161 @@ mod tests {
             None
         );
         assert_eq!(digest("## Container images\n", image), None);
+    }
+
+    #[test]
+    fn an_image_names_its_repository_without_tag_digest_or_mistaking_a_port() {
+        for (image, named) in [
+            (
+                "ghcr.io/example-org/example-app:v0.1.0",
+                "ghcr.io/example-org/example-app",
+            ),
+            (
+                "registry.example.net:5000/app@sha256:ab",
+                "registry.example.net:5000/app",
+            ),
+            (
+                "registry.example.net:5000/app:v1@sha256:ab",
+                "registry.example.net:5000/app",
+            ),
+            ("app", "app"),
+        ] {
+            assert_eq!(repository(image), named);
+        }
+    }
+
+    const EVERY: Duration = Duration::from_secs(30);
+
+    fn tick(pass: u64) -> Tick {
+        Tick { pass, every: EVERY }
+    }
+
+    /// A watch whose look at pass 1, `ago` before now, was answered or not.
+    fn looked(ago: Duration, answered: bool) -> Watch {
+        let mut watch = Watch::default();
+        watch.begin(tick(1));
+        assert_eq!(watch.waited, Duration::ZERO);
+        watch.end(tick(1), answered, false);
+        if let Some((_, ended)) = &mut watch.last {
+            *ended = ended.checked_sub(ago).unwrap();
+        }
+        watch
+    }
+
+    #[test]
+    fn a_wait_counts_only_between_two_passes_in_a_row_the_first_answered() {
+        let waited = |ago, answered, pass| {
+            let mut watch = looked(Duration::from_secs(ago), answered);
+            watch.begin(tick(pass));
+            watch.waited
+        };
+        let ten = waited(10, true, 2);
+        assert!(ten >= Duration::from_secs(10) && ten < EVERY, "{ten:?}");
+        // The loop was busy elsewhere for the rest.
+        assert_eq!(waited(60 * 60, true, 2), EVERY);
+        // It ran a pass without looking, or got no answer.
+        assert_eq!(waited(10, true, 3), Duration::ZERO);
+        assert_eq!(waited(10, false, 2), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_long_look_counts_whole_and_once() {
+        let mut watch = looked(Duration::ZERO, true);
+        watch.begin(tick(2));
+        let hour = Duration::from_secs(60 * 60);
+        watch.began = watch.began.checked_sub(hour).unwrap();
+        assert!(watch.take() >= hour);
+        assert!(watch.time() < hour);
+    }
+
+    #[test]
+    fn of_the_looks_at_the_merge_run_only_what_came_after_the_merge_counts() {
+        let seconds = Duration::from_secs;
+        let mut watch = Watch {
+            // An hour before the merge at 5000, one across it, and one after it.
+            merging: vec![
+                (4000, seconds(3600)),
+                (5010, seconds(30)),
+                (5040, seconds(30)),
+            ],
+            ..Watch::default()
+        };
+        assert_eq!(watch.since_merge(5000), seconds(40));
+        watch.begin(tick(1));
+        watch.end(tick(1), false, true);
+        assert_eq!(watch.merging.len(), 3);
+        watch.end(tick(1), true, true);
+        assert_eq!(watch.merging.len(), 4);
+        watch.end(tick(1), true, false);
+        assert_eq!(watch.since_merge(0), Duration::ZERO);
+        // The look that first sees the merge counts from the merge too.
+        let live = Live::new(String::new(), now(), Duration::ZERO);
+        assert!(live.with(seconds(3600)) < seconds(60));
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_is_none_and_a_refusal_cut_short_is_an_answer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (status, silent) in [(200, true), (403, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let argo = Argo {
+                http: reqwest::Client::new(),
+                base: format!("http://{}", listener.local_addr().unwrap()),
+            };
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\n{{");
+                stream.write_all(head.as_bytes()).await.unwrap();
+            });
+            let read = argo.app("example").await;
+            server.await.unwrap();
+            assert_eq!(matches!(read, Err(Problem::Silent(_))), silent, "{status}");
+            assert_eq!(matches!(read, Err(Problem::Argo(_))), !silent, "{status}");
+        }
+    }
+
+    /// An app of two charts, its cache listed first, the spec at `spec` and the operation, in
+    /// `phase`, at `on`.
+    fn two_charts(spec: [&str; 2], phase: &str, on: [&str; 2]) -> App {
+        let sources = |[cache, app]: [&str; 2]| {
+            serde_json::json!([
+                {"chart": "example-cache", "targetRevision": cache},
+                {"chart": "example-app", "targetRevision": app}
+            ])
+        };
+        serde_json::from_value(serde_json::json!({
+            "spec": {"sources": sources(spec)},
+            "status": {
+                "sync": {"status": "Synced", "revisions": on,
+                    "comparedTo": {"sources": sources(spec)}},
+                "operationState": {"phase": phase,
+                    "operation": {"sync": {"sources": sources(on)}}}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_releases_chart_is_the_one_the_spec_names_at_its_version_wherever_listed() {
+        let new = ["7.0.0", "1.4.1"];
+        let done = two_charts(new, "Succeeded", new);
+        assert!(done.synced_on("1.4.1") && done.ran(Some("1.4.1")));
+        let old = two_charts(new, "Succeeded", ["7.0.0", "1.4.0"]);
+        assert!(!old.synced_on("1.4.1") && !old.ran(Some("1.4.1")));
+        assert_eq!(old.stuck("1.4.1"), None);
+        let running = two_charts(new, "Running", ["7.0.0", "1.4.0"]);
+        assert_eq!(running.stuck("1.4.1"), Some("1.4.0"));
+        assert_eq!(two_charts(new, "Running", new).stuck("1.4.1"), None);
+        // The cache's own version says nothing of the release's chart.
+        let cache = two_charts(new, "Succeeded", ["1.4.1", "1.4.0"]);
+        assert!(!cache.ran(Some("1.4.1")));
+        // Both at the release's version: both must have moved.
+        let both = two_charts(["1.4.1", "1.4.1"], "Succeeded", ["1.4.1", "1.4.0"]);
+        assert!(!both.synced_on("1.4.1") && !both.ran(Some("1.4.1")));
+        assert!(old.saw("example").contains(
+            "last operation Succeeded on chart 7.0.0 and 1.4.0; the spec names chart 7.0.0 and 1.4.1"
+        ));
     }
 
     #[test]
@@ -2116,8 +2740,9 @@ mod tests {
             file("0.122.0", "1.4.0", "sha256:01"),
             file("0.123.0", "1.4.1", "sha256:02"),
         );
-        let read =
-            |core: &str, chart: &str, digest: &str| Some([core, chart, digest].map(str::to_owned));
+        let read = |core: &str, chart: &str, digest: &str| {
+            Some([core, chart, digest].map(|v| Some(v.to_owned())))
+        };
         assert_eq!(
             pinned(&templates, &old, &new),
             read("0.122.0", "1.4.0", "sha256:01")
@@ -2161,7 +2786,7 @@ mod tests {
     fn templates_fill_core_chart_and_digest() {
         let pins = Pins {
             core: "0.123.0",
-            chart: "1.4.1",
+            chart: Some("1.4.1"),
             digest: "sha256:ab",
         };
         assert_eq!(
@@ -2178,6 +2803,7 @@ mod tests {
             status: status.to_owned(),
             conclusion: None,
             run_attempt: 1,
+            event: None,
         };
         let open = run("deploy pins/a open abc", "queued");
         assert_eq!(titled(&open), Some(("pins/a", "open", "abc")));

@@ -1,0 +1,46 @@
+name: macOS
+
+# Not a job in ci.yml: the releases call that file, and GitHub can skip every job that needs a
+# called workflow when one job inside it was skipped.
+on:
+  pull_request:
+  merge_group: # skipped below; a skipped job still reports, and passes if the check is required
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: macOS tests
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    # A newer push to a pull request cancels its older run. Each run on main has a group of its
+    # own, so none is cancelled before it saves the cache.
+    concurrency:
+      group: mac-tests-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # Only main saves, once its run is green. The action's own key covers the toolchain and lockfile.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm-mac
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The tests of what only a Mac runs: process groups (cm, work). Both steps
+      # name the same targets, so the second compiles nothing.
+      - name: Build the tests
+        run: |
+          trap 'echo "- Build: ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          cargo test --locked --bin cm --test work --no-run
+      - name: Run the tests
+        run: |
+          trap 'echo "- Tests: ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          cargo test --locked --bin cm --test work

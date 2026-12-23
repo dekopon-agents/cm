@@ -479,7 +479,7 @@ impl Supervised {
                 let signal = Signal::Term;
                 eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
             }
-            let grace_end = Instant::now() + GRACE;
+            let grace_end = Instant::now() + grace();
             let mut left = queued;
             while left > 0 {
                 let count = stdout.forward(left, &mut output);
@@ -677,30 +677,6 @@ impl Failure {
             | Self::TimedOut { command, .. } => command,
         }
     }
-
-    pub(crate) fn probe_reason(&self, program: &str) -> String {
-        match self {
-            Self::TimedOut {
-                limit:
-                    Limit::Run {
-                        class: Class::Probe,
-                        effective,
-                    },
-                cleanup,
-                ..
-            } => {
-                let mut why = format!(
-                    "{program} gave no answer in {} seconds",
-                    effective.as_secs()
-                );
-                for error in cleanup {
-                    why.push_str(&format!("; {error}"));
-                }
-                why
-            }
-            _ => format!("{program}: {self}"),
-        }
-    }
 }
 
 impl fmt::Display for Failure {
@@ -774,6 +750,24 @@ pub(crate) enum Signal {
 const TICK: Duration = Duration::from_millis(2);
 const GRACE: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(1);
+
+/// How long a group has between TERM and KILL. Only a debug build, which the tests run, reads
+/// `CM_TEST_GRACE_MS`. This binary's own tests share one environment, so each sets it for its
+/// own thread instead.
+fn grace() -> Duration {
+    #[cfg(test)]
+    if let Some(grace) = tests::GRACE_HERE.get() {
+        return grace;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_GRACE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    GRACE
+}
 
 enum Collected {
     Complete(Output, Option<io::Error>),
@@ -887,7 +881,7 @@ fn failed(child: &mut Child, command: &str, step: Step, cause: io::Error) -> Fai
 fn end_group(child: &mut Child) -> Vec<CleanupError> {
     let mut errors = Vec::new();
     if signal_owned_group(child, Signal::Term, &mut errors) {
-        std::thread::sleep(GRACE);
+        std::thread::sleep(grace());
         if signal_owned_group(child, Signal::Kill, &mut errors) {
             let until = Instant::now() + REAP;
             loop {

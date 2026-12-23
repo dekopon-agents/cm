@@ -9,6 +9,8 @@ mod claude;
 #[path = "run_loop/cleanup.rs"]
 mod cleanup;
 mod common;
+#[path = "run_loop/ended.rs"]
+mod ended;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/idle.rs"]
@@ -21,6 +23,8 @@ mod merge;
 mod named;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/refusals.rs"]
+mod refusals;
 #[path = "run_loop/release.rs"]
 mod release;
 #[path = "run_loop/reload.rs"]
@@ -81,6 +85,7 @@ if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
     exit 1
 fi
 printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}"
+printf '%s' "${CLAUDE_CODE_BASH_EDIT_DIFF:-none}" > edit-diff-seen
 printf 'stderr from harness\n' >&2
 if [ -f "$HOME/hold-worker" ]; then
     touch worker-ready
@@ -163,6 +168,14 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         format!(
             "\n[lanes.{lane}]\norigin = {origin:?}\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",
         )
+    }
+
+    fn status(&self) -> Value {
+        let path = self.path("settings.toml.status.json");
+        until(|| {
+            path.exists()
+                .then(|| serde_json::from_slice(&fs::read(&path).unwrap()).unwrap())
+        })
     }
 
     fn settings(&self, text: &str) {
@@ -1628,7 +1641,9 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
         ])
         .serve();
     let mut command = rig.cmd(&api);
-    command.env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"));
+    command
+        .env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"))
+        .env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
     let runner = rig.run_with(command, "60");
     calls(&api, "/asks", 3);
     let out = runner.stop();
@@ -1683,6 +1698,11 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
                 .to_owned()
         };
         rig.assert_worker(&req, lane, card, kit, &profile);
+        // Claude runs without its file-diff watcher; Codex keeps the environment it was given.
+        let launch = req.json()["launch"].as_str().unwrap().to_owned();
+        let seen = rig.path(&format!("trees/{lane}/{launch}/edit-diff-seen"));
+        let edit_diff = fs::read_to_string(seen).unwrap();
+        assert_eq!(edit_diff, if lane == "build" { "1" } else { "0" }, "{lane}");
     }
 }
 
@@ -2028,6 +2048,35 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
             assert!(stderr.contains("admin.jwt"), "{stderr}");
         }
     }
+}
+
+#[test]
+fn status_keeps_the_last_good_demand_read_across_failures_and_restart() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            return (503, problem("store", "demand is down"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let first = rig.status();
+    assert_eq!(first["epoch"], "demo");
+    assert!(first["demand_at"].is_null());
+    runner.stop();
+
+    let up = rig.basic(vec![]).serve();
+    let runner = rig.run(&up, "1");
+    let at = until(|| rig.status()["demand_at"].as_u64());
+    assert!(at >= rig.now);
+    until(|| (rig.status()["demand_at"].as_u64()? > at).then_some(()));
+    runner.stop();
+    let good = rig.status();
+    let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 3);
+    runner.stop();
+    assert_eq!(rig.status()["demand_at"], good["demand_at"]);
 }
 
 #[test]

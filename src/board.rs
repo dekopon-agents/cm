@@ -109,16 +109,19 @@ struct Card {
     /// The card or lane a card cm made belongs to.
     of: Option<String>,
     waits_on: Vec<Wait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_wait: Option<String>,
 }
 
-impl From<&CardLine> for Card {
-    fn from(line: &CardLine) -> Self {
+impl Card {
+    fn new(line: &CardLine, waits: &MachineWaits) -> Self {
         Self {
             card: line.card.clone(),
             lane: line.lane.clone(),
             state: line.state,
             of: line.subject.clone().or(line.subject_lane.clone()),
             waits_on: line.waits_on.clone(),
+            machine_wait: waits.get(&key(&line.card)).cloned(),
         }
     }
 }
@@ -204,7 +207,7 @@ impl Epoch {
         finished
     }
 
-    fn see(&mut self, board: &Board, unread_problem: Option<String>) {
+    fn see(&mut self, board: &Board, waits: &MachineWaits, unread_problem: Option<String>) {
         let (mut work, mut made) = (Tally::default(), Tally::default());
         let live = board.cards.iter().map(|c| (asked(c), c.state));
         for (asked, state) in live.chain(self.ended.values().map(|e| (e.asked, e.state))) {
@@ -219,7 +222,7 @@ impl Epoch {
             made,
             unread: self.unread(board).count(),
             unread_problem,
-            lanes: lanes(board),
+            lanes: lanes(board, waits),
         });
     }
 }
@@ -250,7 +253,7 @@ fn home<'a>(board: &'a Board, made: &'a CardLine) -> Home<'a> {
 }
 
 /// The lanes with their cards, the people's first and then in the table's order.
-fn lanes(board: &Board) -> Vec<Lane> {
+fn lanes(board: &Board, waits: &MachineWaits) -> Vec<Lane> {
     let (work, made): (Vec<_>, Vec<_>) = board.cards.iter().partition(|c| asked(c));
     let made: Vec<_> = made.into_iter().map(|c| (c, home(board, c))).collect();
     let mut lanes: Vec<Lane> = Vec::new();
@@ -264,20 +267,20 @@ fn lanes(board: &Board) -> Vec<Lane> {
         let own: Vec<Card> = made
             .iter()
             .filter(shown)
-            .map(|(c, _)| (*c).into())
+            .map(|(c, _)| Card::new(c, waits))
             .collect();
         let here = made.iter().filter(|(card, _)| on(&card.lane)).count();
         let cards: Vec<Work> = work
             .iter()
             .filter(|card| on(&card.lane))
             .map(|card| Work {
-                card: (*card).into(),
+                card: Card::new(card, waits),
                 made: made
                     .iter()
                     .filter(
                         |(_, home)| matches!(home, Home::Card(of) if same(&of.card, &card.card)),
                     )
-                    .map(|(made, _)| (*made).into())
+                    .map(|(made, _)| Card::new(made, waits))
                     .collect(),
             })
             .collect();
@@ -343,9 +346,10 @@ impl Boards {
             let Some(epoch) = self.0.get_mut(&name) else {
                 continue;
             };
-            match read.and_then(|(events, board)| epoch.take(&events).map(|()| board)) {
-                Ok(board) => {
-                    boards.insert(name, board);
+            match read.and_then(|(events, board, live)| epoch.take(&events).map(|()| (board, live)))
+            {
+                Ok((board, live)) => {
+                    boards.insert(name, (board, live));
                 }
                 Err(error) => {
                     problems.insert(name, error.to_string());
@@ -355,9 +359,9 @@ impl Boards {
 
         let (read_some, mut unread) = self.catch_up(&boards).await;
         let mut again = false;
-        for (name, board) in &boards {
+        for (name, (board, waits)) in &boards {
             if let Some(epoch) = self.0.get_mut(name) {
-                epoch.see(board, unread.remove(name));
+                epoch.see(board, waits, unread.remove(name));
                 again |= read_some && epoch.unread(board).next().is_some();
             }
         }
@@ -384,10 +388,10 @@ impl Boards {
     /// whether it read any, and why an epoch's could not be.
     async fn catch_up(
         &mut self,
-        boards: &BTreeMap<String, Board>,
+        boards: &BTreeMap<String, (Board, MachineWaits)>,
     ) -> (bool, BTreeMap<String, String>) {
         let mut queue: Vec<(String, Id)> = Vec::new();
-        for (name, board) in boards {
+        for (name, (board, _)) in boards {
             if let Some(epoch) = self.0.get(name) {
                 queue.extend(epoch.unread(board).map(|card| (name.clone(), card.clone())));
             }
@@ -430,11 +434,33 @@ impl Boards {
     }
 }
 
-async fn read(name: &str, read_to: Option<(String, u64)>) -> Result<(Events, Board), Error> {
+type MachineWaits = BTreeMap<String, String>;
+
+async fn read(
+    name: &str,
+    read_to: Option<(String, u64)>,
+) -> Result<(Events, Board, MachineWaits), Error> {
     let epoch: Id = name.parse().map_err(Error::Input)?;
     let client = with(&epoch, "read")?;
     let (lineage, after) = read_to.unzip();
     let events = call!(client, list_events, name, after, lineage.as_deref())?;
     let board = call!(client, get_board, name, None)?;
-    Ok((events, board))
+    // The live board carries no notes. Read just the ship gates on each refresh,
+    // including ones between claims, and show the wait on their subjects too.
+    let mut waits = MachineWaits::new();
+    for line in &board.cards {
+        if same(&line.lane, crate::run::SHIP)
+            && let Some(subject) = &line.subject
+            && matches!(line.state, StateWord::Working | StateWord::Planned)
+        {
+            let gate = call!(client, get_card, name, &line.card)?;
+            if gate.lineage == events.lineage
+                && let Some(wait) = crate::run::machine_wait(&gate)
+            {
+                waits.insert(key(&line.card), wait.clone());
+                waits.insert(key(subject), wait);
+            }
+        }
+    }
+    Ok((events, board, waits))
 }
