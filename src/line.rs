@@ -314,7 +314,7 @@ fn unread(name: &Id, why: Error) -> Error {
 }
 
 /// Whether the API answered that it knows no such epoch.
-fn no_such_epoch(error: &Error) -> bool {
+pub(crate) fn no_such_epoch(error: &Error) -> bool {
     matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
 }
 

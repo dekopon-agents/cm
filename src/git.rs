@@ -653,13 +653,24 @@ pub fn merge_base(dir: &Path, one: &Oid, other: &Oid) -> Result<Oid, Error> {
     Oid::parse(&base).map_err(|why| failed(dir, &["merge-base"], why))
 }
 
-/// The commit `at` names, once the remote's main holds it: fetched first, then resolved,
-/// then judged by two ids. The only way cm says "published".
+/// A commit the remote's main holds, and the tip main had when that was judged.
+pub struct Published {
+    pub commit: Oid,
+    pub tip: Oid,
+}
+
+/// The commit `at` names, once the remote's main holds it.
 pub fn published(dir: &Path, at: &str) -> Result<Oid, Error> {
+    published_at_tip(dir, at).map(|on_main| on_main.commit)
+}
+
+/// The commit `at` names and main's tip, once the remote's main holds the commit: fetched
+/// first, then resolved, then judged by two ids. The only way cm says "published".
+pub fn published_at_tip(dir: &Path, at: &str) -> Result<Published, Error> {
     let tip = main_tip(dir)?;
     let commit = commit(dir, at)?;
     match ancestor(dir, &commit, &tip)? {
-        true => Ok(commit),
+        true => Ok(Published { commit, tip }),
         false => Err(Error::Input(format!(
             "{commit} is not on origin/main: push it first, and register only what main holds"
         ))),

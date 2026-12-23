@@ -412,6 +412,12 @@ enum TokenCommand {
 enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
+    ///
+    /// The table is read at HEAD, and must be the one origin/main holds now. Before cm sends
+    /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
+    /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
+    /// no live card, and its name can't be used again in that epoch.
+    #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,

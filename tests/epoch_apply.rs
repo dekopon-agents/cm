@@ -1,0 +1,242 @@
+//! `cm epoch apply` against a stand-in API: the lanes a table adds and drops, a table older
+//! than main's, and the API's refusals.
+
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use common::*;
+use serde_json::{Value, json};
+
+const APPLY: &str = "PUT /v1/epochs/demo";
+const BOARD: &str = "GET /v1/epochs/demo/board";
+
+/// A table with these model lanes.
+fn table(lanes: &[&str]) -> String {
+    let mut text = "[files]\n\"template/frame\" = \"recipes/frame.md\"\n".to_owned();
+    for lane in lanes {
+        text.push_str(&format!(
+            r#"
+[[lanes]]
+worker = "model"
+kit = {{ harness = "codex", model = "model-a", effort = "high", recipe = {{ template = "frame", rules = [], skills = [] }} }}
+limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
+lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = false }}
+"#
+        ));
+    }
+    text
+}
+
+/// A checkout whose main holds a table with `lanes`, and tokens of these scopes.
+struct Scene {
+    dir: tempfile::TempDir,
+    work: PathBuf,
+}
+
+impl Scene {
+    fn new(lanes: &[&str], scopes: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let text = table(lanes);
+        let work = repository(
+            dir.path(),
+            &[
+                ("epochs/demo.toml", text.as_str()),
+                ("recipes/frame.md", "{{card}}\n"),
+            ],
+        );
+        for scope in scopes {
+            token(&dir.path().join("tokens"), "demo", scope, None);
+        }
+        Self { dir, work }
+    }
+
+    fn apply(&self, api: &StandIn) -> Output {
+        let file = self.work.join("epochs/demo.toml");
+        let args = ["--epoch", "demo", "epoch", "apply", file.to_str().unwrap()];
+        cm(&api.url, &self.dir.path().join("tokens"), &args)
+    }
+}
+
+/// An API that takes every recipe, and answers the board read and the table as given.
+fn api(board: (u16, String), applied: (u16, String)) -> StandIn {
+    StandIn::start(move |req, _| {
+        if board_read(req) {
+            return board.clone();
+        }
+        if req.method == "PUT" && req.path == "/v1/epochs/demo" {
+            return applied.clone();
+        }
+        assert!(req.path.starts_with("/v1/revisions/"), "{}", req.path);
+        let body = req.json();
+        let commit = body["commit"].as_str().unwrap();
+        let mark = "0123456789abcdef0123456789abcdef";
+        let reply = json!({"reference": format!("cmrn::template/frame@{commit}"), "hash": body["hash"], "mark": mark});
+        (200, reply.to_string())
+    })
+}
+
+fn board(lanes: &[&str]) -> (u16, String) {
+    let mut board: Value = serde_json::from_str(&empty_board()).unwrap();
+    board["lanes"] = lanes
+        .iter()
+        .map(|lane| json!({"lane": lane, "paused": false}))
+        .collect();
+    (200, board.to_string())
+}
+
+fn applied() -> (u16, String) {
+    (200, json!({"epoch": "demo", "lanes": []}).to_string())
+}
+
+fn routes(api: &StandIn) -> Vec<String> {
+    api.requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect()
+}
+
+fn move_main(work: &Path, change: impl FnOnce()) {
+    change();
+    sh(work, &["checkout", "-q", "--detach", "HEAD~1"]);
+}
+
+#[test]
+fn an_apply_prints_each_lane_it_adds_and_drops_then_sends_the_table() {
+    let scene = Scene::new(&["lane-a", "lane-c"], &["plan", "admin", "read"]);
+    // The API compares names without regard to case, so `Lane-A` is kept.
+    let api = api(board(&["Lane-A", "lane-b"]), applied());
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).1,
+        "cm: the table adds lane lane-c\ncm: the table drops lane lane-b\n"
+    );
+    let routes = routes(&api);
+    assert_eq!(routes[routes.len() - 2..], [BOARD, APPLY]);
+}
+
+#[test]
+fn an_apply_that_changes_no_lane_prints_none() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    let api = api(board(&["lane-a"]), applied());
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(text(&out).1, "");
+    let routes = routes(&api);
+    assert_eq!(routes[routes.len() - 2..], [BOARD, APPLY]);
+}
+
+#[test]
+fn a_table_older_than_mains_sends_nothing_and_says_to_pull() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    let newer = table(&["lane-a", "lane-new"]);
+    move_main(&scene.work, || {
+        commit(&scene.work, &[("epochs/demo.toml", &newer)], "a lane");
+    });
+    let api = api(board(&["lane-a", "lane-new"]), applied());
+    let out = scene.apply(&api);
+    let said = text(&out).1;
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("is not the table origin/main holds now")
+            && said.contains("pull origin/main, then apply again"),
+        "{said}"
+    );
+    assert_eq!(routes(&api), [""; 0]);
+
+    // Once pulled, the same command applies.
+    sh(&scene.work, &["checkout", "-q", "main"]);
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(routes(&api).last().unwrap(), APPLY);
+}
+
+#[test]
+fn a_table_main_no_longer_has_sends_nothing_and_says_to_pull() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    move_main(&scene.work, || {
+        sh(&scene.work, &["rm", "-q", "epochs/demo.toml"]);
+        commit(&scene.work, &[], "the table goes");
+    });
+    let api = api(board(&["lane-a"]), applied());
+    let out = scene.apply(&api);
+    let said = text(&out).1;
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("holds no file epochs/demo.toml")
+            && said.contains("pull origin/main, then apply again"),
+        "{said}"
+    );
+    assert_eq!(routes(&api), [""; 0]);
+}
+
+#[test]
+fn an_apply_with_only_plan_and_admin_tokens_says_it_cant_compare_and_applies() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin"]);
+    let api = api(board(&[]), applied());
+    let out = scene.apply(&api);
+    let said = text(&out).1;
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("can't compare the table"), "{said}");
+    assert!(said.contains("read.jwt"), "{said}");
+    let routes = routes(&api);
+    assert!(!routes.contains(&BOARD.to_owned()), "{routes:?}");
+    assert_eq!(routes.last().unwrap(), APPLY);
+}
+
+#[test]
+fn an_apply_whose_lanes_cant_be_read_says_so_and_applies() {
+    let refusals = [
+        (401, problem("token_expired", "the token has expired")),
+        (503, problem("store", "the store is busy")),
+    ];
+    for refusal in refusals {
+        let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+        let api = api(refusal.clone(), applied());
+        let out = scene.apply(&api);
+        let said = text(&out).1;
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("can't compare the table"), "{said}");
+        let sentence: Value = serde_json::from_str(&refusal.1).unwrap();
+        assert!(said.contains(sentence["sentence"].as_str().unwrap()));
+        assert_eq!(routes(&api).last().unwrap(), APPLY);
+    }
+}
+
+#[test]
+fn an_apply_that_starts_an_epoch_has_nothing_to_compare() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    let unknown = (404, problem("no_such_epoch", "no epoch demo"));
+    let api = api(unknown, applied());
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(text(&out).1, "");
+    let routes = routes(&api);
+    assert_eq!(routes[routes.len() - 2..], [BOARD, APPLY]);
+}
+
+#[test]
+fn a_refused_drop_or_return_of_a_lane_prints_the_apis_sentence() {
+    let refusals = [
+        (
+            "lane_holds_cards",
+            "lane-b still holds card-7: move it with cm card edit --lane",
+        ),
+        (
+            "lane_was_dropped",
+            "lane-a was dropped from this epoch: give the lane a new name",
+        ),
+    ];
+    for (code, sentence) in refusals {
+        let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+        let api = api(board(&["lane-b"]), (409, problem(code, sentence)));
+        let out = scene.apply(&api);
+        let said = text(&out).1;
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains(&format!("{code}: {sentence}")), "{said}");
+    }
+}

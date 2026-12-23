@@ -136,6 +136,28 @@ cards, give the old names from that list.
 cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
 ```
 
+## Changing an epoch's lanes
+
+Edit the epoch's lane table, merge it to `origin/main`, pull, then apply it:
+
+```sh
+cm --epoch demo epoch apply epochs/demo.toml
+```
+
+cm reads the table at `HEAD` and sends nothing unless `origin/main` holds the same table now, so
+an old checkout can't drop a lane added since. Before it sends the table to a running epoch, it
+prints each lane the table adds or drops on standard error:
+
+```text
+cm: the table adds lane lane-c
+cm: the table drops lane lane-b
+```
+
+The comparison uses the read token. Without one, or when the read fails, cm says it can't compare
+and sends the table all the same. The API refuses to drop a lane that still holds live cards
+(`lane_holds_cards`): move its planned cards with `cm card edit --lane` and let the others finish.
+A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
+
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
