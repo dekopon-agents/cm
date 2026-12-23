@@ -274,15 +274,28 @@ version than the loop runs. `brew update` also refreshes Homebrew itself and its
 and no other package is upgraded. The loop copies the installed binary into its folder and
 checks that the copy reports the formula's version and a commit. It then runs the copy's `cm
 api check`, which compares the API document the release was built from with the live API's
-`/openapi.json` and refuses a release that cannot read every answer the API can send. Last,
-the loop replaces itself with the copy, using the same arguments. Running workers finish on
-the version they started with.
+`/openapi.json` and refuses a release that cannot read every answer the API can send, and the
+copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
+the copy, using the same arguments. Running workers finish on the version they started with.
+
+`cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
+does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
+adjudicators, whose settings could start nothing. It starts no work, calls no API and writes
+nothing, so you can run it on an edited settings file too:
+
+```text
+cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
+```
+
+A restarted loop runs the version its launcher names. If that is not the last one that finished a
+pass here, the loop first runs the copy's `cm api check` and `--check`, and goes back to the last
+that worked if either refuses it. A release that refuses an argument goes back the same way.
 
 The loop needs `brew` on its `PATH`, and no checkout or compiler. The running version stays when:
 
 - the formula is pinned (the loop never unpins it) or its version is not newer
 - Homebrew's `cm` came from another formula
-- the new binary fails a check or does not start
+- the new binary fails a check, refuses the loop's arguments, settings or lanes, or does not start
 - Homebrew is missing, fails, holds its lock for another process or does not answer in time
 
 `cm run: keeping cm …` gives the reason once, until it changes, and the loop tries again at the

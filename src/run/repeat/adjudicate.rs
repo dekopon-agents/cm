@@ -159,6 +159,12 @@ impl<'a> Duty<'a> {
     }
 }
 
+/// Why these settings start no adjudicator for `epoch`, if they mean to.
+pub(super) fn refused(config: &Config, epoch: &Id) -> Option<String> {
+    let problems = Duty::read(config, epoch)?.err()?;
+    Some(format!("adjudicate: {problems}"))
+}
+
 /// What a start's `<launch>.yield.json` keeps: the yield it was started for, by its epoch,
 /// card and the write that opened it, and when.
 #[derive(Serialize, Deserialize)]

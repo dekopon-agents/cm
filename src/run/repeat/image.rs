@@ -5,15 +5,19 @@
 //! `<state>/<epoch>/loops/<n>`, and starts every worker from it. With `--refresh-from-brew`
 //! the loop runs from that copy too, and there are two slots: a handoff fills the slot not
 //! in use, then replaces the process. A worker already running keeps the file it started from.
+//!
+//! A release takes a slot's name only once it passed every check, and `working.json` names the
+//! last one that finished a pass here. A restart starts from the file it was launched as, which
+//! Homebrew may have moved to a release this loop refused or never tried, so it checks that one
+//! first and goes back to the last that worked if it is refused.
 
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::mem::{Discriminant, discriminant};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -27,6 +31,7 @@ use crate::spawn::{self, Class, Mode, Spec};
 
 const FORMULA: &str = "dekopon-agents/tap/cm";
 const REVISION: &str = env!("CM_BUILD_REVISION");
+const START_CHECK: &str = "cm run --loop --check";
 
 /// Carries a [`Handoff`] over exec, which keeps the environment and the process id.
 const HANDOFF: &str = "CM_RUN_HANDOFF";
@@ -71,7 +76,20 @@ fn running() -> Result<Version, Error> {
     Version::parse(text).ok_or_else(|| Error::Input(format!("this cm's version is {text:?}")))
 }
 
-/// What a loop tells the process that replaces it.
+/// The file this process was started from. A debug build reads `CM_RUN_FILE`, so a test's
+/// release can be a script.
+fn own_file() -> Result<PathBuf, Error> {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("CM_RUN_FILE") {
+        return Ok(PathBuf::from(file));
+    }
+    std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|e| Error::Input(format!("cannot find cm: {e}")))
+}
+
+/// What a loop tells the process that replaces it. That one can be an older release, so a
+/// later version may add fields and must keep these.
 #[derive(Deserialize, Serialize)]
 struct Handoff {
     /// The loop's process id, so a process that only inherits the variable ignores it.
@@ -80,8 +98,16 @@ struct Handoff {
     cm: PathBuf,
     /// The file that slot was copied from.
     source: PathBuf,
-    /// When the last refresh ended, so a handoff does not bring the next one forward.
-    refreshed: Option<SystemTime>,
+    /// Whether a refresh just ended, so a handoff does not bring the next one forward.
+    refreshed: bool,
+    /// Why a restart went back to this version.
+    kept: Option<Kept>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Kept {
+    key: String,
+    why: String,
 }
 
 impl Handoff {
@@ -90,7 +116,7 @@ impl Handoff {
         match serde_json::from_str::<Self>(&text) {
             Ok(handoff) => (handoff.pid == std::process::id()).then_some(handoff),
             Err(error) => {
-                // Another version wrote it. Start again from this file, as a first start does.
+                // Another version wrote it. Start again from this file, as a restart does.
                 tracing::warn!("cm run: reading {HANDOFF}: {error}");
                 None
             }
@@ -111,27 +137,183 @@ impl Handoff {
     }
 }
 
+/// Whether this process is a loop's own copy, started by the loop.
+pub(super) fn handed_over() -> bool {
+    Handoff::received().is_some()
+}
+
+/// The last version that finished a pass in this folder, as `working.json` keeps it. A later
+/// version must still read it, or it could not go back.
+#[derive(Deserialize, Serialize)]
+struct Working {
+    cm: PathBuf,
+    source: PathBuf,
+    version: Version,
+    revision: String,
+}
+
+impl Working {
+    fn path(home: &Path) -> PathBuf {
+        home.join("working.json")
+    }
+
+    /// None on a first start. A record that cannot be read is no reason to stop the loop.
+    fn read(home: &Path) -> Option<Self> {
+        let path = Self::path(home);
+        let read = match fs::read(&path) {
+            Ok(text) => serde_json::from_slice::<Self>(&text).map_err(Into::into),
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(working) => working.cm.is_file().then_some(working),
+            Err(error) => {
+                tracing::warn!("cm run: reading {}: {error}", path.display());
+                None
+            }
+        }
+    }
+
+    fn write(&self, home: &Path) -> Result<(), Error> {
+        crate::setup::write(&Self::path(home), self)
+    }
+
+    fn runs(&self, version: Version) -> bool {
+        self.version == version && self.revision == REVISION
+    }
+
+    fn handoff(self, held: Option<&Held>) -> Handoff {
+        Handoff {
+            pid: std::process::id(),
+            cm: self.cm,
+            source: self.source,
+            refreshed: false,
+            kept: held.map(|held| Kept {
+                key: held.key(),
+                why: held.to_string(),
+            }),
+        }
+    }
+}
+
 /// The file this loop's workers start from, and with `refresh` the duty that replaces it.
-pub(super) fn start(dir: &Path, refresh: bool) -> Result<(PathBuf, Option<Refresh>), Error> {
+/// None once interrupted.
+pub(super) async fn start(
+    dir: &Path,
+    refresh: bool,
+    interrupt: &mut Interrupt,
+) -> Result<Option<(PathBuf, Option<Refresh>)>, Error> {
     if refresh && let Some(handoff) = Handoff::received() {
         let cm = handoff.cm.clone();
-        return Ok((cm, Some(Refresh::new(handoff)?)));
+        return Ok(Some((cm, Some(Refresh::new(handoff)?))));
     }
-    let source = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
-    let cm = slots(&claim(dir)?)[0].clone();
-    copy(&source, &cm)?;
+    let source = own_file()?;
+    let home = claim(dir)?;
+    let [a, b] = slots(&home);
     if !refresh {
-        return Ok((cm, None));
+        // This loop runs whatever it was started as, so there is no version to go back to.
+        remove(&Working::path(&home))?;
+        fs::rename(place(&source, &a, Take::Share)?, &a).map_err(|e| Error::io(&a, e))?;
+        return Ok(Some((a, None)));
     }
-    Err(Handoff {
-        pid: std::process::id(),
-        cm,
-        source,
-        refreshed: None,
+    let version = running()?;
+    let cause = match Working::read(&home) {
+        Some(working) if working.runs(version) => {
+            if interrupt.wait(Duration::ZERO).await {
+                return Ok(None);
+            }
+            working.handoff(None).exec()
+        }
+        working => {
+            let next = match &working {
+                Some(working) if working.cm == a => b,
+                _ => a,
+            };
+            let first = working.is_none();
+            let (from, slot) = (source.clone(), next.clone());
+            let fitted = cancellable(interrupt, move |cancelled| {
+                let part = place(&from, &slot, Take::Copy).map_err(Unfit::Copy)?;
+                // A first start has nothing to go back to, and refuses for itself.
+                if !first {
+                    check(&part, cancelled)?;
+                }
+                fs::rename(&part, &slot).map_err(|e| Unfit::Copy(Error::io(&slot, e)))
+            })
+            .await?;
+            if interrupt.wait(Duration::ZERO).await {
+                return Ok(None);
+            }
+            let held = match fitted {
+                Ok(()) => {
+                    if let Some(working) = &working {
+                        tracing::info!(
+                            "cm run: taking cm {version} ({REVISION}) from {} after cm {} ({})",
+                            source.display(),
+                            working.version,
+                            working.revision
+                        );
+                    }
+                    let why = Handoff {
+                        pid: std::process::id(),
+                        cm: next,
+                        source,
+                        refreshed: false,
+                        kept: None,
+                    }
+                    .exec();
+                    Held::Handoff { version, why }
+                }
+                Err(why) => Held::Candidate { version, why },
+            };
+            match working {
+                Some(working) => working.handoff(Some(&held)).exec(),
+                None => Error::Input(held.to_string()),
+            }
+        }
+    };
+    Err(cause)
+}
+
+/// A release that refuses an argument never reaches [`start`]. This goes back to the version
+/// that last worked here, and returns if there is none or it is this one.
+pub(super) fn refused_arguments(dir: &Path, refused: &str) -> Result<(), Error> {
+    // The version gone back to can refuse them too.
+    if handed_over() || !dir.join("loops").is_dir() {
+        return Ok(());
     }
-    .exec())
+    let version = running()?;
+    match Working::read(&claim(dir)?) {
+        Some(working) if !working.runs(version) => {
+            let why = Unfit::Start(Error::Tool {
+                command: START_CHECK.to_owned(),
+                why: refusal(refused),
+            });
+            Err(working
+                .handoff(Some(&Held::Candidate { version, why }))
+                .exec())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs `work` off the loop's thread. An interrupt stops the tool it runs, and this returns
+/// once that is reaped.
+async fn cancellable<T: Send + 'static>(
+    interrupt: &mut Interrupt,
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, Error> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut work = tokio::task::spawn_blocking(move || work(&flag));
+    let done = tokio::select! {
+        biased;
+        _ = interrupt.wait(Duration::MAX) => {
+            cancel.store(true, Ordering::Relaxed);
+            work.await
+        }
+        done = &mut work => done,
+    };
+    done.map_err(|cause| Error::Input(format!("the refresh stopped: {cause}")))
 }
 
 fn slots(home: &Path) -> [PathBuf; 2] {
@@ -166,20 +348,40 @@ fn claim(dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// Fills `slot` by rename, never by writing a file some process runs.
-fn copy(source: &Path, slot: &Path) -> Result<(), Error> {
+fn remove(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io(path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// How a slot takes a file.
+#[derive(PartialEq)]
+enum Take {
+    Copy,
+    /// The same file by another name where that is quicker, for a loop that never fills the
+    /// slot again. macOS clones a copy, but Linux writes every byte before the first pass.
+    Share,
+}
+
+/// Puts `source` beside `slot`. The caller renames it into place, so no file some process
+/// runs is written, and no release takes the slot's name before it is checked.
+fn place(source: &Path, slot: &Path, take: Take) -> Result<PathBuf, Error> {
     let dir = slot
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent", slot.display())))?;
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    // Only this loop uses the folder, so a part left here is from one that was killed.
+    // Only this loop uses the folder, so a part left here is refused or from one killed.
     let part = slot.with_extension("part");
-    match fs::remove_file(&part) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io(&part, e)),
-        _ => {}
+    remove(&part)?;
+    if cfg!(target_os = "linux") && take == Take::Share {
+        match fs::hard_link(source, &part) {
+            Ok(()) => return Ok(part),
+            Err(error) => tracing::debug!("cm run: copying {}: {error}", source.display()),
+        }
     }
     fs::copy(source, &part).map_err(|e| Error::io(source, e))?;
-    fs::rename(&part, slot).map_err(|e| Error::io(slot, e))
+    Ok(part)
 }
 
 /// Why the running version stays.
@@ -202,35 +404,44 @@ enum Held {
         version: Version,
         why: Error,
     },
+    /// The running version is not recorded, so a restart could not go back to it.
+    Record(Error),
 }
 
 enum Unfit {
     Copy(Error),
     Version(Error),
     Api(Error),
+    Start(Error),
 }
 
-/// What makes two refusals one. A command's own words can differ between tries, so they are
-/// logged once, until the step or the version changes.
-type Key = (Discriminant<Held>, &'static str, Option<Version>);
-
 impl Held {
-    fn key(&self) -> Key {
-        let (step, version) = match self {
-            Self::Homebrew { command, .. } => (*command, None),
-            Self::Locked | Self::NotInstalled | Self::Pinned => ("", None),
-            Self::NotNewer(version) | Self::Handoff { version, .. } => ("", Some(*version)),
-            Self::Candidate { version, why } => (
-                match why {
+    /// What makes two refusals one. A command's own words can differ between tries, so they
+    /// are logged once, until the step or the version changes.
+    fn key(&self) -> String {
+        match self {
+            Self::Homebrew { command, .. } => format!("homebrew {command}"),
+            Self::Locked => "locked".to_owned(),
+            Self::NotInstalled => "not installed".to_owned(),
+            Self::Pinned => "pinned".to_owned(),
+            Self::NotNewer(version) => format!("not newer {version}"),
+            Self::Candidate { version, why } => {
+                let step = match why {
                     Unfit::Copy(_) => "copy",
                     Unfit::Version(_) => "version",
                     Unfit::Api(_) => "api",
-                },
-                Some(*version),
-            ),
-        };
-        (discriminant(self), step, version)
+                    Unfit::Start(_) => "start",
+                };
+                format!("{step} {version}")
+            }
+            Self::Handoff { version, .. } => handoff_key(*version),
+            Self::Record(_) => "record".to_owned(),
+        }
     }
+}
+
+fn handoff_key(version: Version) -> String {
+    format!("handoff {version}")
 }
 
 impl fmt::Display for Held {
@@ -245,10 +456,12 @@ impl fmt::Display for Held {
             Self::Pinned => write!(f, "{FORMULA} is pinned: `brew unpin cm` lets it refresh"),
             Self::NotNewer(version) => write!(f, "{FORMULA} has {version}, which is not newer"),
             Self::Candidate { version, why } => {
-                let (Unfit::Copy(why) | Unfit::Version(why) | Unfit::Api(why)) = why;
-                write!(f, "cm {version} from {FORMULA} is not fit to run: {why}")
+                let (Unfit::Copy(why) | Unfit::Version(why) | Unfit::Api(why) | Unfit::Start(why)) =
+                    why;
+                write!(f, "cm {version} is not fit to run: {why}")
             }
             Self::Handoff { version, why } => write!(f, "cm {version} did not start: {why}"),
+            Self::Record(why) => write!(f, "it could not be recorded as working: {why}"),
         }
     }
 }
@@ -262,24 +475,35 @@ struct Candidate {
 
 pub(super) struct Refresh {
     version: Version,
+    home: PathBuf,
+    cm: PathBuf,
     /// The file the running slot was copied from.
     source: PathBuf,
-    next: PathBuf,
-    refreshed: Option<SystemTime>,
-    held: Option<Key>,
+    /// Whether `working.json` names this version.
+    recorded: bool,
+    /// When the last refresh ended. The clock never goes back.
+    refreshed: Option<Instant>,
+    held: Option<String>,
     locked: bool,
 }
 
 impl Refresh {
     fn new(handoff: Handoff) -> Result<Self, Error> {
-        let home = handoff.cm.ancestors().nth(2).unwrap_or(&handoff.cm);
-        let [a, b] = slots(home);
+        let Handoff {
+            cm,
+            source,
+            refreshed,
+            kept,
+            ..
+        } = handoff;
         let refresh = Self {
             version: running()?,
-            next: if handoff.cm == a { b } else { a },
-            source: handoff.source,
-            refreshed: handoff.refreshed,
-            held: None,
+            home: cm.ancestors().nth(2).unwrap_or(&cm).to_owned(),
+            cm,
+            source,
+            recorded: false,
+            refreshed: refreshed.then(Instant::now),
+            held: kept.as_ref().map(|kept| kept.key.clone()),
             locked: false,
         };
         // A handoff leaves the previous process's workers to this one.
@@ -288,19 +512,47 @@ impl Refresh {
         }
         tracing::info!(
             "cm run: running {refresh}, copied to {}. {}",
-            handoff.cm.display(),
-            match handoff.refreshed {
-                Some(_) => "The handoff is done",
-                None => "No candidate yet: Homebrew is asked after this pass",
+            refresh.cm.display(),
+            if refreshed {
+                "The handoff is done"
+            } else {
+                "Homebrew is asked for a newer one after this pass"
             }
         );
+        if let Some(Kept { why, .. }) = kept {
+            tracing::warn!("cm run: {}", refresh.keeping(&why));
+        }
         Ok(refresh)
     }
 
     fn due(&self) -> bool {
-        // A clock set back gives no age, and must not put the next refresh off.
-        self.refreshed
-            .is_none_or(|at| at.elapsed().map_or(true, |age| age >= interval()))
+        self.refreshed.is_none_or(|at| at.elapsed() >= interval())
+    }
+
+    fn keeping(&self, why: &dyn fmt::Display) -> String {
+        format!("keeping {self}: {why}. Trying again at the next refresh")
+    }
+
+    /// The slot not in use.
+    fn next(&self) -> PathBuf {
+        let [a, b] = slots(&self.home);
+        if self.cm == a { b } else { a }
+    }
+
+    /// A finished pass makes this the version a restart goes back to.
+    fn record(&mut self) -> Result<(), Held> {
+        if !self.recorded {
+            Working {
+                cm: self.cm.clone(),
+                source: self.source.clone(),
+                version: self.version,
+                revision: REVISION.to_owned(),
+            }
+            .write(&self.home)
+            .map_err(Held::Record)?;
+            self.recorded = true;
+        }
+        Ok(())
     }
 
     fn keep(&mut self, held: &Held) {
@@ -309,14 +561,14 @@ impl Refresh {
         let known = match held {
             Held::Locked => std::mem::replace(&mut self.locked, true),
             _ => {
-                let key = held.key();
-                self.held.replace(key) == Some(key)
+                let key = Some(held.key());
+                std::mem::replace(&mut self.held, key.clone()) == key
             }
         };
         if known {
             return;
         }
-        let line = format!("cm run: keeping {self}: {held}. Trying again at the next refresh");
+        let line = format!("cm run: {}", self.keeping(held));
         match held {
             Held::NotNewer(_) | Held::Locked => tracing::info!("{line}"),
             _ => tracing::warn!("{line}"),
@@ -333,9 +585,20 @@ impl Refresh {
         if interrupt.wait(Duration::ZERO).await {
             return true;
         }
-        if self.due() {
-            let found = self.find(interrupt).await;
-            self.refreshed = Some(SystemTime::now());
+        if let Err(held) = self.record() {
+            // The other slot can hold the version recorded, so nothing is copied over it.
+            self.keep(&held);
+        } else if self.due() {
+            let (version, next) = (self.version, self.next());
+            let found = cancellable(interrupt, move |flag| candidate(version, &next, flag))
+                .await
+                .unwrap_or_else(|why| {
+                    Err(Held::Homebrew {
+                        command: "task",
+                        why,
+                    })
+                });
+            self.refreshed = Some(Instant::now());
             // A signal that came as the search ended still wins over the handoff.
             if interrupt.wait(Duration::ZERO).await {
                 if let Err(held) = found {
@@ -352,27 +615,6 @@ impl Refresh {
         idle(interrupt, every.saturating_sub(began.elapsed())).await
     }
 
-    async fn find(&self, interrupt: &mut Interrupt) -> Result<Candidate, Held> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (flag, version, next) = (cancel.clone(), self.version, self.next.clone());
-        let mut search = tokio::task::spawn_blocking(move || candidate(version, &next, &flag));
-        let found = tokio::select! {
-            biased;
-            _ = interrupt.wait(Duration::MAX) => {
-                cancel.store(true, Ordering::Relaxed);
-                // Wait for the process runner to stop and reap the whole tool group.
-                search.await
-            }
-            found = &mut search => found,
-        };
-        found.unwrap_or_else(|cause| {
-            Err(Held::Homebrew {
-                command: "task",
-                why: Error::Input(format!("the refresh stopped: {cause}")),
-            })
-        })
-    }
-
     /// Returns only if the candidate could not start.
     fn hand_over(&self, candidate: Candidate) -> Held {
         let Candidate {
@@ -380,15 +622,18 @@ impl Refresh {
             commit,
             source,
         } = candidate;
-        tracing::info!(
-            "cm run: handing over from {self} to cm {version} (commit {commit}) from {}",
-            source.display()
-        );
+        if self.held.as_ref() != Some(&handoff_key(version)) {
+            tracing::info!(
+                "cm run: handing over from {self} to cm {version} (commit {commit}) from {}",
+                source.display()
+            );
+        }
         let why = Handoff {
             pid: std::process::id(),
-            cm: self.next.clone(),
+            cm: self.next(),
             source,
-            refreshed: self.refreshed,
+            refreshed: true,
+            kept: None,
         }
         .exec();
         Held::Handoff { version, why }
@@ -530,14 +775,23 @@ fn candidate(running: Version, next: &Path, cancelled: &AtomicBool) -> Result<Ca
     let source = installed
         .canonicalize()
         .map_err(|e| unfit(Unfit::Copy(Error::io(&installed, e))))?;
-    copy(&source, next).map_err(|e| unfit(Unfit::Copy(e)))?;
-    let commit = commit(next, version, cancelled).map_err(|e| unfit(Unfit::Version(e)))?;
-    api_check(next, cancelled).map_err(|e| unfit(Unfit::Api(e)))?;
+    let part = place(&source, next, Take::Copy).map_err(|e| unfit(Unfit::Copy(e)))?;
+    let commit = commit(&part, version, cancelled).map_err(|e| unfit(Unfit::Version(e)))?;
+    check(&part, cancelled).map_err(unfit)?;
+    fs::rename(&part, next).map_err(|e| unfit(Unfit::Copy(Error::io(next, e))))?;
     Ok(Candidate {
         version,
         commit,
         source,
     })
+}
+
+/// What a release must pass before a loop runs it: the live API, and this loop's own
+/// arguments, settings and lanes. A release that refused one of those would exit after it had
+/// replaced the loop, or hold every lane.
+fn check(cm: &Path, cancelled: &AtomicBool) -> Result<(), Unfit> {
+    api_check(cm, cancelled).map_err(Unfit::Api)?;
+    start_check(cm, cancelled).map_err(Unfit::Start)
 }
 
 /// The copy's commit, once it reports the formula's version.
@@ -584,4 +838,35 @@ fn api_check(cm: &Path, cancelled: &AtomicBool) -> Result<(), Error> {
             output.status
         ),
     })
+}
+
+/// Every later release must keep `--check`, or no loop takes it.
+fn start_check(cm: &Path, cancelled: &AtomicBool) -> Result<(), Error> {
+    let output = Spec::new(cm)
+        .args(std::env::args_os().skip(1))
+        .arg("--check")
+        .start_until(START_CHECK, Mode::run(Class::Probe), cancelled)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(Error::Tool {
+        command: START_CHECK.to_owned(),
+        why: format!("{} ({})", refusal(&git::stderr(&output)), output.status),
+    })
+}
+
+/// The refusal in what cm wrote to stderr, on one line, without the usage clap adds.
+fn refusal(stderr: &str) -> String {
+    let said = |line: &&str| line.starts_with("cm: ") || line.starts_with("error: ");
+    let mut lines = stderr.lines().skip_while(|line| !said(line)).peekable();
+    if lines.peek().is_none() {
+        return stderr.lines().last().unwrap_or_default().to_owned();
+    }
+    let text = lines
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.strip_prefix("cm: ").unwrap_or(&text);
+    text.strip_prefix("error: ").unwrap_or(text).to_owned()
 }

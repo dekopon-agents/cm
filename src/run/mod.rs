@@ -90,11 +90,17 @@ pub struct RunArgs {
     /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
     ///
     /// Needs brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
-    /// formula, a version that is not newer, one that fails cm api check and a Homebrew that
-    /// fails each keep the running version, with the reason logged once. Without this option
-    /// the loop and its workers keep the version they started with.
+    /// formula, a version that is not newer, one that fails cm api check or --check with these
+    /// arguments and a Homebrew that fails each keep the running version, with the reason
+    /// logged once. A restart checks a version this loop has not run the same way, and goes
+    /// back to the last that worked. Without this option the loop and its workers keep the
+    /// version they started with.
     #[arg(long, requires = "loop")]
     refresh_from_brew: bool,
+    /// Check these arguments, the key, the settings and the lanes as a start does, print what
+    /// this cm refuses and exit. Starts no work and writes nothing.
+    #[arg(long, requires = "loop", conflicts_with = "card")]
+    pub(crate) check: bool,
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
     #[expect(dead_code, reason = "every value is refused")]
     reload_from: Option<Infallible>,
@@ -170,13 +176,49 @@ fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
 pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
     match &args.settings {
+        // The first process of a loop that refreshes only picks the version that runs. That
+        // one reads them, so settings this version refuses do not stop it from going back.
+        Some(_) if args.refresh_from_brew && !repeat::handed_over() => Ok(None),
         Some(settings) if args.loop_mode => repeat::telemetry(settings),
         _ => Ok(None),
     }
 }
 
+/// For a command line this cm refuses: if it starts a loop that refreshes, and another version
+/// last worked there, continues as that one. Otherwise returns, and the refusal stands.
+pub(crate) fn go_back(
+    refused: &clap::Error,
+    epoch: impl FnOnce(Option<Id>) -> Result<Id, Error>,
+) -> Result<(), Error> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let given = |flag: &str| args.iter().any(|arg| arg == flag);
+    let refreshes = given("run") && given("--loop") && given("--refresh-from-brew");
+    if !refused.use_stderr() || !refreshes || given("--check") {
+        return Ok(());
+    }
+    let mut rest = args.iter();
+    let mut named = None;
+    while let Some(arg) = rest.next() {
+        let value = match arg.strip_prefix("--epoch") {
+            Some("") => rest.next().map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => None,
+        };
+        if let Some(value) = value {
+            named = Some(value.parse().map_err(Error::Input)?);
+        }
+    }
+    repeat::go_back(&epoch(named)?, refused)
+}
+
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    if args.check {
+        return repeat::check_start(ctx, epoch, &args);
+    }
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
         // The loop carries the worker and release passes. Keep its future off the

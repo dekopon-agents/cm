@@ -13,16 +13,24 @@ set -eu
 P="$HOME/brew"
 echo "$*" >> "$P/calls"
 [ "$HOMEBREW_NO_AUTO_UPDATE$HOMEBREW_NO_INSTALL_CLEANUP$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK" = 111 ]
+# A lock names its holder, and is free once that is gone, killed or not.
+hold() {
+    if ln -s $$ "$1" 2>/dev/null; then return; fi
+    if kill -0 "$(readlink "$1")" 2>/dev/null; then return 1; fi
+    rm -f "$1"
+    ln -s $$ "$1"
+}
 case "$*" in
 "update --quiet")
     if [ -f "$P/on-update" ]; then . "$P/on-update"; fi
-    if ! mkdir "$P/update-lock" 2>/dev/null; then
+    if ! hold "$P/update-lock"; then
+        # Loops that pass at the same moment would meet here each time.
+        sleep 1.3
         echo "Error: Another \`brew update\` process is already running." >&2
         exit 1
     fi
     cp "$P/released" "$P/formula.new"
     mv "$P/formula.new" "$P/formula"
-    rmdir "$P/update-lock"
     ;;
 "info --json=v2 --formula dekopon-agents/tap/cm")
     stable=$(cat "$P/formula")
@@ -32,9 +40,10 @@ case "$*" in
     if [ -d "$P/Cellar/cm/$stable" ]; then outdated=false; fi
     printf '{"formulae":[{"versions":{"stable":"%s"},"installed":[%s],"pinned":%s,"outdated":%s}],"casks":[]}\n' \
         "$stable" "$installed" "$pinned" "$outdated"
+    echo "$PPID $stable" >> "$P/checks"
     ;;
 "upgrade --formula dekopon-agents/tap/cm")
-    if ! mkdir "$P/lock" 2>/dev/null; then
+    if ! hold "$P/lock"; then
         echo "Error: A \`brew upgrade\` process has already locked $P/Cellar/cm." >&2
         exit 1
     fi
@@ -44,7 +53,6 @@ case "$*" in
     cp "$P/releases/$version" "$P/Cellar/cm/$version/bin/cm"
     ln -sfn "../Cellar/cm/$version" "$P/opt/cm"
     echo "$version" >> "$P/upgrades"
-    rmdir "$P/lock"
     ;;
 "--prefix dekopon-agents/tap/cm")
     echo "$P/opt/cm"
@@ -58,8 +66,21 @@ esac
 
 /// Runs before the rig's harness: the version and the file of the cm that started it.
 const RECORD: &str = r#"
-printf '%s %s\n' "$CM_RUN_VERSION" "$(ps -ww -o command= -p "$PPID")" >> "$HOME/workers"
+printf '%s %s\n' "$CM_RUN_VERSION" "${CM_RUN_FILE:-$(ps -ww -o command= -p "$PPID")}" >> "$HOME/workers"
 "#;
+
+/// A release's `first` that runs the text in place of `{}` when asked for `--check`.
+fn on_check(then: &str) -> String {
+    format!(r#"case " $* " in *" --check "*) {then} ;; esac"#)
+}
+
+/// The real check of this loop's own command line, with `from` replaced by `to`.
+fn checking(from: &str, to: &str) -> String {
+    on_check(&format!(
+        r#"for arg; do shift; if [ "$arg" = "{from}" ]; then arg="{to}"; fi; set -- "$@" "$arg"; done
+exec "$TEST_CM" "$@""#
+    ))
+}
 
 struct Brew {
     rig: Rig,
@@ -97,15 +118,30 @@ impl Brew {
 
     /// Puts `version` on the tap. Its binary is this build under that version, after `first`.
     fn release(&self, version: &str, first: &str) {
-        let script = format!(
-            r#"{first}
-if [ "$1" = --version ]; then echo "cm {version} (commit {COMMIT})"; exit; fi
-export CM_RUN_VERSION={version}
-case " $* " in *" run --loop "*) echo "{version} $$ $0 $*" >> "$HOME/loops" ;; esac
-exec "$TEST_CM" "$@""#
-        );
-        tool(&self.path("releases"), version, &script);
+        tool(&self.path("releases"), version, &script(version, first));
         self.flag("released", version);
+    }
+
+    /// Makes the installed OLD a script too, so a version gone back to says it is OLD. It
+    /// knows `--gone`, which a release can refuse.
+    fn script_old(&self) {
+        let first =
+            r#"for arg; do shift; if [ "$arg" != --gone ]; then set -- "$@" "$arg"; fi; done"#;
+        let bin = self.path("Cellar/cm/0.30.0/bin");
+        fs::remove_file(bin.join("cm")).unwrap();
+        tool(&bin, "cm", &script(OLD, first));
+    }
+
+    /// Waits until the loop `pid` asked Homebrew for a version `more` times since `from`, and
+    /// so finished all but the last of those refreshes.
+    fn checked(&self, pid: u32, from: usize, more: usize) {
+        until(|| (self.checks(pid) >= from + more).then_some(()));
+    }
+
+    fn checks(&self, pid: u32) -> usize {
+        let checks = self.lines("brew/checks");
+        let own = format!("{pid} ");
+        checks.iter().filter(|line| line.starts_with(&own)).count()
     }
 
     fn start(&self, api: &StandIn, env: &[(&str, &str)], extra: &[&str]) -> Runner {
@@ -164,6 +200,20 @@ exec "$TEST_CM" "$@""#
     }
 }
 
+/// This build under `version`, after `first`.
+fn script(version: &str, first: &str) -> String {
+    format!(
+        r#"{first}
+if [ "$1" = --version ]; then echo "cm {version} (commit {COMMIT})"; exit; fi
+export CM_RUN_VERSION={version} CM_RUN_FILE="$0"
+case " $* " in
+*" --check "*) ;;
+*" run --loop "*) echo "{version} $$ $0 $*" >> "$HOME/loops" ;;
+esac
+exec "$TEST_CM" "$@""#
+    )
+}
+
 fn count(log: &str, text: &str) -> usize {
     log.matches(text).count()
 }
@@ -173,13 +223,17 @@ fn two_loops_take_one_upgrade_and_then_stay() {
     let brew = Brew::new();
     let api = brew.serve(&[]);
     let runners = [0, 1].map(|_| brew.start(&api, &[], &["--refresh-from-brew"]));
-    until(|| (brew.called("update") >= 4).then_some(()));
+    let pids = runners.each_ref().map(|r| r.0.as_ref().unwrap().id());
+    for pid in pids {
+        brew.checked(pid, 0, 2);
+    }
     assert!(brew.lines("loops").is_empty());
     brew.release(NEW, "");
     until(|| (brew.lines("loops").len() == 2).then_some(()));
-    let updates = brew.called("update");
-    until(|| (brew.called("update") >= updates + 6).then_some(()));
-    let pids = runners.each_ref().map(|r| r.0.as_ref().unwrap().id());
+    let before = pids.map(|pid| brew.checks(pid));
+    for (pid, before) in pids.into_iter().zip(before) {
+        brew.checked(pid, before, 3);
+    }
     let logs = runners.map(|runner| text(&runner.stop()).1);
 
     let loops = brew.lines("loops");
@@ -332,9 +386,46 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
         ),
         (
             "gone before exec",
-            |brew| brew.release(NEW, r#"if [ "$1" = api ]; then rm "$0"; exit; fi"#),
+            |brew| brew.release(NEW, &on_check(r#"chmod a-x "$0"; exit"#)),
             &[],
-            "did not start",
+            "cm 0.31.0 did not start",
+        ),
+        (
+            "refusing a settings key",
+            |brew| {
+                let settings = fs::read_to_string(brew.rig.path("settings.toml")).unwrap();
+                let settings = format!("{settings}\n[release.app]\nrenamed = 1\n");
+                fs::write(brew.rig.path("newer.toml"), settings).unwrap();
+                brew.release(NEW, &checking("settings.toml", "newer.toml"));
+            },
+            &[],
+            "cm run --loop --check: release: [release.app]: unknown field `renamed`",
+        ),
+        (
+            "refusing a lane",
+            |brew| {
+                let lanes = fs::read_to_string(brew.rig.path("lanes.toml")).unwrap();
+                let lanes = lanes.replace("asks = 2", "renamed = 2");
+                fs::write(brew.rig.path("newer.toml"), lanes).unwrap();
+                brew.release(NEW, &checking("lanes.toml", "newer.toml"));
+            },
+            &[],
+            "cm run --loop --check: lanes: lane row 1: ",
+        ),
+        (
+            "refusing an argument",
+            |brew| brew.release(NEW, &checking("--refresh-from-brew", "--renamed")),
+            &[],
+            "cm run --loop --check: unexpected argument '--renamed' found",
+        ),
+        (
+            "unable to record what runs",
+            |brew| {
+                brew.release(NEW, "");
+                create(&brew.rig.path("state/cm/demo/loops/0/working.json"));
+            },
+            &[],
+            "it could not be recorded as working",
         ),
         (
             "missing brew",
@@ -358,7 +449,8 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
             "locked",
             |brew| {
                 brew.release(NEW, "");
-                create(&brew.path("lock"));
+                let holder = std::process::id().to_string();
+                std::os::unix::fs::symlink(holder, brew.path("lock")).unwrap();
             },
             &[],
             "another Homebrew process holds its lock",
@@ -389,6 +481,7 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
                 calls(&api, "/health", requests(&api, "/health").len() + 2);
                 let log = text(&runner.stop()).1;
                 assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+                assert!(count(&log, "handing over") <= 1, "{name}: {log}");
                 logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
                 assert!(brew.lines("loops").is_empty(), "{name}: {log}");
                 assert_eq!(requests(&api, "/starts").len(), 1, "{name}");
@@ -443,7 +536,7 @@ fn a_client_the_live_api_refuses_is_taken_once_the_api_moves() {
         &log,
         &[
             "keeping cm 0.30.0",
-            "cm 0.31.0 from dekopon-agents/tap/cm is not fit to run",
+            "cm 0.31.0 is not fit to run",
             "StateView_ClaimView: this cm requires `launch`",
         ],
     );
@@ -471,29 +564,180 @@ fn a_handoff_does_not_bring_the_next_refresh_forward() {
 #[test]
 fn a_loop_killed_between_the_copy_and_the_handoff_starts_again() {
     let brew = Brew::new();
-    brew.release(
-        NEW,
-        r#"if [ "$1" = api ] && [ ! -f "$HOME/killed" ]; then touch "$HOME/checking"; sleep 5; exit 1; fi"#,
-    );
+    brew.script_old();
+    let checking = r#"if [ "$1" = api ] && [ -f "$HOME/slow" ]; then touch "$HOME/checking"; sleep 5; exit 1; fi"#;
+    brew.release(NEW, checking);
+    fs::write(brew.rig.path("home/slow"), "").unwrap();
     let api = brew.serve(&[]);
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     until(|| brew.rig.path("home/checking").exists().then_some(()));
     let state = brew.rig.path("state/cm/demo/loops/0");
-    assert!(state.join("b/cm").is_file());
+    // Unchecked, so it does not have the slot's name yet.
+    assert!(state.join("b/cm.part").is_file() && !state.join("b/cm").exists());
     drop(runner);
     // A copy cut short, too.
-    fs::write(state.join("a/cm.part"), "half").unwrap();
-    fs::write(brew.rig.path("home/killed"), "").unwrap();
-    // The launcher's path now holds the new version.
+    fs::write(state.join("b/cm.part"), "half").unwrap();
+    fs::remove_file(brew.rig.path("home/slow")).unwrap();
+    // The launcher's path now holds the new version, which this loop never ran.
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let worker = brew.next_worker(&api);
     assert!(
-        worker.starts_with(NEW) && worker.contains("/loops/0/a/cm"),
+        worker.starts_with(NEW) && worker.contains("/loops/0/b/cm"),
         "{worker}"
     );
     let log = text(&runner.stop()).1;
+    logging::has(&log, &["taking cm 0.31.0 (", "after cm 0.30.0 ("]);
     logging::has(&log, &["running cm 0.31.0 ("]);
-    assert!(!log.contains("handing over"), "{log}");
+}
+
+/// The launcher's path holds a release the loop refused, or never tried. A restart asks it the
+/// same questions, goes back to the version that worked, and takes the release once it is fit.
+#[test]
+fn a_restart_checks_a_version_the_loop_has_not_run() {
+    let refuse = r#"if [ "$1" = api ]; then echo "cm: it moved" >&2; exit 1; fi"#.to_owned();
+    let gone = r#"case " $* " in *" run --loop "*) set -- "$@" --gone ;; esac"#.to_owned();
+    let settings = on_check(r#"echo "cm: settings: no such key" >&2; exit 1"#);
+    let unstartable = on_check(r#"chmod a-x "$0"; exit"#);
+    let cases = [
+        ("API", refuse, "cm api check: it moved"),
+        ("settings", settings, "--check: settings: no such key"),
+        (
+            "argument",
+            gone,
+            "--check: unexpected argument '--gone' found",
+        ),
+        ("exec", unstartable, "cm 0.31.0 did not start"),
+    ];
+    thread::scope(|scope| {
+        for (name, first, why) in cases {
+            scope.spawn(move || {
+                let brew = Brew::new();
+                brew.script_old();
+                let fixed = r#"[ -f "$HOME/fixed" ] || {"#;
+                brew.release(NEW, &format!("{fixed}\n{first}\n}}"));
+                let api = brew.serve(&[]);
+                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+                // The second refresh starts once the first has refused the release.
+                until(|| (brew.called("update") >= 2).then_some(()));
+                let log = text(&runner.stop()).1;
+                assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+
+                let updates = brew.called("update");
+                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+                until(|| (brew.called("update") >= updates + 2).then_some(()));
+                let worker = brew.next_worker(&api);
+                assert!(
+                    worker.starts_with(OLD) && worker.contains("/loops/0/a/cm"),
+                    "{name}: {worker}"
+                );
+                fs::write(brew.rig.path("home/fixed"), "").unwrap();
+                until(|| {
+                    let loops = brew.lines("loops");
+                    let last = loops.last().unwrap();
+                    (last.starts_with(NEW) && last.contains("/b/cm ")).then_some(())
+                });
+                calls(&api, "/health", requests(&api, "/health").len() + 1);
+                let log = text(&runner.stop()).1;
+                logging::has(&log, &["running cm 0.30.0 (", "/loops/0/a/cm"]);
+                logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
+                assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+                logging::has(&log, &["running cm 0.31.0 (", "/loops/0/b/cm"]);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_restart_on_the_version_that_worked_keeps_its_file() {
+    let brew = Brew::new();
+    brew.script_old();
+    let api = brew.serve(&[]);
+    let slot = brew.rig.path("state/cm/demo/loops/0/a/cm");
+    let files = [0, 1].map(|_| {
+        let updates = brew.called("update");
+        let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+        until(|| (brew.called("update") > updates).then_some(()));
+        let file = fs::metadata(&slot).unwrap().ino();
+        runner.stop();
+        file
+    });
+    // A session that outlived the first loop has this folder on its PATH.
+    assert_eq!(files[0], files[1]);
+}
+
+#[test]
+fn an_interrupt_ends_a_restart_that_is_checking() {
+    let brew = Brew::new();
+    brew.script_old();
+    let api = brew.serve(&[]);
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| (brew.called("update") >= 1).then_some(()));
+    runner.stop();
+    let slow = r#"if [ "$1" = api ]; then touch "$HOME/checking"; exec sleep 20; fi"#;
+    tool(&brew.path("Cellar/cm/0.30.0/bin"), "cm", &script(NEW, slow));
+    let passes = requests(&api, "/health").len();
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| brew.rig.path("home/checking").exists().then_some(()));
+    let log = text(&runner.stop()).1;
+    assert!(!log.contains("keeping cm"), "{log}");
+    assert_eq!(requests(&api, "/health").len(), passes);
+}
+
+#[test]
+fn a_start_can_be_checked_and_writes_nothing() {
+    let brew = Brew::new();
+    let api = brew.serve(&["card-1"]);
+    let check = |extra: &[&str]| {
+        let out = brew
+            .start(&api, &[], &[&["--check"], extra].concat())
+            .output();
+        (out.status.code(), text(&out))
+    };
+    let before = fs::read_dir(brew.rig.dir.path()).unwrap().count();
+    for extra in [&[][..], &["--refresh-from-brew"]] {
+        let (code, (out, err)) = check(extra);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+        assert!(out.contains("this cm can start the loop"), "{out}");
+    }
+    let (code, (_, err)) = check(&["--card", "card-1"]);
+    assert_eq!(code, Some(2), "{err}");
+    // A lane with no settings here is another loop's, and a ceiling of zero is a pause.
+    let table = |kit| [("build", kit, "m", "high"), ("other", "none", "m", "high")];
+    brew.rig.lane_table(&table("codex-exec"), &[]);
+    let lane = brew.rig.lane_settings("build", "");
+    brew.rig.settings(&format!(
+        "[run]\nceiling = 0\n{}{lane}",
+        default_harnesses()
+    ));
+    assert_eq!(check(&[]).0, Some(0));
+    // Everything wrong is said together.
+    brew.rig.lane_table(&table("renamed"), &[]);
+    let lane = brew.rig.lane_settings("build", "ceiling = 0");
+    let telemetry =
+        "[telemetry]\ntraces_endpoint = \"http://127.0.0.1:9\"\nheaders_file = \"none\"";
+    let adjudicate =
+        "[adjudicate.epochs.demo]\nharness = \"codex-exec\"\nmodel = \"m\"\neffort = \"high\"";
+    let harnesses = default_harnesses();
+    brew.rig.settings(&format!(
+        "{harnesses}{lane}\n{telemetry}\n{adjudicate}\n[release.app]\nrenamed = 1\n"
+    ));
+    fs::write(&brew.rig.key, "no key").unwrap();
+    let (code, (_, err)) = check(&["--refresh-from-brew"]);
+    assert_eq!(code, Some(1), "{err}");
+    for why in [
+        "cm: key: ",
+        "[telemetry] headers_file ",
+        "release: [release.app]: unknown field `renamed`",
+        "lane build: ",
+        "ceiling must be positive",
+        "adjudicate: no skill in [adjudicate]",
+    ] {
+        assert!(err.contains(why), "{why} in {err}");
+    }
+    assert!(!err.contains("other"), "{err}");
+    assert!(api.requests().is_empty());
+    assert!(brew.lines("brew/calls").is_empty());
+    assert_eq!(fs::read_dir(brew.rig.dir.path()).unwrap().count(), before);
 }
 
 #[test]

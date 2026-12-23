@@ -96,7 +96,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let (cm, mut refresh) = image::start(&dir, args.refresh_from_brew)?;
+    let started = image::start(&dir, args.refresh_from_brew, &mut interrupt).await?;
+    let Some((cm, mut refresh)) = started else {
+        return Ok(());
+    };
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
@@ -256,6 +259,56 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     Ok(())
 }
 
+/// Whether this process is a loop's own copy of cm.
+pub(super) fn handed_over() -> bool {
+    image::handed_over()
+}
+
+/// Continues as the version that last worked for `epoch`'s loop, if it is another one.
+pub(super) fn go_back(epoch: &Id, refused: &clap::Error) -> Result<(), Error> {
+    image::refused_arguments(&setup::state_dir(epoch)?, &refused.to_string())
+}
+
+/// `cm run --loop --check`: everything a start would refuse, and every lane it would hold.
+/// A lane without settings is another loop's.
+pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Result<(), Error> {
+    let (Some(key), Some(lanes), Some(settings)) = (&args.key, &args.lanes, &args.settings) else {
+        return Err(Error::Input(
+            "--loop requires --every, --key, --lanes and --settings".to_owned(),
+        ));
+    };
+    let mut problems = Vec::new();
+    if let Err(error) = tokens::read_key(key) {
+        problems.push(format!("key: {error}"));
+    }
+    let table = read_lanes(lanes)
+        .map_err(|error| problems.push(format!("lanes: {error}")))
+        .ok();
+    match read_settings(settings) {
+        Err(error) => problems.push(format!("settings: {error}")),
+        Ok(mut runner) => {
+            if let Err(error) = telemetry(settings) {
+                problems.push(error.to_string());
+            }
+            let releases = release::prepare(&setup::state_dir(epoch)?, runner.release.take());
+            if let Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) = releases {
+                problems.push(format!("release: {error}"));
+            }
+            match table.map(|table| Config::read(table, settings, runner)) {
+                Some(Ok(config)) => problems.extend(config.held_lanes(epoch)),
+                Some(Err(error)) => problems.push(error.to_string()),
+                None => {}
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Error::Input(problems.join(". ")));
+    }
+    ctx.show(&serde_json::json!({"accepted": true}), || {
+        "this cm can start the loop with these arguments, settings and lanes".to_owned()
+    })
+}
+
 fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
     let key = tokens::read_key(key)?;
     tokens::renew(&key, epoch, 6 * 3600)?;
@@ -328,6 +381,30 @@ impl Config {
             }
             _ => None,
         })
+    }
+
+    /// Why each lane that has settings, and the adjudicators, could start nothing.
+    fn held_lanes(&self, epoch: &Id) -> Vec<String> {
+        let mut problems = Vec::new();
+        for row in &self.table.body.lanes {
+            let lane = row.head().name.as_str();
+            if self.runner.lane(lane).is_none() {
+                continue;
+            }
+            if let types::LaneRow::ModelLane(_) = row
+                && let Err(error) = Model::lane(self, lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+            // A ceiling of zero is a pause someone asked for.
+            if self.runner.run.ceiling != 0
+                && let Err(error) = self.runner.ceiling(lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+        }
+        problems.extend(adjudicate::refused(self, epoch));
+        problems
     }
 
     fn ship(&self) -> Option<Ready<'_>> {
