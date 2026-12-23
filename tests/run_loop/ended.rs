@@ -1,0 +1,400 @@
+//! A worker that ends with its claim open: the next pass sends the report it saved or gives the
+//! card back.
+use super::*;
+
+const FAR: u64 = 4_000_000_000;
+
+/// The API's side of one card: who holds it, what the events say, and whether it is on offer.
+/// `reply` answers a claim and `view` the card's read, each with the holder filled in. A route
+/// named by a file `<home>/refuse-<route>` answers with the status that file holds.
+fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandIn {
+    let card = reply["card"].as_str().unwrap().to_owned();
+    let (home, now) = (rig.path("home"), rig.now);
+    let service = rig.basic(vec![]);
+    let events = RefCell::new(service.events.clone());
+    let holder = RefCell::new(None::<(Value, u64)>);
+    let (generation, reported) = (Cell::new(0), Cell::new(false));
+    StandIn::start(move |req, _| {
+        let path = req.path.split('?').next().unwrap();
+        let route = path.rsplit('/').next().unwrap();
+        if let Ok(status) = fs::read_to_string(home.join(format!("refuse-{route}"))) {
+            let status = status.trim().parse().unwrap();
+            let code = if status == 503 { "store" } else { "not_holder" };
+            return (status, problem(code, "the stand-in refused it"));
+        }
+        let mut events = events.borrow_mut();
+        let mut holder = holder.borrow_mut();
+        let seq = events.len() as u64 + 1;
+        let body = match route {
+            "demand" => {
+                let free = holder.is_none() && !reported.get();
+                let offered: &[&str] = if free { &[&card] } else { &[] };
+                json!({"lanes": [lane(lane_name, offered, 1, 0)]})
+            }
+            "events" => json!({"lineage": "l-1", "page": "all", "entries": *events}),
+            "starts" => {
+                let mut event = start_event(seq, lane_name, now);
+                event["launch"] = req.json()["launch"].clone();
+                events.push(event);
+                return service.answer(req);
+            }
+            "claims" => {
+                let launch = req.json()["launch"].clone();
+                generation.set(generation.get() + 1);
+                let n = generation.get();
+                events.push(claim_event(seq, lane_name, now, &launch, &card, n));
+                *holder = Some((launch, n));
+                let mut reply = reply.clone();
+                reply["claim"] = json!(format!("claim-{n}"));
+                reply["generation"] = json!(n);
+                reply
+            }
+            "release" | "result" | "asks" => {
+                let held = holder.take();
+                let n = held.map(|(_, n)| n);
+                assert_eq!(
+                    path.split('/').nth(5),
+                    n.map(|n| format!("claim-{n}")).as_deref()
+                );
+                let receipt = match route {
+                    "release" => {
+                        events.push(release_event(seq, now, &card, n.unwrap()));
+                        json!({"kind": "released", "card": card})
+                    }
+                    "asks" => json!({"kind": "asked", "card": card, "bug": "bug-1"}),
+                    _ => json!({"kind": "submitted", "card": card, "submission": 1}),
+                };
+                reported.set(route != "release");
+                json!({"repeated": false, "receipt": receipt, "opened": []})
+            }
+            _ if path.ends_with(&format!("/cards/{card}")) => {
+                let mut view = view.clone();
+                view["line"]["card"] = json!(card);
+                view["detail"]["standing"] = match &*holder {
+                    Some((launch, n)) => json!({"kind": "working", "claim": format!("claim-{n}"),
+                        "generation": n, "cut": false, "launch": launch, "lease_until": FAR}),
+                    None => json!({"kind": "planned"}),
+                };
+                view
+            }
+            _ => return service.answer(req),
+        };
+        (200, body.to_string())
+    })
+}
+
+fn work_reply(rig: &Rig) -> Value {
+    let base = sh(&rig.path("origin.git"), &["rev-parse", "refs/heads/main"]);
+    let mut target = repositories::target("card-1", "o/r");
+    target["base"] = json!({"from": "client", "commit": base});
+    repositories::reply("card-1", "work", Some(target), None)
+}
+
+fn work_desk(rig: &Rig) -> StandIn {
+    desk(
+        rig,
+        "build",
+        work_reply(rig),
+        expired_view(&json!("none"), FAR),
+    )
+}
+
+/// Runs the loop until the only worker started has ended, by its log's lock, and stops it.
+fn first_worker_ends(rig: &Rig, lane: &str, api: &StandIn, command: Command) -> String {
+    let runner = rig.run_with(command, "60");
+    let launch = calls(api, "/claims", 1)[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let log = rig.path(&format!("logs/{lane}/{launch}.log"));
+    until(|| fs::File::open(&log).unwrap().try_lock().ok());
+    runner.stop();
+    assert_eq!(requests(api, "/claims").len(), 1);
+    launch
+}
+
+/// One whole pass of a restarted loop, and what it logged.
+fn one_pass(rig: &Rig, api: &StandIn) -> String {
+    let passes = requests(api, "/health").len();
+    let runner = rig.run(api, "60");
+    calls(api, "/health", passes + 1);
+    text(&runner.stop()).1
+}
+
+/// The first claim was given back once, as an ordinary release, before the card was claimed
+/// again. Returns its reason.
+fn given_back(api: &StandIn) -> String {
+    let releases = requests(api, "/claim-1/release");
+    assert_eq!(releases.len(), 1);
+    let body = releases[0].json();
+    assert!(body.get("setup").is_none(), "spends an attempt: {body}");
+    let order: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.path.rsplit('/').next().map(str::to_owned))
+        .filter(|route| route == "claims" || route == "release")
+        .take(3)
+        .collect();
+    assert_eq!(order, ["claims", "release", "claims"]);
+    body["reason"].as_str().unwrap().to_owned()
+}
+
+/// Its first run kills the worker over it, after `before`. Its next asks.
+fn dies_once(rig: &Rig, before: &str) {
+    let script = format!(
+        r#"
+set -eu
+if [ ! -f "$HOME/died" ]; then
+    touch "$HOME/died"
+    {before}
+    kill -KILL "$PPID"
+    exit 0
+fi
+printf '{{"ask":"the next worker ran"}}' > .cm/result.json
+"#
+    );
+    tool(&rig.path("bin"), "harness", &script);
+}
+
+#[test]
+fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
+    let rig = Rig::new();
+    dies_once(&rig, "");
+    let api = work_desk(&rig);
+    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    assert!(requests(&api, "/release").is_empty());
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    let reason = given_back(&api);
+    assert!(reason.contains("ended without reporting"), "{reason}");
+    assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
+}
+
+#[test]
+fn a_merge_killed_while_its_conflict_is_half_resolved_is_given_back() {
+    let scene = merge::Scene::new();
+    let rig = &scene.rig;
+    dies_once(
+        rig,
+        "git merge --no-commit origin/main || test \"$?\" = 1\n    test -n \"$(git ls-files -u)\"",
+    );
+    let mut target = repositories::target("card-1", "o/r");
+    target["base"] = json!({"from": "accepted", "commit": scene.accepted});
+    let reply = repositories::reply("card-1", "work", Some(target), None);
+    let api = desk(rig, "merge", reply, expired_view(&json!("none"), FAR));
+    let launch = first_worker_ends(rig, "merge", &api, rig.cmd(&api));
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    runner.stop();
+    given_back(&api);
+    let tree = rig.path(&format!("trees/merge/{launch}"));
+    assert!(tree.join(".git/MERGE_HEAD").exists(), "the work is kept");
+}
+
+#[test]
+fn a_killed_ship_is_given_back() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    ship::checkout_origin(&rig, "o/r.git");
+    tool(&rig.path("bin"), "gh", "kill -KILL \"$PPID\"");
+    let head = sh(&rig.path("origin.git"), &["rev-parse", "refs/heads/main"]);
+    let card = "change~ship~1";
+    let reply = serde_json::from_str(&ship::ship_claim(card, "1", "o/r", &head).1).unwrap();
+    let view = serde_json::from_str(&ship::gate(card).1).unwrap();
+    let api = desk(&rig, "ship", reply, view);
+    first_worker_ends(&rig, "ship", &api, rig.cmd(&api));
+    assert!(requests(&api, "/release").is_empty());
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claims", 2);
+    runner.stop();
+    given_back(&api);
+}
+
+const FORGE: &str = r#"case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#;
+
+/// A finished build whose worker ended while the API was down: its folder's saved report.
+fn unsent(rig: &Rig) -> (StandIn, PathBuf) {
+    tool(&rig.path("bin"), "gh", FORGE);
+    tool(
+        &rig.path("bin"),
+        "harness",
+        "echo change > source; printf '{\"summary\":\"Change\"}' > .cm/result.json",
+    );
+    let api = work_desk(rig);
+    refuse(rig, "result", 503);
+    let mut command = rig.cmd(&api);
+    command.env("CM_PATIENCE_SECONDS", "0");
+    let launch = first_worker_ends(rig, "build", &api, command);
+    let kept = rig.path(&format!("trees/build/{launch}/.cm/unsent.json"));
+    assert!(kept.exists());
+    assert_eq!(requests(&api, "/result").len(), 1);
+    (api, kept)
+}
+
+fn refuse(rig: &Rig, route: &str, status: u16) {
+    fs::write(
+        rig.path(&format!("home/refuse-{route}")),
+        status.to_string(),
+    )
+    .unwrap();
+}
+
+fn accept(rig: &Rig, route: &str) {
+    fs::remove_file(rig.path(&format!("home/refuse-{route}"))).unwrap();
+}
+
+#[test]
+fn a_saved_report_is_sent_once_a_pass_until_the_api_answers() {
+    let rig = Rig::new();
+    let (api, kept) = unsent(&rig);
+    // No answer, then a token refusal: neither is final. The patience here is three seconds,
+    // so a send that waited for an answer would show as a second one.
+    for (sent, status) in [(2, 503), (3, 401)] {
+        refuse(&rig, "result", status);
+        let stderr = one_pass(&rig, &api);
+        assert_eq!(requests(&api, "/result").len(), sent, "{stderr}");
+        assert!(stderr.contains("cannot close the claim"), "{stderr}");
+        assert!(kept.exists());
+    }
+    accept(&rig, "result");
+    let stderr = one_pass(&rig, &api);
+    let results = requests(&api, "/claim-1/result");
+    assert_eq!(results.len(), 4, "{stderr}");
+    assert_eq!(results[3].json(), results[0].json());
+    assert!(!kept.exists());
+    one_pass(&rig, &api);
+    assert_eq!(requests(&api, "/result").len(), 4);
+    assert_eq!(requests(&api, "/claims").len(), 1);
+    assert!(requests(&api, "/release").is_empty());
+}
+
+#[test]
+fn a_saved_report_the_api_refuses_gives_the_card_back() {
+    let rig = Rig::new();
+    let (api, kept) = unsent(&rig);
+    refuse(&rig, "result", 403);
+    refuse(&rig, "release", 503);
+    one_pass(&rig, &api);
+    assert_eq!(requests(&api, "/release").len(), 1);
+    assert!(kept.exists(), "the release got no answer, so both stay");
+    api.seen
+        .lock()
+        .unwrap()
+        .retain(|r| !r.path.ends_with("/release"));
+    accept(&rig, "release");
+    tool(&rig.path("bin"), "harness", HARNESS);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    runner.stop();
+    let reason = given_back(&api);
+    assert!(reason.contains("refused it: not_holder"), "{reason}");
+    assert!(!kept.exists());
+}
+
+#[test]
+fn only_a_claim_still_open_whose_worker_provably_ended_here_is_closed() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let settings = rig
+        .lane_settings("other", "")
+        .replace("worktrees = \"trees/other\"\n", "");
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "") + &settings));
+    let mut service = rig.basic(vec![]);
+    for name in ["alive", "no-log", "reported", "newer", "unreadable", "dead"] {
+        cleanup::open_claim(&rig, &mut service, "build", name);
+    }
+    cleanup::open_claim(&rig, &mut service, "other", "no-folder");
+    let log = |name: &str| rig.path(&format!("logs/build/{name}.log"));
+    let alive = fs::File::open(log("alive")).unwrap();
+    alive.try_lock().unwrap();
+    fs::remove_file(log("no-log")).unwrap();
+    let kept = rig.path("trees/build/unreadable/.cm/unsent.json");
+    fs::write(&kept, "half a rep").unwrap();
+    let api = StandIn::start(move |req, _| {
+        let Some(name) = req.path.strip_prefix("/v1/epochs/demo/cards/") else {
+            return service.answer(req);
+        };
+        let mut view = expired_view(&json!(name), FAR);
+        view["line"]["card"] = json!(name);
+        let standing = &mut view["detail"]["standing"];
+        standing["claim"] = json!(format!("claim-{name}"));
+        standing["generation"] = json!(if name == "newer" { 2 } else { 1 });
+        if name == "reported" {
+            *standing = json!({"kind": "submitted", "stage": 1, "submission": {"adopts": []}});
+        }
+        (200, view.to_string())
+    });
+    let stderr = one_pass(&rig, &api);
+    let released = |api: &StandIn| -> Vec<String> {
+        requests(api, "/release")
+            .into_iter()
+            .map(|r| r.path)
+            .collect()
+    };
+    assert_eq!(
+        released(&api),
+        ["/v1/epochs/demo/claims/claim-dead/release"]
+    );
+    for untouched in ["alive", "no-log"] {
+        assert!(requests(&api, &format!("/cards/{untouched}")).is_empty());
+        assert!(!stderr.contains(untouched), "{stderr}");
+    }
+    for said in ["left on unreadable", "left on no-folder"] {
+        assert!(stderr.contains(said), "{stderr}");
+    }
+    assert!(kept.exists());
+    drop(alive);
+    // Another test's process can briefly inherit the descriptor between fork and exec.
+    until(|| fs::File::open(log("alive")).unwrap().try_lock().ok());
+    one_pass(&rig, &api);
+    assert!(
+        released(&api)
+            .iter()
+            .any(|path| path.contains("claim-alive"))
+    );
+}
+
+#[test]
+fn a_named_run_gives_back_a_dead_workers_card() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    cleanup::open_claim(&rig, &mut service, "build", "A");
+    let released = Cell::new(false);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => {
+            let mut line = named::card("A", "build");
+            line["state"] = json!("working");
+            named::live(if released.get() {
+                json!([])
+            } else {
+                json!([line])
+            })
+        }
+        // The loop keeps card names in lower case, as its other card reads do.
+        "/v1/epochs/demo/cards/A" | "/v1/epochs/demo/cards/a" => {
+            let mut view = expired_view(&json!("A"), FAR);
+            view["line"]["card"] = json!("A");
+            view["detail"]["standing"]["generation"] = json!(1);
+            (200, view.to_string())
+        }
+        path => {
+            if path.ends_with("/release") {
+                released.set(true);
+            }
+            service.answer(req)
+        }
+    });
+    let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", "A"]);
+    let log = text(&runner.finish()).1;
+    assert_eq!(requests(&api, "/release").len(), 1, "{log}");
+}

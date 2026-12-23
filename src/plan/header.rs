@@ -29,7 +29,6 @@ impl fmt::Display for Unheaded {
 #[derive(Deserialize)]
 pub(crate) struct Header {
     pub(crate) name: Option<String>,
-    pub(crate) title: Option<String>,
     pub(crate) repo: Option<String>,
     #[serde(default)]
     pub(crate) classes: Vec<String>,
@@ -74,7 +73,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(header.name.as_deref(), Some("n"));
-        assert_eq!(header.title.as_deref(), Some("T"));
         assert_eq!(header.repo.as_deref(), Some("o/r"));
         assert_eq!(header.classes, ["change"]);
         assert!(matches!(Header::read("one\n"), Err(Unheaded::Missing)));

@@ -4,6 +4,7 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod trail;
 mod why;
 pub use first::first;
 pub(crate) use header::Header;
@@ -17,6 +18,7 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
+use crate::reason::{Flag, Reason};
 use crate::tokens::Token;
 use header::Unheaded;
 use types::StateWord;
@@ -169,6 +171,7 @@ pub async fn create_card(
     };
     let body = types::CardBody {
         file,
+        follows: None,
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
@@ -211,21 +214,40 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
     )
 }
 
-/// An edit sends the card's count of edits and the lineage it read them in.
-pub async fn edit(ctx: &Ctx, card: &Id, lane: Option<Id>, swap: Option<Id>) -> Result<(), Error> {
+enum Edit {
+    Lane(Id, Reason),
+    Swap(Id),
+}
+
+/// An edit sends the card's count of edits and the lineage it read them in, and a lane move
+/// why.
+pub async fn edit(
+    ctx: &Ctx,
+    card: &Id,
+    lane: Option<Id>,
+    swap: Option<Id>,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let edit = match (lane, swap, reason) {
+        (Some(lane), None, reason) => Edit::Lane(lane, Reason::given(Flag::Reason, reason)?),
+        (None, Some(other), None) => Edit::Swap(other),
+        (Some(_), Some(_), _) | (None, _, _) => {
+            return Err(Error::Input(
+                "give --lane with --reason, or --swap alone".to_owned(),
+            ));
+        }
+    };
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
-    let body = match (lane, swap) {
-        (Some(lane), None) => types::EditBody::ToLane(types::EditBodyToLane {
+    let body = match edit {
+        Edit::Lane(lane, reason) => types::EditBody::ToLane(types::EditBodyToLane {
             change: types::EditBodyToLaneChange::Lane,
             edits: seen.detail.edits,
             lane: lane.to_string(),
             lineage: seen.lineage,
+            reason: reason.into_text(),
         }),
-        (None, Some(other)) => swap_with(&seen, other.as_str()),
-        (Some(_), Some(_)) | (None, None) => {
-            return Err(Error::Input("give one of --lane and --swap".to_owned()));
-        }
+        Edit::Swap(other) => swap_with(&seen, other.as_str()),
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -246,8 +268,15 @@ fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
     })
 }
 
-/// A re-pin names the commit the card is moved from, as its view shows it.
-pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Error> {
+/// A re-pin names the commit the card is moved from, as its view shows it, and why.
+pub async fn repin(
+    ctx: &Ctx,
+    card: &Id,
+    file: &Path,
+    at: &str,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let reason = Reason::given(Flag::Reason, reason)?;
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
     let types::RoleView::WorkView(work) = &seen.detail.role else {
@@ -267,6 +296,7 @@ pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Er
     let body = types::RepinBody {
         file: git::registered(file, at)?,
         from,
+        reason: reason.into_text(),
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -514,7 +544,7 @@ pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), E
         add_card_note,
         epoch.as_str(),
         card.as_str(),
-        &types::NoteBody { note }
+        &types::CardNoteBody { answer: None, note }
     )?)
 }
 
@@ -545,6 +575,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
+        text.push_str(&trail::plain(&seen));
         text.push_str(&format!("\n{} events in its history", seen.history.len()));
         // Only history gives both kinds of note a sequence, even within one second.
         let mut notes = Vec::new();
@@ -963,8 +994,11 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
 
 /// Sent once, never again by cm itself: a restore sent again after work resumed would roll
 /// that work back again.
-pub async fn restore(ctx: &Ctx, copy: String) -> Result<(), Error> {
-    let body = types::RestoreBody { copy };
+pub async fn restore(ctx: &Ctx, copy: String, reason: Option<String>) -> Result<(), Error> {
+    let body = types::RestoreBody {
+        copy,
+        reason: Reason::given(Flag::Reason, reason)?.into_text(),
+    };
     ctx.answer(&call!(with(ctx.epoch()?, "admin")?, restore, &body)?)
 }
 

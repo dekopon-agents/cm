@@ -44,7 +44,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
-use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, Tick, UNSEEN, Unread, now, post};
+use super::{
+    Answer, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread, now, post,
+    stuck,
+};
 use crate::error::Error;
 use crate::id::Id;
 
@@ -722,6 +725,39 @@ impl From<Unread> for Problem {
     }
 }
 
+impl Step {
+    fn stood(&self) -> Stood {
+        let what = self.to_string();
+        match self {
+            // The pass saw nothing, so the step's clock goes on behind the outage.
+            Self::Unanswered { .. } => Stood::Error {
+                key: "silent",
+                what,
+            },
+            _ => Stood::Step {
+                key: what.clone(),
+                what,
+            },
+        }
+    }
+}
+
+impl Problem {
+    fn stood(&self) -> Stood {
+        Stood::Error {
+            key: match self {
+                Self::Forge(_) => "forge",
+                Self::Silent(_) => "silent",
+                Self::Unanswered { .. } => "unanswered",
+                Self::Argo(_) => "argo",
+                Self::File(_) => "file",
+                Self::State(_) => "state",
+            },
+            what: self.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -754,6 +790,7 @@ pub(super) struct Kept {
 #[derive(Clone, Deserialize, Serialize)]
 struct OwnerCard {
     card: Id,
+    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
     text: String,
 }
 
@@ -763,6 +800,22 @@ struct Ended {
     tag: String,
     /// The line the webhook has not taken yet.
     untold: Option<String>,
+    /// How a deploy that did not leave this release running ended, a rolled back one included.
+    #[serde(default)]
+    failed: Option<Fallen>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Fallen {
+    line: String,
+    at: u64,
+}
+
+/// How a deploy ended, for `deploy.json`.
+#[derive(Clone, Copy)]
+enum Ending {
+    Deployed,
+    Failed,
 }
 
 struct Store<'a> {
@@ -784,11 +837,24 @@ impl Store<'_> {
     }
 
     /// Ends the deploy of `tag`: logs its line, and keeps it for the webhook when there is one.
-    fn end(&mut self, release: &super::Release, tag: &str, line: String) -> Result<Step, Problem> {
+    fn end(
+        &mut self,
+        release: &super::Release,
+        tag: &str,
+        ending: Ending,
+        line: String,
+    ) -> Result<Step, Problem> {
         tracing::info!("cm run: deploy: {line}");
         self.kept.flight = None;
         self.kept.ended.push(Ended {
             tag: tag.to_owned(),
+            failed: match ending {
+                Ending::Deployed => None,
+                Ending::Failed => Some(Fallen {
+                    line: line.clone(),
+                    at: now(),
+                }),
+            },
             untold: release.webhook_file.is_some().then_some(line),
         });
         let over = self.kept.ended.len().saturating_sub(ENDED);
@@ -826,7 +892,12 @@ impl Store<'_> {
                         flight.core, back.core
                     ),
                 };
-                return self.end(release, &back.core, back.told(repo, &outcome));
+                return self.end(
+                    release,
+                    &back.core,
+                    Ending::Failed,
+                    back.told(repo, &outcome),
+                );
             }
             if let (Some(merge), Failure::Live { .. }) = (merged, &failure) {
                 let failed = failure.to_string();
@@ -849,7 +920,7 @@ impl Store<'_> {
             }
             other => format!("{repo}: the deploy of {tag} failed: {other}"),
         };
-        self.end(release, tag, line)
+        self.end(release, tag, Ending::Failed, line)
     }
 }
 
@@ -1505,15 +1576,23 @@ impl Deployer {
         dir: &Path,
         released: Option<&super::Tags>,
         file: &mut super::state::File<Kept>,
-    ) {
-        let Some(s) = release.deploy.as_ref().filter(|s| s.enabled) else {
-            return;
-        };
+    ) -> Option<Report> {
+        let s = release.deploy.as_ref().filter(|s| s.enabled)?;
         self.watch.begin(tick);
         let repo = &release.repository;
         let name = &release.name;
         let kept = file.get(name).cloned().unwrap_or_default();
         let mut store = Store { file, name, kept };
+        let bare = |tag: &str| {
+            let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
+            version.to_owned()
+        };
+        // A rollback is still the deploy of the release that failed.
+        let version = match &store.kept.flight {
+            Some(flight) => Some(flight.back.as_ref().map_or(&flight.core, |back| &back.core)),
+            None => released.and_then(|tags| tags.names().first()),
+        }
+        .map(|tag| bare(tag));
         let stopped = self.step(release, s, dir, &mut store, released).await;
         let silent = matches!(
             stopped,
@@ -1529,13 +1608,32 @@ impl Deployer {
             )
         });
         self.watch.end(tick, !silent, merging);
-        match stopped {
-            Ok(Some(Step::Ended) | None) => {}
-            Ok(Some(step)) => tracing::info!("cm run: deploy: {repo}: {step}"),
-            Err(problem) => tracing::info!("cm run: deploy: {repo}: {problem}"),
-        }
+        let stood = match stopped {
+            Ok(Some(Step::Ended) | None) => Stood::Idle,
+            Ok(Some(step)) => {
+                tracing::info!("cm run: deploy: {repo}: {step}");
+                step.stood()
+            }
+            Err(problem) => {
+                tracing::info!("cm run: deploy: {repo}: {problem}");
+                problem.stood()
+            }
+        };
         tell(release, &mut store).await;
         file_cards(epoch, release, &mut store).await;
+        let failed = store.kept.ended.last().and_then(|e| {
+            let failed = e.failed.as_ref()?;
+            Some(stuck::Failed {
+                version: bare(&e.tag),
+                what: failed.line.clone(),
+                at: Some(failed.at),
+            })
+        });
+        Some(Report {
+            failed,
+            stood,
+            version,
+        })
     }
 
     async fn step(
@@ -1979,7 +2077,7 @@ fn ended(
     if let Some(back) = &flight.back {
         let outcome = format!("{}: its live check passed.", back.put(tag, merge));
         let line = back.told(&release.repository, &outcome);
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     }
     let chart = flight
         .chart_version
@@ -1989,7 +2087,7 @@ fn ended(
         "{}: deployed {tag} ({chart}{}) at {merge}",
         release.repository, flight.digest
     );
-    store.end(release, tag, line)
+    store.end(release, tag, Ending::Deployed, line)
 }
 
 /// Why steps 1 to 4 do not all hold this pass, or the write the pass made instead.
@@ -2126,7 +2224,7 @@ fn roll_back(
                 back.core
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     };
     let moved = if let Some(path) = &s.store_schema {
         let was = source.file(path, &previous.tag)?;
@@ -2153,7 +2251,7 @@ fn roll_back(
                 back.core
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     }
     tracing::info!(
         "cm run: deploy: {repo}: putting back {} after {}",
@@ -2203,7 +2301,7 @@ fn found(
                  nothing was checked, and the app needs the owner."
             ),
         );
-        return store.end(release, &back.core, line);
+        return store.end(release, &back.core, Ending::Failed, line);
     };
     let tag = found.tag.clone();
     let live = Stage::Live(Live::new(main.clone(), now(), Duration::ZERO));
@@ -2705,6 +2803,7 @@ mod tests {
             status: status.to_owned(),
             conclusion: None,
             run_attempt: 1,
+            event: None,
         };
         let open = run("deploy pins/a open abc", "queued");
         assert_eq!(titled(&open), Some(("pins/a", "open", "abc")));

@@ -28,7 +28,9 @@ fn clone_at(rig: &Rig, tree: &Path) {
     fs::write(tree.join("cache/output"), "scratch").unwrap();
 }
 
-fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+/// The clone of a launch whose claim no event has closed. The card, the launch and the claim
+/// share `name`.
+pub(super) fn open_claim(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
     let tree = rig.path(&format!("trees/{lane}/{name}"));
     clone_at(rig, &tree);
     let logs = rig.path(&format!("logs/{lane}"));
@@ -50,6 +52,17 @@ fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf 
     fs::write(tree.join(".cm/claim.json"), claim.to_string()).unwrap();
     fs::write(tree.join(".cm/packet.md"), "packet").unwrap();
     fs::write(logs.join(format!("{name}.log")), "log").unwrap();
+    tree
+}
+
+/// An [`open_claim`] that then reported, as each card that finishes does.
+fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+    let tree = open_claim(rig, service, lane, name);
+    service
+        .events
+        .push(json!({"seq": service.events.len() + 1, "at": rig.now,
+        "actor": "worker", "verb": "submit", "event": {"verb": "submit", "card": name,
+        "generation": 1, "revision": {"kind": "commit", "commit": service.base}, "adopts": []}}));
     tree
 }
 
@@ -105,7 +118,7 @@ fn pass(rig: &Rig, api: &StandIn, n: usize) -> String {
 fn exit_clears_ignored_files_before_retry_and_preserves_the_source() {
     let rig = scene();
     let mut service = rig.basic(vec![lane("build", &["submitted"], 1, 0)]);
-    let tree = claim_clone(&rig, &mut service, "build", "submitted");
+    let tree = open_claim(&rig, &mut service, "build", "submitted");
     service
         .events
         .push(release_event(4, rig.now, "submitted", 1));
@@ -672,7 +685,7 @@ fn an_ignored_gitignore_keeps_the_untracked_file_it_reveals() {
     let rig = scene();
     let mut service = rig.basic(vec![]);
     let [worker, session] = finished_pair(&rig, &mut service);
-    let unfinished = claim_clone(&rig, &mut service, "build", "submitted");
+    let unfinished = open_claim(&rig, &mut service, "build", "submitted");
     let released = service.events.len() as u64 + 1;
     service
         .events

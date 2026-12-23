@@ -9,6 +9,7 @@ mod operator;
 #[path = "work/supervision.rs"]
 mod supervision;
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -249,6 +250,217 @@ fn run(
         command.env("PATH", path);
     }
     command.args(["sh", "-c", script]).output().unwrap()
+}
+
+/// A `git` and a `gh` that fail as they do without a network once the work is done: `git` its
+/// first `fetches` fetches, `gh` its first list. Each fetch then is a line of `fetches`.
+fn offline(dir: &Path, fetches: usize) -> PathBuf {
+    let bin = forge(
+        dir,
+        &format!(
+            "[ \"$1 $2\" != 'pr list' ] || [ $(grep -c '^pr list' '{}') -gt 1 ] || exit 1\n{OPENS_ONE}",
+            dir.join("gh.log").display()
+        ),
+    );
+    let log = dir.join("fetches");
+    tool(
+        &bin,
+        "git",
+        &format!(
+            r#"PATH="${{PATH#*:}}"
+if [ -f "$2/.cm/result.json" ]; then case " $* " in *" fetch "*)
+    echo fetch >> '{log}'
+    if [ "$(grep -c . '{log}')" -le {fetches} ]; then echo 'could not resolve host' >&2; exit 128; fi
+esac; fi
+exec git "$@""#,
+            log = log.display()
+        ),
+    );
+    bin
+}
+
+const CHANGES: &str = r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#;
+
+/// A finished build outlasts a network that fails as it submits: the reads before the push are
+/// made again, and the work is submitted by the worker that did it.
+#[test]
+fn a_finished_result_waits_for_the_network_before_its_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = offline(dir.path(), 1);
+    let api_at = (api.url.as_str(), tokens.as_path());
+    let out = run(api_at, &work, "lane-a", &[], CHANGES, &[], Some(&bin));
+    assert!(out.status.success(), "{:?}", text(&out));
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("could not resolve host; trying again in 1s"),
+        "{stderr}"
+    );
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1, "{stderr}");
+    assert!(sent[0].path.ends_with("/result"));
+    assert_eq!(sent[0].json()["revision"]["kind"], "pull");
+    let claims = api
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/claims"))
+        .count();
+    assert_eq!(claims, 1);
+}
+
+/// Only a pull-request card's failed command is tried again: not a direct card's fetch, nor an
+/// answer from the forge that cm refuses.
+#[test]
+fn a_direct_cards_fetch_and_an_unreadable_forge_answer_stop_at_once() {
+    for direct in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let (bin, more, log, why) = if direct {
+            let bin = offline(dir.path(), 1);
+            (bin, &["--direct"][..], "fetches", "could not resolve host")
+        } else {
+            let bin = forge(dir.path(), "echo '<html>'");
+            (bin, &[][..], "gh.log", "its answer does not read")
+        };
+        let api_at = (api.url.as_str(), tokens.as_path());
+        let out = run(api_at, &work, "lane-a", more, CHANGES, &[], Some(&bin));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{:?}", text(&out));
+        assert!(sent[0].path.ends_with("/release"));
+        let body = sent[0].json();
+        assert!(body["reason"].as_str().unwrap().contains(why), "{body}");
+        let reads = std::fs::read_to_string(dir.path().join(log)).unwrap();
+        assert_eq!(reads.lines().count(), 1, "{reads}");
+    }
+}
+
+/// The reads stop ten minutes before the lease ends, which leaves time to give the card back.
+#[test]
+fn a_finished_result_stops_waiting_ten_minutes_before_its_lease_ends() {
+    let began = std::time::Instant::now();
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    // Longer on a slow machine, by what the test took to reach the claim, so that the worker
+    // still finishes before its cutoff.
+    let lease = std::sync::Arc::new(std::sync::OnceLock::new());
+    let claimed = lease.clone();
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let end = *claimed.get_or_init(|| now() + 610 + 4 * began.elapsed().as_secs());
+            return (200, reply("work", "claim-1", &base, end).to_string());
+        }
+        (200, receipt("released"))
+    });
+    let bin = offline(dir.path(), 1000);
+    let api_at = (api.url.as_str(), tokens.as_path());
+    let out = run(api_at, &work, "lane-a", &[], CHANGES, &[], Some(&bin));
+    let ended = now();
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1, "{:?}", text(&out));
+    assert!(sent[0].path.ends_with("/release"));
+    let body = sent[0].json();
+    assert!(
+        body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not resolve host"),
+        "{body}"
+    );
+    let fetches = std::fs::read_to_string(dir.path().join("fetches")).unwrap();
+    assert!(fetches.lines().count() >= 2, "{:?}", text(&out));
+    let lease = *lease.get().unwrap();
+    assert!(ended < lease, "gave up at {ended}, lease until {lease}");
+}
+
+/// A card cancelled after its harness ended is not published, not even when the network returns.
+#[test]
+fn a_card_cancelled_while_its_fetch_waits_is_never_pushed() {
+    cancelled_before_its_push("fetch", &[]);
+}
+
+#[test]
+fn a_card_cancelled_while_its_pull_request_read_waits_is_never_pushed() {
+    cancelled_before_its_push("pr list", &[]);
+}
+
+/// A direct card's fetch is made once, so the cancellation comes during it.
+#[test]
+fn a_direct_card_cancelled_during_its_fetch_is_never_pushed() {
+    cancelled_before_its_push("none", &["--direct"]);
+}
+
+/// Cancels the card once the read `down` has failed. That read then works again, so only the
+/// cancellation keeps the work from being pushed.
+fn cancelled_before_its_push(down: &str, more: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let status = dir.path().join("launch-1.setup.json");
+    let marker = status.with_extension("cancelled");
+    let shown = marker.display();
+    let bin = forge(
+        dir.path(),
+        &format!("[ \"$1 $2\" != '{down}' ] || [ -f '{shown}' ] || exit 1\n{OPENS_ONE}"),
+    );
+    let fetch = match down {
+        "fetch" => format!("[ -f '{shown}' ] || exit 128"),
+        "none" => format!("touch '{shown}'"),
+        _ => ":".to_owned(),
+    };
+    tool(
+        &bin,
+        "git",
+        &format!(
+            r#"PATH="${{PATH#*:}}"
+if [ -f "$2/.cm/result.json" ]; then case " $* " in *" fetch "*) {fetch} ;; esac; fi
+exec git "$@""#
+        ),
+    );
+    let refs = || sh(&work, &["ls-remote", "origin"]);
+    let before = refs();
+    let more = [more, &["--setup-status", status.to_str().unwrap()]].concat();
+    let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &more)
+        .env("CM_RUN_WORKER_LAUNCH", "launch-1")
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .args(["sh", "-c", CHANGES])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    for line in std::io::BufReader::new(cm.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("trying again in") {
+            std::fs::write(&marker, "").unwrap();
+        }
+        stderr.push_str(&line);
+        stderr.push('\n');
+    }
+    assert!(cm.wait().unwrap().success(), "{down}: {stderr}");
+    assert!(stderr.contains("card cancelled"), "{down}: {stderr}");
+    assert_eq!(
+        stderr.contains("trying again in"),
+        down != "none",
+        "{stderr}"
+    );
+    assert!(results(&api).is_empty(), "{down}: {stderr}");
+    assert_eq!(refs(), before, "{down}: {stderr}");
+    let forge_calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap_or_default();
+    assert!(!forge_calls.contains("pr create"), "{forge_calls}");
+    assert!(work.join(".cm/result.json").exists());
+    let source = std::fs::read_to_string(work.join("src.txt")).unwrap();
+    assert_eq!(source, "change\n");
 }
 
 /// `cm work --resend` in `work`, with a patience of two seconds.
@@ -659,6 +871,7 @@ fn run_to_cutoff(
     }
     let mut cm = command
         .env("CM_TEST_LEASE_CUTOFF", cutoff)
+        .env("CM_TEST_GRACE_MS", "200")
         .args(["perl", "-MPOSIX", "-MFcntl=:flock", "-e", &script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -963,7 +1176,7 @@ fn a_replace_without_a_front_child_gives_the_claim_back() {
     let api = api(reply("bug", "claim-1", &base, FAR), |req, _| {
         no_history(req)
     });
-    let script = r#"printf '{"result":"replace"}' > .cm/result.json"#;
+    let script = r#"printf '{"result":"replace","reason":"split"}' > .cm/result.json"#;
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let writes = api.writes();
@@ -981,7 +1194,7 @@ fn a_bug_cards_resume_is_posted_after_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "triage", FILES);
     let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
-    let script = r#"printf '{"result":"resume"}' > .cm/result.json; exit 1"#;
+    let script = r#"printf '{"result":"resume","reason":"the runner\\nwas down"}' > .cm/result.json; exit 1"#;
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
@@ -991,6 +1204,36 @@ fn a_bug_cards_resume_is_posted_after_exit_one() {
     assert_eq!(body["kind"], "result");
     assert_eq!(body["revision"]["commit"], base.as_str());
     assert_eq!(body["result"], "resume");
+    assert_eq!(body["reason"], "the runner was down");
+}
+
+/// The API refuses a remedy without its reason, so the claim goes back with what is missing.
+#[test]
+fn a_remedy_without_a_reason_gives_the_claim_back() {
+    for result in [
+        r#"{"result":"replace","ask":null}"#,
+        r#"{"result":"resume","reason":" ","ask":null}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "triage", FILES);
+        let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "triage",
+            &[],
+            &script,
+            &[],
+            None,
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{result}");
+        assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/release");
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(reason.contains("and no reason: say why"), "{reason}");
+    }
 }
 
 /// A card that adopts a pull request is worked on its branch, and that pull request is the one
@@ -2579,6 +2822,9 @@ fn every_result_schema_is_a_strict_structured_output() {
         assert_eq!(strict(&schema, true), Ok(()), "{kind}: {schema}");
         if matches!(kind, "work" | "bug") {
             assert!(schema["properties"].get("blocked").is_none(), "{kind}");
+            if kind == "bug" {
+                assert_eq!(schema["required"], json!(["result", "reason", "ask"]));
+            }
         } else {
             assert_eq!(
                 schema["required"],
@@ -2637,14 +2883,14 @@ fn each_result_reads_in_its_strict_form() {
         (
             "bug result",
             "bug",
-            r#"{"result":"none","ask":null}"#,
+            r#"{"result":"none","reason":null,"ask":null}"#,
             "/result",
             "result",
         ),
         (
             "bug ask",
             "bug",
-            r#"{"result":null,"ask":"q"}"#,
+            r#"{"result":null,"reason":null,"ask":"q"}"#,
             "/asks",
             "",
         ),
@@ -2923,7 +3169,7 @@ fn a_result_written_as_an_array_is_no_result() {
             r#"{"verdict":"fix","findings":[["r1","t"]],"blocked":null}"#,
         ),
         ("lane-a", "work", r#"["s",null]"#),
-        ("triage", "bug", r#"["none",null]"#),
+        ("triage", "bug", r#"["none",null,null]"#),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), lane, FILES);

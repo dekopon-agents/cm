@@ -5080,7 +5080,15 @@ fn a_restore_is_sent_once() {
     let out = cm(
         &api.url,
         dir.path(),
-        &["--epoch", "demo", "restore", "--copy", "copy-1"],
+        &[
+            "--epoch",
+            "demo",
+            "restore",
+            "--copy",
+            "copy-1",
+            "--reason",
+            "lost writes",
+        ],
     );
     assert!(!out.status.success(), "{:?}", text(&out));
     assert_eq!(api.requests().len(), 1);
@@ -5548,7 +5556,7 @@ fn card_show_interleaves_notes_by_sequence_and_keeps_json_separate() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "card-1 on lane-a: working\n4 events in its history\n\
+        "card-1 on lane-a: working\nno transitions recorded yet\n4 events in its history\n\
         1970-01-01 00:01 UTC planner (card note): first\n\
         1970-01-01 00:02 UTC worker (claim 3): next step\n\
         1970-01-01 00:02 UTC observer (card note): last\n"
@@ -5601,7 +5609,7 @@ fn a_card_history_with_an_empty_opened_list_reads() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "card-1 on lane-a: working\n2 events in its history\n"
+        "card-1 on lane-a: working\nno transitions recorded yet\n2 events in its history\n"
     );
 }
 
