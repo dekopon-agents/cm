@@ -221,60 +221,6 @@ fn bad_accounts_and_invalid_settings_fail_before_the_read() {
 }
 
 #[test]
-fn profile_aliases_share_reserves_but_not_weekly_grants() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let mut cmd = gauge(home, "claude:example");
-    cmd.args(SETTINGS);
-    // Exercise case folding where available and the same directory identity elsewhere.
-    let alias = home.join(".claude-Example");
-    if !alias.exists() {
-        std::os::unix::fs::symlink(home.join(".claude-example"), alias).unwrap();
-    }
-    let file = home.join("cm/settings.toml");
-    let until = common::stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
-    let reserve = "[reserve]\n'claude:Example' = { weekly = 70 }";
-    fs::write(
-        &file,
-        format!(
-            "push_through = [{{ account = 'claude:Example', until = '{until}' }}]\n\
-             gauge_override = [{{ account = 'claude:Example', used = 0, until = '{until}' }}]\n\
-             {reserve}"
-        ),
-    )
-    .unwrap();
-    check(cmd.env("USED", "29"), true, 1);
-    let held = check(cmd.env("USED", "30"), false, 1);
-    assert!(held.contains("ceiling 30%"), "{held}");
-    let unread = check(cmd.env("USED", "null"), false, 2);
-    assert!(unread.contains("gauge unread"), "{unread}");
-
-    fs::write(
-        &file,
-        format!(
-            "gauge_override = [{{ account = 'claude:example', used = 30, until = '{until}' }}]\n\
-             {reserve}"
-        ),
-    )
-    .unwrap();
-    let held = check(&mut cmd, false, 2);
-    assert!(
-        held.contains("gauge_override 30%") && held.contains("ceiling 30%"),
-        "{held}"
-    );
-
-    fs::write(
-        &file,
-        format!("{reserve}\n'claude:example' = {{ weekly = 0 }}"),
-    )
-    .unwrap();
-    let refused = check(&mut cmd, false, 0);
-    for part in ["claude:Example", "claude:example", "same profile directory"] {
-        assert!(refused.contains(part), "{refused}");
-    }
-}
-
-#[test]
 fn five_hour_usage_holds_with_defaults_push_through_and_reserve() {
     for (settings, script, detail) in common::five_hour_cases() {
         let dir = tempfile::tempdir().unwrap();

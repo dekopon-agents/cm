@@ -1888,34 +1888,49 @@ codex = {{ five_hour = "0", weekly = nan }}
 }
 
 #[test]
+fn a_reserve_needs_the_exact_account_name() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    refuses_all_starts(
+        &rig,
+        &format!(
+            "{}\n[reserve]\n'claude:Example' = {{ weekly = 70 }}\n",
+            settings(&rig)
+        ),
+        &["reserve \"claude:Example\": no lane in the lane table has account"],
+    );
+}
+
+#[test]
+fn a_missing_profile_folder_with_a_reserve_stops_only_its_lane() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "gone"), ("test", "example")]);
+    fs::remove_dir(rig.path("home/.claude-gone")).unwrap();
+    rig.gauge("claude:example", 31., None);
+    rig.settings(&format!(
+        "{}\n[reserve]\n'claude:gone' = {{ weekly = 40 }}\n'claude:example' = {{ weekly = 40 }}\n",
+        settings(&rig)
+    ));
+    let api = rig
+        .basic(vec![
+            lane("review", &["one"], 1, 0),
+            lane("test", &["two"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["test"], "{log}");
+    logging::has(&log, &["review held", ".claude-gone"]);
+}
+
+#[test]
 fn a_five_hour_hold_leaves_its_running_worker_to_finish() {
     check_running_worker(
         &windows(Some(100), Some(31)),
         "5-hour gauge: 100% 5-hour",
         2,
     );
-}
-
-#[test]
-fn profile_alias_reserve_applies_to_loop_starts_and_override_status() {
-    let rig = Rig::new();
-    let profile = rig.path("home/.claude-example");
-    create(&profile);
-    std::os::unix::fs::symlink(profile, rig.path("home/.claude-alias")).unwrap();
-    rig.profiles(&[("review", "example"), ("test", "alias")]);
-    fs::write(rig.path("home/gauge-claude:alias.json"), "[]").unwrap();
-    let entry = override_entry("claude:alias", 31., &stamp(wall_seconds() + 3600));
-    let base = settings(&rig);
-    rig.settings(&format!(
-        "{entry}[reserve]\n'claude:example' = {{ weekly = 69 }}\n{base}"
-    ));
-    let api = rig.basic(vec![lane_demand("test", 1)]).serve();
-    let runner = rig.run(&api, "60");
-    let status = rig.status();
-    let log = text(&runner.stop()).1;
-    assert_eq!(status["unread"], json!(["claude:alias"]), "{log}");
-    assert!(start_lanes(&api).is_empty(), "{log}");
-    logging::has(&log, &["gauge_override 31%", "ceiling 31%"]);
 }
 
 #[test]

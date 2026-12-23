@@ -106,13 +106,13 @@ impl Notices {
     pub(super) fn publish<'a>(
         &mut self,
         path: &Path,
-        lookup: impl Fn(Account<'_>) -> Option<(&'a Override, Reserve)>,
+        lookup: impl Fn(&str) -> Option<(&'a Override, Reserve)>,
     ) -> Result<(), Error> {
         let now = time::OffsetDateTime::now_utc();
         self.status.unread.clear();
         for name in self.unread.keys() {
-            let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
-            if let Some((owner, reserve)) = lookup(account) {
+            if let Some((owner, reserve)) = lookup(name) {
+                let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
                 let ceiling = reserve.weekly_ceiling(account);
                 if matches!(owner.standing(&ceiling, now), Standing::BelowCeiling(_)) {
                     continue;
