@@ -9,7 +9,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use common::*;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -218,13 +218,34 @@ struct World {
     side: String,
 }
 
+/// Git makes the world once, and each test has its own copy.
 fn world() -> World {
+    static MADE: LazyLock<(Snapshot, [String; 4])> = LazyLock::new(|| {
+        let mut commits = None;
+        let made = Snapshot::of(|dir| commits = Some(make_world(dir)));
+        (made, commits.unwrap())
+    });
+    let (made, commits) = &*MADE;
     let dir = tempfile::tempdir().unwrap();
-    let forge = dir.path().join("forge/o");
+    made.write(dir.path());
+    let [r, merge, other, side] = commits.clone();
+    World {
+        checkout: dir.path().join("checkout"),
+        dir,
+        r,
+        merge,
+        other,
+        side,
+    }
+}
+
+/// The world's origin and `checkout` in `dir`, and its commits `r`, `merge`, `other` and `side`.
+fn make_world(dir: &Path) -> [String; 4] {
+    let forge = dir.join("forge/o");
     std::fs::create_dir_all(&forge).unwrap();
     sh(&forge, &["init", "-q", "--bare", "-b", "main", "r.git"]);
     let origin = forge.join("r.git");
-    let checkout = dir.path().join("builder");
+    let checkout = dir.join("builder");
     std::fs::create_dir_all(&checkout).unwrap();
     sh(&checkout, &["init", "-q", "-b", "main"]);
     sh(&checkout, &["config", "user.email", "t@example.invalid"]);
@@ -264,9 +285,9 @@ fn world() -> World {
     let side = sh(&checkout, &["rev-parse", "HEAD"]);
     sh(&checkout, &["push", "-q", "origin", "side"]);
     let builder = checkout;
-    let checkout = dir.path().join("checkout");
+    let checkout = dir.join("checkout");
     sh(
-        dir.path(),
+        dir,
         &[
             "clone",
             "-q",
@@ -275,14 +296,7 @@ fn world() -> World {
         ],
     );
     std::fs::remove_dir_all(builder).unwrap();
-    World {
-        dir,
-        checkout,
-        r,
-        merge,
-        other,
-        side,
-    }
+    [r, merge, other, side]
 }
 
 impl World {
