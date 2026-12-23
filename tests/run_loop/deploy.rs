@@ -46,6 +46,14 @@ enum Turn {
     Moved(String),
 }
 
+/// How Argo CD fails every read.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The connection drops with no answer.
+    Silent,
+    Refused(u16),
+}
+
 /// What Argo CD shows, and what it was asked to do.
 #[derive(Clone)]
 struct Argo {
@@ -59,6 +67,7 @@ struct Argo {
     tree: Value,
     /// Another origin every application read is redirected to.
     moved: Option<String>,
+    fault: Option<Fault>,
 }
 
 struct Scene {
@@ -129,6 +138,7 @@ fn put_back(merge: &str) -> Argo {
         terminated: None,
         tree: tree(&old(), &old()),
         moved: None,
+        fault: None,
     }
 }
 
@@ -141,6 +151,7 @@ fn live(merge: &str) -> Argo {
         terminated: None,
         tree: tree(&new(), &new()),
         moved: None,
+        fault: None,
     }
 }
 
@@ -231,6 +242,11 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
                 return Reply::Answer(401, String::new());
             }
             let mut argo = argo.lock().unwrap();
+            match argo.fault {
+                Some(Fault::Silent) => return Reply::Disconnect,
+                Some(Fault::Refused(status)) => return Reply::Answer(status, String::new()),
+                None => {}
+            }
             if let Some(moved) = &argo.moved {
                 return Reply::Redirect(307, format!("{moved}{path}"));
             }
@@ -560,27 +576,36 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
     (forge, opened, merge)
 }
 
-/// Sets the deploy's `field` in `deploy.json`, in the stage in flight, to `to` of what it was.
-fn restage(rig: &Rig, field: &str, to: impl FnOnce(u64) -> u64) {
+/// Changes the stage in flight in `deploy.json`.
+fn restage(rig: &Rig, change: impl FnOnce(&mut Value)) {
     let path = rig.path("state/cm/demo/deploy.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let stage = kept["releases"]["dekopon"]["flight"]["stage"]
         .as_object_mut()
         .unwrap();
     let (_, inner) = stage.iter_mut().next().unwrap();
-    let at = inner[field].as_u64().unwrap();
-    inner[field] = json!(to(at));
+    change(inner);
     fs::write(&path, kept.to_string()).unwrap();
 }
 
 /// Moves `seconds` back the deploy's `field` in `deploy.json`, in the stage in flight.
 fn backdate(rig: &Rig, field: &str, seconds: u64) {
-    restage(rig, field, |at| at - seconds);
+    restage(rig, |stage| {
+        stage[field] = json!(stage[field].as_u64().unwrap() - seconds);
+    });
 }
 
-/// Leaves `seconds` of the live check's 30 minutes, counted from now.
+/// The loop spent all but `seconds` of the live check's 30 minutes looking.
 fn ends_in(rig: &Rig, seconds: u64) {
-    restage(rig, "since", |_| unix_now() + seconds - 30 * 60);
+    restage(rig, |stage| {
+        stage["spent"] = json!({"secs": 30 * 60 - seconds, "nanos": 0});
+    });
+}
+
+/// The time the live check in flight has counted.
+fn spent(rig: &Rig) -> Duration {
+    let kept = journal(rig, "deploy");
+    serde_json::from_value(kept["dekopon"]["flight"]["stage"]["live"]["spent"].clone()).unwrap()
 }
 
 #[test]
@@ -670,7 +695,7 @@ fn a_later_merge_that_moves_the_pins_times_out_and_checks_what_main_pins() {
     let (api, scene) = serve_deploy(&rig, live(&later));
     let log = passes(&rig, &api, 4);
     has(&log, "waiting at step 1 (the parent app)");
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     has(
         &log,
@@ -731,7 +756,7 @@ fn a_deployed_app_at_a_changed_pin_waits_even_if_main_has_restored_it() {
     let (api, _) = serve_deploy(&rig, argo);
     let log = passes(&rig, &api, 4);
     has(&log, "waiting at step 2 (the deployed app)");
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     has(
         &log,
@@ -945,7 +970,7 @@ fn old_pods_serving_while_the_probe_passes_never_deploy() {
     argo.tree = tree(&old(), &old());
     let (api, _) = serve_deploy(&rig, argo);
     passes(&rig, &api, 4);
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     let line = has(
         &log,
@@ -975,7 +1000,7 @@ fn a_pod_whose_init_container_runs_the_old_digest_fails_at_step_3() {
         &log,
         "waiting at step 3 (the pods): pod example-app-7c9d runs",
     );
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     has(
         &log,
@@ -987,6 +1012,191 @@ fn a_pod_whose_init_container_runs_the_old_digest_fails_at_step_3() {
         ),
     );
     assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn images_of_other_repositories_do_not_hold_the_pod_check() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    let own = |digest: &str| format!("ghcr.io/example-org/example-app@{digest}");
+    let pods = |own: String| {
+        json!({"nodes": [
+            {"kind": "Pod", "name": "example-app-7c9d",
+                "images": ["registry.example.net:5000/tools/setup:1.2", own]},
+            {"kind": "Pod", "name": "example-report-28", "health": {"status": "Healthy"},
+                "images": [format!("ghcr.io/example-org/example-app-report@{}", old())]}
+        ]})
+    };
+    // The helper beside them does not excuse a pod of the release's own on an older digest.
+    scene.argo.lock().unwrap().tree = pods(own(&old()));
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        &format!("pod example-app-7c9d runs {}, not {}", own(&old()), new()),
+    );
+    // Nor does the pinned digest under another repository's name count as the release.
+    scene.argo.lock().unwrap().tree =
+        pods(format!("ghcr.io/example-org/example-app-report@{}", new()));
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "waiting at step 3 (the pods): no pod in example's resource tree runs an image from \
+         ghcr.io/example-org/example-app",
+    );
+    assert_eq!(checks(&api), 0);
+    *scene.argo.lock().unwrap() = live(&merge);
+    scene.argo.lock().unwrap().tree = pods(own(&new()));
+    let log = passes(&rig, &api, 3);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+/// A deployed app whose one source is its chart, the spec naming `spec` with the values
+/// `replicas: 2`, synced at `synced` and last compared with the values `compared`.
+fn chart_app(spec: &str, synced: &str, compared: &str) -> Value {
+    let source = |values: &str| {
+        json!({"repoURL": "https://charts.example.net", "chart": "example-app",
+            "targetRevision": spec, "helm": {"values": values}})
+    };
+    json!({"metadata": {"name": "example"},
+        "spec": {"source": source("replicas: 2")},
+        "status": {
+            "sync": {"status": "Synced", "revision": synced, "comparedTo": {
+                "source": source(compared), "destination": {"namespace": "example"}}},
+            "health": {"status": "Healthy"},
+            "operationState": {"phase": "Succeeded", "operation": {"sync": {"revision": synced}},
+                "syncResult": {"revision": synced, "source": source("replicas: 2")}}}})
+}
+
+/// The deployed app waits as each of `waits` and then deploys as `good`.
+fn waits_then_deploys(rig: &Rig, api: &StandIn, scene: &Scene, waits: &[Value], good: Value) {
+    for app in waits {
+        scene.argo.lock().unwrap().app = app.clone();
+        let log = passes(rig, api, 2);
+        has(&log, "waiting at step 2 (the deployed app)");
+        assert_eq!(checks(api), 0, "{app}");
+    }
+    scene.argo.lock().unwrap().app = good;
+    let log = passes(rig, api, 3);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn a_chart_only_app_is_synced_on_the_releases_chart_version() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    let stale = chart_app("1.4.1", "1.4.1", "replicas: 1");
+    let mut argo = live(&merge);
+    argo.app = stale.clone();
+    *scene.argo.lock().unwrap() = argo;
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "Argo CD has not compared it with the sources the spec names now",
+    );
+    let current = "replicas: 2";
+    let mut never = chart_app("1.4.1", "1.4.1", current);
+    never["status"]["sync"]["comparedTo"] = Value::Null;
+    let mut unsynced = chart_app("1.4.1", "1.4.1", current);
+    unsynced["status"]["sync"]["status"] = json!("OutOfSync");
+    waits_then_deploys(
+        &rig,
+        &api,
+        &scene,
+        &[
+            chart_app("1.4.0", "1.4.0", current),
+            chart_app("1.4.1", "1.4.0", current),
+            never,
+            unsynced,
+        ],
+        chart_app("1.4.1", "1.4.1", current),
+    );
+}
+
+#[test]
+fn a_chart_only_app_of_a_release_without_a_chart_is_synced_on_its_core_version() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.app = chart_app("0.122.0", "0.122.0", "replicas: 2");
+    let (api, scene) = serve_deploy(&rig, argo);
+    without_a_chart(&rig, &forge, &merge);
+    passes(&rig, &api, 4);
+    // Several charts: Argo CD lists their revisions, and an empty `source` in the comparison.
+    let sources = json!([
+        {"repoURL": "https://charts.example.net", "chart": "example-app",
+            "targetRevision": "0.123.0"},
+        {"repoURL": "https://charts.example.net", "chart": "example-cache",
+            "targetRevision": "7.0.0"}
+    ]);
+    let several = |first: &str| {
+        let mut app = chart_app("0.123.0", first, "");
+        app["spec"] = json!({ "sources": sources });
+        app["status"]["sync"] = json!({"status": "Synced", "revisions": [first, "7.0.0"],
+            "comparedTo": {"source": {"repoURL": ""}, "sources": sources}});
+        app
+    };
+    waits_then_deploys(
+        &rig,
+        &api,
+        &scene,
+        &[
+            chart_app("0.122.0", "0.122.0", "replicas: 2"),
+            chart_app("0.123.0", "0.123.0", "replicas: 1"),
+            several("0.122.0"),
+        ],
+        several("0.123.0"),
+    );
+}
+
+#[test]
+fn a_release_chart_listed_after_another_is_the_one_checked() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    // The cache's chart comes first everywhere; the app's own is at `synced` and ran on `ran`.
+    let app = |synced: &str, ran: &str| {
+        let sources = |own: &str| {
+            json!([
+                {"repoURL": "https://charts.example.net", "chart": "example-cache",
+                    "targetRevision": "7.0.0"},
+                {"repoURL": "https://charts.example.net", "chart": "example-app",
+                    "targetRevision": own}
+            ])
+        };
+        let mut app = chart_app("1.4.1", synced, "");
+        app["spec"] = json!({"sources": sources("1.4.1")});
+        app["status"]["sync"] = json!({"status": "Synced", "revisions": ["7.0.0", synced],
+            "comparedTo": {"source": {"repoURL": ""}, "sources": sources("1.4.1")}});
+        app["status"]["operationState"] = json!({"phase": "Succeeded", "operation": {"sync":
+            {"revisions": ["7.0.0", ran], "sources": sources(ran)}}});
+        app
+    };
+    *scene.argo.lock().unwrap() = live(&merge);
+    waits_then_deploys(
+        &rig,
+        &api,
+        &scene,
+        &[app("1.4.0", "1.4.0"), app("1.4.1", "1.4.0")],
+        app("1.4.1", "1.4.1"),
+    );
+}
+
+#[test]
+fn an_app_with_a_source_that_is_no_chart_or_with_none_is_judged_by_its_commit() {
+    for listed in [true, false] {
+        let rig = Rig::new();
+        let (api, scene, merge) = waiting_at_the_pods(&rig);
+        let at = |commit: &str| {
+            let mut app = deployed(commit);
+            if listed {
+                app["status"]["sync"]["comparedTo"] = json!({"sources": app["spec"]["sources"]});
+            } else {
+                app["spec"] = json!({});
+            }
+            app
+        };
+        *scene.argo.lock().unwrap() = live(&merge);
+        waits_then_deploys(&rig, &api, &scene, &[at(&sha(40))], at(&merge));
+    }
 }
 
 #[test]
@@ -1190,7 +1400,7 @@ fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
     let log = passes(&rig, &api, 4);
     let cause = "Argo CD: /api/v1/applications/example/resource-tree answered HTTP 500";
     has(&log, &format!("waiting at step 3 (the pods): {cause}"));
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     let line = format!("{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): {cause}");
     has(&log, &line);
@@ -1199,31 +1409,238 @@ fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
 }
 
 #[test]
-fn a_merge_more_than_30_minutes_old_when_the_steps_hold_fails_without_a_turn() {
+fn a_merge_an_hour_old_when_the_loop_first_sees_it_is_deployed() {
     let rig = Rig::new();
     let (_, opened, merge) = ready(&rig);
-    // The pull request merged 31 minutes ago: the minutes run from its merge, not from when
-    // the loop saw it.
-    Forge(opened.0.join("after")).pull_merged(&sha(41), Some(&merge), unix_now() - 31 * 60);
+    Forge(opened.0.join("after")).pull_merged(&sha(41), Some(&merge), unix_now() - 60 * 60);
     let (api, _) = serve_deploy(&rig, live(&merge));
-    let log = passes(&rig, &api, 4);
+    let log = passes(&rig, &api, 5);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 1);
+}
+
+#[test]
+fn thirty_minutes_of_looking_when_the_steps_hold_fail_without_a_turn() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    ends_in(&rig, 0);
+    *scene.argo.lock().unwrap() = live(&merge);
+    let log = passes(&rig, &api, 2);
     has(
         &log,
-        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes from \
-         the merge ran out",
+        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes of \
+         looking from the merge ran out",
     );
     assert!(!log.contains("deployed v0.123.0"), "{log}");
     assert_eq!(checks(&api), 0);
 }
 
+/// A merged deploy whose pods still run the old digest, and the passes that see it.
+fn waiting_at_the_pods(rig: &Rig) -> (StandIn, Scene, String) {
+    let (_, _, merge) = ready(rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(rig, argo);
+    let log = passes(rig, &api, 4);
+    has(&log, "waiting at step 3 (the pods)");
+    (api, scene, merge)
+}
+
 #[test]
-fn the_turn_is_held_no_longer_than_the_minutes_left() {
+fn a_loop_stopped_for_an_hour_after_the_merge_finishes_the_live_check() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    // An hour passes with no loop: only the merge is older.
+    backdate(&rig, "since", 60 * 60);
+    let log = passes(&rig, &api, 2);
+    has(&log, "waiting at step 3 (the pods)");
+    *scene.argo.lock().unwrap() = live(&merge);
+    let log = passes(&rig, &api, 3);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn time_with_no_answer_from_argo_or_the_forge_does_not_count() {
+    for (argo_silent, saw) in [
+        (true, "no answer at step 1 (the parent app)"),
+        (false, "no answer at step 4 (the probe)"),
+    ] {
+        let rig = Rig::new();
+        let (api, scene, merge) = waiting_at_the_pods(&rig);
+        // The merge is an hour old, and one minute of looking is left.
+        backdate(&rig, "since", 60 * 60);
+        ends_in(&rig, 60);
+        let silent = rig.path("home/gh/silent");
+        let mut argo = live(&merge);
+        if argo_silent {
+            argo.fault = Some(Fault::Silent);
+        } else {
+            fs::write(&silent, "").unwrap();
+        }
+        *scene.argo.lock().unwrap() = argo;
+        let before = spent(&rig);
+        let log = passes(&rig, &api, 4);
+        has(&log, saw);
+        assert_eq!(spent(&rig), before, "{log}");
+        // Not even the last of the minutes ends it while nothing answers.
+        ends_in(&rig, 0);
+        let log = passes(&rig, &api, 2);
+        assert!(!log.contains("failed at step"), "{log}");
+        ends_in(&rig, 60);
+        *scene.argo.lock().unwrap() = live(&merge);
+        if !argo_silent {
+            fs::remove_file(&silent).unwrap();
+        }
+        let log = passes(&rig, &api, 3);
+        has(&log, &format!("{REPO}: deployed v0.123.0"));
+    }
+}
+
+/// One loop's looks are answered, then Argo CD or the forge falls silent: neither the silent
+/// passes nor the wait before the first of them counts, and the deploy finishes after.
+fn an_outage_under_one_loop(silence: impl Fn(&Rig, &Scene, bool)) {
+    let rig = Rig::new();
+    let (api, scene, _) = waiting_at_the_pods(&rig);
+    let first = spent(&rig);
+    let runner = rig.run(&api, "2");
+    let before = until(|| Some(spent(&rig)).filter(|now| *now != first));
+    // Now, and not from the start of the next pass: the wait to it is the time in question.
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    silence(&rig, &scene, true);
+    let seen = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, seen + 3);
+    assert_eq!(spent(&rig), before);
+    silence(&rig, &scene, false);
+    until(|| {
+        let told = told(&api);
+        let deployed = told.iter().any(|line| line.contains("deployed v0.123.0"));
+        deployed.then_some(())
+    });
+    has(&text(&runner.stop()).1, "no answer at step");
+}
+
+#[test]
+fn an_argo_falling_silent_between_two_looks_counts_nothing() {
+    an_outage_under_one_loop(|_, scene, silent| {
+        scene.argo.lock().unwrap().fault = silent.then_some(Fault::Silent);
+    });
+}
+
+#[test]
+fn a_forge_falling_silent_between_two_looks_counts_nothing() {
+    an_outage_under_one_loop(|rig, _, silent| {
+        let file = rig.path("home/gh/silent");
+        if silent {
+            fs::write(file, "").unwrap();
+        } else {
+            fs::remove_file(file).unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_loop_held_by_a_named_run_during_the_live_check_counts_nothing() {
+    let rig = Rig::new();
+    let (api, _, _) = waiting_at_the_pods(&rig);
+    let first = spent(&rig);
+    let runner = rig.run(&api, "5");
+    let before = until(|| Some(spent(&rig)).filter(|now| *now != first));
+    hold(&rig, 6, || {});
+    let after = until(|| Some(spent(&rig)).filter(|now| *now != before));
+    // The look itself, and none of the hold: its last pass alone would count 5 seconds.
+    assert!(
+        after - before < Duration::from_secs(4),
+        "{:?}",
+        after - before
+    );
+    runner.stop();
+}
+
+#[test]
+fn time_before_the_merge_and_a_hold_across_it_count_nothing() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    // The merge run is still going.
+    Forge(opened.0.join("after")).deploy_runs(&[deploy_run(502, "merge", &sha(41), None)]);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, _) = serve_deploy(&rig, argo);
+    let runner = rig.run(&api, "1");
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    let seen = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, seen + 7);
+    // It merges as the hold begins, after the loop watched it for 6 seconds and more.
+    hold(&rig, 6, || {
+        let forge = Forge(rig.path("home/gh"));
+        forge.pull(&sha(41), Some(&merge));
+        forge.deploy_runs(&[deploy_run(502, "merge", &sha(41), Some("success"))]);
+    });
+    let seen = until(|| {
+        let kept = journal(&rig, "deploy");
+        let live = &kept["dekopon"]["flight"]["stage"]["live"];
+        (!live.is_null()).then(|| spent(&rig))
+    });
+    assert!(seen < Duration::from_secs(5), "{seen:?}");
+    runner.stop();
+}
+
+/// Holds the loop from its passes for `seconds`, as a named run does, once the pass it is in
+/// ends and `change` is made.
+fn hold(rig: &Rig, seconds: u64, change: impl FnOnce()) {
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    lock.lock().unwrap();
+    change();
+    std::thread::sleep(Duration::from_secs(seconds));
+}
+
+#[test]
+fn an_argo_that_refuses_every_read_still_fails_at_30_minutes() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
     let mut argo = live(&merge);
+    argo.fault = Some(Fault::Refused(403));
+    let (api, _) = serve_deploy(&rig, argo);
+    let cause = "step 1 (the parent app): Argo CD: /api/v1/applications/example-parent answered \
+                 HTTP 403";
+    let log = passes(&rig, &api, 6);
+    has(&log, &format!("waiting at {cause}"));
+    // Its passes a second apart count, across a restart too.
+    let first = spent(&rig);
+    assert!(first >= Duration::from_secs(1), "{first:?}");
+    passes(&rig, &api, 4);
+    let second = spent(&rig);
+    assert!(second >= first + Duration::from_secs(2), "{second:?}");
+    ends_in(&rig, 0);
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("the deploy of v0.123.0 failed at {cause}"));
+}
+
+#[test]
+fn the_minutes_the_loop_watched_the_merge_run_count_from_the_merge() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let merged = Forge(opened.0.join("after"));
+    // The pull request merged, and its run is still going.
+    merged.deploy_runs(&[deploy_run(502, "merge", &sha(41), None)]);
+    let mut argo = live(&merge);
     argo.tree = tree(&old(), &old());
-    let (api, scene) = serve_deploy(&rig, argo);
-    // A check transport that takes the request and never answers.
+    let (api, _) = serve_deploy(&rig, argo);
+    let runner = rig.run(&api, "1");
+    let forge = Forge(rig.path("home/gh"));
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    let seen = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, seen + 5);
+    forge.deploy_runs(&[deploy_run(502, "merge", &sha(41), Some("success"))]);
+    let seen = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, seen + 3);
+    let log = text(&runner.stop()).1;
+    has(&log, "waiting at step 3 (the pods)");
+    // `ready` dates the merge before the loop's first pass. Two passes alone would count 2.
+    assert!(spent(&rig) >= Duration::from_secs(5), "{:?}", spent(&rig));
+}
+
+/// Points the check at a transport that takes each request and never answers: the requests held.
+fn hold_the_turn(rig: &Rig, api: &StandIn) -> Arc<Mutex<Vec<std::net::TcpStream>>> {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/webhooks/check", held.local_addr().unwrap());
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -1235,9 +1652,125 @@ fn the_turn_is_held_no_longer_than_the_minutes_left() {
     });
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&text.replace(&format!("{}/webhooks/check", api.url), &url));
+    kept
+}
+
+/// A deploy whose turn was cut off: the loop stopped while the transport held it open. Returns
+/// the settings that reach the real transport, and the requests held.
+fn cut_off(rig: &Rig) -> (StandIn, Scene, String, Arc<Mutex<Vec<std::net::TcpStream>>>) {
+    let (_, _, merge) = ready(rig);
+    let (api, scene) = serve_deploy(rig, live(&merge));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let kept = hold_the_turn(rig, &api);
+    let log = passes(rig, &api, 5);
+    has(&log, "waiting for the check's answer");
+    assert_eq!(kept.lock().unwrap().len(), 1);
+    (api, scene, settings, kept)
+}
+
+const AGAIN: &str = "the loop stopped while the turn was open; asking it once more";
+
+#[test]
+fn a_turn_cut_off_by_a_restart_is_asked_again_and_deploys() {
+    let rig = Rig::new();
+    let (api, _, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    let log = passes(&rig, &api, 3);
+    has(&log, AGAIN);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 1);
+}
+
+#[test]
+fn a_turn_cut_off_twice_fails_step_5() {
+    let rig = Rig::new();
+    let (api, _, _, kept) = cut_off(&rig);
+    let log = passes(&rig, &api, 3);
+    has(&log, AGAIN);
+    has(&log, "waiting for the check's answer");
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: the loop stopped \
+         again while the turn was open",
+    );
+    assert!(!log.contains(AGAIN), "{log}");
+    assert_eq!(kept.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_turn_whose_end_cannot_be_kept_at_once_is_not_asked_again() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let kept = hold_the_turn(&rig, &api);
+    let runner = rig.run(&api, "1");
+    until(|| (kept.lock().unwrap().len() == 1).then_some(()));
+    // Nothing can be written where `deploy.json` is staged while the turn ends.
+    let part = rig.path("state/cm/demo/deploy.part");
+    until(|| fs::create_dir(&part).ok());
+    kept.lock().unwrap().clear();
+    let seen = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, seen + 4);
+    fs::remove_dir(&part).unwrap();
+    until(|| (deploy_writes(&rig).len() == 3).then_some(()));
+    let log = text(&runner.stop()).1;
+    assert!(!log.contains(AGAIN), "{log}");
+    has(&log, "failed at step 5 (one real turn): no answer: ");
+    assert_eq!(kept.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn a_gateway_still_busy_with_the_turn_cut_off_is_waited_for() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    *scene.turn.lock().unwrap() = Turn::Busy;
+    let runner = rig.run(&api, "1");
+    until(|| (checks(&api) >= 2).then_some(()));
+    *scene.turn.lock().unwrap() = Turn::Answered;
+    until(|| {
+        told(&api)
+            .iter()
+            .any(|line| line.contains("deployed v0.123.0"))
+            .then_some(())
+    });
+    let log = text(&runner.stop()).1;
+    has(
+        &log,
+        "waiting at step 5 (one real turn): busy (HTTP 503) after the loop stopped",
+    );
+}
+
+#[test]
+fn a_gateway_busy_until_the_minutes_run_out_fails_step_5() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    *scene.turn.lock().unwrap() = Turn::Busy;
+    ends_in(&rig, 6);
+    let runner = rig.run(&api, "1");
+    until(|| (deploy_writes(&rig).len() == 3).then_some(()));
+    let log = text(&runner.stop()).1;
+    has(&log, "waiting at step 5 (one real turn): busy (HTTP 503)");
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 5 (one real turn): ",
+    );
+    assert!(!log.contains("deployed v0.123.0"), "{log}");
+}
+
+#[test]
+fn the_turn_is_held_no_longer_than_the_minutes_left() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    let kept = hold_the_turn(&rig, &api);
     passes(&rig, &api, 4);
     // Ten seconds are left when the pods come right.
-    backdate(&rig, "since", 30 * 60 - 10);
+    ends_in(&rig, 10);
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
     let log = passes(&rig, &api, 14);
     has(&log, "sent the check's turn; waiting for its answer");
@@ -1265,8 +1798,8 @@ fn a_slow_probe_read_with_seconds_left_sends_no_turn() {
     let log = passes(&rig, &api, 2);
     has(
         &log,
-        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes from \
-         the merge ran out",
+        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes of \
+         looking from the merge ran out",
     );
     assert!(!log.contains("deployed v0.123.0"), "{log}");
     assert_eq!(checks(&api), 0);
@@ -1312,7 +1845,7 @@ fn failing_step_3(rig: &Rig) -> (StandIn, Scene, String) {
     argo.tree = tree(&new(), &old());
     let (api, scene) = serve_deploy(rig, argo);
     passes(rig, &api, 4);
-    backdate(rig, "since", 31 * 60);
+    ends_in(rig, 0);
     (api, scene, merge)
 }
 
@@ -1373,7 +1906,7 @@ fn a_rollback_whose_live_check_fails_stops_and_says_the_app_needs_the_owner() {
         &log,
         "waiting at step 3 (the pods): pod example-app-7c9d runs",
     );
-    backdate(&rig, "since", 31 * 60);
+    ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
     let line = has(
         &log,
@@ -1664,11 +2197,8 @@ fn no_chart(merge: &str, digest: &str) -> Argo {
     argo
 }
 
-#[test]
-fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
-    let rig = Rig::new();
-    let (forge, _, merge) = ready(&rig);
-    let (api, scene) = serve_deploy(&rig, no_chart(&merge, &new()));
+/// The release has no chart and declares no schema: `serve_deploy`'s settings and the pins.
+fn without_a_chart(rig: &Rig, forge: &Forge, merge: &str) {
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(
         &text
@@ -1677,7 +2207,15 @@ fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
             .replace(&format!("store_schema = \"{SCHEMA}\""), ""),
     );
     forge.pins_at(&sha(40), &format!("appVersion: 0.122.0\nimage: {}", old()));
-    forge.pins_at(&merge, &format!("appVersion: 0.123.0\nimage: {}", new()));
+    forge.pins_at(merge, &format!("appVersion: 0.123.0\nimage: {}", new()));
+}
+
+#[test]
+fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, no_chart(&merge, &new()));
+    without_a_chart(&rig, &forge, &merge);
     forge.schema("v0.123.0", Some("4"));
     let back = stage_rollback(&forge.after().after(), &merge);
     *scene.turn.lock().unwrap() = Turn::Failed;
@@ -1709,6 +2247,7 @@ fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
     );
 }
 
+/// Another release beside the first, deployed to the same app: both ship the one image.
 fn another_deploy(rig: &Rig) -> String {
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     let (_, table) = text.split_once("[release.dekopon]").unwrap();
@@ -1717,6 +2256,10 @@ fn another_deploy(rig: &Rig) -> String {
         table
             .replace("[release.dekopon.deploy]", "[release.other.deploy]")
             .replace(REPO, OTHER)
+            .replace(
+                &format!("image = \"ghcr.io/{OTHER}:"),
+                &format!("image = \"ghcr.io/{REPO}:")
+            )
     )
 }
 
@@ -1760,8 +2303,10 @@ fn identical_tags_have_separate_live_checks_and_ended_deploys() {
     // Only the first release has deployed this tag in this restart.
     deploys.as_object_mut().unwrap().remove("other");
     write_journal(&rig, "deploy", &json!({"releases": deploys}));
-    forge.answer(&format!("repos/{OTHER}/releases/tags/v0.123.0"),
-        json!({"body":format!("## Container images\n- `{}@{}`\n", IMAGE.replace(REPO, OTHER), new())}));
+    forge.answer(
+        &format!("repos/{OTHER}/releases/tags/v0.123.0"),
+        json!({"body":format!("## Container images\n- `{}@{}`\n", IMAGE, new())}),
+    );
     rig.settings(&settings.replace("pins/example-", "pins/another-"));
     let log = passes(&rig, &api, 1);
     has(&log, "dispatched open of pins/another-0.123.0");
