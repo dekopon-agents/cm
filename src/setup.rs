@@ -189,9 +189,13 @@ pub(crate) fn prepared(
     root: &Path,
     record: &impl Serialize,
 ) -> Result<tempfile::NamedTempFile, Error> {
-    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| Error::io(root, e))?;
     let bytes = serde_json::to_vec(record).map_err(|e| Error::Input(e.to_string()))?;
-    temp.write_all(&bytes)
+    prepared_bytes(root, &bytes)
+}
+
+pub(crate) fn prepared_bytes(root: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| Error::io(root, e))?;
+    temp.write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|e| Error::io(root, e))?;
     Ok(temp)

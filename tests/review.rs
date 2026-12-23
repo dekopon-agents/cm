@@ -94,13 +94,35 @@ esac
 case "$0" in
     *claude)
         test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-test"
-        echo '{"type":"result","session_id":"session-a","result":"{\"verdict\":\"fix\",\"findings\":[{\"row\":\"new\",\"text\":\"missing test\"}],\"blocked\":null}","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3},"total_cost_usd":0.25}'
+        format=text verbose= previous=
+        for arg; do
+            if [ "$previous" = --output-format ]; then format=$arg; fi
+            case "$arg" in
+                --output-format=*) format=${arg#*=} ;;
+                --verbose) verbose=1 ;;
+            esac
+            previous=$arg
+        done
+        quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
+        reply='{"type":"result","session_id":"session-a","result":"'$quoted'","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3},"total_cost_usd":0.25}'
+        # LAST stands in for whatever a wrapper or a stopped run prints last.
+        if [ -n "${LAST:-}" ]; then printf '%s\n' "$LAST"
+        else case "$format$verbose" in
+            text*) printf '%s\n' "$RESULT" ;;
+            json) printf '%s\n' "$reply" ;;
+            json1) printf '[{"type":"system"},%s]\n' "$reply" ;;
+            stream-json1) printf '{"type":"system"}\n%s\n' "$reply" ;;
+            *) echo "stream-json needs --verbose" >&2; exit 1 ;;
+        esac; fi
+        if [ -n "${INTERRUPT:-}" ]; then kill -INT "$PPID"; sleep 10; fi
+        exit "${EXIT:-0}"
         ;;
     *)
         echo '{"type":"thread.started","thread_id":"sample-thread"}'
         echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
+        if [ "${INTERRUPT:-}" = early ]; then kill -INT "$PPID"; sleep 10; fi
+        if [ "$RESULT" != none ]; then printf '%s\n' "$RESULT" > .cm/result.json; fi
         if [ -n "${INTERRUPT:-}" ]; then kill -INT "$PPID"; sleep 10; fi
-        printf '%s\n' "$RESULT" > .cm/result.json
         if [ -n "${EDIT:-}" ]; then echo edited >> a; fi
         exit "${EXIT:-0}"
         ;;
@@ -152,12 +174,30 @@ esac
         serde_json::from_str(&self.read(path)).unwrap()
     }
 
-    fn success(&self, folder: &str, args: &[&str]) -> Value {
-        self.successful(self.command(folder), folder, args)
+    fn files(&self, folder: &str) -> Vec<String> {
+        fs::read_dir(self.home.path().join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 
-    fn successful(&self, mut command: Command, folder: &str, args: &[&str]) -> Value {
-        let out = command.args(args).output().unwrap();
+    /// Give the Claude kit more options.
+    fn claude_options(&self, options: &str) {
+        let settings = self.read("cm/settings.toml");
+        let given = settings.replace(
+            r#""claude", "-p""#,
+            &format!(r#""claude", "-p", {options}"#),
+        );
+        assert_ne!(given, settings);
+        fs::write(self.home.path().join("cm/settings.toml"), given).unwrap();
+    }
+
+    fn success(&self, folder: &str, args: &[&str]) -> Value {
+        self.receipt(folder, self.command(folder).args(args))
+    }
+
+    fn receipt(&self, folder: &str, command: &mut Command) -> Value {
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{:?}", text(&out));
         let receipt = self.json(&format!("{folder}/receipt.json"));
         assert_eq!(
@@ -179,6 +219,10 @@ esac
         assert!(!self.read("args").contains("dangerously"));
         receipt
     }
+}
+
+fn fix() -> Value {
+    json!({"verdict":"fix","findings":[{"row":"new","text":"missing test"}],"blocked":null})
 }
 
 #[test]
@@ -212,9 +256,9 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
     ] {
         assert!(r.read("packet").contains(part), "{part}");
     }
-    let pull = r.success(
+    let pull = r.receipt(
         "pr",
-        &[
+        r.command("pr").env("RESULT", fix().to_string()).args([
             "--pull",
             "7",
             "--lane",
@@ -225,7 +269,7 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
             &r.previous,
             "--findings",
             "prior",
-        ],
+        ]),
     );
     assert_eq!(
         pull.as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -293,8 +337,8 @@ fn each_review_reaches_the_api_once_under_a_name_that_is_an_id() {
         command
     };
     let args = ["--range", "main~3..main~1"];
-    let sent = r.successful(with_api(r.command("sent")), "sent", &args);
-    let kept = r.successful(with_api(r.command("kept")), "kept", &args);
+    let sent = r.receipt("sent", with_api(r.command("sent")).args(args));
+    let kept = r.receipt("kept", with_api(r.command("kept")).args(args));
 
     // As cm wrote a review before it sent runs.
     let old = json!({"epoch":"example","card":"review:o/r@abc","lane":"review-gpt",
@@ -422,12 +466,12 @@ fn interrupt_records_usage_and_cleans_the_checkout() {
     let out = r
         .command("out")
         .args(["--pull", "7"])
-        .env("INTERRUPT", "1")
+        .env("INTERRUPT", "early")
         .output()
         .unwrap();
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(text(&out).1.contains("interrupted"), "{:?}", text(&out));
-    assert!(!r.home.path().join("out/receipt.json").exists());
+    assert!(r.files("out").is_empty());
     assert_eq!(r.json("cm/spend.jsonl")["usage"]["input_tokens"], 20);
     assert!(!std::path::Path::new(r.read("dirs").trim()).exists());
 }
@@ -458,8 +502,7 @@ fn review_traces_the_kit_and_verdict() {
 
 #[test]
 fn completed_reviews_survive_spend_git_and_result_errors() {
-    let fix =
-        json!({"verdict":"fix","findings":[{"row":"new","text":"missing test"}],"blocked":null});
+    let fix = fix();
     for (failure, lane) in [
         ("spend", "review-gpt"),
         ("spend", "other"),
@@ -611,6 +654,185 @@ fn reserves_require_an_explicit_settings_file() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
+}
+
+#[test]
+fn an_answer_is_saved_when_the_run_then_fails_or_is_interrupted() {
+    let conflict =
+        json!({"verdict":"conflict","findings":[{"row":"new","text":"kept"}],"blocked":null});
+    std::thread::scope(|scope| {
+        for lane in ["review-gpt", "other"] {
+            for (key, value, answer, why) in [
+                ("EXIT", "1", fix(), "harness ended with exit status: 1"),
+                ("INTERRUPT", "late", fix(), "harness interrupted"),
+                ("EXIT", "0", conflict.clone(), "only a ship gate"),
+            ] {
+                scope.spawn(move || {
+                    let r = Review::new();
+                    let out = r
+                        .command("out")
+                        .args(["--pull", "7", "--lane", lane])
+                        .env("RESULT", answer.to_string())
+                        .env(key, value)
+                        .output()
+                        .unwrap();
+                    let (stdout, stderr) = text(&out);
+                    assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
+                    assert!(stderr.contains(why), "{lane}: {stderr}");
+                    let files = r.files("out");
+                    let [saved] = &files[..] else {
+                        panic!("{lane} {why}: {files:?}")
+                    };
+                    assert!(saved.starts_with("recovered-") && saved.ends_with(".json"));
+                    assert!(stderr.contains(saved), "{stderr}");
+                    assert_eq!(r.json(&format!("out/{saved}")), answer);
+                    assert_eq!(r.read("cm/spend.jsonl").lines().count(), 1);
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn an_answer_that_is_not_the_expected_json_is_saved_as_text() {
+    let prose = "Looks wrong.\n```json\n{\"verdict\": \"fix\"}\n```";
+    let clean = ("EXIT", "0", "review: invalid review result");
+    let failed = ("EXIT", "1", "harness ended with exit status: 1");
+    let stopped = ("INTERRUPT", "late", "harness interrupted");
+    std::thread::scope(|scope| {
+        for (lane, last, (key, value, why)) in [
+            ("review-gpt", None, clean),
+            ("review-gpt", None, failed),
+            ("review-gpt", None, stopped),
+            ("other", None, clean),
+            ("other", None, failed),
+            ("other", None, stopped),
+            // A wrapper that drops cm's format prints the reply itself.
+            ("other", Some("Looks wrong."), clean),
+            ("other", Some(r#"{"verdict":"fix"}"#), failed),
+        ] {
+            scope.spawn(move || {
+                let r = Review::new();
+                let out = r
+                    .command("out")
+                    .args(["--pull", "7", "--lane", lane])
+                    .env("RESULT", prose)
+                    .env("LAST", last.unwrap_or_default())
+                    .env(key, value)
+                    .output()
+                    .unwrap();
+                let (stdout, stderr) = text(&out);
+                assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
+                let files = r.files("out");
+                let [saved] = &files[..] else {
+                    panic!("{lane} {why}: {files:?} {stderr}")
+                };
+                assert!(saved.starts_with("recovered-") && saved.ends_with(".txt"));
+                let error = stderr.lines().find(|line| line.contains(why)).unwrap();
+                assert!(error.contains(saved), "{stderr}");
+                let text = r.read(&format!("out/{saved}"));
+                assert_eq!(text.trim_end(), last.unwrap_or(prose));
+            });
+        }
+    });
+}
+
+#[test]
+fn a_run_without_an_answer_saves_nothing() {
+    let failed = ("EXIT", "1", "harness ended with exit status: 1");
+    let stopped = ("INTERRUPT", "late", "harness interrupted");
+    let login = r#"{"type":"result","is_error":true,"result":"Please run /login"}"#;
+    std::thread::scope(|scope| {
+        for (lane, result, last, (key, value, why)) in [
+            ("review-gpt", "none", "", failed),
+            ("review-gpt", "none", "", stopped),
+            ("review-gpt", "", "", failed),
+            ("review-gpt", "", "", ("EXIT", "0", "invalid review result")),
+            ("other", "", "", failed),
+            ("other", "", login, failed),
+            (
+                "other",
+                "",
+                login,
+                ("EXIT", "0", "review blocked: Please run /login"),
+            ),
+            ("other", "", r#"{"type":"assistant","message":{}}"#, stopped),
+            (
+                "other",
+                "",
+                r#"{"type":"assistant","message":{"content":"par"#,
+                stopped,
+            ),
+        ] {
+            scope.spawn(move || {
+                let r = Review::new();
+                let out = r
+                    .command("out")
+                    .args(["--pull", "7", "--lane", lane])
+                    .env("RESULT", result)
+                    .env("LAST", last)
+                    .env(key, value)
+                    .output()
+                    .unwrap();
+                let (stdout, stderr) = text(&out);
+                assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
+                assert!(stderr.contains(why), "{lane} {last}: {stderr}");
+                assert!(!stderr.contains("recovered-"), "{stderr}");
+                assert!(r.files("out").is_empty(), "{lane} {last}: {stderr}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_claude_review_never_prints_text() {
+    for options in [
+        r#""--output-format", "text""#,
+        r#""--output-format=text""#,
+        r#""--output-format", "text", "--verbose""#,
+        r#""--verbose", "--output-format=json""#,
+    ] {
+        let r = Review::new();
+        r.claude_options(options);
+        let receipt = r.success("out", &["--pull", "7", "--lane", "other"]);
+        assert_eq!(receipt["spend"]["cost_usd"], 0.25);
+        let args = r.read("args");
+        assert_eq!(args.matches("--output-format").count(), 1, "{args}");
+        assert!(args.contains("--output-format json"), "{args}");
+        assert!(!args.contains("--verbose"), "{args}");
+    }
+}
+
+#[test]
+fn a_claude_review_keeps_a_verbose_stream() {
+    let r = Review::new();
+    r.claude_options(r#""--output-format", "stream-json", "--verbose""#);
+    let receipt = r.success("out", &["--pull", "7", "--lane", "other"]);
+    assert_eq!(receipt["spend"]["cost_usd"], 0.25);
+    let args = r.read("args");
+    assert!(
+        args.contains("--output-format stream-json --verbose"),
+        "{args}"
+    );
+    assert_eq!(args.matches("--output-format").count(), 1, "{args}");
+}
+
+#[test]
+fn text_that_cannot_be_saved_is_printed() {
+    let r = Review::new();
+    let out = r
+        .command("out")
+        .args(["--pull", "7"])
+        .env("RESULT", "Looks wrong.")
+        .env("LATE", "output")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
+    assert_eq!(r.read("out"), "occupied\n");
+    assert!(stderr.contains("could not save"), "{stderr}");
+    assert!(stderr.lines().any(|line| line == "Looks wrong."));
+    assert!(stderr.contains("review: invalid review result"), "{stderr}");
 }
 
 #[test]
