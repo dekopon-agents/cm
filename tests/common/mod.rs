@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -35,6 +36,15 @@ impl Request {
 pub struct StandIn {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+/// The one answer `StandIn::hold` keeps back.
+struct Held {
+    which: Box<dyn Fn(&Request) -> bool + Send>,
+    /// How many requests `which` picks are answered first.
+    before: usize,
+    release: mpsc::Receiver<()>,
 }
 
 pub enum Reply<B> {
@@ -65,6 +75,8 @@ impl StandIn {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
+        let held = Arc::new(Mutex::new(None::<Held>));
+        let holding = held.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -117,11 +129,44 @@ impl StandIn {
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
+                let mut send = move || {
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                };
+                let mut holding = holding.lock().unwrap();
+                match holding.as_mut().filter(|held| (held.which)(&request)) {
+                    Some(held) if held.before > 0 => held.before -= 1,
+                    Some(_) => {
+                        // From a thread of its own, so the other requests are still answered.
+                        let release = holding.take().unwrap().release;
+                        std::thread::spawn(move || {
+                            let _ = release.recv_timeout(Duration::from_secs(50));
+                            send();
+                        });
+                        continue;
+                    }
+                    None => {}
+                }
+                send();
             }
         });
-        Self { url, seen }
+        Self { url, seen, held }
+    }
+
+    /// Keeps back the answer to the `nth` request, from 1, that `which` picks, until the
+    /// sender is used or dropped. Every other request is answered meanwhile.
+    pub fn hold(
+        &self,
+        nth: usize,
+        which: impl Fn(&Request) -> bool + Send + 'static,
+    ) -> mpsc::Sender<()> {
+        let (sender, release) = mpsc::channel();
+        *self.held.lock().unwrap() = Some(Held {
+            which: Box::new(which),
+            before: nth - 1,
+            release,
+        });
+        sender
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -143,20 +188,36 @@ impl StandIn {
     }
 }
 
-/// One epoch's run store. Totals cover the selection before pagination.
+/// Whether `text` is an id as the API takes one.
+fn is_id(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c))
+}
+
+/// One epoch's run store. Totals cover the selection before pagination. A run whose card or
+/// stage is no id is refused.
 #[derive(Default)]
 pub struct RunStore(std::cell::RefCell<std::collections::BTreeMap<String, serde_json::Value>>);
 
 impl RunStore {
-    pub fn answer(&self, req: &Request) -> serde_json::Value {
+    pub fn answer(&self, req: &Request) -> (u16, String) {
         use serde_json::json;
         if req.method == "POST" {
             let run = req.json();
+            for field in ["card", "stage"] {
+                let name = run[field].as_str().unwrap();
+                if !is_id(name) {
+                    let why = format!("{field} {name:?} is not an id");
+                    return (400, problem("invalid", &why));
+                }
+            }
             let id = run["id"].as_str().unwrap().to_owned();
             if let Some(previous) = self.0.borrow_mut().insert(id.clone(), run.clone()) {
                 assert_eq!(previous, run);
             }
-            return json!({"id":id});
+            return (200, json!({"id":id}).to_string());
         }
         assert_eq!(req.method, "GET");
         let mut since = 0;
@@ -190,7 +251,7 @@ impl RunStore {
         if end < runs.len() {
             page["next"] = json!(end.to_string());
         }
-        page
+        (200, page.to_string())
     }
 }
 
@@ -547,3 +608,45 @@ pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, us
     writer.set_nonblocking(false).unwrap();
     (OwnedFd::from(writer).into(), reader, written)
 }
+
+/// Codex with room for the week, including a weekly reset matching the live exception.
+pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, String)> {
+    const PUSH: &str = "push_through = [{ account = 'codex', until = '2099-06-01T00:00:00Z' }]";
+    const RESERVED: &str = "[reserve]\ncodex = { five_hour = 12.5 }";
+    const FRACTIONAL: &str = "[reserve]\ncodex = { five_hour = 66.6 }";
+    [
+        (None, 100.0),
+        (Some(PUSH), 100.0),
+        (Some(RESERVED), 87.5),
+        (Some(FRACTIONAL), 33.4),
+    ]
+    .into_iter()
+    .map(|(settings, used)| {
+        let reset = "2099-05-29T03:00:00Z";
+        let reading = serde_json::json!([{"usage":{
+            "primary":{"windowMinutes":300,"usedPercent":used,"resetsAt":reset},
+            "secondary":{"usedPercent":31,"resetsAt":"2099-06-01T00:00:00Z"}
+        }}]);
+        let script = format!("printf '%s\\n' '{reading}'");
+        let detail = format!("codex held ({used}% 5-hour, reset {reset}, ceiling {used}%)");
+        (settings, script, detail)
+    })
+}
+
+/// The ship note read by a takeover, why and the web board.
+pub fn machine_request(head: &str, tries: u32, job: u32) -> String {
+    format!(
+        r#"waiting for a machine: {{"head":"{head}","tries":{tries},"runs":{{"123":{tries}}},"checks":[{{"name":"CI result","run":"123","job":"{job}","behind":["macOS"]}}]}}"#
+    )
+}
+
+pub fn machine_notes() -> serde_json::Value {
+    serde_json::json!([
+        {"generation":1, "at":1, "note":machine_request("old", 1, 8)},
+        {"generation":1, "at":60, "note":machine_request("head", 1, 9)},
+        {"generation":2, "at":960, "note":machine_request("head", 2, 10)}
+    ])
+}
+
+pub const MACHINE_WAIT: &str =
+    "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";

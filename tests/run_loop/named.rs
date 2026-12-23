@@ -998,3 +998,30 @@ fn unreadable_configuration_recovers_on_the_next_pass() {
         assert!(requests(&api, BOARD).len() >= 3, "{log}");
     }
 }
+
+#[test]
+fn a_five_hour_ceiling_ends_a_named_wait() {
+    let rig = Rig::new();
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100,"resetsAt":"bad"}}}]"#,
+    )
+    .unwrap();
+    let state = rig.basic(vec![lane("build", &["A", "B"], 2, 0)]);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "build"), card("B", "build")])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    logging::has(
+        &log,
+        &[
+            "cm run: A ",
+            "codex 5-hour gauge",
+            "100%",
+            "invalid resetsAt",
+        ],
+    );
+}

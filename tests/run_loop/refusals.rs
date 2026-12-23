@@ -464,3 +464,66 @@ fn a_later_full_reading_updates_the_deadline_without_repeating_the_refusal() {
     );
     assert_eq!(requests(&api, "/starts").len(), 1);
 }
+
+fn saved(rig: &Rig) -> bool {
+    let Ok(dirs) = fs::read_dir(rig.path("state/cm/demo/refusals")) else {
+        return false;
+    };
+    dirs.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
+        .any(|file| file.unwrap().path().extension() == Some("json".as_ref()))
+}
+
+#[test]
+fn a_refusal_saved_during_the_spend_read_before_a_start_holds_it() {
+    let rig = Rig::new();
+    spend::limit(&rig, "5000");
+    event(&rig, CODEX);
+    let api = rig
+        .basic(vec![lane("build", &["one", "two"], 2, 0)])
+        .serve();
+    // The pass, the first start, then the second.
+    let release = api.hold(3, spend::spend_read);
+    let runner = rig.run(&api, "60");
+    until(|| saved(&rig).then_some(()));
+    let reads = api
+        .requests()
+        .iter()
+        .filter(|r| spend::spend_read(r))
+        .count();
+    assert_eq!(reads, 3);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    release.send(()).unwrap();
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(log.contains(LIMIT), "{log}");
+}
+
+#[test]
+fn a_refusal_holds_its_account_while_its_run_is_still_being_sent() {
+    let rig = Rig::new();
+    event(&rig, CODEX);
+    let state = rig.basic(vec![lane("build", &["one", "two"], 1, 0)]);
+    let (started, ended) = (Cell::new(false), Cell::new(false));
+    let api = StandIn::start(move |req, _| {
+        // The one slot frees as the first worker sends its run.
+        if req.path == DEMAND && started.get() && !ended.get() {
+            return (200, json!({"lanes":[]}).to_string());
+        }
+        started.set(started.get() || req.path.ends_with("/starts"));
+        ended.set(ended.get() || req.path.ends_with("/runs"));
+        state.answer(req)
+    });
+    // Only the worker's own send. The loop sends the same run again at its next pass.
+    let release = api.hold(1, |req| req.method == "POST" && req.path.ends_with("/runs"));
+    let runner = rig.run(&api, "1");
+    calls(&api, "/runs", 1);
+    next_pass(&api);
+    next_pass(&api);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/release").is_empty());
+    release.send(()).unwrap();
+    calls(&api, "/release", 1);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains(LIMIT), "{log}");
+}

@@ -2,7 +2,7 @@
 //! can still publish a receipt. Process death releases the lock without cleanup.
 
 use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ enum Stage {
         generation: u64,
         opened: Option<u64>,
     },
+    Review,
     Draft {
         check: String,
     },
@@ -136,6 +137,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
             Some(requested(kit)),
             pins,
         ),
+        Ends::Review { kit, .. } => (Stage::Review, Some(requested(kit)), &[] as &[Pin]),
         Ends::Draft {
             check,
             engine,
@@ -177,16 +179,6 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
     }
 }
 
-// A killed writer can leave a private temporary file, never a partial observation.
-fn prepared(root: &Path, record: &impl Serialize) -> Result<tempfile::NamedTempFile, Error> {
-    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| Error::io(root, e))?;
-    let bytes = serde_json::to_vec(record).map_err(|e| Error::Input(e.to_string()))?;
-    temp.write_all(&bytes)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|e| Error::io(root, e))?;
-    Ok(temp)
-}
-
 impl Start {
     fn publish(self, root: PathBuf) -> Result<Attempt, Error> {
         fs::DirBuilder::new()
@@ -195,7 +187,7 @@ impl Start {
             .create(&root)
             .map_err(|e| Error::io(&root, e))?;
         let path = root.join(format!("{}.start", self.attempt));
-        let temp = prepared(&root, &self)?;
+        let temp = setup::prepared(&root, &self)?;
         temp.as_file().lock().map_err(|e| Error::io(&path, e))?;
         let lock = temp
             .persist_noclobber(&path)
@@ -231,7 +223,7 @@ impl Attempt {
 
     fn record(&self, receipt: &Receipt) -> Result<(), Error> {
         let path = self.root.join(format!("{}.end", self.id));
-        match prepared(&self.root, receipt)?.persist_noclobber(&path) {
+        match setup::prepared(&self.root, receipt)?.persist_noclobber(&path) {
             Ok(_) => Ok(()),
             Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
                 // The first receipt owns the timestamp, even on a later replay.
@@ -357,7 +349,7 @@ mod tests {
         let attempt = draft(root.path());
         attempt.not_started(&Error::WorkerStartHeld {
             lane: "review".parse().unwrap(),
-            account: "codex".into(),
+            reason: "codex is held by the weekly gauge".into(),
         });
         let read = rows(root.path()).unwrap();
         assert_eq!(read.len(), 1);

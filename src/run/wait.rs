@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::gauge::{Account, Override, Standing};
+use super::gauge::{Account, Held, Override, Reserve, Standing, Window};
 use super::stamp;
 use crate::api::types;
 use crate::error::Error;
@@ -17,7 +17,7 @@ use crate::{setup, tokens};
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    Weekly(String),
+    Gauge(String, Window),
     Fault,
     MissingShip,
 }
@@ -65,7 +65,7 @@ pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     // What we last announced about the gauge_override of each account with an unread gauge.
-    unread: BTreeMap<String, String>,
+    unread: BTreeMap<String, (Window, String)>,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
@@ -107,17 +107,18 @@ impl Notices {
 
     /// An override can expire during a pass, even between a gauge read and
     /// the start it was to allow. Use the same standing as the start check.
-    pub(super) fn publish(
+    pub(super) fn publish<'a>(
         &mut self,
         path: &Path,
-        overrides: Option<&BTreeMap<String, Override>>,
+        lookup: impl Fn(&str) -> Option<(&'a Override, Reserve)>,
     ) -> Result<(), Error> {
         let now = time::OffsetDateTime::now_utc();
         self.status.unread.clear();
         for name in self.unread.keys() {
-            if let Some(owner) = overrides.and_then(|table| table.get(name)) {
+            if let Some((owner, reserve)) = lookup(name) {
                 let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
-                if matches!(owner.standing(account, now), Standing::BelowCeiling(_)) {
+                let ceiling = reserve.weekly_ceiling(account);
+                if matches!(owner.standing(&ceiling, now), Standing::BelowCeiling(_)) {
                     continue;
                 }
             }
@@ -187,12 +188,12 @@ impl Notices {
     pub(super) fn gauge(
         &mut self,
         account: Account<'_>,
-        unread: Option<(impl Display, Standing<'_>)>,
+        unread: Option<(Window, impl Display, Standing<'_>)>,
     ) {
         let account = account.to_string();
-        let Some((error, standing)) = unread else {
-            if self.unread.remove(&account).is_some() {
-                tracing::info!(account, "cm run: {account} weekly gauge reads again");
+        let Some((window, error, standing)) = unread else {
+            if let Some((window, _)) = self.unread.remove(&account) {
+                tracing::info!(account, "cm run: {account} {window} gauge reads again");
             }
             return;
         };
@@ -206,7 +207,11 @@ impl Notices {
             }
             Standing::Ended(owner) => format!(" gauge_override ended at {}.", owner.until),
         };
-        if self.unread.get(&account) == Some(&owner) {
+        if self
+            .unread
+            .get(&account)
+            .is_some_and(|(_, last)| last == &owner)
+        {
             return;
         }
         let held = match standing {
@@ -217,10 +222,10 @@ impl Notices {
         };
         tracing::info!(
             account,
-            "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}).{owner}{held}",
+            "cm run: owner note: codexbar failed to read the {account} {window} gauge twice ({}).{owner}{held}",
             one_line(error)
         );
-        self.unread.insert(account, owner);
+        self.unread.insert(account, (window, owner));
     }
 
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
@@ -238,7 +243,7 @@ impl Notices {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
             let account = match &reason {
-                Reason::Weekly(account) => Some(account.as_str()),
+                Reason::Gauge(account, _) => Some(account.as_str()),
                 _ => None,
             };
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
@@ -248,12 +253,27 @@ impl Notices {
 
     /// What holds the adjudication duty this pass, said once until it changes; none clears it.
     pub(super) fn adjudication(&mut self, hold: Option<String>) {
-        if let Some(detail) = &hold
-            && self.adjudication.as_ref() != Some(detail)
-        {
-            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+        match hold {
+            None => self.adjudication = None,
+            Some(detail) => self.say_adjudication(detail, ""),
         }
-        self.adjudication = hold;
+    }
+
+    pub(super) fn adjudication_gauge(&mut self, account: Account<'_>, held: &Held) {
+        self.say_adjudication(
+            format!("{account} {} gauge", held.window),
+            format_args!(": {}", held.detail),
+        );
+    }
+
+    fn say_adjudication(&mut self, reason: String, detail: impl Display) {
+        if self.adjudication.as_ref() != Some(&reason) {
+            tracing::info!(
+                "cm run: adjudicate held ({})",
+                one_line(format_args!("{reason}{detail}"))
+            );
+            self.adjudication = Some(reason);
+        }
     }
 
     pub(super) fn missing_ship(&mut self, lane: &str) {
@@ -268,11 +288,11 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn weekly(&mut self, lane: &str, account: impl Display, detail: &str) {
+    pub(super) fn gauge_hold(&mut self, lane: &str, account: Account<'_>, held: &Held) {
         self.say(
             lane,
-            Reason::Weekly(account.to_string()),
-            format_args!("{account} weekly gauge: {detail}"),
+            Reason::Gauge(account.to_string(), held.window),
+            format_args!("{account} {held}"),
         );
     }
 

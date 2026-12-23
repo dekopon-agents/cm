@@ -34,7 +34,7 @@ impl FromStr for Checkout {
 }
 
 /// `<owner>/<name>`, each part letters, digits, `.`, `-` and `_`.
-fn repository_name(text: &str) -> bool {
+pub(crate) fn repository_name(text: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
             && p.bytes()

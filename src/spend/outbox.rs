@@ -52,14 +52,14 @@ impl Record {
         append(path, self)
     }
 
-    pub(super) async fn enqueue(self) -> Result<(), Error> {
+    pub(super) async fn enqueue(self) -> Result<Self, Error> {
         let path = super::path()?;
         self.append(&path)?;
-        let run = self.into_run(0)?;
+        let run = self.clone().into_run(0)?;
         if let Err(error) = post(&path, &run, None).await {
             diagnostic!("cm: run {} kept in outbox: {error}", run.id.as_str());
         }
-        Ok(())
+        Ok(self)
     }
 
     fn into_run(self, offset: u64) -> Result<Run, Error> {
@@ -69,7 +69,7 @@ impl Record {
             Some(d) => (
                 d.id,
                 d.client_version,
-                Some(d.generation),
+                d.generation,
                 Some(d.packet_hash),
                 d.pins,
                 d.input_tokens,
@@ -97,6 +97,14 @@ impl Record {
                 (id, api::VERSION.to_owned(), None, None, None, input)
             }
         };
+        // Reviews were once recorded as `review:<owner/name>@<head>`, which the API refuses.
+        // A name that still makes no id stays as it is, and the API's refusal names it.
+        let review = self
+            .card
+            .strip_prefix("review:")
+            .and_then(|subject| subject.rsplit_once('@'))
+            .and_then(|(repo, head)| super::review(repo, head).ok());
+        let card = review.map_or(self.card, String::from);
         Ok(Run {
             id,
             client_version,
@@ -105,7 +113,7 @@ impl Record {
             pins,
             input_tokens,
             epoch: self.epoch.into(),
-            card: self.card,
+            card,
             stage: self.lane.into(),
             launch: Some(self.launch.into()),
             session: self.session_id,

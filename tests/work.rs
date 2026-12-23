@@ -61,7 +61,7 @@ fn api(
             return answer;
         }
         if req.path.starts_with("/v1/epochs/demo/runs") {
-            return (200, runs.answer(req).to_string());
+            return runs.answer(req);
         }
         if let Some(answer) = store.lock().unwrap().answer(req) {
             return answer;

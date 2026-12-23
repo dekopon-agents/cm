@@ -3037,3 +3037,50 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     assert_eq!(spend["total"], json!({"runs":1,"cost_usd":0.3,"unknown":0}));
     assert_eq!(api.workflow()[2].json()["usage"]["input_tokens"], 8);
 }
+
+#[test]
+fn five_hour_hold_precedes_both_manual_starts_and_direct_claims() {
+    for (settings, script, detail) in common::five_hour_cases() {
+        let op = Operator::new(false, FILES);
+        let api = work_api(op.claim());
+        op.gauge("codex", None, &script);
+        if let Some(settings) = settings {
+            op.settings_prefix(settings);
+        }
+        for direct in [false, true] {
+            let mut cmd = op.work(&api);
+            cmd.arg("--worktree").arg(&op.work);
+            if settings.is_some() {
+                cmd.arg("--settings")
+                    .arg(op.path("config/cm/settings.toml"));
+            }
+            if direct {
+                cmd.args(["--launch", "recorded", "--", "codex", "-"]);
+            }
+            let out = cmd.output().unwrap();
+            let err = text(&out).1;
+            assert!(!out.status.success() && err.contains(&detail), "{err}");
+            assert!(!err.contains("weekly gauge"), "{err}");
+            assert!(api.requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn manual_reserves_require_an_explicit_settings_file() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix("[reserve]\ncodex = { weekly = 0 }");
+    op.gauge("codex", None, &weekly(95, None));
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    assert!(text(&out).1.contains("ceiling 95%"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+    let out = op
+        .work(&api)
+        .arg("--settings")
+        .arg(op.path("config/cm/settings.toml"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(api.requests()[0].path.ends_with("/starts"));
+}

@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Write;
 
-fn limit(rig: &Rig, value: &str) {
+pub(super) fn limit(rig: &Rig, value: &str) {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&format!(
         "[run]\nspend_limit_usd = {value}\n{settings}\n[lanes.ship]\ncheckout = 'work'\nlogs = 'logs/ship'\n"
@@ -592,13 +592,12 @@ fn one_read_token_reads_every_epoch_with_a_token_folder() {
         if let Some(refused) = run_out(req) {
             return refused;
         }
-        let page = match req.path.split('/').nth(3) {
+        match req.path.split('/').nth(3) {
             Some("finished") => finished.answer(req),
             Some("workonly") => workonly.answer(req),
-            Some("leftover") => return (404, problem("no_such_epoch", "no such epoch")),
-            _ => return state.answer(req),
-        };
-        (200, page.to_string())
+            Some("leftover") => (404, problem("no_such_epoch", "no such epoch")),
+            _ => state.answer(req),
+        }
     });
     // The first report sends the pending run. It stays in the total read from the API.
     for _ in 0..2 {
@@ -690,4 +689,51 @@ fn a_sum_that_rounds_under_the_limit_holds_wherever_its_runs_are() {
         let stored = epochs.iter().filter(|epoch| **epoch == "demo").count();
         assert_eq!(posts(&api).len(), stored);
     }
+}
+
+/// Whether `req` reads runs, as the spend limit does.
+pub(super) fn spend_read(req: &Request) -> bool {
+    req.method == "GET" && req.path.contains("/runs")
+}
+
+/// Interrupts the loop while its `nth` read of the spend waits for an answer, then lets the
+/// answer through and waits for the loop to stop. Stopping reads the spend no further.
+pub(super) fn interrupt_during_read(rig: &Rig, api: &StandIn, nth: usize) -> String {
+    let release = api.hold(nth, spend_read);
+    let runner = rig.run(api, "60");
+    let reads = || api.requests().iter().filter(|r| spend_read(r)).count();
+    until(|| (reads() == nth).then_some(()));
+    runner.interrupt();
+    release.send(()).unwrap();
+    let log = text(&runner.finish()).1;
+    assert_eq!(reads(), nth, "{log}");
+    log
+}
+
+#[test]
+fn an_interrupt_during_the_spend_read_before_a_start_starts_nothing() {
+    let rig = Rig::new();
+    limit(&rig, "5000");
+    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+    // The pass reads the spend first, then the start does.
+    let log = interrupt_during_read(&rig, &api, 2);
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+}
+
+#[test]
+fn an_interrupt_during_the_spend_read_before_stalls_reports_none() {
+    let rig = Rig::new();
+    limit(&rig, "5000");
+    let mut state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            return (409, problem("nothing_claimable", "taken"));
+        }
+        state.answer(req)
+    });
+    // The pass, the refused start, then the stalls.
+    let log = interrupt_during_read(&rig, &api, 3);
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
 }

@@ -68,7 +68,7 @@ pub(crate) struct Kit {
     pub(crate) price: Option<Price>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Counts {
     pub(crate) input_tokens: u64,
     pub(crate) cached_input_tokens: u64,
@@ -102,9 +102,11 @@ impl Meter {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Record {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Record {
     epoch: Id,
+    /// An id, but for a review's on an older line. A line that did not parse would make the
+    /// whole file unreadable, so `outbox` renames that one as it reads.
     card: String,
     lane: Id,
     launch: Id,
@@ -122,11 +124,12 @@ struct Record {
     delivery: Option<Delivery>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Delivery {
     id: RunId,
     client_version: String,
-    generation: u64,
+    /// Absent on a standalone review, which has no claim.
+    generation: Option<u64>,
     packet_hash: String,
     pins: Option<Vec<Pin>>,
     /// The reader knows the input convention even for a handwritten command.
@@ -176,38 +179,46 @@ pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
     })
 }
 
-/// Who ran: the claim's epoch, card, lane and launch, or an adjudicator's.
+/// Who ran: the claim's epoch, card, lane and launch, an adjudicator's or a standalone review's.
 pub(crate) struct Whose<'a> {
     pub(crate) epoch: &'a Id,
-    pub(crate) card: &'a str,
+    pub(crate) card: Id,
     pub(crate) lane: &'a Id,
     pub(crate) launch: &'a Id,
-    pub(crate) generation: u64,
+    pub(crate) generation: Option<u64>,
     pub(crate) pins: Option<&'a [Pin]>,
     pub(crate) packet_hash: &'a str,
 }
 
 impl<'a> Whose<'a> {
-    pub(crate) fn claimed(file: &'a ClaimFile, packet_hash: &'a str) -> Self {
-        Self {
+    pub(crate) fn claimed(file: &'a ClaimFile, packet_hash: &'a str) -> Result<Self, Error> {
+        Ok(Self {
             epoch: &file.epoch,
-            card: &file.card,
+            card: file.card.parse().map_err(Error::Input)?,
             lane: &file.lane,
             launch: &file.launch,
-            generation: file.generation,
+            generation: Some(file.generation),
             pins: Some(&file.pins),
             packet_hash,
-        }
+        })
     }
 }
 
+/// The name a standalone review of `repo` at `head` is recorded under, in place of a card.
+pub(crate) fn review(repo: &str, head: &str) -> Result<Id, String> {
+    let head = head.get(..12).unwrap_or(head);
+    format!("review.{}.{head}", repo.replace('/', ".")).parse()
+}
+
+/// Appends the run to the outbox, then sends it. A failed send leaves it there for a later
+/// one and is no error here. Returns the line as appended.
 pub(crate) async fn record(
     whose: Whose<'_>,
     kit: Option<Kit>,
     command: &[String],
     run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
-) -> Result<(), Error> {
+) -> Result<Record, Error> {
     let id = match &run.attempt_id {
         Some(id) => id.clone(),
         None => Id::random().map_err(|e| Error::Input(format!("no run randomness: {e}")))?,
@@ -248,7 +259,7 @@ pub(crate) async fn record(
     };
     Record {
         epoch: whose.epoch.clone(),
-        card: whose.card.to_owned(),
+        card: whose.card.into(),
         lane: whose.lane.clone(),
         launch: whose.launch.clone(),
         harness,

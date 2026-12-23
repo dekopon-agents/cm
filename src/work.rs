@@ -2381,6 +2381,8 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
+    /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
+    /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
@@ -2487,7 +2489,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.meter_supplied_command(worker.settings.as_deref())?;
-        // Only a model command can use --settings for push_through or gauge_override without a table.
+        // Only a model command can use --settings for account limits without a table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
             return Ok((plan, None));
         }
@@ -2508,6 +2510,7 @@ fn plan(
         launch,
         &table,
         settings.as_deref(),
+        worker.settings.is_some(),
         checkout,
         worker.command.clone(),
     )?;
@@ -2657,27 +2660,39 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         let ran = match ran {
             Ok(mut run) => {
                 let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
-                let hash = run.packet_hash.clone();
-                if let Held::Worktree { file, .. } = &held
-                    && let Err(error) = crate::spend::record(
-                        crate::spend::Whose::claimed(file, &hash),
-                        plan.kit.clone(),
-                        &plan.command,
-                        &mut run,
-                        &trace,
-                    )
-                    .await
+                // The final event can refuse the account even after a valid result was written.
+                // Save that before the run is sent: the loop must not start another worker on
+                // the account while the API is slow to answer.
+                let refusal = if let Some(account) = account.as_deref()
+                    && let Some(message) = run.usage_refusal(account)
                 {
-                    eprintln!("cm work: could not record spend: {error}");
+                    if loop_worker && let Some(watch) = &worker.refusal {
+                        watch.refused(run.used_tokens);
+                    }
+                    (!run.used_tokens).then(|| format!("{account}: {message}"))
+                } else {
+                    None
+                };
+                let hash = run.packet_hash.clone();
+                if let Held::Worktree { file, .. } = &held {
+                    let recorded = async {
+                        let whose = crate::spend::Whose::claimed(file, &hash)?;
+                        let kit = plan.kit.clone();
+                        crate::spend::record(whose, kit, &plan.command, &mut run, &trace).await
+                    };
+                    if let Err(error) = recorded.await {
+                        eprintln!("cm work: could not record spend: {error}");
+                    }
                 }
-                Ok((run, usage))
+                Ok((run, usage, refusal))
             }
             Err(error) => Err(error),
         };
         // A cancellation during lease grace or output draining also rules
         // out a retry or report, including a release after a command failure.
         let cancelled = cancelled()?;
-        let (mut run, usage) = match ran {
+        // Only a missing or invalid result needs the refusal as a release reason in report_worker.
+        let (mut run, usage, refusal) = match ran {
             Ok(ran) => ran,
             Err(error) if cancelled => {
                 trace.outcome("cancelled");
@@ -2708,18 +2723,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ran::Exited(status) => format!("the worker's command ended with {status}"),
         };
         let mut outcome = harness::said(dir, kind);
-        // The final event can refuse the account even after a valid result was written.
-        // Only a missing or invalid result needs a release reason in report_worker.
-        let refusal = if let Some(account) = account.as_deref()
-            && let Some(message) = run.usage_refusal(account)
-        {
-            if loop_worker && let Some(watch) = &worker.refusal {
-                watch.refused(run.used_tokens);
-            }
-            (!run.used_tokens).then(|| format!("{account}: {message}"))
-        } else {
-            None
-        };
         let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
             && let Some(kit) = &plan.kit
             && kit.harness == "codex-exec"
