@@ -1,14 +1,13 @@
 //! The plan, run, read and admin commands on the generated client.
 
 mod first;
+mod header;
 pub mod ideas;
 mod moves;
-mod neighbours;
 mod why;
 pub use first::first;
+pub(crate) use header::Header;
 pub use moves::{Move, limbo};
-pub(crate) use neighbours::Header;
-pub use neighbours::{Alone, Check, alone};
 pub use why::why;
 
 use std::path::Path;
@@ -19,6 +18,7 @@ use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::tokens::Token;
+use header::Unheaded;
 use types::StateWord;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
@@ -133,20 +133,17 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-/// A card's registration: first the live cards of its repository beside it, and a stop
-/// while a planned one is unanswered, by its `relies_on` or by `alone`; then its file pushed,
-/// or read at `at`; then the card created.
+/// A card's registration: first its line's refusals counted, then its file's header checked,
+/// then the file pushed, or read at `at`, then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
-    alone: &[Alone],
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    // The line first, before the neighbours: a line refused twice registers nothing, and its
-    // stop card is filed.
+    // A line refused twice registers nothing, and its stop card is filed.
     crate::line::check(crate::line::New {
         card: &card,
         lane,
@@ -155,50 +152,20 @@ pub async fn create_card(
         under: None,
     })
     .await?;
-    // The clients next: without a plan or a read token, nothing is pushed.
+    // The client next: without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
-    let read = with(epoch, "read")?;
-    // Read once: the bytes checked here are the bytes pushed.
-    let source = match at {
-        Some(at) => Source::Registered(git::registered(file, at)?),
-        None => {
-            let draft = git::Draft::read(file)?;
-            // Fetched now, so the files the neighbours pin can be read.
-            git::main_tip(draft.root())?;
-            Source::Draft(draft)
+    let file = match at {
+        Some(at) => {
+            let body = git::registered(file, at)?;
+            check_header(epoch, &card, &body.path, &body.text)?;
+            body
         }
-    };
-    let (root, path, text) = match &source {
-        Source::Registered(body) => (git::locate(file)?.0, body.path.clone(), body.text.as_str()),
-        Source::Draft(draft) => (
-            draft.root().to_path_buf(),
-            draft.path().to_owned(),
-            draft.text(),
-        ),
-    };
-    let beside = neighbours::check(
-        epoch,
-        &read,
-        card.clone(),
-        lane,
-        file,
-        &root,
-        &path,
-        text,
-        alone,
-    )
-    .await?;
-    if beside.stops() {
-        return Err(Error::Neighbours(Box::new(beside)));
-    }
-    // Both groups in full, before anything is pushed or registered.
-    if let Some(listing) = beside.listing() {
-        eprintln!("{listing}");
-    }
-    let note = beside.note();
-    let file = match source {
-        Source::Registered(body) => body,
-        Source::Draft(draft) => git::publish(&draft, note.as_deref())?,
+        None => {
+            // Read once: the bytes checked here are the bytes pushed.
+            let draft = git::Draft::read(file)?;
+            check_header(epoch, &card, draft.path(), draft.text())?;
+            git::publish(&draft)?
+        }
     };
     let body = types::CardBody {
         file,
@@ -213,10 +180,26 @@ pub async fn create_card(
     )?)
 }
 
-/// Where a new card's file comes from: a commit main holds (`--at`), or the checkout.
-enum Source {
-    Registered(types::FileBody),
-    Draft(git::Draft),
+/// Refuses a new card's file whose header can't be read or names another card, before it is on
+/// main, where cm never changes it. A file with no header, or a header with no name, is the
+/// API's to judge.
+fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Error> {
+    let why = match Header::read(text) {
+        Err(Unheaded::Missing) => return Ok(()),
+        Err(why) => why.to_string(),
+        Ok(header) => {
+            let own = format!("cmrn:{epoch}:card/{card}");
+            match header.name {
+                Some(name) if !same(&name, &own) => {
+                    format!("its header names {name}, and this card is {own}")
+                }
+                Some(_) | None => return Ok(()),
+            }
+        }
+    };
+    Err(Error::Input(format!(
+        "{path}: {why}: nothing was pushed or registered"
+    )))
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {

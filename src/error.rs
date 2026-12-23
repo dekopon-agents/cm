@@ -87,10 +87,6 @@ pub enum Error {
         registered: Vec<String>,
         why: Box<Error>,
     },
-    /// `card create` found a planned card of the new card's repository beside it that is
-    /// unanswered, or an `--alone` that names no card to answer: nothing was pushed or
-    /// registered.
-    Neighbours(Box<crate::plan::Check>),
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -218,7 +214,6 @@ impl Error {
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
-            | Self::Neighbours(_)
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -321,7 +316,6 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
-            Self::Neighbours(check) => write!(f, "{check}"),
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
