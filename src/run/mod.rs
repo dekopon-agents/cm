@@ -1,7 +1,7 @@
 //! One pass of starts, faults, stalls and the daily copy. A one-off pass prints
 //! counts and optionally works the ship lane. The loop launches workers.
 
-mod forge;
+pub(crate) mod forge;
 mod gauge;
 mod history;
 pub(crate) mod logging;
@@ -18,7 +18,7 @@ pub(crate) use gauge::Account;
 pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{
-    AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, review_plan, usage,
+    AdjudicateWorker, CheckDraft, WorkerPlan, clobbers, manual, read_lanes, review_plan, usage,
 };
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;

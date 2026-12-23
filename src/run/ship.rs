@@ -81,18 +81,10 @@ impl Named {
             return Err("the claim judges no pull request".to_owned());
         };
         let reviewed = Oid::parse(&pull.head).map_err(|why| format!("the judged head: {why}"))?;
-        let number = pull
-            .pull
-            .rsplit_once("/pull/")
-            .filter(|(at, _)| {
-                at.to_ascii_lowercase()
-                    .ends_with(&format!("/{}", repo.to_ascii_lowercase()))
-            })
-            .and_then(|(_, n)| n.parse::<u64>().ok())
-            .ok_or(format!(
-                "the judged pull request {} is not one of {repo}",
-                pull.pull
-            ))?;
+        let number = forge::number(&pull.pull, repo).ok_or(format!(
+            "the judged pull request {} is not one of {repo}",
+            pull.pull
+        ))?;
         Ok(Self {
             repo: repo.to_owned(),
             number,
