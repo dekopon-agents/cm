@@ -165,9 +165,9 @@ impl<'a> Ends<'a> {
 /// Step 5: the command in a process group of its own in `dir`, with the packet and any added
 /// text on its standard input and its standard output passed through. With ten minutes of the
 /// lease left (none on a person's lane) or on cancellation the group gets TERM and a grace
-/// period before KILL. On normal exit, remaining group members are killed. Returns how it ended and step 6's
-/// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. The session is read
+/// period before KILL. On normal exit, remaining group members are killed. Returns how it
+/// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
+/// output before the cutoff, or before normal completion on an uncut run. The session is read
 /// from the same lines.
 pub fn ran(
     dir: &Path,
@@ -236,9 +236,18 @@ pub fn ran(
     if let Some(mut stdin) = child.take_stdin() {
         let added = ends.added().to_owned();
         std::thread::spawn(move || {
-            let _ = stdin
+            let sent = stdin
                 .write_all(&packet)
                 .and_then(|()| stdin.write_all(added.as_bytes()));
+            // The start record counts the added bytes before they are sent.
+            if let Err(cause) = sent
+                && !added.is_empty()
+            {
+                eprintln!(
+                    "cm work: the worker closed its standard input before all {} added bytes: {cause}",
+                    added.len()
+                );
+            }
         });
     }
     // A slow reader of cm's stdout holds up the writer alone.

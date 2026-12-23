@@ -29,7 +29,6 @@ test "$1 $2" = "model-a high"
 test "$(git branch --show-current)" = card/demo/card-1
 test "$(git rev-parse HEAD)" = "$ACCEPTED"
 test -z "$(git status --porcelain)"
-cmp - .cm/packet.md
 if git merge --no-ff -m 'Merge main into this branch' origin/main; then exit 2; fi
 test "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse origin/main)"
 printf '%s\n' "${RESOLUTION:-resolved}" > source
@@ -254,7 +253,8 @@ exec git "$@"
 #[test]
 fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() {
     let scene = Scene::new();
-    let first = scene.merge(1, RESOLVE, &[]);
+    // The merge worker's standard input is its packet alone.
+    let first = scene.merge(1, &format!("cmp - .cm/packet.md || exit 1\n{RESOLVE}"), &[]);
     first.submitted();
     let merged = scene.tip();
     let fix = scene.merge(

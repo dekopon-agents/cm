@@ -44,8 +44,17 @@ impl Pull {
         });
         let seen = self.dir.path().join("seen");
         let env = [("SEEN", seen.to_str().unwrap())];
-        let api = (api.url.as_str(), self.tokens.as_path());
-        let out = run(api, &self.work, "review", &[], script, &env, None);
+        let to = (api.url.as_str(), self.tokens.as_path());
+        let out = run(to, &self.work, "review", &[], script, &env, None);
+        if script == JUDGED {
+            let writes = api.writes();
+            let results: Vec<_> = writes
+                .iter()
+                .filter(|req| req.path.ends_with("/result"))
+                .map(|req| req.json()["verdict"].clone())
+                .collect();
+            assert_eq!(results, ["accept"], "{:?}", text(&out));
+        }
         (std::fs::read_to_string(seen).unwrap(), out)
     }
 
@@ -169,6 +178,20 @@ fn a_change_that_cannot_be_built_leaves_the_review_its_packet() {
         assert!(said[0].ends_with(why), "{stderr}");
     }
     assert!(pull.attempts().iter().all(|row| row["added_bytes"] == 0));
+}
+
+#[test]
+fn a_reviewer_that_stops_reading_is_named_on_stderr() {
+    // More than a pipe holds, so the write is still waiting when the reader goes.
+    let pull = Pull::new(&[("large.txt", &"x\n".repeat(25_000))]);
+    let script = r#"dd bs=1 count=13 of="$SEEN" 2>/dev/null; exec 0<&-; sleep 1
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
+    let (seen, out) = pull.run(pull.claim("review"), script);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(seen, PACKET);
+    let added = pull.attempts()[0]["added_bytes"].to_string();
+    let line = format!("closed its standard input before all {added} added bytes: ");
+    assert!(text(&out).1.contains(&line), "{:?}", text(&out));
 }
 
 #[test]
