@@ -2427,9 +2427,12 @@ pub struct ChildArgs {
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
+    #[command(flatten)]
+    said: crate::line::Said,
 }
 
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
+    let follows = args.said.follows(&args.on)?;
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
     // First, since the line check can push a stop card.
@@ -2437,21 +2440,8 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         Some(at) => ChildFile::Registered(at),
         None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
     };
-    // A child on a person's lane is no version of any line: nothing more is read for it.
-    if !crate::board::PEOPLE
-        .iter()
-        .any(|p| same(p, args.on.as_str()))
-    {
-        // The card it is written under: a bug card's subject's line is the child's too.
-        let under = held.claimed_bug().await?;
-        crate::line::check(crate::line::New {
-            card: &card,
-            lane: &args.on,
-            file: &args.file,
-            epoch: held.epoch(),
-            under: under.as_deref(),
-        })
-        .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(held.epoch(), follows, &args.file).await?;
     }
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
@@ -2465,7 +2455,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     };
     let body = types::ChildBody {
         file,
-        follows: None,
+        follows: follows.map(Id::into),
         front: args.front,
         lane: args.on.to_string(),
     };

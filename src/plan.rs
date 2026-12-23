@@ -191,25 +191,22 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-/// A card's registration: first its line's refusals counted, then its file's header checked,
-/// then the file pushed, or read at `at`, then the card created.
+/// A card's registration: first the refusals of the line it says it is in counted, then its
+/// file's header checked, then the file pushed, or read at `at`, then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
+    said: crate::line::Said,
 ) -> Result<(), Error> {
+    let follows = said.follows(lane)?;
     let epoch = ctx.epoch()?;
     // A line refused twice registers nothing, and its stop card is filed.
-    crate::line::check(crate::line::New {
-        card: &card,
-        lane,
-        file,
-        epoch,
-        under: None,
-    })
-    .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(epoch, follows, file).await?;
+    }
     // The client next: without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
     let file = match at {
@@ -227,7 +224,7 @@ pub async fn create_card(
     };
     let body = types::CardBody {
         file,
-        follows: None,
+        follows: follows.map(Id::into),
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
@@ -602,6 +599,23 @@ pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), E
         epoch.as_str(),
         card.as_str(),
         &types::CardNoteBody { answer: None, note }
+    )?)
+}
+
+/// The owner's own answer, on the version of a line it is about: the commit that holds it and
+/// the owner's words. The line's refusals before it no longer count.
+pub async fn note_answer(ctx: &Ctx, card: &Id, commit: String, note: String) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    crate::line::takes_answer(epoch, card).await?;
+    ctx.answer(&call!(
+        with(epoch, "admin")?,
+        add_card_note,
+        epoch.as_str(),
+        card.as_str(),
+        &types::CardNoteBody {
+            answer: Some(commit),
+            note
+        }
     )?)
 }
 

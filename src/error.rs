@@ -172,6 +172,10 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// What a command says of a card's line is refused: nothing was sent.
+    Line(crate::line::Refused),
+    /// A line's versions were printed, but not the count of its refusals.
+    LineUncounted(Box<Error>),
     /// The card line has been refused twice: nothing was registered.
     LineStopped(Box<crate::line::Stopped>),
     /// The new version's arguments are all required, and only for replace.
@@ -254,6 +258,8 @@ impl Error {
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
             | Self::Auth(_)
+            | Self::Line(_)
+            | Self::LineUncounted(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
@@ -466,6 +472,8 @@ impl fmt::Display for Error {
                 }
             }
             Self::Auth(failure) => failure.fmt(f),
+            Self::Line(refused) => refused.fmt(f),
+            Self::LineUncounted(why) => write!(f, "refusals can't be counted here: {why}"),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",
