@@ -161,30 +161,6 @@ and sends the table all the same. The API refuses to drop a lane that still hold
 (`lane_holds_cards`): move its planned cards with `cm card edit --lane` and let the others finish.
 A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 
-## Why a card changed
-
-`cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none.
-
-```sh
-cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
-cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
-```
-
-`cm card show --card <card>` prints each write that changed the card, oldest first: when, who,
-the states on each side, the counters it moved and why. Then it prints each lane the card went
-down and why. The heading names the event the record starts from. Earlier writes are only in
-the `history` that `--json` prints. From a longer list:
-
-```text
-transitions, recorded from event 2 (earlier writes are only in the history):
-2026-12-01 09:05 UTC review verdict by card-9~review~1: submitted → planned, rounds 0→1: review fix (card-9~review~1) [edges] An empty list panics.
-2026-12-01 10:40 UTC ship verdict by card-9~ship~2: submitted → shipped: ship accept (card-9~ship~2)
-lanes:
-2026-12-01 08:00 UTC plan docs: create
-2026-12-01 08:10 UTC plan build: it needs the build lane's model
-```
-
 ## What a card still needs
 
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
@@ -622,11 +598,6 @@ the child's create event because the review needs the successor's card file in t
 `cm bug-result replace` needs no `--commit`. If supplied there or to `cm answer replace`,
 it must match the registered commit. A `resume` or a lane bug's result still defaults to
 the worktree's `HEAD`.
-
-A `resume` or `replace` says why in one line: `reason` in a worker's `.cm/result.json`,
-`--reason` with `cm bug-result`, or `--summary` with `cm answer`, which also keeps it as a
-claim note. A worker's `resume` or `replace` without one gives the claim back. A lane bug's
-result has none.
 
 For a `replace` review the worker clones the repository the top-level `ledger` setting names.
 `ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
