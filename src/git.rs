@@ -2,6 +2,7 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
@@ -798,6 +799,16 @@ pub fn ancestor(dir: &Path, older: &Oid, newer: &Oid) -> Result<bool, Error> {
     )
 }
 
+/// Whether `tip`'s history holds `commit`, which this clone may not have at all.
+pub(crate) fn reaches(dir: &Path, tip: &Oid, commit: &Oid) -> Result<bool, Error> {
+    let (tip_id, id) = (tip.as_str(), commit.as_str());
+    let known = git(
+        dir,
+        &["rev-list", "--no-walk", "--ignore-missing", tip_id, id],
+    )?;
+    Ok(known.lines().any(|line| line == id) && ancestor(dir, commit, tip)?)
+}
+
 /// The best common ancestor of two commits.
 pub fn merge_base(dir: &Path, one: &Oid, other: &Oid) -> Result<Oid, Error> {
     let base = git(dir, &["merge-base", one.as_str(), other.as_str()])?;
@@ -865,8 +876,7 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     let listed = literal(
         root,
         &["ls-tree", "-z", "--full-tree", commit.as_str(), "--", path],
-    )
-    .map_err(|_| missing())?;
+    )?;
     let entries: Vec<&[u8]> = listed
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
@@ -884,10 +894,28 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
         },
         _ => return Err(missing()),
     };
-    let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
+    let blob = bytes(root, &["cat-file", "blob", &id])?;
     let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
     Ok(file_body(path.to_owned(), commit, text))
+}
+
+/// The path of every regular file `commit` holds under `prefix`, a folder's path as
+/// [`folder`] gives it.
+pub(crate) fn files(root: &Path, commit: &Oid, prefix: &str) -> Result<BTreeSet<String>, Error> {
+    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit.as_str()];
+    if !prefix.is_empty() {
+        args.extend(["--", prefix]);
+    }
+    let listed = literal(root, &args)?;
+    // A path that is not UTF-8 holds no id cm could ask for.
+    let entries = listed
+        .split(|b| *b == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'));
+    Ok(entries
+        .filter(|(meta, _)| meta.starts_with("100644 ") || meta.starts_with("100755 "))
+        .map(|(_, path)| path.to_owned())
+        .collect())
 }
 
 pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {

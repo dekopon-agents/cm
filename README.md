@@ -166,12 +166,38 @@ A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none.
+the history. A swap and `cm card first` take none, and `cm card repin --behind` writes its own.
 
 ```sh
 cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
 cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
 ```
+
+After pushing corrected card files, one command re-pins every planned work card whose file on
+`origin/main` differs from its pin:
+
+```sh
+cm --epoch demo card repin --behind --cards cards
+```
+
+`--cards`, or `CM_CARDS_DIR`, is the folder holding `<epoch>/<card>.md` in a local checkout. cm
+fetches that checkout's `origin/main` once and looks in every epoch folder main holds, using the
+read and plan tokens of `--epoch`. It prints one line for each card it re-pins and each it leaves
+alone, and nothing for a card already at main's text:
+
+```text
+repinned demo:card-9 <old commit> -> <new commit> (changed at <commit>)
+demo:card-7: file moved on main while working; re-pinned when planned again
+demo:card-5: file gone from main
+notes: the API knows no such epoch
+demo:card-3: not re-pinned: refused not_planned: <the API's sentence>
+```
+
+A card someone re-pinned after the fetch, to a newer commit, is left alone and named. A refusal
+doesn't stop the others, but cm then exits non-zero, as it does when it can't read main or the
+API. Running it again is safe. A re-pin cancels the card's preflight, starts a new one and drops
+the accepts it had, so `--dry-run` prints the same lines and sends nothing. The reason names the
+commit that changed the file, unless you give `--reason`.
 
 `cm card show --card <card>` prints each write that changed the card, oldest first: when, who,
 the states on each side, the counters it moved and why. Then it prints each lane the card went

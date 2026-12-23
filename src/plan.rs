@@ -4,11 +4,13 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod sweep;
 mod trail;
 mod why;
 pub use first::first;
 pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
+pub use sweep::repin_behind;
 pub use why::why;
 
 use std::path::Path;
@@ -320,6 +322,17 @@ fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
     })
 }
 
+/// The commit a work card's file is pinned at.
+fn pinned_at(work: &types::RoleViewWorkView) -> Result<&str, Error> {
+    match work.file.reference.rsplit_once('@') {
+        Some((_, commit)) => Ok(commit),
+        None => Err(Error::BadReply {
+            operation: "get_card",
+            why: format!("the file pin {} names no commit", work.file.reference),
+        }),
+    }
+}
+
 /// A re-pin names the commit the card is moved from, as its view shows it, and why.
 pub async fn repin(
     ctx: &Ctx,
@@ -336,18 +349,10 @@ pub async fn repin(
             "{card} is not a work card: only a work card has a file to re-pin"
         )));
     };
-    let from = work
-        .file
-        .reference
-        .rsplit_once('@')
-        .map(|(_, commit)| commit.to_owned())
-        .ok_or(Error::BadReply {
-            operation: "get_card",
-            why: format!("the file pin {} names no commit", work.file.reference),
-        })?;
+    let from = pinned_at(work)?;
     let body = types::RepinBody {
         file: git::registered(file, at)?,
-        from,
+        from: from.to_owned(),
         reason: reason.into_text(),
     };
     ctx.answer(&call!(
