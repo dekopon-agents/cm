@@ -619,6 +619,37 @@ fn a_pull_request_head_proves_publication_after_squash_and_branch_deletion() {
 }
 
 #[test]
+fn a_branch_tip_settles_a_clone_without_fetching_pull_requests() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    let work = rig.path("work");
+    sh(&work, &["checkout", "-qb", "topic"]);
+    sh(&work, &["commit", "--allow-empty", "-qm", "unmerged"]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+    sh(&work, &["checkout", "-q", "main"]);
+    sh(&work, &["commit", "--allow-empty", "-qm", "main moves on"]);
+    sh(&work, &["push", "-q", "origin", "main"]);
+    let api = serve(service);
+    // Refuse a second fetch: main's new tip, fetched alone, proves the clone's commit.
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" --no-write-fetch-head "*)
+        [ "$(cat | tee -a "$HOME/tips" | wc -l)" -eq 1 ] && mkdir "$HOME/fetched" || exit 1
+        exec "$CM_TEST_REAL_GIT" "$@" < "$HOME/tips" ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(rig.path("home/fetched").is_dir(), "no fetch: {stderr}");
+    assert!(!tree.join(".git").exists(), "{stderr}");
+}
+
+#[test]
 fn deleted_unrelated_branches_and_tracking_reflogs_are_not_local_work() {
     let rig = scene();
     let work = rig.path("work");
@@ -827,6 +858,8 @@ esac
     }
     assert!(began.elapsed() >= Duration::from_secs(30));
     assert!(left() >= trees.len() - 1, "the pass did not stop clearing");
+    // Scratch waits for no origin, so the first pass already cleared all of it.
+    assert!(trees.iter().all(|t| !t.join("cache/output").exists()));
     fs::write(rig.path("home/fast"), "").unwrap();
     until(|| (left() == 0).then_some(()));
     let stderr = text(&runner.stop()).1;
