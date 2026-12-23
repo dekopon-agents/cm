@@ -252,6 +252,15 @@ where
     patiently_with(attempt, || {}).await
 }
 
+/// [`patiently`] for up to `patience` instead. With none, the call is sent once.
+pub(crate) async fn within<T, F, Fut>(patience: Duration, attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    resending(patience, attempt, || {}, &tracing::Span::none()).await
+}
+
 /// Observe an unanswered attempt before retrying. A refusal on the retry only
 /// describes that attempt, so some callers need to remember the earlier one.
 pub(crate) async fn patiently_with<T, F, Fut>(
@@ -268,6 +277,19 @@ where
 /// A start checks other workers before its first send. Scope the retry notice
 /// independently so that check need not run under the start's span.
 pub(crate) async fn retrying<T, F, Fut>(
+    attempt: F,
+    on_retry: impl FnMut(),
+    retry_span: &tracing::Span,
+) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    resending(patience(), attempt, on_retry, retry_span).await
+}
+
+async fn resending<T, F, Fut>(
+    patience: Duration,
     mut attempt: F,
     mut on_retry: impl FnMut(),
     retry_span: &tracing::Span,
@@ -276,7 +298,7 @@ where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    let (start, patience) = (tokio::time::Instant::now(), patience());
+    let start = tokio::time::Instant::now();
     let mut wait = Duration::from_secs(1);
     loop {
         match attempt()?.await {
