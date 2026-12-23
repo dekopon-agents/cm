@@ -198,7 +198,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
     let rig = Rig::new();
     rig.configure(&[
         ("build", "codex-exec", "model-a", "high"),
-        ("review", "claude-print", "model-b", "low"),
+        ("review", "claude-print", "claude-model-b", "low"),
     ]);
     create(&rig.path("home/.claude-blue%team"));
     rig.settings(
@@ -301,7 +301,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
             assert_eq!(attribute(work, key)["intValue"], count);
         }
         if account == "codex" {
-            assert!(attribute(work, "cm.cost_usd").is_null());
+            assert_eq!(attribute(work, "cm.cost_usd")["doubleValue"], 0.000_062);
         } else {
             assert_eq!(attribute(work, "cm.cost_usd")["doubleValue"], 0.75);
             assert_eq!(
@@ -430,7 +430,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
             assert_eq!(config["otel"]["metrics_exporter"].as_str(), Some("none"));
             assert_eq!(config["otel"]["log_user_prompt"].as_bool(), Some(false));
         } else {
-            assert_eq!(args, ["model-b", "low"]);
+            assert_eq!(args, ["claude-model-b", "low"]);
             assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
             assert_eq!(env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1");
         }
@@ -1485,7 +1485,7 @@ fn loop_without_otel_leaves_the_harness_environment_and_arguments_alone() {
     runner.stop();
     for (lane, args) in [
         ("build", ["model-a", "high"]),
-        ("review", ["model-b", "low"]),
+        ("review", ["claude-model-b", "low"]),
     ] {
         let claim = requests(&api, &format!("/{lane}/claims"))[0].json();
         let tree = worker_tree(&rig, lane, claim["launch"].as_str().unwrap());
@@ -1871,11 +1871,7 @@ fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
         ("review", "review", "item~child~review-gpt~1"),
     ] {
         rig.configure(&[(lane_name, "codex-exec", "model-a", "high")]);
-        rig.settings(&[
-            default_harnesses(),
-            rig.lane_settings(lane_name, ""),
-            "[prices]\nmodel-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }".into(),
-        ].concat());
+        rig.settings(&[default_harnesses(), rig.lane_settings(lane_name, "")].concat());
         let state = rig.basic(vec![lane(lane_name, &["item"], 1, 0)]);
         let judged = (kind == "review").then(|| {
             sh(
@@ -2050,7 +2046,7 @@ esac
 /// One review lane whose worker asks, with `extra` appended to the settings.
 fn settings_rig(extra: &str) -> (Rig, StandIn) {
     let rig = Rig::new();
-    rig.configure(&[("review", "claude-print", "model-b", "low")]);
+    rig.configure(&[("review", "claude-print", "claude-model-b", "low")]);
     create(&rig.path("home/.claude-blue"));
     rig.settings(
         &[

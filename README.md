@@ -196,8 +196,10 @@ script in the table. New and renewed tokens last 24 hours. The loop skips `owner
 script. IDs are compared without regard to ASCII case.
 
 The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
-model and effort. The runner settings map each harness to its command and each lane to its fallback
-origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
+model and effort. A `claude-print` kit, its `also` engines included, names each model by its
+full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
+can change without an edit. The runner settings map each harness to its command and each lane
+to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
@@ -224,6 +226,9 @@ ceiling = 6
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
 "owner/card-files" = "/path/to/card-files.git"
@@ -238,6 +243,11 @@ ceiling = 2
 checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
+
+`[prices]` needs a row for every model a model lane's kit names, `also` engines and Claude
+models included, in US dollars per million tokens. The loop reports a lane without one as a
+fault, `model example-model has no [prices] row`, and starts nothing on it until a pass finds
+the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
 Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, a
 `[repositories]` table or both. In the example, the checkout serves `owner/repository`
@@ -659,7 +669,8 @@ Codex includes cache hits and writes in its input count. cm subtracts both befor
 applying the input rate and prices hits, writes and output at their own rates.
 If hits and writes together exceed input, or usage or a price is missing, the cost
 is unknown. Claude reports uncached input separately. The file keeps each harness's
-original input count. Changing prices affects future launches only.
+original input count. Changing prices affects future launches only. The loop starts no lane
+whose kit names a model without a row, but a Claude run's cost is still the one Claude reports.
 
 ### Reconciling harness attempts
 
@@ -921,10 +932,14 @@ sessions = "/path/to/adjudicate"
 
 [adjudicate.epochs.example]
 harness = "claude-print"
-model = "opus"
+model = "claude-opus-5-6"
 effort = "high"
 profile = "example"
 ```
+
+As in a lane table, a `claude-print` kit names its model by full ID, and the model needs a
+`[prices]` row. Otherwise the loop says what is wrong and starts no adjudicator for the epoch,
+while the lanes go on.
 
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.

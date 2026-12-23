@@ -9,7 +9,7 @@ impl Rig {
         lanes.extend(
             profiles
                 .iter()
-                .map(|&(lane, _)| (lane, "claude-print", "model-b", "low")),
+                .map(|&(lane, _)| (lane, "claude-print", "claude-model-b", "low")),
         );
         self.configure(&lanes);
         let mut settings = default_harnesses();
@@ -519,7 +519,7 @@ fn codex_and_claude_profile_named_codex_have_independent_push_throughs() {
             let kit = if lane == "build" {
                 "model-a high"
             } else {
-                "model-b low"
+                "claude-model-b low"
             };
             let body = req.json();
             rig.assert_worker(
@@ -701,8 +701,8 @@ fn rejected_entries_keep_the_reasons_lanes_have_no_account() {
     let rig = Rig::new();
     rig.configure(&[
         ("build", "codex-exec", "model-a", "high"),
-        ("reserved", "claude-print", "model-b", "high"),
-        ("unconfigured", "claude-print", "model-b", "high"),
+        ("reserved", "claude-print", "claude-model-b", "high"),
+        ("unconfigured", "claude-print", "claude-model-b", "high"),
         ("unsupported", "claude-cli", "model-b", "high"),
     ]);
     let until = stamp(wall_seconds() + 7200);
@@ -835,7 +835,7 @@ fn crossing_boundary(until_first: bool) {
     rig.configure(&[
         ("build", "codex-exec", "model-a", "high"),
         ("second", "codex-exec", "model-a", "high"),
-        ("review", "claude-print", "model-b", "low"),
+        ("review", "claude-print", "claude-model-b", "low"),
     ]);
     create(&rig.path("home/.claude-example"));
     let base = default_harnesses()

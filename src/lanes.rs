@@ -50,6 +50,25 @@ impl LaneRow {
             Self::PersonLane(row) => &row.lane,
         }
     }
+
+    /// The harness and model of each engine its kit names: the first, then those in `also`.
+    pub(crate) fn engines(&self) -> Vec<(&str, &str)> {
+        let (harness, model, also) = match self {
+            Self::ModelLane(LaneRowModelLane { kit, .. }) => (&kit.harness, &kit.model, &kit.also),
+            Self::ScriptLane(LaneRowScriptLane { kit: Some(kit), .. }) => {
+                (&kit.harness, &kit.model, &kit.also)
+            }
+            Self::PersonLane(LaneRowPersonLane { kit: Some(kit), .. }) => {
+                (&kit.harness, &kit.model, &kit.also)
+            }
+            Self::ScriptLane(_) | Self::PersonLane(_) => return Vec::new(),
+        };
+        let also = also.iter().map(|engine| (&engine.harness, &engine.model));
+        std::iter::once((harness, model))
+            .chain(also)
+            .map(|(harness, model)| (harness.as_str(), model.as_str()))
+            .collect()
+    }
 }
 
 impl Lanes {
@@ -131,8 +150,34 @@ fn named(row: &LaneRow) -> Vec<String> {
         .collect()
 }
 
+/// Why a kit may not name `model`: Claude Code also takes aliases, and an alias's model
+/// changes with no edit here. Every full Claude model ID starts `claude-` and no alias does.
+/// Codex takes a model's name as given and has no aliases.
+pub(crate) fn alias(harness: &str, model: &str) -> Option<String> {
+    (harness == "claude-print" && !model.starts_with("claude-")).then(|| {
+        format!(
+            "model {model} is not a full Claude model ID: write it in full, such as claude-opus-5-6"
+        )
+    })
+}
+
+/// Every alias the rows' kits name, first engines and `also` ones.
+fn aliases(lanes: &[LaneRow]) -> Vec<String> {
+    lanes
+        .iter()
+        .enumerate()
+        .flat_map(|(n, row)| {
+            let lane = &row.head().name;
+            row.engines()
+                .into_iter()
+                .filter_map(|(harness, model)| alias(harness, model))
+                .map(move |why| format!("lane row {} ({lane}): {why}", n + 1))
+        })
+        .collect()
+}
+
 /// Reads a lane table's text; `name` says where it came from. Every recipe a row names
-/// has a file, and every file is named.
+/// has a file, every file is named, and no `claude-print` engine names a model alias.
 pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
     let table: Table = toml::from_str(text).map_err(|e| Error::Input(format!("{name}: {e}")))?;
     let document: Value =
@@ -143,6 +188,10 @@ pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
         .enumerate()
         .map(|(n, raw)| row(&document, raw, n + 1))
         .collect::<Result<Vec<_>, _>>()?;
+    let aliases = aliases(&lanes);
+    if !aliases.is_empty() {
+        return Err(Error::Input(aliases.join("; ")));
+    }
     let wanted: std::collections::BTreeSet<String> = lanes.iter().flat_map(named).collect();
     if let Some(missing) = wanted.iter().find(|name| !table.files.contains_key(*name)) {
         return Err(Error::Input(format!(
@@ -208,6 +257,61 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
             serde_json::Value::Null
         );
         assert_eq!(json["lanes"][1]["kit"], serde_json::Value::Null);
+    }
+
+    /// `TABLE` with lane-a's kit on `harness` and `model`, and a second engine in `also`.
+    fn engines(harness: &str, model: &str, also: (&str, &str)) -> String {
+        let (also_harness, also_model) = also;
+        TABLE.replace(
+            r#"harness = "codex", model = "model-a", effort = "high","#,
+            &format!(
+                r#"harness = "{harness}", model = "{model}", effort = "high", also = [{{ harness = "{also_harness}", model = "{also_model}", effort = "low" }}],"#
+            ),
+        )
+    }
+
+    #[test]
+    fn a_claude_kit_names_its_models_in_full() {
+        let refused = |table: &str| read(table).unwrap_err().to_string();
+        let full = ("claude-print", "claude-opus-5-6");
+        let first = refused(&engines("claude-print", "opus", full));
+        assert_eq!(
+            first,
+            "lane row 1 (lane-a): model opus is not a full Claude model ID: \
+             write it in full, such as claude-opus-5-6"
+        );
+        let also = refused(&engines(full.0, full.1, ("claude-print", "opusplan")));
+        assert!(
+            also.starts_with("lane row 1 (lane-a): model opusplan "),
+            "{also}"
+        );
+        // Every alias is named at once, and a person's kit is a kit too.
+        let person = r#"kit = { harness = "claude-print", model = "opus[1m]", effort = "high", recipe = { template = "frame", rules = [], skills = [] } }"#;
+        let both = refused(
+            &engines("claude-print", "opus", ("claude-print", "sonnet"))
+                .replace("kit = false", person),
+        );
+        for named in [
+            "row 1 (lane-a): model opus ",
+            "row 1 (lane-a): model sonnet ",
+            "row 2 (owner): model opus[1m] ",
+        ] {
+            assert!(both.contains(named), "{both}");
+        }
+    }
+
+    #[test]
+    fn full_claude_ids_and_any_codex_model_are_read() {
+        for table in [
+            engines("claude-print", "claude-opus-5-6", ("codex-exec", "opus")),
+            engines(
+                "codex-exec",
+                "anything",
+                ("claude-print", "claude-sonnet-5-6"),
+            ),
+        ] {
+            read(&table).unwrap();
+        }
     }
 
     #[test]

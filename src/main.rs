@@ -379,6 +379,8 @@ enum TokenCommand {
 enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
+    /// A claude-print kit names its models by full ID, such as claude-opus-5-6: a table with
+    /// an alias such as opus is refused before anything is sent.
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,

@@ -981,6 +981,11 @@ impl Settings {
         }
     }
 
+    /// What to say when `model` has no `[prices]` row.
+    fn unpriced(&self, model: &str) -> Option<String> {
+        (!self.prices.contains_key(model)).then(|| format!("model {model} has no [prices] row"))
+    }
+
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
         let Some(entries) = &self.repositories else {
             return match &self.ledger {
@@ -1968,10 +1973,12 @@ struct Model<'a> {
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
         let row = config.table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
+            types::LaneRow::ModelLane(model) if same(&model.lane.name, lane) => Some((row, model)),
             _ => None,
         });
-        let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
+        let (engines, row) = row
+            .map(|(row, model)| (row.engines(), model))
+            .ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;
@@ -1986,30 +1993,40 @@ impl<'a> Model<'a> {
         )
         .map_err(|error| Error::Input(error.to_string()))
         .and_then(profile);
+        // Two engines may share a model at different efforts.
+        let models: BTreeSet<_> = engines.into_iter().map(|(_, model)| model).collect();
+        let unpriced: Vec<_> = models
+            .into_iter()
+            .filter_map(|model| settings.unpriced(model))
+            .collect();
         match (command, origin, worktrees, logs, profile) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
-                origin,
-                repositories,
-                ledger: settings.ledger.as_deref(),
-                worktrees,
-                attempt_roots: settings
-                    .lanes
-                    .iter()
-                    .filter(|(name, _)| !same(name, MERGE))
-                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                    .filter(|root| !root.as_os_str().is_empty())
-                    .collect(),
-                logs,
-                profile,
-                command: args,
-                runner_kit: serde_json::to_string(&settings.kit(
-                    &kit.harness,
-                    &kit.model,
-                    &kit.effort,
-                ))
-                .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
-                direct: row.lane.adopts,
-            }),
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile))
+                if unpriced.is_empty() =>
+            {
+                Ok(Self {
+                    origin,
+                    repositories,
+                    ledger: settings.ledger.as_deref(),
+                    worktrees,
+                    attempt_roots: settings
+                        .lanes
+                        .iter()
+                        .filter(|(name, _)| !same(name, MERGE))
+                        .filter_map(|(_, lane)| lane.worktrees.as_deref())
+                        .filter(|root| !root.as_os_str().is_empty())
+                        .collect(),
+                    logs,
+                    profile,
+                    command: args,
+                    runner_kit: serde_json::to_string(&settings.kit(
+                        &kit.harness,
+                        &kit.model,
+                        &kit.effort,
+                    ))
+                    .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
+                    direct: row.lane.adopts,
+                })
+            }
             (command, origin, worktrees, logs, profile) => {
                 let problems = [
                     command
@@ -2026,6 +2043,7 @@ impl<'a> Model<'a> {
                     problems
                         .into_iter()
                         .flatten()
+                        .chain(unpriced)
                         .collect::<Vec<_>>()
                         .join(", "),
                 ))

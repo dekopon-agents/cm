@@ -101,7 +101,16 @@ fn yield_view(card: &str) -> Value {
 
 /// The yields listed now; a move on one takes it off the list.
 fn serve(rig: &Rig, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
-    let state = rig.basic(vec![]);
+    serve_with(rig, vec![], yields)
+}
+
+/// As [`serve`], with demand on `lanes`.
+fn serve_with(
+    rig: &Rig,
+    lanes: Vec<Value>,
+    yields: Vec<Value>,
+) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
+    let state = rig.basic(lanes);
     let listed = Arc::new(Mutex::new(yields));
     let kept = listed.clone();
     let api = StandIn::start(move |req, _| {
@@ -142,7 +151,7 @@ fn serve(rig: &Rig, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
 impl Rig {
     /// Settings that start adjudicators for `demo` and no lane workers.
     fn adjudicating(&self, run: &str) {
-        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, "");
+        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, PRICE);
     }
 
     /// As [`Rig::adjudicating`], with the `codex-exec` command and more settings.
@@ -378,6 +387,61 @@ fn spent(rig: &Rig) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// The epoch's kit is a root kit like a lane's: an alias or a model with no price starts no
+/// adjudicator, and the lanes go on.
+#[test]
+fn an_epoch_kit_needs_a_full_claude_id_and_a_price() {
+    let row =
+        "[prices.claude-opus-5-5]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
+    let alias = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: model opus is not \
+                 a full Claude model ID: write it in full, such as claude-opus-5-6)";
+    let unpriced = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: \
+                    model claude-opus-5-5 has no [prices] row)";
+    for (model, price, held) in [
+        ("opus", row, Some(alias)),
+        ("claude-opus-5-5", "", Some(unpriced)),
+        ("claude-opus-5-5", row, None),
+    ] {
+        let rig = Rig::new();
+        create(&rig.path("home/.claude-example"));
+        let more = [
+            r#"claude-print = ["adjudicator", "{model}", "{effort}"]"#,
+            PRICES,
+            price,
+            &rig.lane_settings("build", ""),
+        ]
+        .join("\n");
+        rig.adjudicating_with("", r#"["harness", "{model}", "{effort}"]"#, &more);
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        let kit = "harness = \"codex-exec\"\nmodel = \"model-j\"";
+        assert!(settings.contains(kit), "{settings}");
+        rig.settings(&settings.replace(
+            kit,
+            &format!("harness = \"claude-print\"\nprofile = \"example\"\nmodel = {model:?}"),
+        ));
+        let lanes = vec![lane("build", &["card-1"], 1, 0)];
+        let (api, _) = serve_with(&rig, lanes, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 1);
+        match held {
+            Some(_) => {
+                calls(&api, "/health", 3);
+            }
+            None => {
+                until(|| (!rig.sessions().is_empty()).then_some(()));
+            }
+        }
+        let log = text(&runner.stop()).1;
+        match held {
+            Some(held) => {
+                assert!(rig.sessions().is_empty(), "{log}");
+                assert_eq!(log.matches(held).count(), 1, "{held}: {log}");
+            }
+            None => assert!(!log.contains("adjudicate held (settings"), "{log}"),
+        }
+    }
 }
 
 #[test]
