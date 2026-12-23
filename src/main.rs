@@ -277,19 +277,31 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         lane: Id,
     },
-    /// Take a move on a yield, with its why (adjudicate token; read for the packet).
+    /// Take a move on a yield with its why (adjudicate and read tokens).
     ///
-    /// Before anything is sent, every commit and `path:line@commit` the why's evidence cites
+    /// Before a move is sent, every commit and `path:line@commit` the why's evidence cites
     /// must resolve in a local checkout, and the packet `cm packet --card` builds now must
     /// still hash to --packet-sha256; otherwise each problem is named and nothing is sent. cm
     /// adds a `[provenance]` table: cm's version, the model and effort from CM_MODEL and
     /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
     /// SHA-256, and the full commit each citation resolved to.
+    #[command(
+        after_help = "Replace requires --file, --at and --on. Omit them for other moves.\n\
+        When cm moves lists replace, use the hash from cm packet\n  \
+        cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+        --why-file why.toml --packet-sha256 \"$hash\"\n\n\
+        Before checking the why, cm reads the published file and counts refusals on the subject's line.\n\
+        At two it prints the history and stops without filing a stop card.\n\
+        A refused replace wrote nothing on the yield. If the file was refused, correct it, push it and\n\
+        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`."
+    )]
     Decide {
         #[arg(long)]
         card: Id,
         #[arg(value_enum, value_name = "MOVE")]
         move_word: api::types::MoveWord,
+        #[command(flatten)]
+        replacement: adjudicate::ReplacementArgs,
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
@@ -857,10 +869,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Decide {
             card,
             move_word,
+            replacement,
             why,
-        } => adjudicate::take(&ctx, &card, move_word, why).await,
+        } => adjudicate::take(&ctx, &card, move_word, replacement, why).await,
         Command::Escalate { card, why } => {
-            adjudicate::take(&ctx, &card, api::types::MoveWord::Escalate, why).await
+            adjudicate::take(
+                &ctx,
+                &card,
+                api::types::MoveWord::Escalate,
+                Default::default(),
+                why,
+            )
+            .await
         }
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,

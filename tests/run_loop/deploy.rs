@@ -610,6 +610,141 @@ fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
 }
 
 #[test]
+fn a_later_merge_that_keeps_the_pins_passes_the_live_check() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let merged = Forge(opened.0.join("after"));
+    let later = sha(43);
+    merged.main_at(&later);
+    merged.parent_of(&later, &merge);
+    merged.pins_at(&later, &pins(false).replace("replicas: 1", "replicas: 2"));
+    let (api, _) = serve_deploy(&rig, live(&later));
+    let log = passes(&rig, &api, 5);
+    let line = format!(
+        "{REPO}: deployed v0.123.0 (chart 1.4.1, {}) at {merge}",
+        new()
+    );
+    has(&log, &line);
+    assert_eq!(told(&api).last(), Some(&line));
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+}
+
+#[test]
+fn only_a_later_revision_on_mains_first_parent_line_counts() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let merged = Forge(opened.0.join("after"));
+    let (side, later, head) = (sha(43), sha(44), sha(45));
+    merged.main_at(&head);
+    merged.answer(
+        &format!("repos/{DEPLOY}/commits/{head}"),
+        json!({"sha": head, "parents": [{"sha": later}, {"sha": side}]}),
+    );
+    for commit in [&side, &later] {
+        merged.parent_of(commit, &merge);
+        merged.pins_at(commit, &pins(false));
+    }
+    let (api, scene) = serve_deploy(&rig, live(&side));
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 1 (the parent app)");
+    assert_eq!(checks(&api), 0);
+    *scene.argo.lock().unwrap() = live(&later);
+    let log = passes(&rig, &api, 3);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn a_later_merge_that_moves_the_pins_times_out_and_checks_what_main_pins() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let merged = Forge(opened.0.join("after"));
+    let later = sha(43);
+    merged.main_at(&later);
+    merged.parent_of(&later, &merge);
+    merged.pins_at(&later, &pins(true));
+    merged.probe(&later, "success");
+    let (api, scene) = serve_deploy(&rig, live(&later));
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 1 (the parent app)");
+    backdate(&rig, "since", 31 * 60);
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 1 (the parent app)",
+    );
+    has(&log, "checking the release it pins, v0.122.0");
+    assert_eq!(checks(&api), 0);
+    *scene.argo.lock().unwrap() = put_back(&later);
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        &format!("main had already gone back to v0.122.0, at {later}: its live check passed"),
+    );
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+}
+
+#[test]
+fn an_older_revision_waits_and_refreshes_the_parent_once() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&sha(40)));
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 1 (the parent app)");
+    backdate(&rig, "since", 61);
+    let log = passes(&rig, &api, 3);
+    has(&log, "refreshed the parent app example-parent");
+    has(&log, "waiting at step 1 (the parent app)");
+    assert_eq!(
+        argo_calls(
+            &api,
+            "GET",
+            "/api/v1/applications/example-parent?refresh=normal"
+        ),
+        1
+    );
+    assert_eq!(checks(&api), 0);
+    scene.argo.lock().unwrap().parent = parent(&merge);
+    let log = passes(&rig, &api, 1);
+    has(&log, "waiting at step 2 (the deployed app)");
+}
+
+#[test]
+fn a_deployed_app_at_a_changed_pin_waits_even_if_main_has_restored_it() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let merged = Forge(opened.0.join("after"));
+    let (changed, restored) = (sha(43), sha(44));
+    merged.main_at(&restored);
+    merged.parent_of(&restored, &changed);
+    merged.parent_of(&changed, &merge);
+    merged.pins_at(&restored, &pins(false));
+    merged.pins_at(&changed, &pins(false).replace(&new(), &old()));
+    let mut argo = live(&changed);
+    argo.parent = parent(&restored);
+    let (api, _) = serve_deploy(&rig, argo);
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 2 (the deployed app)");
+    backdate(&rig, "since", 31 * 60);
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 2 (the deployed app)",
+    );
+    assert_eq!(checks(&api), 0);
+    assert_eq!(
+        deploy_writes(&rig).last(),
+        Some(&dispatch_back("open", &restored))
+    );
+}
+
+#[test]
 fn main_moving_between_open_and_merge_updates_once_then_merges_the_new_head() {
     let rig = Rig::new();
     let (_, opened, merge) = ready(&rig);

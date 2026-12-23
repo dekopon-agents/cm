@@ -2,7 +2,7 @@
 //! create` or `cm child` registers another version, it counts the line's refusals since the
 //! line last shipped or the owner last answered for it. At two it registers nothing, and puts
 //! one question to the owner instead: a stop card on the `owner` lane holding the line's
-//! history. Nobody writes another version until the owner answers it.
+//! history. For `cm decide replace`, the adjudicator escalates the yield instead of filing.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,18 +31,32 @@ pub struct New<'a> {
     pub lane: &'a Id,
     /// Its file on disk, in `<cards folder>/<epoch>/`.
     pub file: &'a Path,
-    /// The command's epoch: its token folder holds the read and plan tokens.
+    /// The command's epoch: its read token reads the line.
     pub epoch: &'a Id,
-    /// The card a child is written under, for `cm child`.
+    /// The card a child is written under, including a yield being replaced.
     pub under: Option<&'a str>,
 }
 
-/// Counts the refusals of the line `new` belongs to. Under two, says the owner's answer if
-/// the line has one and returns; at two, files the line's stop card unless one is live, and
-/// refuses the version.
-pub async fn check(new: New<'_>) -> Result<(), Error> {
+/// What a stopped line needs to print its history or file its stop card.
+struct RefusedLine {
+    checkout: Checkout,
+    epochs: Vec<Epoch>,
+    versions: Vec<Version>,
+    refusals: usize,
+    live: Option<String>,
+}
+
+impl RefusedLine {
+    async fn history(&self) -> String {
+        let costs = costs(&self.epochs, &self.versions).await;
+        rows(&self.versions, Some(&costs))
+    }
+}
+
+/// Count without writing. Below the limit, print the answer that restarted the count, if any.
+async fn count(new: &New<'_>) -> Result<Option<RefusedLine>, Error> {
     if person(new.lane.as_str()) {
-        return Ok(());
+        return Ok(None);
     }
     let mut checkout = Checkout::of(new.file)?;
     let epochs = read(&checkout, new.epoch, Purpose::Line).await?;
@@ -70,22 +84,51 @@ pub async fn check(new: New<'_>) -> Result<(), Error> {
         if let Some((_, Some((card, answer)))) = latest {
             eprintln!("The owner answered {card}, the stop card of this line: {answer}");
         }
-        return Ok(());
+        return Ok(None);
     }
-    let stop = match stops.iter().find(|s| matches!(s.standing, Standing::Live)) {
-        Some(live) => Stop::Live {
-            card: live.card.clone(),
-            history: rows(&versions, None),
-        },
-        None => file(&new, &epochs, &versions, refusals, &mut checkout).await,
-    };
-    Err(Error::LineStopped(Box::new(Stopped { stop })))
+    let live = stops
+        .into_iter()
+        .find(|s| matches!(s.standing, Standing::Live))
+        .map(|s| s.card);
+    Ok(Some(RefusedLine {
+        checkout,
+        epochs,
+        versions,
+        refusals,
+        live,
+    }))
 }
 
-/// The line was refused twice: its stop card, with the line's history.
+/// A writer files a stop card unless one is already live.
+pub async fn check(new: New<'_>) -> Result<(), Error> {
+    let Some(mut line) = count(&new).await? else {
+        return Ok(());
+    };
+    let stop = match line.live {
+        Some(card) => Stop::Live {
+            card,
+            history: rows(&line.versions, None),
+        },
+        None => file(&new, &mut line).await,
+    };
+    Err(Error::LineStopped(Box::new(Stopped::Card(stop))))
+}
+
+/// An adjudicator has only the read and adjudicate tokens. The yield goes to the owner.
+pub async fn check_replace(new: New<'_>) -> Result<(), Error> {
+    if let Some(line) = count(&new).await? {
+        return Err(Error::LineStopped(Box::new(Stopped::Escalate {
+            history: line.history().await,
+        })));
+    }
+    Ok(())
+}
+
+/// The line was refused twice.
 #[derive(Debug)]
-pub struct Stopped {
-    stop: Stop,
+pub enum Stopped {
+    Card(Stop),
+    Escalate { history: String },
 }
 
 /// The line's stop card.
@@ -110,7 +153,16 @@ pub enum Stop {
 
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (card, history) = match &self.stop {
+        let stop = match self {
+            Self::Card(stop) => stop,
+            Self::Escalate { history } => {
+                return write!(
+                    f,
+                    "the card line's versions:\n{history}\nThis line has been refused twice. It is the owner's. Escalate the yield with `cm escalate`. No stop card was filed."
+                );
+            }
+        };
+        let (card, history) = match stop {
             Stop::Filed { card, history, .. }
             | Stop::Live { card, history }
             | Stop::Unfiled { card, history, .. } => (card, history),
@@ -120,7 +172,7 @@ impl fmt::Display for Stopped {
             f,
             "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}."
         )?;
-        match &self.stop {
+        match stop {
             Stop::Filed { card, epoch, .. } => {
                 write!(f, "\nfiled {card} on owner in epoch {epoch}")
             }
@@ -979,14 +1031,10 @@ fn utf8(path: PathBuf) -> Result<String, Error> {
 /// with the plan token, its file beside the newest version's file at its current pin, so
 /// whatever finds that version finds its stop card. Whatever stops the filing is said, with
 /// the card's text.
-async fn file(
-    new: &New<'_>,
-    epochs: &[Epoch],
-    versions: &[Version],
-    refusals: usize,
-    checkout: &mut Checkout,
-) -> Stop {
-    let history = rows(versions, Some(&costs(epochs, versions).await));
+async fn file(new: &New<'_>, line: &mut RefusedLine) -> Stop {
+    let history = line.history().await;
+    let versions = &line.versions;
+    let checkout = &mut line.checkout;
     let (Some(oldest), Some(newest)) = (versions.first(), versions.last()) else {
         return Stop::Unfiled {
             card: "(none)".to_owned(),
@@ -1022,7 +1070,7 @@ async fn file(
     let text = text(
         &stem,
         repo.as_deref().unwrap_or("(unknown)"),
-        refusals,
+        line.refusals,
         versions,
         &history,
     );
@@ -1032,7 +1080,7 @@ async fn file(
         text: text.clone(),
         why: Box::new(why),
     };
-    let (card, path) = match free_id(&stem, &folder, epochs, checkout, &text) {
+    let (card, path) = match free_id(&stem, &folder, &line.epochs, checkout, &text) {
         Ok(free) => free,
         Err(why) => return unfiled(format!("{stem}-stopped"), why),
     };

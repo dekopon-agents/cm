@@ -237,11 +237,11 @@ impl Report {
         }
     }
 
-    pub(crate) fn setup_release(reason: String) -> Self {
+    pub(crate) fn setup_release(reason: String, usage: Option<types::Usage>) -> Self {
         Self::Release {
             body: types::ReleaseBody {
                 reason,
-                usage: None,
+                usage,
                 setup: Some(true),
             },
         }
@@ -1528,7 +1528,7 @@ async fn take(
                 }
                 Preparation::Setup(error) => {
                     setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
-                    let report = Report::setup_release(reason(&error));
+                    let report = Report::setup_release(reason(&error), None);
                     (error, report)
                 }
             };
@@ -1550,7 +1550,11 @@ async fn take(
             delivered(&held, Signer::Lane, report, kept).await?;
             return Err(error);
         }
-        setup::publish(status, &Setup::Ready);
+        let setup = match file.card_kind {
+            CardKind::Preflight | CardKind::Review | CardKind::Ship => Setup::Reading,
+            _ => Setup::Ready,
+        };
+        setup::publish(status, &setup);
     }
     Ok(Taken {
         merge_tip,
@@ -2402,6 +2406,8 @@ pub struct Worker {
     /// The runner's per-launch setup outcome file.
     #[arg(long, hide = true)]
     setup_status: Option<PathBuf>,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<run::Watch>>(s))]
+    refusal: Option<Box<run::Watch>>,
     /// With --launch, overrides the configured harness. Reads the packet on stdin and
     /// leaves its result in `.cm/result.json` following `.cm/result.schema.json`.
     #[arg(last = true)]
@@ -2702,6 +2708,18 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ran::Exited(status) => format!("the worker's command ended with {status}"),
         };
         let mut outcome = harness::said(dir, kind);
+        // The final event can refuse the account even after a valid result was written.
+        // Only a missing or invalid result needs a release reason in report_worker.
+        let refusal = if let Some(account) = account.as_deref()
+            && let Some(message) = run.usage_refusal(account)
+        {
+            if loop_worker && let Some(watch) = &worker.refusal {
+                watch.refused(run.used_tokens);
+            }
+            (!run.used_tokens).then(|| format!("{account}: {message}"))
+        } else {
+            None
+        };
         let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
             && let Some(kit) = &plan.kit
             && kit.harness == "codex-exec"
@@ -2732,12 +2750,25 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 Outcome::Result(_) => Ok("bug_result"),
             }
         };
+        if matches!(
+            kind,
+            CardKind::Preflight | CardKind::Review | CardKind::Ship
+        ) {
+            let setup = match &outcome {
+                Outcome::Blocked(reason) => Setup::Blocked {
+                    reason: reason.clone(),
+                },
+                _ => Setup::Ready,
+            };
+            setup::publish(worker.setup_status.as_deref(), &setup);
+        }
         let result = trace
             .in_scope(report_worker(
                 &held,
                 run.status,
                 usage,
                 outcome,
+                refusal,
                 ended,
                 merge_tip.as_ref(),
             ))
@@ -2780,6 +2811,7 @@ async fn report_worker(
     ran: Ran,
     usage: Option<types::Usage>,
     outcome: Outcome,
+    refusal: Option<String>,
     ended: String,
     merge_tip: Option<&Oid>,
 ) -> WorkerReport {
@@ -2789,21 +2821,26 @@ async fn report_worker(
     };
     let report = match outcome {
         Outcome::Missing(problem) | Outcome::Invalid(problem) => {
-            let mut reason = format!("{ended}, and {problem}");
-            if let Ran::Cut { cutoff, program } = ran {
-                reason.push_str(&format!(
-                    ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
-                ));
+            if let Some(reason) = refusal {
+                Ok(Report::setup_release(reason, usage.clone()))
+            } else {
+                let mut reason = format!("{ended}, and {problem}");
+                if let Ran::Cut { cutoff, program } = ran {
+                    reason.push_str(&format!(
+                        ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
+                    ));
+                }
+                Ok(Report::release(closing(reason)))
             }
-            Ok(Report::release(closing(reason)))
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
             return submitted(held, summary, adopt, usage, merge_tip).await;
         }
-        Outcome::Blocked(why) => Ok(Report::release(closing(format!(
-            "the reader could not check the subject: {why}"
-        )))),
+        Outcome::Blocked(why) => Ok(Report::setup_release(
+            format!("the reader could not check the subject: {why}"),
+            usage.clone(),
+        )),
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
@@ -2871,7 +2908,7 @@ enum Stop<'a> {
 async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Error> {
     let reason = stop.to_string();
     let (report, site) = match phase {
-        Stop::Setup(site) => (Report::setup_release(reason), Some(site)),
+        Stop::Setup(site) => (Report::setup_release(reason, None), Some(site)),
         Stop::Work(usage) => (Report::release(types::Closing { reason, usage }), None),
     };
     match site {

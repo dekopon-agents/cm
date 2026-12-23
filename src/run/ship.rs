@@ -453,6 +453,8 @@ struct Pass<'a> {
     notes: Vec<String>,
     deadline: Instant,
     minute: Duration,
+    #[cfg(debug_assertions)]
+    stepped: Option<std::cell::Cell<Instant>>,
 }
 
 impl<'a> Pass<'a> {
@@ -470,7 +472,8 @@ impl<'a> Pass<'a> {
         summary: Option<&'a str>,
     ) -> Result<Self, Error> {
         let minute = minute();
-        let deadline = Instant::now() + minute * 120;
+        let start = Instant::now();
+        let deadline = start + minute * 120;
         let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
         let asked: Vec<u64> = (view.history.iter())
             .filter_map(|row| match &row.event {
@@ -498,6 +501,8 @@ impl<'a> Pass<'a> {
             notes: notes.map(|n| n.note).collect(),
             deadline,
             minute,
+            #[cfg(debug_assertions)]
+            stepped: std::env::var_os("CM_TEST_SHIP_STEP").map(|_| std::cell::Cell::new(start)),
         })
     }
 
@@ -613,8 +618,23 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
+    // Scripted forge answers take no simulated time. Only a poll wait advances
+    // the clock, including retries and the grace period for missing workflows.
+    fn now(&self) -> Instant {
+        #[cfg(debug_assertions)]
+        if let Some(clock) = &self.stepped {
+            return clock.get();
+        }
+        Instant::now()
+    }
+
     /// Waits a minute, or what is left of the two hours; false once they have run out.
     async fn wait(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(clock) = &self.stepped {
+            clock.set((clock.get() + self.minute).min(self.deadline));
+            return clock.get() < self.deadline;
+        }
         let left = self.deadline.saturating_duration_since(Instant::now());
         tokio::time::sleep(left.min(self.minute)).await;
         Instant::now() < self.deadline

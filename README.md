@@ -167,7 +167,7 @@ to arrange for the result to appear in `.cm/result.json`.
 Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
 `findings`. Set it to `null` if you checked anything. If you could check nothing,
 set it to a string explaining why. cm then ignores the verdict and findings and
-releases the claim. The attempt still counts, and no round is spent.
+releases the claim with its usage. This spends neither an attempt nor a round.
 
 ## Runner
 
@@ -377,6 +377,11 @@ unless the loop is holding all starts for spend.
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Delete the entry to withdraw authorization for the next pass.
 
+A vendor usage refusal stops all new workers and adjudicators on that account even with
+`push_through` or `gauge_override`, until the last full window resets or a reading shows
+all windows below 100%, or for 30 minutes if no window was full.
+The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
+
 ```toml
 push_through = [
   { account = "codex", until = "2026-12-14T00:00:00Z" },
@@ -470,7 +475,8 @@ worker stops polling without sending a verdict or removing an existing queue ent
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.
-A successful setup clears the streak. The loop checks for completed setups between starts
+A reader that checked nothing counts toward the same streak. Any other reader result
+or a successful setup for other work clears it. The loop checks for completed setups between starts
 and during API read outages. On restart it uses API start history and local setup records
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
@@ -624,8 +630,10 @@ After the merge, the live check, within 30 minutes of the pull request's `merged
 that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
 deploy fails at the first step that does not hold, with what it saw or why it could not read it.
 
-1. The parent app is Synced at the merge commit; it is refreshed once if not after a minute.
-2. The deployed app is Synced at the merge commit and Healthy, and its last operation succeeded.
+1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
+   line whose pin file still holds every pin line of the release. If this step still waits
+   after a minute, the loop refreshes the parent once.
+2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
    For a chart, that operation must have used the new version. An operation still running on
    the old chart while the spec names the new one for 2 minutes is terminated once.
 3. Every image of every pod in the deployed app's resource tree is the pinned digest.
@@ -1014,10 +1022,33 @@ filed on and those of the cards their histories name, its gates among them (its 
 and history, every verdict's findings, every submission's revision), and its last plain line is
 the SHA-256 of the text above it.
 
-`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes a move
-(`escalate`, `drop` or `resume`), and `cm escalate --card <yield> --why-file why.toml
---packet-sha256 <hash>` escalates. The why is the TOML document `take_move` describes. Before
-anything is sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
+`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes
+`escalate`, `drop` or `resume`. `cm escalate --card <yield> --why-file why.toml
+--packet-sha256 <hash>` also escalates.
+
+When `cm moves` lists `replace`, the session may first commit and push the new card file
+and its why to main in the repository that holds the cards. This leaves its one write on
+the yield available. Only `replace` takes `--file`, `--at` and `--on`, all required.
+For example, with `$hash` from `cm packet --card 'a~bug~1'`:
+
+```sh
+cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+  --why-file why.toml --packet-sha256 "$hash"
+```
+
+cm reads the file at the commit, which origin/main must hold. Its filename without the
+extension names the new card. Before checking the why, cm uses the read token to
+[count refusals](#a-card-line-refused-twice) as for a child under this yield, even if the
+name changes. It prints the owner's answer if that restarted the count. At two refusals
+cm prints the history, sends no move and files no stop card. Otherwise the move includes
+the file and lane as for `cm child --front` and replaces the subject in one write.
+
+A refused replace wrote nothing on the yield. If the new file was refused, correct it,
+push it and run replace again with the new commit. If the line is stopped or replace is
+not listed, use `cm escalate`.
+
+For every move, the why is the TOML document `take_move` describes. Before the move is
+sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
 evidence cites must resolve: a bare citation in the current folder's checkout, one naming a
 repository in the top folder of the checkout given by `--checkout <owner>/<name>=<folder>` or
 in the current checkout when its `origin` is that repository. A piece of another kind is
@@ -1048,16 +1079,17 @@ Each pass, for each yield `cm yields` lists that has no session running, the loo
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
 The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
 hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
-to make one `cm decide` or `cm escalate` and end, and carries the skill file as read and the
+to make one successful `cm decide` or `cm escalate` and end, and carries the skill file as read and the
 yield's packet. With `codex exec`, cm adds `--skip-git-repo-check`, since the folder is no Git
 checkout, and no result file or schema: the session ends with its write. The harness is stopped
 after an hour, and its tokens are removed when it ends. Each run's usage goes into `cm spend`
 under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
 skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
-its epoch, and these are all the loop remembers, across restarts too. A pass holds
-`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends with its yield
-still listed has stalled, and the next pass starts another. After `[run] adjudicate_tries`
+its epoch. The loop remembers these and usage refusals across restarts. A pass holds
+`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends
+with its yield still listed has stalled unless the vendor refused it before any token use.
+The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held

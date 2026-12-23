@@ -101,7 +101,10 @@ fn yield_view(card: &str) -> Value {
 
 /// The yields listed now; a move on one takes it off the list.
 fn serve(rig: &Rig, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
-    let state = rig.basic(vec![]);
+    serve_with_workers(rig.basic(vec![]), yields)
+}
+
+fn serve_with_workers(state: Api, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
     let listed = Arc::new(Mutex::new(yields));
     let kept = listed.clone();
     let api = StandIn::start(move |req, _| {
@@ -248,10 +251,25 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 
     let prompt = read(&folder, "prompt-seen");
     assert!(prompt.contains(SKILL), "{prompt}");
-    assert!(
-        prompt.contains(&format!("cm escalate --card {YIELD}")),
-        "{prompt}"
-    );
+    let why = "--why-file <file> --packet-sha256 <sha256>";
+    for command in [
+        format!("cm decide --card {YIELD} <drop|resume> {why}"),
+        format!("cm decide --card {YIELD} replace --file <path> --at <commit> --on <lane> {why}"),
+        format!("cm escalate --card {YIELD} {why}"),
+    ] {
+        assert!(prompt.contains(&command), "{prompt}");
+    }
+    for instruction in [
+        "when `cm moves` lists replace",
+        "may first commit and push the new card's file and its why to main in the repository that holds the cards",
+        "does not count as your one write on the yield",
+        "A refused replace wrote nothing on the yield",
+        "If the new file was refused, correct it, push it and run replace again with the new commit",
+        "If the line is stopped or replace is not listed, escalate the yield",
+    ] {
+        assert!(prompt.contains(instruction), "{prompt}");
+    }
+    assert!(!prompt.contains("Make no other write"), "{prompt}");
     assert!(
         prompt.contains("Round two said fix: no test covers the empty lane."),
         "{prompt}"
@@ -650,4 +668,110 @@ fn a_retry_after_session_cleanup_still_uses_the_adjudication_grant() {
     assert_eq!(grant["scope"], "adjudicate");
     assert_eq!(grant["epoch"], "demo");
     assert!(!rig.path("tokens/demo/adjudicate.jwt").exists());
+}
+
+#[test]
+fn two_empty_usage_refusals_hold_the_account_without_escalating() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 2");
+    fs::write(rig.path("home/event"), refusals::CODEX).unwrap();
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\ncat \"$HOME/event\"\nexit 1",
+    );
+    let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let mut seen = BTreeSet::new();
+    for count in 1..=2 {
+        let runner = rig.run(&api, "1");
+        let launch = until(|| {
+            rig.sessions()
+                .into_iter()
+                .map(|(launch, _)| launch)
+                .find(|launch| !seen.contains(launch))
+        });
+        until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+        passes(&api, 2);
+        let log = text(&runner.stop()).1;
+        assert_eq!(rig.sessions().len(), count, "{log}");
+        assert_eq!(
+            log.matches("the vendor refused: usage limit").count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(listed.lock().unwrap().len(), 1);
+        refusals::age(&rig, &launch, 1800);
+        seen.insert(launch);
+    }
+    // Another loop shares only the logs. The next two real stalls still count.
+    fs::write(rig.path("home/event"), "command failed").unwrap();
+    let mut other = rig.cmd(&api);
+    other.env("XDG_STATE_HOME", rig.path("other-state"));
+    let runner = rig.run_with(other, "1");
+    let posted = until(|| {
+        requests(&api, MOVES)
+            .into_iter()
+            .find(|req| req.method == "POST")
+    });
+    runner.stop();
+    assert_eq!(rig.sessions().len(), 4);
+    for launch in seen {
+        assert!(!posted.json()["why"].as_str().unwrap().contains(&launch));
+    }
+}
+
+#[test]
+fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
+    let rig = Rig::new();
+    rig.adjudicating_with("", r#"["harness"]"#, &rig.lane_settings("build", ""));
+    fs::write(rig.path("home/event"), refusals::CODEX).unwrap();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        "cat >/dev/null\ncat \"$HOME/event\"\nexit 1",
+    );
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let (api, listed) = serve_with_workers(state, Vec::new());
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    listed.lock().unwrap().push(yield_line(YIELD, 41));
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert!(rig.sessions().is_empty(), "{log}");
+    assert!(log.contains("the vendor refused: usage limit"), "{log}");
+    let out = rig
+        .cmd(&api)
+        .args(["usage", "codex", "--settings", "settings.toml"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let start = requests(&api, "/starts")[0].json();
+    refusals::age(&rig, start["launch"].as_str().unwrap(), 1800);
+    let runner = rig.run(&api, "60");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    runner.stop();
+    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+}
+
+#[test]
+fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 1");
+    create(&rig.path("home/.claude-blue"));
+    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    rig.settings(&(settings + "\nprofile = 'blue'\n"));
+    fs::write(rig.path("home/event"), refusals::paid_claude()).unwrap();
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\ncat \"$HOME/event\"\nexit 1",
+    );
+    let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert!(listed.lock().unwrap().is_empty(), "{log}");
+    assert_eq!(rig.sessions().len(), 1);
 }

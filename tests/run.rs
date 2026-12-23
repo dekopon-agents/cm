@@ -550,6 +550,8 @@ fn run_command(world: &World, url: &str, args: &[&str]) -> Command {
             },
         )
         .env("GH_STANDIN", world.path("gh"))
+        // Advance one configured minute per wait, regardless of how long gh took.
+        .env("CM_TEST_SHIP_STEP", "1")
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
         .env("GIT_COMMITTER_NAME", "t")
@@ -2066,6 +2068,8 @@ fn checks_still_running_when_time_runs_out_end_in_an_ask() {
     ];
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
+    #[cfg(debug_assertions)]
+    assert_eq!(w.count(CHECKS), 120);
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
@@ -3516,6 +3520,9 @@ fn a_named_workflow_with_no_run_passes_after_its_grace() {
     );
     // Read again until the five minutes are up, not passed on the first read.
     assert!(w.count(&runs_on(&landed)) > 1, "{:?}", w.log("log"));
+    // One read at the start and one per minute through the grace period.
+    #[cfg(debug_assertions)]
+    assert_eq!(w.count(&runs_on(&landed)), 6, "{:?}", w.log("log"));
 }
 
 #[test]

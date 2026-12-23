@@ -5,6 +5,7 @@ mod forge;
 mod gauge;
 mod history;
 pub(crate) mod logging;
+mod refusal;
 mod release;
 mod repeat;
 mod reviews;
@@ -12,6 +13,7 @@ mod setup;
 mod ship;
 mod wait;
 
+pub(crate) use refusal::Watch;
 pub(crate) use repeat::{
     AdjudicateWorker, CheckDraft, WorkerPlan, manual, prices, read_lanes, usage,
 };
@@ -950,7 +952,7 @@ async fn claim_ship(
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
-        End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
+        End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => {
             if !file_faults {
