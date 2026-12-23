@@ -1720,6 +1720,7 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
         name,
         account,
         profile.as_ref().map(|p| p.path.as_path()),
+        entries.reserve(name),
         entries,
     )?;
     ctx.show(
@@ -1732,11 +1733,12 @@ fn permission(
     name: &str,
     account: Account<'_>,
     dir: Option<&Path>,
+    reserve: Reserve,
     mut entries: AccountEntries,
 ) -> Result<String, Error> {
     let until = entries.push_through.remove(name);
     let gauge_override = entries.gauge_override.remove(name);
-    let mut gate = Gate::manual(account, dir, entries.reserve(name), gauge_override.as_ref());
+    let mut gate = Gate::manual(account, dir, reserve, gauge_override.as_ref());
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
         Permission::Start => "below all applicable ceilings".to_owned(),
         Permission::Override(owner) => format!("gauge override {owner}"),
@@ -1778,6 +1780,7 @@ pub(crate) fn review_plan(
     repo: &str,
     lanes: &Path,
     settings: &Path,
+    use_reserves: bool,
 ) -> Result<ReviewPlan, Error> {
     let table = read_lanes(lanes)?;
     let row =
@@ -1803,7 +1806,12 @@ pub(crate) fn review_plan(
                 .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
                 .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
             let name = account.to_string();
-            let reason = permission(&name, account, profile.as_deref(), entries)?;
+            let reserve = if use_reserves {
+                entries.reserve(&name)
+            } else {
+                Reserve::default()
+            };
+            let reason = permission(&name, account, profile.as_deref(), reserve, entries)?;
             eprintln!("cm review: {account} may start ({reason})");
             Ok(ReviewPlan {
                 kit: runner.kit(&kit.harness, &kit.model, &kit.effort),

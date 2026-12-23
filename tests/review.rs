@@ -516,3 +516,31 @@ push_through = [{{account="claude:test", until="2099-01-01T00:00:00Z"}}]
     );
     assert_eq!(r.read("gauges").lines().count(), 3);
 }
+
+#[test]
+fn reserves_require_an_explicit_settings_file() {
+    let r = Review::new();
+    let settings = r.home.path().join("cm/settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "{}\n[reserve]\ncodex = {{ weekly = 0 }}\n",
+            r.read("cm/settings.toml")
+        ),
+    )
+    .unwrap();
+    let review = |out| {
+        let mut cmd = r.command(out);
+        cmd.args(["--pull", "7"]).env("USED", "95");
+        cmd
+    };
+    let out = review("held").output().unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("ceiling 95%"), "{:?}", text(&out));
+    let out = review("started")
+        .arg("--settings")
+        .arg(&settings)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+}

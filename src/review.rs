@@ -435,8 +435,9 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     let brief = read(&args.brief)?;
     let epoch = ctx.epoch()?;
     let lanes = args.lanes.map_or_else(|| ctx.config()?.lanes(), Ok)?;
+    let use_reserves = args.settings.is_some();
     let settings = args.settings.map_or_else(|| ctx.config()?.settings(), Ok)?;
-    let mut plan = crate::run::review_plan(&args.lane, repo, &lanes, &settings)?;
+    let mut plan = crate::run::review_plan(&args.lane, repo, &lanes, &settings, use_reserves)?;
     let out = &args.out;
     fs::create_dir_all(out).map_err(|e| Error::io(out, e))?;
     if fs::read_dir(out)

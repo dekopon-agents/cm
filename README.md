@@ -186,7 +186,8 @@ cm review --repo owner/project --pull 42 --brief brief.md --out second \
 The command reads the same epoch, lane table and runner settings as manual work.
 Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
 `--settings` to select the files. It checks the kit's account as `cm usage` does
-with those settings before cloning. A mapped repository uses its configured
+with those settings before cloning, but `[reserve]` applies only when you give
+`--settings`. A mapped repository uses its configured
 origin. Otherwise cm clones the named GitHub repository. Pull requests need
 `gh` to read the base and head commits.
 
@@ -402,8 +403,8 @@ codex = { weekly = 5 }
 
 The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
 and 10% for Claude. A reserve for an absent window has no effect. Use accounts
-from the lane table. The same limits apply to adjudication, `cm work`, `cm card check`
-and `cm usage`.
+from the lane table. The same limits apply to adjudication, `cm work`, `cm review`,
+`cm card check` and `cm usage`.
 
 If neither window is present or any present window lacks a numeric `usedPercent`,
 the whole reading fails. cm retries a failed read once immediately. If both
