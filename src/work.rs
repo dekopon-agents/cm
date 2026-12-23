@@ -2381,6 +2381,8 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
+    /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
+    /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
@@ -2487,7 +2489,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.meter_supplied_command(worker.settings.as_deref())?;
-        // Only a model command can use --settings for push_through or gauge_override without a table.
+        // Only a model command can use --settings for account limits without a table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
             return Ok((plan, None));
         }
@@ -2508,6 +2510,7 @@ fn plan(
         launch,
         &table,
         settings.as_deref(),
+        worker.settings.is_some(),
         checkout,
         worker.command.clone(),
     )?;

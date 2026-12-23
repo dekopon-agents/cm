@@ -349,7 +349,7 @@ mod tests {
         let attempt = draft(root.path());
         attempt.not_started(&Error::WorkerStartHeld {
             lane: "review".parse().unwrap(),
-            account: "codex".into(),
+            reason: "codex is held by the weekly gauge".into(),
         });
         let read = rows(root.path()).unwrap();
         assert_eq!(read.len(), 1);
