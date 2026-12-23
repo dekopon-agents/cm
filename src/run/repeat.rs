@@ -4,6 +4,7 @@
 mod adjudicate;
 mod check;
 mod cleanup;
+mod ended;
 mod named;
 mod reload;
 
@@ -444,6 +445,9 @@ impl Pass<'_> {
             self.history.target(launch)
         });
         self.history.stop_cancelled(&history);
+        // Before a pass can return early. A named run does this too: it keeps the standing loop
+        // from its passes.
+        self.close_ended(epoch, &events.lineage, &history).await;
         if self.standing() {
             self.clear_builds(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {

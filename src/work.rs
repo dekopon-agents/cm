@@ -4,10 +4,12 @@
 //! `work` is one worker start to finish: the claim, the worker's command, and the report.
 
 pub(crate) mod answer;
+pub(crate) mod ended;
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -301,6 +303,34 @@ impl Unsent {
             .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
+    /// Sends the report as it was kept, for up to `patience`. A receipt or an
+    /// [`Error::Refused`] is the API's final answer; on any other error it stays kept.
+    async fn send(&self, patience: Duration) -> Result<types::Written, Error> {
+        let held = Held::Bare {
+            epoch: self.epoch.clone(),
+            lane: self.lane.clone(),
+            claim: self.claim.clone(),
+            launch: Some(self.launch.clone()),
+            card_kind: self.card_kind,
+        };
+        let launch = telemetry::Launch {
+            card: Some(&self.card),
+            ..held.launch(self.account.as_deref())
+        };
+        // The span is reserved inside the saved trace, so it continues that trace.
+        let sent = async {
+            let trace = Reserved::new();
+            answered(&held, self.signer, &self.report, launch, &trace, patience).await
+        };
+        self.trace.scope(sent).await
+    }
+
+    /// Removes the report from `dir` once its answer is final.
+    fn remove(dir: &Path) -> Result<(), Error> {
+        let path = dir.join(worktree::UNSENT);
+        std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))
+    }
+
     /// Writes the report beside its place, then publishes the synced file without replacing
     /// a prior report. A partial write does not stop the folder from being used again.
     fn keep(&self, dir: &Path) -> Result<PathBuf, Error> {
@@ -351,7 +381,7 @@ fn left(card: &str, report: &Report) {
     eprintln!("cm: card {card}: {said}");
 }
 
-/// Sends `report` until the API answers it, each call for up to the patience. A submission
+/// Sends `report` until the API answers it, each call for up to `patience`. A submission
 /// naming adopted files the store was not given is answered `unregistered`, which the API
 /// gives only to the card's open claim and which writes nothing: each file is registered under
 /// the claim, and the same body is sent again. A registration refused `not_holder` means the
@@ -363,8 +393,11 @@ async fn answered(
     report: &Report,
     launch: telemetry::Launch<'_>,
     trace: &Reserved,
+    patience: Duration,
 ) -> Result<types::Written, Error> {
-    let result = trace.scope(send_report(held, signer, report)).await;
+    let result = trace
+        .scope(send_report(held, signer, report, patience))
+        .await;
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
             types::Receipt::Released(receipt) => Some(receipt.card.as_str()),
@@ -427,8 +460,9 @@ async fn send_report(
     held: &Held,
     signer: Signer,
     report: &Report,
+    patience: Duration,
 ) -> Result<types::Written, Error> {
-    let once = || api::patiently(|| report.send(held, signer));
+    let once = || api::within(patience, || report.send(held, signer));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],
@@ -438,7 +472,7 @@ async fn send_report(
             if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
         {
             for adopted in files {
-                let registered = api::patiently(|| {
+                let registered = api::within(patience, || {
                     let work = held.client(Signer::Lane)?;
                     Ok(async move {
                         call!(
@@ -486,7 +520,8 @@ pub(crate) async fn deliver_ship(
         card: Some(card),
         ..held.launch(None)
     };
-    answered(held, Signer::Lane, &report, launch, &Reserved::new()).await
+    let trace = Reserved::new();
+    answered(held, Signer::Lane, &report, launch, &trace, api::patience()).await
 }
 
 /// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
@@ -500,7 +535,8 @@ async fn delivered(
     let Held::Worktree { dir, file } = held else {
         let account = telemetry::account();
         let launch = held.launch(account.as_deref());
-        return answered(held, signer, &report, launch, &Reserved::new()).await;
+        let trace = Reserved::new();
+        return answered(held, signer, &report, launch, &trace, api::patience()).await;
     };
     worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
@@ -531,7 +567,7 @@ async fn delivered_in(
         ..held.launch(account.as_deref())
     };
     let trace = Reserved::new();
-    let error = match answered(held, signer, &report, launch, &trace).await {
+    let error = match answered(held, signer, &report, launch, &trace, api::patience()).await {
         Err(error) => error,
         answer => return answer,
     };
@@ -1706,17 +1742,38 @@ type Worked = (types::RevisionBody, Vec<Adopted>, Option<Oid>);
 /// on main.
 type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 
+/// Makes a read the push waits on again while its command fails, as it does without a network,
+/// up to `until`. With no such time it is made once. What the read answered is final, a refusal
+/// cm makes of it included.
+async fn reread<T>(until: Option<u64>, read: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match read() {
+            Err(error @ Error::Tool { .. })
+                if until.is_some_and(|end| crate::tokens::now() + wait.as_secs() < end) =>
+            {
+                eprintln!("cm: {error}; trying again in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+            read => return read,
+        }
+    }
+}
+
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
 /// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
 /// comes before the push. Once a direct push may have landed, a failure ends with the one
-/// command that finishes; a plain submit never picks up from an earlier one.
-fn worked(
+/// command that finishes; a plain submit never picks up from an earlier one. On a pull-request
+/// card the reads of main and of the pull request are tried again up to `until` ([`reread`]).
+async fn worked(
     dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: Vec<Adopt>,
     merge_tip: Option<&Oid>,
+    until: Option<u64>,
 ) -> Result<Worked, Pushing> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
@@ -1750,7 +1807,7 @@ fn worked(
             }
             worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
-            let tip = crate::git::main_tip(dir)?;
+            let tip = reread(until, || crate::git::main_tip(dir)).await?;
             if let Some((accepted, _)) = merge
                 && !worktree::merge_history(dir, accepted, &head, &tip)?
             {
@@ -1761,10 +1818,11 @@ fn worked(
             }
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
-            let listed = match target.pull {
-                Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
-                None => worktree::proposed(dir, &repo.shown, name, &head)?,
-            };
+            let listed = reread(until, || match target.pull {
+                Some(number) => worktree::adopted(dir, &repo.shown, number, name).map(Some),
+                None => worktree::proposed(dir, &repo.shown, name, &head),
+            })
+            .await?;
             if merge.is_some() && listed.is_none() {
                 return Err(Error::Input(format!(
                     "the merge branch {name} has no open pull request"
@@ -1942,11 +2000,12 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
-fn prepared(
+async fn prepared(
     held: &Held,
     args: &SubmitArgs,
     usage: Option<types::Usage>,
     merge_tip: Option<&Oid>,
+    until: Option<u64>,
 ) -> Result<Ready, Pushing> {
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
@@ -1966,7 +2025,7 @@ fn prepared(
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, args, adopts, merge_tip)?
+            worked(dir, file, args, adopts, merge_tip, until).await?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
@@ -2021,7 +2080,7 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     if same(held.lane().as_str(), worktree::MERGE) {
         return Err(Error::MergeNeedsLoop);
     }
-    match prepared(&held, &args, usage, None) {
+    match prepared(&held, &args, usage, None, None).await {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
     }
@@ -2878,11 +2937,18 @@ async fn submitted(
             )
         }),
     };
-    let ready = match prepared(held, &args, usage.clone(), merge_tip) {
+    // The harness is cut at the same time, so what is left is for the report.
+    let until = match held {
+        Held::Worktree { file, .. } => file
+            .lease_until
+            .map(|end| end.saturating_sub(harness::LEFT)),
+        Held::Bare { .. } => None,
+    };
+    let ready = match prepared(held, &args, usage.clone(), merge_tip, until).await {
         Err(Pushing::Unsure { said, head }) => {
             eprintln!("cm: {said}");
             args.commit = Some(head.to_string());
-            prepared(held, &args, usage.clone(), merge_tip)
+            prepared(held, &args, usage.clone(), merge_tip, until).await
         }
         ready => ready,
     };
@@ -2927,33 +2993,18 @@ async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Erro
 /// newer cm may change, the file stays.
 async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
     let kept = Unsent::read(dir)?;
-    let held = Held::Bare {
-        epoch: kept.epoch,
-        lane: kept.lane,
-        claim: kept.claim,
-        launch: Some(kept.launch),
-        card_kind: kept.card_kind,
-    };
     let path = dir.join(worktree::UNSENT);
-    let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
-    let launch = telemetry::Launch {
-        card: Some(&kept.card),
-        ..held.launch(kept.account.as_deref())
-    };
-    let answer = kept
-        .trace
-        .scope(async { answered(&held, kept.signer, &kept.report, launch, &Reserved::new()).await })
-        .await;
+    let answer = kept.send(api::patience()).await;
     if answer.is_err() {
         left(&kept.card, &kept.report);
     }
     match answer {
         Ok(written) => {
-            remove()?;
+            Unsent::remove(dir)?;
             ctx.answer(&written)
         }
         Err(Error::Refused(problem)) => {
-            remove()?;
+            Unsent::remove(dir)?;
             Err(Error::Input(format!(
                 "refused {problem}: the answer is final, so {} is removed",
                 path.display(),

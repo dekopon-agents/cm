@@ -251,6 +251,123 @@ fn run(
     command.args(["sh", "-c", script]).output().unwrap()
 }
 
+/// A `git` and a `gh` that fail as they do without a network once the work is done: `git` its
+/// first `fetches` fetches, `gh` its first list. Each fetch then is a line of `fetches`.
+fn offline(dir: &Path, fetches: usize) -> PathBuf {
+    let bin = forge(
+        dir,
+        &format!(
+            "[ \"$1 $2\" != 'pr list' ] || [ $(grep -c '^pr list' '{}') -gt 1 ] || exit 1\n{OPENS_ONE}",
+            dir.join("gh.log").display()
+        ),
+    );
+    let log = dir.join("fetches");
+    tool(
+        &bin,
+        "git",
+        &format!(
+            r#"PATH="${{PATH#*:}}"
+if [ -f "$2/.cm/result.json" ]; then case " $* " in *" fetch "*)
+    echo fetch >> '{log}'
+    if [ "$(grep -c . '{log}')" -le {fetches} ]; then echo 'could not resolve host' >&2; exit 128; fi
+esac; fi
+exec git "$@""#,
+            log = log.display()
+        ),
+    );
+    bin
+}
+
+const CHANGES: &str = r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#;
+
+/// A finished build outlasts a network that fails as it submits: the reads before the push are
+/// made again, and the work is submitted by the worker that did it.
+#[test]
+fn a_finished_result_waits_for_the_network_before_its_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = offline(dir.path(), 1);
+    let api_at = (api.url.as_str(), tokens.as_path());
+    let out = run(api_at, &work, "lane-a", &[], CHANGES, &[], Some(&bin));
+    assert!(out.status.success(), "{:?}", text(&out));
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("could not resolve host; trying again in 1s"),
+        "{stderr}"
+    );
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1, "{stderr}");
+    assert!(sent[0].path.ends_with("/result"));
+    assert_eq!(sent[0].json()["revision"]["kind"], "pull");
+    let claims = api
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/claims"))
+        .count();
+    assert_eq!(claims, 1);
+}
+
+/// Only a pull-request card's failed command is tried again: not a direct card's fetch, nor an
+/// answer from the forge that cm refuses.
+#[test]
+fn a_direct_cards_fetch_and_an_unreadable_forge_answer_stop_at_once() {
+    for direct in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let (bin, more, log, why) = if direct {
+            let bin = offline(dir.path(), 1);
+            (bin, &["--direct"][..], "fetches", "could not resolve host")
+        } else {
+            let bin = forge(dir.path(), "echo '<html>'");
+            (bin, &[][..], "gh.log", "its answer does not read")
+        };
+        let api_at = (api.url.as_str(), tokens.as_path());
+        let out = run(api_at, &work, "lane-a", more, CHANGES, &[], Some(&bin));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{:?}", text(&out));
+        assert!(sent[0].path.ends_with("/release"));
+        let body = sent[0].json();
+        assert!(body["reason"].as_str().unwrap().contains(why), "{body}");
+        let reads = std::fs::read_to_string(dir.path().join(log)).unwrap();
+        assert_eq!(reads.lines().count(), 1, "{reads}");
+    }
+}
+
+/// The reads stop ten minutes before the lease ends, which leaves time to give the card back.
+#[test]
+fn a_finished_result_stops_waiting_ten_minutes_before_its_lease_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let api = api(reply("work", "claim-1", &base, now + 610), |_, _| None);
+    let bin = offline(dir.path(), 1000);
+    let api_at = (api.url.as_str(), tokens.as_path());
+    let out = run(api_at, &work, "lane-a", &[], CHANGES, &[], Some(&bin));
+    let ended = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1, "{:?}", text(&out));
+    assert!(sent[0].path.ends_with("/release"));
+    let body = sent[0].json();
+    assert!(
+        body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not resolve host"),
+        "{body}"
+    );
+    let fetches = std::fs::read_to_string(dir.path().join("fetches")).unwrap();
+    assert!(fetches.lines().count() >= 2, "{:?}", text(&out));
+    assert!(ended < now + 610, "gave up at {ended}, started at {now}");
+}
+
 /// `cm work --resend` in `work`, with a patience of two seconds.
 fn resend(url: &str, tokens: &Path, work: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cm"))

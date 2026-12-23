@@ -539,6 +539,20 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
+A worker that is killed, or that ends with its report unsent, leaves its claim open. On each
+pass the loop looks at the open claims of the launches it started, ships included. If the
+launch's log is on this machine and no process holds its lock, the worker has ended: the loop
+sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
+the loop releases the claim with the reason, which spends an attempt, and the card can start
+again on the next pass. If the API doesn't answer, the claim and the report stay for the next
+pass. A launch with no log here is left alone, since another machine may be running it. The loop
+also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings
+don't give the lane's `worktrees`.
+
+A worker with a finished result reads `main` and the pull request before it pushes a branch. If
+`git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
+the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
+
 When a loop pass sees a card cancellation, it asks that card's worker to stop, even
 after a loop restart. The harness gets the same five-second grace period as at lease
 cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
