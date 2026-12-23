@@ -750,29 +750,72 @@ fn pin_commit(pin: &crate::api::types::Pin) -> Result<Oid, Error> {
         .map_err(Error::Input)
 }
 
-/// Read a registered file called `name` from its commit, in whichever folder it is there.
-pub(crate) fn pinned_by_name(
+/// Read a registered card's file from its commit, in whichever folder it is there: the one
+/// called `file`, else one that holds `name`, the name its header gives, since a card can be
+/// registered from a file called something else.
+pub(crate) fn pinned_card(
     root: &Path,
     pin: &crate::api::types::Pin,
+    file: &str,
     name: &str,
 ) -> Result<FileBody, Error> {
     let commit = pin_commit(pin)?;
     let tree = ["ls-tree", "-r", "-z", "--name-only", "--full-tree"];
     let listed = literal(root, &[&tree[..], &[commit.as_str()]].concat())?;
-    // A path that is not UTF-8 is none the API could have been given.
-    let paths: Vec<String> = listed
-        .split(|b| *b == 0)
-        .filter_map(|path| std::str::from_utf8(path).ok())
+    let called: Vec<String> = paths(&listed)
         .filter(|path| {
-            let file = path.rsplit_once('/').map_or(*path, |(_, file)| file);
-            file.eq_ignore_ascii_case(name)
+            let last = path.rsplit_once('/').map_or(*path, |(_, last)| last);
+            last.eq_ignore_ascii_case(file)
         })
         .map(str::to_owned)
         .collect();
-    if paths.is_empty() {
-        return Err(Error::Input(format!("{commit} holds no file {name}")));
+    let called = match called.is_empty() {
+        true => None,
+        false => Some(pinned(root, pin, called)),
+    };
+    if let Some(Ok((_, body))) = called {
+        return Ok(body);
     }
-    pinned(root, pin, paths).map(|(_, body)| body)
+    let naming = naming(root, &commit, name)?;
+    match (naming.is_empty(), called) {
+        (false, _) => pinned(root, pin, naming).map(|(_, body)| body),
+        (true, Some(Err(why))) => Err(why),
+        (true, _) => Err(Error::Input(format!(
+            "{commit} holds no file {file}, and none that names {name}"
+        ))),
+    }
+}
+
+/// The NUL-ended paths Git listed. One that is not UTF-8 is none the API could have been given.
+fn paths(listed: &[u8]) -> impl Iterator<Item = &str> {
+    listed
+        .split(|b| *b == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+}
+
+/// The files of `commit` that hold the words `name`, in any case.
+fn naming(root: &Path, commit: &Oid, name: &str) -> Result<Vec<String>, Error> {
+    let args = [
+        "grep",
+        "--no-color",
+        "--no-recurse-submodules",
+        "-aFilz",
+        "-e",
+        name,
+        commit.as_str(),
+    ];
+    let out = run(root, &args)?;
+    match out.status.code() {
+        Some(0) => {
+            let at = format!("{commit}:");
+            Ok(paths(&out.stdout)
+                .filter_map(|line| line.strip_prefix(&at))
+                .map(str::to_owned)
+                .collect())
+        }
+        Some(1) => Ok(Vec::new()),
+        _ => Err(failed(root, &args, stderr(&out))),
+    }
 }
 
 /// Read a registered file from its commit, accepting only the bytes the pin names.

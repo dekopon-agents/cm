@@ -1399,6 +1399,46 @@ fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
 }
 
 #[test]
+fn epoch_apply_prints_why_the_api_keeps_a_lane_or_refuses_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[
+            ("epochs/demo.toml", LANES),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
+        ],
+    );
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    let table = work.join("epochs/demo.toml");
+    for code in ["lane_holds_cards", "lane_was_dropped"] {
+        let api = StandIn::start(
+            move |req, _| match req.path.strip_prefix("/v1/revisions/") {
+                Some(name) => {
+                    let body = req.json();
+                    let commit = body["commit"].as_str().unwrap();
+                    let reply = json!({"reference": format!("cmrn::{name}@{commit}"),
+                    "hash": body["hash"], "mark": "0123456789abcdef0123456789abcdef"});
+                    (200, reply.to_string())
+                }
+                None => (409, problem(code, "lane-b is refused")),
+            },
+        );
+        let args = ["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()];
+        let out = cm(&api.url, &tokens, &args);
+        assert!(!out.status.success());
+        let stderr = text(&out).1;
+        assert!(
+            stderr.contains(&format!("refused {code}: lane-b is refused")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn a_worktree_claim_without_its_card_is_refused_before_any_call() {
     let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing")));
     let dir = tempfile::tempdir().unwrap();

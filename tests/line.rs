@@ -54,6 +54,8 @@ struct World {
     pruned: bool,
     /// Whether the API takes no `cm card create` for now.
     down: bool,
+    /// Whether the API gives no events for now.
+    mute: bool,
 }
 
 impl World {
@@ -307,6 +309,7 @@ impl World {
         let ok = |body: Value| (200, body.to_string());
         let unknown = || (404, problem("no_such_card", "no such card"));
         match (req.method.as_str(), &parts[1..]) {
+            ("GET", ["events"]) if self.mute => (503, json!({"error": "unavailable"}).to_string()),
             ("GET", ["events"]) => {
                 ok(json!({"lineage": "l-1", "page": "all", "entries": self.events}))
             }
@@ -764,6 +767,28 @@ fn a_shipped_stop_card_answers_the_refusals_it_was_filed_for() {
 }
 
 #[test]
+fn a_refusal_between_a_stop_cards_filing_and_its_shipping_still_counts() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    refused(&rig.create("z", "y"));
+    // Registered some other way while the stop card waits, and refused before it ships.
+    rig.with(|w| {
+        w.create("z", Some("y"));
+        w.refuse("z");
+    });
+    rig.ship("x-stopped", "go on");
+    let shown = rig.shown("z");
+    assert!(
+        shown.ends_with("\nrefusals since x-stopped was filed: 1\n"),
+        "{shown}"
+    );
+    registers(&rig.create("x-4", "z"));
+    rig.with(|w| w.refuse("x-4"));
+    let stderr = refused(&rig.create("z-2", "x-4"));
+    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+}
+
+#[test]
 fn an_answer_noted_on_a_version_restarts_the_count_with_no_stop_card() {
     let rig = Rig::new();
     twice_refused(&rig);
@@ -899,24 +924,29 @@ fn show_line_prints_each_version_the_answers_between_them_and_the_count() {
 }
 
 #[test]
-fn show_line_outside_the_card_files_checkout_says_what_it_cannot_count() {
+fn show_line_prints_the_versions_and_fails_when_it_cannot_count() {
     let rig = Rig::new();
     twice_refused(&rig);
     let elsewhere = rig.dir.path();
     let show = ["card", "show", "--card", "y", "--line"];
+    let (versions, _) = TWICE.rsplit_once('\n').unwrap();
+    let uncounted = |out: &Output, why: &str| {
+        fails(out, &format!("refusals can't be counted here: {why}"));
+        assert_eq!(text(out).0, format!("{versions}\n"));
+    };
+    // In the right checkout, a failed read of the events is no success.
+    rig.with(|w| w.mute = true);
+    uncounted(&rig.run(&show), "the API failed: ");
+    rig.with(|w| w.mute = false);
     // With no answered stop card to know by its file, the count needs no checkout.
     refused(&rig.create("z", "y"));
     let out = rig.run_in(elsewhere, &show);
+    registers(&out);
     assert_eq!(text(&out).0, format!("{TWICE}\n"));
     rig.ship("x-stopped", "go on");
-    let out = rig.run_in(elsewhere, &show);
-    let shown = text(&out).0;
-    let (versions, _) = TWICE.rsplit_once('\n').unwrap();
-    assert!(
-        shown.starts_with(&format!(
-            "{versions}\nrefusals can't be counted here: can't tell whether x-stopped in epoch demo is this line's stop card: "
-        )),
-        "{shown}"
+    uncounted(
+        &rig.run_in(elsewhere, &show),
+        "can't tell whether x-stopped in epoch demo is this line's stop card: ",
     );
 }
 
@@ -1151,6 +1181,33 @@ fn a_stop_card_filed_by_hand_with_a_title_of_its_own_waits_and_answers() {
         registers(&rig.create("z", "y"));
         assert_eq!(rig.created(), ["z on lane-a after y"]);
     }
+}
+
+#[test]
+fn cards_registered_from_files_of_another_name_are_found_by_the_name_in_their_header() {
+    let rig = Rig::with_files(&[
+        ("drafts/third.md", &card_file("demo", "next")),
+        // Another card's file mentions this one.
+        ("cards/demo/w.md", "It follows cmrn:demo:card/next.\n"),
+    ]);
+    twice_refused(&rig);
+    // The newest version: its stop card is filed beside its file.
+    rig.with(|w| {
+        w.create_from("next", "lane-a", Some("y"), "drafts/third.md");
+    });
+    let stderr = refused(&rig.create("z", "next"));
+    assert!(stderr.contains("filed x-stopped on owner"), "{stderr}");
+    assert!(rig.origin_holds("drafts/x-stopped.md").is_some());
+
+    // A stop card filed by hand waits.
+    let rig = Rig::with_files(&[("drafts/question.md", &own_title("x-stopped"))]);
+    twice_refused(&rig);
+    rig.with(|w| w.create_from("x-stopped", "owner", None, "drafts/question.md"));
+    let stderr = refused(&rig.create("z", "y"));
+    assert!(
+        stderr.contains("x-stopped is already waiting: nothing filed"),
+        "{stderr}"
+    );
 }
 
 #[test]

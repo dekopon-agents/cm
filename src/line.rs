@@ -296,7 +296,8 @@ pub async fn check_replace(epoch: &Id, follows: &str, file: &Path) -> Result<(),
 }
 
 /// `cm card show --line`: the line of `card`, or that a pruned epoch has none to show. With
-/// `--json`, the API's own read, and its refusal where there is none.
+/// `--json`, the API's own read, and its refusal where there is none. When the refusals can't
+/// be counted, the versions are printed and the command fails.
 pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let read = with(epoch, "read")?;
@@ -313,13 +314,17 @@ pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         return ctx.show(&line, String::new);
     }
     let versions = rows(&line);
-    let text = match count(epoch, line, &mut Checkout::here()).await {
-        Ok(counted) => counted.text(),
-        // The versions were read all the same.
-        Err(why) => format!("{versions}\nrefusals can't be counted here: {why}"),
-    };
-    println!("{text}");
-    Ok(())
+    match count(epoch, line, &mut Checkout::here()).await {
+        Ok(counted) => {
+            println!("{}", counted.text());
+            Ok(())
+        }
+        // The versions were read all the same, and a caller can tell the count is missing.
+        Err(why) => {
+            println!("{versions}");
+            Err(Error::LineUncounted(Box::new(why)))
+        }
+    }
 }
 
 /// Refuses the owner's answer on a card on a person's lane, which is no version of a line.
@@ -552,15 +557,16 @@ impl Checkout {
 
     /// A card's file at its pin, main fetched first so a commit another checkout pushed is
     /// here.
-    fn pinned(&mut self, card: &str, pin: &types::Pin) -> Result<FileBody, Error> {
-        git::pinned_by_name(&self.main()?.root, pin, &format!("{card}.md"))
+    fn pinned(&mut self, epoch: &Id, card: &str, pin: &types::Pin) -> Result<FileBody, Error> {
+        let (file, name) = (format!("{card}.md"), card_name(epoch, card));
+        git::pinned_card(&self.main()?.root, pin, &file, &name)
     }
 
     /// Whether a card on `owner` named like a line's stop card is one: the file it was
     /// registered from has the class `owner-question`. Its title is its writer's own.
     fn asks_the_owner(&mut self, epoch: &Id, made: &Created) -> Result<bool, Error> {
         let header = self
-            .pinned(&made.card, &made.file)
+            .pinned(epoch, &made.card, &made.file)
             .and_then(|body| Header::read(&body.text).map_err(|why| Error::Input(why.to_string())))
             .map_err(|why| untold(epoch, &made.card, &why))?;
         let asks = |class: &String| class.eq_ignore_ascii_case("owner-question");
@@ -641,7 +647,7 @@ impl Filing {
         let RoleView::WorkView(role) = &seen.detail.role else {
             return Err(Error::Input(format!("{} is no work card", version.card)));
         };
-        let body = self.checkout.pinned(&version.card, &role.file)?;
+        let body = self.checkout.pinned(epoch, &version.card, &role.file)?;
         let repo = Header::read(&body.text)
             .map_err(|why| Error::Input(why.to_string()))
             .and_then(|header| {

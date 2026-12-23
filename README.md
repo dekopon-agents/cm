@@ -1029,7 +1029,8 @@ registers nothing.
 A card on `owner` named `<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question`
 is the line's stop card whatever its title, so one filed by hand counts. cm reads the class from
 the card's file at its pin, so `cm card show --line` counts past an answered stop card only in the
-checkout that holds the card files, and elsewhere says it can't.
+checkout that holds the card files. When it can't count, there or on a failed read, it prints the
+versions, then fails and says why.
 
 The owner's answer restarts the count in one of two ways. Where a stop card waits, ship it with
 the `cm answer` command the refusal prints: that answers the refusals it was filed for. An answer
