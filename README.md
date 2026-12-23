@@ -192,7 +192,8 @@ origin. Otherwise cm clones the named GitHub repository. Pull requests need
 `gh` to read the base and head commits.
 
 The reviewer runs in a temporary detached checkout. Codex gets a read-only
-sandbox and Claude gets only Read, Grep and Glob. Configured wrappers must
+sandbox and Claude gets only Read, Grep and Glob. Claude's output format is `json`
+unless the kit's command asks for `stream-json`. Configured wrappers must
 honor those options. The packet includes the brief, the diff and whole numbered
 files at the head under a 120,000-byte limit for the diff and files together.
 Files that do not fit are listed. An empty, oversized or non-text diff stops
@@ -207,9 +208,11 @@ can report either `ACCEPT` or `FIX REQUIRED`. For a merge, require `ACCEPT`,
 or failed run produces no receipt. `--json` prints the receipt.
 
 cm publishes each complete file only if its name is still available, with
-`receipt.json` last. If recording spend, checking Git or publishing the result
-fails after a verdict, look for `recovered-<launch>.json` in the output directory.
-If cm cannot save that file, it prints the result on stderr. If only the receipt
+`receipt.json` last. If the reviewer answered but its program then failed or was
+interrupted, or recording spend, checking Git or publishing the result failed, look
+for `recovered-<launch>.json` in the output directory. An answer that is not the
+expected JSON is saved as `recovered-<launch>.txt`, and the error names the file.
+If cm cannot save either file, it prints the answer on stderr. If only the receipt
 fails, `result.json` is already available. Keep those findings for reference and
 use a fresh directory for another run. Only a successful run can approve a merge.
 
