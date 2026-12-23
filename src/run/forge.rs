@@ -330,14 +330,15 @@ impl Check {
     }
 }
 
-/// An Actions run as `gh run view --json status` gives it.
+/// The attempt advances even if the required checks still show the old jobs.
 #[derive(Deserialize, Serialize)]
-struct Run {
-    status: String,
+pub struct Run {
+    pub status: String,
+    pub attempt: u64,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Jobs {
+pub struct Jobs {
     jobs: Vec<Job>,
 }
 
@@ -346,6 +347,18 @@ struct Job {
     id: u64,
     name: String,
     conclusion: Option<String>,
+    steps: Option<Vec<serde_json::Value>>,
+    runner_id: Option<u64>,
+    runner_name: Option<String>,
+}
+
+impl Job {
+    fn unassigned(&self) -> bool {
+        self.conclusion.as_deref() == Some("cancelled")
+            && self.steps.as_ref().is_some_and(Vec::is_empty)
+            && self.runner_id == Some(0)
+            && self.runner_name.as_deref() == Some("")
+    }
 }
 
 /// An Actions run of a commit, as `gh run list --json` gives it. `conclusion` is empty until
@@ -367,6 +380,7 @@ pub enum Summary {
     Pending,
     /// Only cancellations or timeouts behind the summary.
     Late(Vec<Unpassed>),
+    Unassigned(Vec<Unpassed>),
 }
 
 /// A job that did not pass, and how it ended in the forge's words: `failure`, `cancelled`,
@@ -374,6 +388,87 @@ pub enum Summary {
 pub struct Unpassed {
     pub name: String,
     pub conclusion: String,
+}
+
+/// What the latest attempt shows for a required job when the pass ends.
+pub enum Latest {
+    Passed,
+    Unassigned,
+    Other,
+}
+
+impl Jobs {
+    /// The jobs API can answer with the attempt before the one a check already names.
+    pub fn holds(&self, id: &str) -> bool {
+        self.jobs.iter().any(|job| job.id.to_string() == id)
+    }
+
+    pub fn unassigned(&self, id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.id.to_string() == id && job.unassigned())
+    }
+
+    /// At the deadline the run can have finished before the check's link updates.
+    pub fn latest(&self, name: &str, summary: Option<&str>) -> Latest {
+        let Some(job) = self.jobs.iter().find(|job| job.name == name) else {
+            return Latest::Other;
+        };
+        if matches!(
+            job.conclusion.as_deref(),
+            Some("success" | "skipped" | "neutral")
+        ) {
+            return Latest::Passed;
+        }
+        let unassigned = if Some(name) == summary {
+            matches!(self.summary(&job.id.to_string()), Summary::Unassigned(_))
+        } else {
+            job.unassigned()
+        };
+        match unassigned {
+            true => Latest::Unassigned,
+            false => Latest::Other,
+        }
+    }
+
+    /// Only the summary itself may report failure. A job still running could yet
+    /// fail independently. Require the summary itself before inferring a machine wait.
+    /// A summary that was itself cancelled counts among the jobs that did not pass.
+    pub fn summary(&self, summary: &str) -> Summary {
+        let mut found = false;
+        let mut unassigned = true;
+        let mut failed = false;
+        let mut pending = false;
+        let mut missed = Vec::new();
+        for job in &self.jobs {
+            let Some(conclusion) = &job.conclusion else {
+                pending = true;
+                continue;
+            };
+            let own = job.id.to_string() == summary;
+            found |= own;
+            match conclusion.as_str() {
+                "failure" if own => continue,
+                "success" | "skipped" | "neutral" => continue,
+                "cancelled" | "timed_out" => {}
+                _ => failed = true,
+            }
+            unassigned &= job.unassigned();
+            missed.push(Unpassed {
+                name: job.name.clone(),
+                conclusion: conclusion.clone(),
+            });
+        }
+        if !found || failed || missed.is_empty() {
+            Summary::Failed(missed)
+        } else if pending {
+            Summary::Pending
+        } else if unassigned {
+            Summary::Unassigned(missed)
+        } else {
+            Summary::Late(missed)
+        }
+    }
 }
 
 /// The repository and pull request every call names, and the checkout `gh` runs in.
@@ -522,54 +617,30 @@ impl Forge<'_> {
         }
     }
 
-    /// Read every page of the latest attempt. Only the summary itself may report failure,
-    /// and a job still running could yet fail independently.
-    pub fn summary(&self, run: &str, summary: &str) -> Result<Summary, Failed> {
+    /// Every page of the latest attempt, including jobs behind a required summary.
+    pub fn jobs(&self, run: &str) -> Result<Jobs, Failed> {
         let path = format!("repos/{}/actions/runs/{run}/jobs", self.repo);
         let text = self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"])?;
         let pages: Vec<Jobs> = read(&text, &path)?;
-        let mut found = false;
-        let mut late = false;
-        let mut failed = false;
-        let mut pending = false;
-        let mut missed = Vec::new();
-        for job in pages.into_iter().flat_map(|page| page.jobs) {
-            let Some(conclusion) = job.conclusion else {
-                pending = true;
-                continue;
-            };
-            match conclusion.as_str() {
-                "failure" if job.id.to_string() == summary => {
-                    found = true;
-                    continue;
-                }
-                "success" | "skipped" | "neutral" => continue,
-                "cancelled" | "timed_out" => late = true,
-                _ => failed = true,
-            }
-            missed.push(Unpassed {
-                name: job.name,
-                conclusion,
-            });
-        }
-        Ok(if failed || !found || !late {
-            Summary::Failed(missed)
-        } else if pending {
-            Summary::Pending
-        } else {
-            Summary::Late(missed)
+        Ok(Jobs {
+            jobs: pages.into_iter().flat_map(|page| page.jobs).collect(),
         })
     }
 
-    /// Whether the Actions run `run` has completed: every job of it, required or not. The
-    /// forge refuses a re-run of a run still in progress.
-    pub fn finished(&self, run: &str) -> Result<bool, Failed> {
+    pub fn run(&self, run: &str) -> Result<Run, Failed> {
         let text = self.gh(
             Class::Local,
-            &["run", "view", run, "-R", &self.repo, "--json", "status"],
+            &[
+                "run",
+                "view",
+                run,
+                "-R",
+                &self.repo,
+                "--json",
+                "status,attempt",
+            ],
         )?;
-        let run: Run = read(&text, "gh run view")?;
-        Ok(run.status == "completed")
+        read(&text, "gh run view")
     }
 
     pub fn rerun(&self, run: &str) -> Result<(), Failed> {
@@ -595,7 +666,7 @@ impl Forge<'_> {
                 "-f",
                 &format!("context={STATUS}"),
                 "-f",
-                "description=The head both reviews accepted, put in the merge queue",
+                "description=The accepted head, put in the merge queue",
             ],
         )
         .map(drop)

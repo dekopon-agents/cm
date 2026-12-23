@@ -775,8 +775,9 @@ fn prompt(epoch: &Id, card: &Id, path: &Path, skill: &str, built: &Built) -> Str
     let version = crate::CLI_VERSION;
     let (packet, hash) = (&built.packet, &built.hash);
     format!(
-        "You adjudicate one yield of epoch {epoch}: {card}. Make one write on it, with `cm decide` \
-         or `cm escalate`, and then end the session. Make no other write.
+        "You adjudicate one yield of epoch {epoch}: {card}. Make one successful write on it, with \
+         `cm decide` or `cm escalate`, and then end the session. The only other write allowed is \
+         publishing a replacement as described below.
 
 The `cm` on your PATH is cm {version}, reading this session's tokens. Wherever the skill below \
 shows another form of a command, use these:
@@ -786,7 +787,15 @@ started. Its last line is the SHA-256 a write is given. Read it again before you
 have changed, and decide on what it shows.
 - `cm moves --card {card}` lists the moves that would go through now, and those refused.
 - `cm decide --card {card} <drop|resume> --why-file <file> --packet-sha256 <sha256>` takes a move.
+- `cm decide --card {card} replace --file <path> --at <commit> --on <lane> --why-file <file> --packet-sha256 <sha256>` \
+replaces the subject when `cm moves` lists replace.
 - `cm escalate --card {card} --why-file <file> --packet-sha256 <sha256>` escalates the yield.
+
+For replace, you may first commit and push the new card's file and its why to main in the \
+repository that holds the cards. This does not count as your one write on the yield. A refused \
+replace wrote nothing on the yield. If the new file was refused, correct it, push it and run \
+replace again with the new commit. If the line is stopped or replace is not listed, escalate \
+the yield.
 
 The why file is the TOML document the skill describes, without a `[provenance]` table: cm adds \
 that. No command here takes `--generation` or `--reason`. Give `--checkout <owner>/<name>=<folder>` \

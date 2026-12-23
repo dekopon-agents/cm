@@ -494,3 +494,21 @@ pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, 
         (settings, script, detail)
     })
 }
+
+/// The ship note read by a takeover, why and the web board.
+pub fn machine_request(head: &str, tries: u32, job: u32) -> String {
+    format!(
+        r#"waiting for a machine: {{"head":"{head}","tries":{tries},"runs":{{"123":{tries}}},"checks":[{{"name":"CI result","run":"123","job":"{job}","behind":["macOS"]}}]}}"#
+    )
+}
+
+pub fn machine_notes() -> serde_json::Value {
+    serde_json::json!([
+        {"generation":1, "at":1, "note":machine_request("old", 1, 8)},
+        {"generation":1, "at":60, "note":machine_request("head", 1, 9)},
+        {"generation":2, "at":960, "note":machine_request("head", 2, 10)}
+    ])
+}
+
+pub const MACHINE_WAIT: &str =
+    "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";

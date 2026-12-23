@@ -16,6 +16,7 @@ mod wait;
 pub(crate) use refusal::Watch;
 pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
 pub(crate) use setup::wait_for_claims;
+pub(crate) use ship::machine_wait;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -955,6 +956,7 @@ async fn claim_ship(
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
+        End::Waiting(why) => (Report::setup_release(why, None), None),
         End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => {

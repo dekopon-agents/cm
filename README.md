@@ -112,7 +112,7 @@ after an owner continues a submission or gives a verdict. Later stages come from
 the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
 to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
 marks the next stage. Missing or conflicting plans leave later stages unknown.
-On merge, the original build lane determines reviews and ship.
+A merge's later gates aren't worked out here.
 
 A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
 over waiting. The preview requires planned work the card can pass. When waiting
@@ -277,8 +277,14 @@ counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 
 For a queued repository, set `summary` to the required check that reports the results of
-other jobs. When it fails, ship inspects the jobs behind it for failures, cancellations
-and timeouts. Without this setting, ship treats each failed check as its own job.
+other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
+failures, cancellations and timeouts. Without this setting, ship treats each failed check
+as its own job.
+If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
+to run the jobs again when the run finishes. This leaves the head's one retry for a
+real failure. The wait continues across two-hour passes without spending an attempt.
+`cm why` and `cm board --web` show the check, when the wait began and how many times
+ship has asked. If GitHub keeps refusing the re-run, ship asks for help.
 
 ```toml
 [lanes.ship.repositories."dekopon-agents/dekopon"]
@@ -1015,10 +1021,33 @@ filed on and those of the cards their histories name, its gates among them (its 
 and history, every verdict's findings, every submission's revision), and its last plain line is
 the SHA-256 of the text above it.
 
-`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes a move
-(`escalate`, `drop` or `resume`), and `cm escalate --card <yield> --why-file why.toml
---packet-sha256 <hash>` escalates. The why is the TOML document `take_move` describes. Before
-anything is sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
+`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes
+`escalate`, `drop` or `resume`. `cm escalate --card <yield> --why-file why.toml
+--packet-sha256 <hash>` also escalates.
+
+When `cm moves` lists `replace`, the session may first commit and push the new card file
+and its why to main in the repository that holds the cards. This leaves its one write on
+the yield available. Only `replace` takes `--file`, `--at` and `--on`, all required.
+For example, with `$hash` from `cm packet --card 'a~bug~1'`:
+
+```sh
+cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+  --why-file why.toml --packet-sha256 "$hash"
+```
+
+cm reads the file at the commit, which origin/main must hold. Its filename without the
+extension names the new card. Before checking the why, cm uses the read token to
+[count refusals](#a-card-line-refused-twice) as for a child under this yield, even if the
+name changes. It prints the owner's answer if that restarted the count. At two refusals
+cm prints the history, sends no move and files no stop card. Otherwise the move includes
+the file and lane as for `cm child --front` and replaces the subject in one write.
+
+A refused replace wrote nothing on the yield. If the new file was refused, correct it,
+push it and run replace again with the new commit. If the line is stopped or replace is
+not listed, use `cm escalate`.
+
+For every move, the why is the TOML document `take_move` describes. Before the move is
+sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
 evidence cites must resolve: a bare citation in the current folder's checkout, one naming a
 repository in the top folder of the checkout given by `--checkout <owner>/<name>=<folder>` or
 in the current checkout when its `origin` is that repository. A piece of another kind is
@@ -1049,7 +1078,7 @@ Each pass, for each yield `cm yields` lists that has no session running, the loo
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
 The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
 hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
-to make one `cm decide` or `cm escalate` and end, and carries the skill file as read and the
+to make one successful `cm decide` or `cm escalate` and end, and carries the skill file as read and the
 yield's packet. With `codex exec`, cm adds `--skip-git-repo-check`, since the folder is no Git
 checkout, and no result file or schema: the session ends with its write. The harness is stopped
 after an hour, and its tokens are removed when it ends. Each run's usage goes into `cm spend`
