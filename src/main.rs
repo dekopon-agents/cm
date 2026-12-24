@@ -907,21 +907,44 @@ impl Ctx {
         value: &impl Serialize,
         plain: impl FnOnce() -> String,
     ) -> Result<(), Error> {
-        match self.json {
-            true => {
-                let text = serde_json::to_string(value).map_err(|e| Error::Input(e.to_string()))?;
-                println!("{text}");
-            }
-            false => println!("{}", plain()),
+        self.show_on(Out::Stdout, value, plain)
+    }
+
+    /// [`Self::show`], on the stream `out` names.
+    pub fn show_on(
+        &self,
+        out: Out,
+        value: &impl Serialize,
+        plain: impl FnOnce() -> String,
+    ) -> Result<(), Error> {
+        let text = match self.json {
+            true => serde_json::to_string(value).map_err(|e| Error::Input(e.to_string()))?,
+            false => plain(),
+        };
+        match out {
+            Out::Stdout => println!("{text}"),
+            Out::Stderr => eprintln!("{text}"),
         }
         Ok(())
     }
 
     /// Prints an answer: as JSON with --json, otherwise its plain fields on one line.
     pub fn answer(&self, value: &impl Serialize) -> Result<(), Error> {
-        let json = serde_json::to_value(value).map_err(|e| Error::Input(e.to_string()))?;
-        self.show(&json, || line(&json, ""))
+        self.answer_on(Out::Stdout, value)
     }
+
+    /// [`Self::answer`], on the stream `out` names.
+    pub fn answer_on(&self, out: Out, value: &impl Serialize) -> Result<(), Error> {
+        let json = serde_json::to_value(value).map_err(|e| Error::Input(e.to_string()))?;
+        self.show_on(out, &json, || line(&json, ""))
+    }
+}
+
+/// The stream of cm's own that a line, or a worker's standard output, goes to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Out {
+    Stdout,
+    Stderr,
 }
 
 /// An answer's scalar fields as `key=value`, nested ones with their path, lists of names by

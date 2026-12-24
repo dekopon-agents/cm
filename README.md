@@ -391,6 +391,44 @@ Preflight, review and ship harnesses must include `blocked` alongside `verdict` 
 set it to a string explaining why. cm then ignores the verdict and findings and
 releases the claim with its usage. This spends neither an attempt nor a round.
 
+### One card after another
+
+A machine that wakes by the clock takes what the lane has and goes away again:
+
+```sh
+cm work --lane build --until-dry --cards 3 --for 2h
+```
+
+`--until-dry` does what `cm work` does, one card after another. Each card gets its own launch,
+clone and worker, and cm reads the lane table, the settings and the account's windows again for
+each. The clones stay, as `cm work` leaves them. It exits 0 when the lane has nothing to claim, is full or is paused. With `--cards N` it
+also ends after N cards, and with `--for` once that long has passed when it would start another
+card. It never cuts off a card under way. It takes no `--launch`, `--card`, `--worktree`,
+`--resend` or command of your own.
+
+Standard output gets one line a card as it ends, with what it reported and the whole minutes it
+took, then one line saying why the run ended. With `--json` each is one object. Everything else,
+the worker's own output included, goes to standard error.
+
+```
+card-1: submission, 24 min
+card-2: given back, 3 min: the worker's command failed: exit status: 1, and the worker left no result in .cm/result.json: No such file or directory (os error 2)
+card-3: ask, 11 min
+build is empty: no card on it can be claimed now
+```
+
+Two claims in a row that are given back end the run with an error that names both cards, their
+launches and the reasons: something is wrong with the machine, not with the cards. A submission, a
+verdict, a bug card's result or an ask in between starts that count again. What ends a plain
+`cm work` before its claim, such as an account at its reserve, ends the run with the same error,
+and so does a report kept unsent.
+
+The API refuses a claim on a paused lane as it does one on an empty lane. With the epoch's `read`
+token cm reads the board and says which it is. Without one it says the lane may be empty, waiting
+or paused, and still exits 0.
+
+A start that finds nothing never pauses the lane: [the runner](#runner) counts only its own.
+
 ## Standalone reviews
 
 Use `cm review` to check a pull request or a commit range without claiming work.
@@ -440,6 +478,12 @@ use a fresh directory for another run. Only a successful run can approve a merge
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
 copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
+
+Three starts in a row on a lane that make no claim within ten minutes pause it with a fault. Only
+starts the loop recorded, with the `run` token, count. A worker that records its own start with
+the lane's work token, as `cm work` does without `--launch`, may just have found the lane empty or
+full, so its starts neither count nor break the row. A lane served only by such workers is
+therefore never paused for workers that die before they claim.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --key <file>`. A pass starts every 60 seconds unless you give

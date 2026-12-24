@@ -20,6 +20,7 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::Out;
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
 use crate::reason::{Decision, Reason};
@@ -137,6 +138,8 @@ pub(crate) enum Ends<'a> {
         retry_of: Option<&'a crate::Id>,
         /// Text for the worker's standard input after the packet, which stays as handed out.
         added: Option<&'a str>,
+        /// Where the worker's standard output is passed on.
+        out: Out,
     },
     /// A standalone review has no lease. Reserve stdout for its receipt.
     Review { kit: &'a Kit, cancel: &'a Path },
@@ -256,7 +259,8 @@ pub fn ran(
         attempt: attempt::begin(launch, ends, &packet_hash),
         output: match ends {
             Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
-            Ends::WithResult { .. } | Ends::WithWrite { .. } => Output::Passed,
+            Ends::WithResult { out, .. } => Output::Passed(out),
+            Ends::WithWrite { .. } => Output::Passed(Out::Stdout),
         },
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
@@ -333,8 +337,8 @@ pub(crate) fn wrapped(
 enum Output {
     /// cm's own is for what cm prints.
     Kept,
-    /// Passed to cm's, whose reader gets [`DRAIN`] to take the end of it.
-    Passed,
+    /// Passed to this one of cm's, whose reader gets [`DRAIN`] to take the end of it.
+    Passed(Out),
     /// Passed to cm's, however slow its reader, until a cancellation.
     Whole,
 }
@@ -405,15 +409,23 @@ fn supervise(
     if let Some(stdin) = child.take_stdin() {
         std::thread::spawn(move || feed(stdin));
     }
+    let to = match output {
+        Output::Passed(out) => out,
+        Output::Kept | Output::Whole => Out::Stdout,
+    };
     // A slow reader of cm's stdout holds up the writer alone.
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
     let (shown, written) = std::sync::mpsc::channel::<()>();
-    // Standard output stays locked while chunks are waiting, so nothing cm says of its own
+    // The stream stays locked while chunks are waiting, so nothing cm says of its own
     // comes inside what was read; it is let go when none is, so an idle pipe holds nothing up.
     std::thread::spawn(move || {
         let _shown = shown;
         while let Ok(chunk) = passed.recv() {
-            let (mut out, mut next) = (std::io::stdout().lock(), Some(chunk));
+            let mut out: Box<dyn Write> = match to {
+                Out::Stdout => Box::new(std::io::stdout().lock()),
+                Out::Stderr => Box::new(std::io::stderr().lock()),
+            };
+            let mut next = Some(chunk);
             while let Some(chunk) = next {
                 let _ = out.write_all(&chunk).and_then(|()| out.flush());
                 next = passed.try_recv().ok();

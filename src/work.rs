@@ -4,6 +4,7 @@
 //! `work` is one worker start to finish: the claim, the worker's command, and the report.
 
 pub(crate) mod answer;
+pub(crate) mod dry;
 pub(crate) mod ended;
 mod merge;
 
@@ -12,7 +13,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::card_files::{self, CardFiles};
 use crate::error::{DIRECT_GRANT, EngineMismatch, Error, GrantProblem};
@@ -27,6 +27,7 @@ use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
 use crate::worktree::{self, Checkout, ClaimFile, Place};
+use crate::{Ctx, Out};
 use types::{CardKind, RecipeKind};
 
 #[derive(clap::Args)]
@@ -636,7 +637,7 @@ pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
             claimed.card_kind,
         );
     }
-    taken.show(ctx, &args.lane)
+    taken.show(ctx, Out::Stdout, &args.lane)
 }
 
 #[derive(Deserialize)]
@@ -935,7 +936,7 @@ impl ClaimRequest<'_> {
         &mut self,
         base: Option<String>,
         fresh: Option<worktree::NewClone>,
-    ) -> Result<Option<types::ClaimReply>, Error> {
+    ) -> Result<Option<types::ClaimReply>, Halt> {
         let body = types::ClaimBody {
             base,
             card: self.card.map(Id::to_string),
@@ -1044,7 +1045,7 @@ impl ClaimRequest<'_> {
         if let Some((claimed, engines)) = other {
             return self.refuse_engine(claimed, engines).await;
         }
-        reply
+        Ok(reply?)
     }
 
     /// Gives back a claim to be started on another engine than this worker's, as a setup
@@ -1053,7 +1054,7 @@ impl ClaimRequest<'_> {
         &self,
         claimed: &types::ClaimReplyClaimed,
         engines: EngineMismatch,
-    ) -> Result<Option<types::ClaimReply>, Error> {
+    ) -> Result<Option<types::ClaimReply>, Halt> {
         let error = Error::OtherEngine {
             card: claimed.card.clone(),
             engines: Box::new(engines),
@@ -1069,7 +1070,12 @@ impl ClaimRequest<'_> {
             launch: self.launch,
             card: &claimed.card,
         };
-        stopped(&self.held(claimed), error, Stop::Setup(site)).await
+        stopped(
+            (&self.held(claimed), &claimed.card),
+            error,
+            Stop::Setup(site),
+        )
+        .await
     }
 
     fn held(&self, claimed: &types::ClaimReplyClaimed) -> Held {
@@ -1086,11 +1092,16 @@ impl ClaimRequest<'_> {
     async fn refuse_check(
         &self,
         claimed: &types::ClaimReplyClaimed,
-    ) -> Result<Option<types::ClaimReply>, Error> {
+    ) -> Result<Option<types::ClaimReply>, Halt> {
         let error = worktree::no_check_worker();
         eprintln!("cm: claim {}: {error}", claimed.claim);
         setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
-        stopped(&self.held(claimed), error, Stop::Work(None)).await
+        stopped(
+            (&self.held(claimed), &claimed.card),
+            error,
+            Stop::Work(None),
+        )
+        .await
     }
 
     /// The card this claim takes if sent now. One that names a card can be given another under
@@ -1145,10 +1156,10 @@ impl ClaimRequest<'_> {
         dir: &Path,
         origins: &CloneOrigins,
         mode: Take<'_>,
-    ) -> Result<(Option<types::ClaimReply>, Option<(String, Oid)>), Error> {
+    ) -> Result<(Option<types::ClaimReply>, Option<(String, Oid)>), Halt> {
         match self.send(None, None).await {
             // The refusal wrote nothing. Keep the launch and claim again with a client base.
-            Err(Error::Refused(types::Problem::Plain(problem)))
+            Err(Halt::Error(Error::Refused(types::Problem::Plain(problem))))
                 if problem.code == types::ProblemPlainCode::NoBase =>
             {
                 eprintln!(
@@ -1179,7 +1190,7 @@ impl ClaimRequest<'_> {
         dir: &Path,
         origins: &CloneOrigins,
         mode: Take<'_>,
-    ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
+    ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Halt> {
         let (reply, client_tip) = self.send_for_clone(dir, origins, mode).await?;
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
@@ -1213,7 +1224,7 @@ impl ClaimRequest<'_> {
                     launch: self.launch,
                     card: &claimed.card,
                 };
-                stopped(&held, error, Stop::Setup(site)).await
+                stopped((&held, &claimed.card), error, Stop::Setup(site)).await
             }
         }
     }
@@ -1310,20 +1321,22 @@ struct Taken {
 }
 
 impl Taken {
-    fn show(&self, ctx: &Ctx, lane: &Id) -> Result<(), Error> {
+    fn show(&self, ctx: &Ctx, out: Out, lane: &Id) -> Result<(), Error> {
         let launch = &self.launch;
         match &self.reply {
-            None => ctx.show(
+            None => ctx.show_on(
+                out,
                 &serde_json::json!({"claimed": null, "launch": launch}),
                 || format!("nothing claimable on {lane}"),
             ),
-            Some(types::ClaimReply::Capped(capped)) => ctx.show(capped, || {
+            Some(types::ClaimReply::Capped(capped)) => ctx.show_on(out, capped, || {
                 format!(
                     "nothing claimed: only cards at their attempt cap, filed {}",
                     capped.bugs.join(" ")
                 )
             }),
-            Some(types::ClaimReply::Claimed(claimed)) => ctx.show(
+            Some(types::ClaimReply::Claimed(claimed)) => ctx.show_on(
+                out,
                 &serde_json::json!({"claimed": claimed, "launch": launch}),
                 || {
                     format!(
@@ -1351,7 +1364,7 @@ async fn take(
     origins: Option<&CloneOrigins>,
     status: Option<&Path>,
     attempt_roots: &[PathBuf],
-) -> Result<Taken, Error> {
+) -> Result<Taken, Halt> {
     let epoch = ctx.epoch()?;
     let worker = !matches!(mode, Take::Claim);
     let manual = mode.manual();
@@ -1576,7 +1589,10 @@ async fn take(
                 Error::retried
             };
             delivered(&held, Signer::Lane, report, kept).await?;
-            return Err(error);
+            return Err(Halt::GivenBack {
+                card: claimed.card.clone(),
+                why: error,
+            });
         }
         let setup = match file.card_kind {
             CardKind::Preflight | CardKind::Review | CardKind::Ship => Setup::Reading,
@@ -2555,6 +2571,8 @@ pub struct WorkArgs {
     #[arg(long, requires = "worktree", conflicts_with = "worker")]
     resend: bool,
     #[command(flatten)]
+    dry: dry::DryArgs,
+    #[command(flatten)]
     worker: Option<Worker>,
 }
 
@@ -2724,6 +2742,46 @@ async fn plan(
     Ok((plan, Some(WorkerConfig { lanes, settings })))
 }
 
+/// What a card's worker reported, once the API has it.
+enum Said {
+    Submission,
+    Verdict(types::VerdictWord),
+    BugResult(Option<types::RemedyWord>),
+    Ask,
+    /// The claim was given back, for this reason.
+    GivenBack(String),
+    /// Nothing: the loop cancelled the card.
+    Cancelled,
+}
+
+/// One launch's work, start to finish.
+enum Turn {
+    Unclaimed(Box<Taken>),
+    Worked { card: String, said: Said },
+}
+
+/// An error that ends a launch's work.
+enum Halt {
+    /// It stopped the work on `card`, whose claim is given back.
+    GivenBack { card: String, why: Error },
+    /// Nothing was claimed, or the claim may still be open.
+    Error(Error),
+}
+
+impl From<Error> for Halt {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<Halt> for Error {
+    fn from(halt: Halt) -> Self {
+        match halt {
+            Halt::GivenBack { why, .. } | Halt::Error(why) => why,
+        }
+    }
+}
+
 pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if args.resend {
         let dir = args
@@ -2734,32 +2792,49 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
+    if let Some(limits) = args.dry.limits() {
+        return dry::run(ctx, &worker, limits).await;
+    }
+    let launch = Launch::resolve(worker.launch.take())?;
+    match one(ctx, Out::Stdout, &worker, &launch, args.worktree).await? {
+        Turn::Unclaimed(taken) => taken.show(ctx, Out::Stdout, &worker.lane),
+        Turn::Worked { .. } => Ok(()),
+    }
+}
+
+/// One launch: a claim, the worker's command, and its report. What it prints of the claim and
+/// the report, and what the command prints, go to `out`.
+async fn one(
+    ctx: &Ctx,
+    out: Out,
+    worker: &Worker,
+    launch: &Launch,
+    worktree: Option<PathBuf>,
+) -> Result<Turn, Halt> {
     // A manual retry can inherit the launch variable. Only the loop passes its
     // resolved kit and setup record alongside the named card and checkout.
     let loop_worker = worker.runner_kit.is_some()
         && worker.setup_status.is_some()
         && worker.card.is_some()
-        && args.worktree.is_some()
-        && worker.launch.as_ref().is_some_and(|launch| {
-            std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
-        });
+        && worktree.is_some()
+        && matches!(launch, Launch::Recorded(launch) if std::env::var_os(run::RUN_WORKER_LAUNCH)
+            .is_some_and(|id| id == launch.as_str()));
     let merging = same(worker.lane.as_str(), worktree::MERGE);
     if merging && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
-        return Err(Error::MergeNeedsLoop);
+        return Err(Error::MergeNeedsLoop.into());
     }
-    if worker.launch.is_none() && !worker.command.is_empty() {
-        return Err(Error::WorkerCommandNeedsLaunch);
+    if matches!(launch, Launch::New(_)) && !worker.command.is_empty() {
+        return Err(Error::WorkerCommandNeedsLaunch.into());
     }
     ctx.epoch()?;
-    let launch = Launch::resolve(worker.launch.take())?;
-    let checkout = Checkout::find(args.worktree)?;
+    let checkout = Checkout::find(worktree)?;
     if merging && !matches!(checkout, Checkout::Missing(_)) {
-        return Err(Error::Input("merge work needs a new clone".to_owned()));
+        return Err(Error::Input("merge work needs a new clone".to_owned()).into());
     }
-    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker).await?;
+    let (plan, config) = plan(ctx, worker, launch.id(), checkout, loop_worker).await?;
     let dir = &plan.dir;
-    let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
-        config.retry(ctx, &worker, id, dir)?
+    let retry = if let (Launch::New(id), Some(config)) = (launch, &config) {
+        config.retry(ctx, worker, id, dir)?
     } else {
         String::new()
     };
@@ -2772,9 +2847,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         (None, false) => Take::ExplicitWorker(&plan),
     };
     let claim = ClaimArgs {
-        lane: worker.lane,
+        lane: worker.lane.clone(),
         launch: None,
-        card: worker.card,
+        card: worker.card.clone(),
         base: None,
         worktree: Some(dir.clone()),
         direct: worker.direct || plan.adopts,
@@ -2785,26 +2860,31 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let taken = take(
         ctx,
         &claim,
-        &launch,
+        launch,
         mode,
         worker.clone_origins.as_deref(),
         worker.setup_status.as_deref(),
         &worker.attempt_roots,
     )
     .await?;
-    taken.show(ctx, &claim.lane)?;
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
-        return Ok(());
+        return Ok(Turn::Unclaimed(Box::new(taken)));
     }
+    taken.show(ctx, out, &claim.lane)?;
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
     let generation = file.generation;
     let pins = file.pins.clone();
     let kind = file.card_kind;
-    let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
-        merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
-    });
+    let card = file.card.clone();
+    let note = worker
+        .start_note
+        .clone()
+        .zip(claim.card)
+        .filter(|(_, card)| {
+            merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
+        });
     // Built once, so a retry after a refusal reads the same text.
     let mut change = change(dir, &file);
     let held = Held::Worktree {
@@ -2839,7 +2919,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 if let Held::Worktree { file, .. } = &held {
                     merge::logged(&file.card, worker.setup_status.as_deref(), &line);
                 }
-                return ctx.answer(&written);
+                ctx.answer_on(out, &written)?;
+                return Ok(Turn::Worked {
+                    card,
+                    said: Said::Submission,
+                });
             }
             Ok(merge::Tried::Agent(agent)) => {
                 change = agent.told;
@@ -2848,9 +2932,12 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             }
             Ok(merge::Tried::Cancelled) => {
                 left_alone();
-                return Ok(());
+                return Ok(Turn::Worked {
+                    card,
+                    said: Said::Cancelled,
+                });
             }
-            Err(stop) => return stopped(&held, stop, Stop::Work(None)).await,
+            Err(stop) => return stopped((&held, &card), stop, Stop::Work(None)).await,
         }
     }
     enum OnRefusal {
@@ -2874,7 +2961,10 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         };
         if cancelled()? {
             trace.outcome("cancelled");
-            return Ok(());
+            return Ok(Turn::Worked {
+                card,
+                said: Said::Cancelled,
+            });
         }
         let ran = harness::ran(
             dir,
@@ -2893,6 +2983,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     OnRefusal::Ask(previous) => previous.as_ref(),
                 },
                 added: change.as_deref(),
+                out,
             },
             || Ok(()),
         );
@@ -2935,12 +3026,14 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ok(ran) => ran,
             Err(error) if cancelled => {
                 trace.outcome("cancelled");
-                return Err(error);
+                return Err(error.into());
             }
             Err(error) => {
                 trace.failed(Failure::Harness);
                 let stop = Error::Input(format!("the worker's command did not run: {error}"));
-                return trace.in_scope(stopped(&held, stop, Stop::Work(None))).await;
+                return trace
+                    .in_scope(stopped((&held, &card), stop, Stop::Work(None)))
+                    .await;
             }
         };
         if cancelled {
@@ -2949,7 +3042,10 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         let ended = match run.status {
             Ran::Cancelled => {
                 traced_left_alone();
-                return Ok(());
+                return Ok(Turn::Worked {
+                    card,
+                    said: Said::Cancelled,
+                });
             }
             Ran::Exited(status) if !status.success() => {
                 format!("the worker's command failed: {status}")
@@ -3005,14 +3101,23 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         let result = trace
             .in_scope(report_worker(
-                &held, run.status, usage, outcome, refusal, ended, bounds,
+                (&held, &card),
+                run.status,
+                usage,
+                outcome,
+                refusal,
+                ended,
+                bounds,
             ))
             .await;
-        let written = match result {
-            Ok(Some(written)) => written,
+        let (written, said) = match result {
+            Ok(Some(reported)) => reported,
             Ok(None) => {
                 traced_left_alone();
-                return Ok(());
+                return Ok(Turn::Worked {
+                    card,
+                    said: Said::Cancelled,
+                });
             }
             Err((failure, error)) => {
                 trace.failed(ending.err().unwrap_or(failure));
@@ -3023,7 +3128,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Err(category) => trace.failed(category),
             Ok(kind) => trace.outcome(kind),
         }
-        return ctx.answer(&written);
+        ctx.answer_on(out, &written)?;
+        return Ok(Turn::Worked { card, said });
     }
 }
 
@@ -3068,10 +3174,10 @@ fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
 // A preparation error can lead to a successful release. Keep the worker's
 // failure separate from the outcome of sending that release. There is no receipt when the card
 // was cancelled before its push: nothing is reported.
-type WorkerReport = Result<Option<types::Written>, (Failure, Error)>;
+type WorkerReport = Result<Option<(types::Written, Said)>, (Failure, Halt)>;
 
 async fn report_worker(
-    held: &Held,
+    (held, card): (&Held, &str),
     ran: Ran,
     usage: Option<types::Usage>,
     outcome: Outcome,
@@ -3086,7 +3192,10 @@ async fn report_worker(
     let report = match outcome {
         Outcome::Missing(problem) | Outcome::Invalid(problem) => {
             if let Some(reason) = refusal {
-                Ok(Report::setup_release(reason, usage.clone()))
+                Ok((
+                    Report::setup_release(reason.clone(), usage.clone()),
+                    Said::GivenBack(reason),
+                ))
             } else {
                 let mut reason = format!("{ended}, and {problem}");
                 if let Ran::Cut { cutoff, program } = ran {
@@ -3094,30 +3203,40 @@ async fn report_worker(
                         ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
                     ));
                 }
-                Ok(Report::release(closing(reason)))
+                Ok((
+                    Report::release(closing(reason.clone())),
+                    Said::GivenBack(reason),
+                ))
             }
         }
-        Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
+        Outcome::Ask(ask) => Ok((Report::Ask { body: closing(ask) }, Said::Ask)),
         Outcome::Submit { summary, adopt } => {
-            return submitted(held, summary, adopt, usage, bounds).await;
+            return submitted((held, card), summary, adopt, usage, bounds).await;
         }
-        Outcome::Blocked(why) => Ok(Report::setup_release(
-            format!("the reader could not check the subject: {why}"),
-            usage.clone(),
-        )),
+        Outcome::Blocked(why) => {
+            let reason = format!("the reader could not check the subject: {why}");
+            Ok((
+                Report::setup_release(reason.clone(), usage.clone()),
+                Said::GivenBack(reason),
+            ))
+        }
         Outcome::Verdict { verdict, findings } => {
-            judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
+            judged(held, verdict, findings, None, None, usage.clone())
+                .map(|body| (Report::result(body), Said::Verdict(verdict)))
         }
-        Outcome::Result(decision) => remedied(held, decision, None, usage.clone())
-            .await
-            .map(Report::result),
+        Outcome::Result(decision) => {
+            let word = decision.as_ref().map(|decision| decision.word);
+            remedied(held, decision, None, usage.clone())
+                .await
+                .map(|body| (Report::result(body), Said::BugResult(word)))
+        }
     };
     match report {
-        Ok(report) => delivered(held, Signer::Lane, report, Error::unfinal)
+        Ok((report, said)) => delivered(held, Signer::Lane, report, Error::unfinal)
             .await
-            .map(Some)
-            .map_err(|error| (Failure::Report, error)),
-        Err(stop) => stopped(held, stop, Stop::Work(usage))
+            .map(|written| Some((written, said)))
+            .map_err(|error| (Failure::Report, error.into())),
+        Err(stop) => stopped((held, card), stop, Stop::Work(usage))
             .await
             .map_err(|error| (Failure::Preparation, error)),
     }
@@ -3126,7 +3245,7 @@ async fn report_worker(
 /// Step 7 for a work card: commit, push and submit as `cm submit` does. Where the direct push
 /// may have landed, cm runs the `--commit` submit that line names itself (ruling 160).
 async fn submitted(
-    held: &Held,
+    (held, card): (&Held, &str),
     summary: String,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
@@ -3155,11 +3274,11 @@ async fn submitted(
     match ready {
         Ok(ready) => sent(held, ready, &args, Error::unfinal)
             .await
-            .map(Some)
-            .map_err(|error| (Failure::Report, error)),
+            .map(|written| Some((written, Said::Submission)))
+            .map_err(|error| (Failure::Report, error.into())),
         Err(Pushing::Cancelled) => Ok(None),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
-            stopped(held, stop, Stop::Work(usage))
+            stopped((held, card), stop, Stop::Work(usage))
                 .await
                 .map_err(|error| (Failure::Preparation, error))
         }
@@ -3171,8 +3290,8 @@ enum Stop<'a> {
     Work(Option<types::Usage>),
 }
 
-/// A stop that leaves no result gives back the claim with what stopped it.
-async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Error> {
+/// A stop that leaves no result gives back the claim on `card` with what stopped it.
+async fn stopped<T>((held, card): (&Held, &str), stop: Error, phase: Stop<'_>) -> Result<T, Halt> {
     let reason = stop.to_string();
     let (report, site) = match phase {
         Stop::Setup(site) => (Report::setup_release(reason, None), Some(site)),
@@ -3186,7 +3305,10 @@ async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Erro
         "cm: claim {} is given back with what stopped it",
         held.claim()
     );
-    Err(stop)
+    Err(Halt::GivenBack {
+        card: card.to_owned(),
+        why: stop,
+    })
 }
 
 /// `cm work --resend`: the report kept in `.cm/unsent.json`, sent as it was kept. A receipt or
