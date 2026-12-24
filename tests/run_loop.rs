@@ -23,6 +23,8 @@ mod merge;
 mod named;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/references.rs"]
+mod references;
 #[path = "run_loop/refusals.rs"]
 mod refusals;
 #[path = "run_loop/release.rs"]

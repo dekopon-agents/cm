@@ -30,7 +30,7 @@ pub(super) fn reply(card: &str, kind: &str, target: Option<Value>, judged: Optio
     reply
 }
 
-fn clone_path(trees: &Path, request: &Value) -> PathBuf {
+pub(super) fn clone_path(trees: &Path, request: &Value) -> PathBuf {
     trees.join(request["launch"].as_str().unwrap())
 }
 
@@ -218,7 +218,7 @@ fn review_view(card: &str, read: Value) -> Value {
     card_view(card, "build", "gate", role)
 }
 
-fn card_view(card: &str, lane: &str, band: &str, role: Value) -> Value {
+pub(super) fn card_view(card: &str, lane: &str, band: &str, role: Value) -> Value {
     json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
             "edits":0,"generation":1,"notes":[],"submissions":0,
@@ -1247,6 +1247,15 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
         (
             "\"a/one\" = '/one'\n\"a/one\" = '/two'",
             &["a/one", "duplicate key"],
+        ),
+        (
+            "\"a/one\" = '/one'\n\"a/two\" = 'relative'\n[references]\n\"A/one\" = 'copy'\n\"a/three\" = '/three'\n\"a/two\" = 5",
+            &[
+                "repositories entry \"a/two\"",
+                "references entry \"A/one\": must be an absolute path",
+                "references entry \"a/three\" has no [repositories] entry",
+                "references entry \"a/two\": must be an absolute path",
+            ],
         ),
     ] {
         let rig = Rig::new();
