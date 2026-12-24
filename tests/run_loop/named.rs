@@ -631,17 +631,14 @@ fn a_person_only_epoch_still_reads_the_board() {
 }
 
 #[test]
-fn reloading_cannot_drop_the_epoch_lock_between_named_passes() {
+fn a_refresh_cannot_drop_the_epoch_lock_between_named_passes() {
     let rig = Rig::new();
     let api = rig.basic(vec![]).serve();
     let out = rig
-        .run_with_args(
-            rig.cmd(&api),
-            "1",
-            &["--card", "A", "--reload-from", "work"],
-        )
+        .run_with_args(rig.cmd(&api), "1", &["--card", "A", "--refresh-from-brew"])
         .output();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(text(&out).1.contains("cannot be used with"), "{out:?}");
     assert!(api.requests().is_empty());
 }
 
