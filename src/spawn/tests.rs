@@ -553,7 +553,7 @@ fn a_signal_exit_is_still_an_exit() {
 #[test]
 fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
     let supervised = shell("exit 37")
-        .supervised("fixture shell", || Ok(()))
+        .supervised("fixture shell", None, || Ok(()))
         .unwrap();
     let began = Instant::now();
     while peek(&supervised.child).unwrap().is_none() {
@@ -572,7 +572,7 @@ fn a_running_harness_is_cut_when_the_clock_reaches_the_cutoff() {
     let tree = Tree::new();
     let supervised = shell(": > ready; exec sleep 12")
         .current_dir(tree.path())
-        .supervised("fixture shell", || Ok(()))
+        .supervised("fixture shell", None, || Ok(()))
         .unwrap();
     tree.wait_ready(&supervised.child);
 
@@ -603,7 +603,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
         "trap '' TERM; sleep 30 & trap 'printf after; exit 0' TERM; printf before; : > ready; wait",
     )
     .current_dir(tree.path())
-    .supervised("fixture shell", || Ok(()))
+    .supervised("fixture shell", None, || Ok(()))
     .unwrap();
     tree.wait_ready(&supervised.child);
     let mut passed = Vec::new();
@@ -639,7 +639,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     let tree = Tree::new();
     let supervised = shell("trap '' TERM; sleep 30 & echo $! > grandchild; touch ready; wait")
         .current_dir(tree.path())
-        .supervised("fixture shell", || Ok(()))
+        .supervised("fixture shell", None, || Ok(()))
         .unwrap();
     let watcher = supervised.watch.child.id().to_string();
     tree.wait_ready(&supervised.child);

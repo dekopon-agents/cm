@@ -24,7 +24,7 @@ use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, Verdi
 use crate::error::Error;
 use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
-use crate::spawn::{HarnessOutput, Spec};
+use crate::spawn::{HarnessOutput, Spec, leftovers};
 use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
@@ -35,8 +35,8 @@ use stream::Stream;
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
 pub(crate) const LEFT: u64 = 10 * 60;
 
-/// How long, once the command has ended, its output may take to drain: a process that left
-/// the group holding its standard output, or a slow reader of cm's, does not hold the report
+/// How long, once the command has ended, its output may take to drain: a shared program it
+/// started, holding its standard output, or a slow reader of cm's, does not hold the report
 /// up.
 const DRAIN: Duration = Duration::from_secs(10);
 
@@ -172,10 +172,11 @@ impl<'a> Ends<'a> {
 /// Step 5: the command in a process group of its own in `dir`, with the packet and any added
 /// text on its standard input and its standard output passed through. With ten minutes of the
 /// lease left (none on a person's lane) or on cancellation the group gets TERM and a grace
-/// period before KILL. On normal exit, remaining group members are killed. Returns how it
-/// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
-/// output before the cutoff, or before normal completion on an uncut run. The session is read
-/// from the same lines, and the run's shape from them and what the harness left on disk.
+/// period before KILL. On normal exit, remaining group members are killed. Then everything else
+/// the run started is ended, whatever its group (see [`leftovers`]). Returns how it ended and
+/// step 6's usage: the last line it printed with counts from Codex or Claude's JSON output
+/// before the cutoff, or before normal completion on an uncut run. The session is read from the
+/// same lines, and the run's shape from them and what the harness left on disk.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -259,6 +260,10 @@ pub fn ran(
         },
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
+        run: Some(
+            leftovers::Run::new(launch.id, launch.card)
+                .map_err(|e| Error::Input(format!("no randomness: {e}")))?,
+        ),
     };
     let mut run = supervise(harness, authorize, move |mut stdin| {
         let sent = stdin
@@ -302,6 +307,7 @@ pub(crate) fn wrapped(
         output: Output::Whole,
         cutoff: None,
         cancel: Some(cancel),
+        run: None,
     };
     if std::io::stdin().is_terminal() {
         eprintln!("cm capture: the command also gets what you type here, until Ctrl-D");
@@ -351,6 +357,8 @@ struct Harness<'a> {
     output: Output,
     cutoff: Option<u64>,
     cancel: Option<&'a Path>,
+    /// None for a wrapped command: what a person's own command leaves is theirs.
+    run: Option<leftovers::Run>,
 }
 
 fn supervise(
@@ -371,6 +379,7 @@ fn supervise(
         output,
         cutoff,
         cancel,
+        run,
     } = harness;
     let executable = Path::new(program)
         .file_name()
@@ -384,7 +393,7 @@ fn supervise(
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let since = SystemTime::now();
     let mut child = command
-        .supervised(program, authorize)
+        .supervised(program, run, authorize)
         .inspect_err(|error| {
             if let Some(start) = &attempt {
                 start.not_started(error);

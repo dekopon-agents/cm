@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::Error;
 
+pub(crate) mod leftovers;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     Local,
@@ -178,13 +180,18 @@ impl Spec {
         Ok(command.spawn()?.id())
     }
 
+    /// With a `run`, what the command leaves running in any group ends when it does.
     pub(crate) fn supervised(
-        &self,
+        &mut self,
         shown: &str,
+        run: Option<leftovers::Run>,
         authorize: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Supervised, Error> {
         let (watch, group) =
             Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
+        if let Some(run) = &run {
+            run.mark(self);
+        }
         let mut command = self.command();
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         watch
@@ -196,6 +203,7 @@ impl Spec {
             child,
             watch,
             group,
+            left: run.map(|run| leftovers::Watch::new(run, group)),
         })
     }
 }
@@ -388,6 +396,7 @@ pub(crate) struct Supervised {
     child: Child,
     watch: Watcher,
     group: ProcessGroup,
+    left: Option<leftovers::Watch>,
 }
 
 pub(crate) enum Ran {
@@ -423,6 +432,7 @@ impl Supervised {
             mut child,
             mut watch,
             group,
+            mut left,
         } = self;
         let mut stdout = HarnessPipe(child.stdout.take());
         // The two lease tests can advance to the cutoff once their workers are ready.
@@ -433,6 +443,9 @@ impl Supervised {
                 nonblocking(pipe.as_fd())?;
             }
             loop {
+                if let Some(left) = &mut left {
+                    left.look();
+                }
                 if let Some(path) = cancellation
                     && path.try_exists()?
                 {
@@ -472,6 +485,9 @@ impl Supervised {
                     0
                 }
             };
+            if let Some(left) = &mut left {
+                left.look_now();
+            }
             if let Err(cause) = group.signal(Signal::Term)
                 && cause.raw_os_error() != Some(libc::ESRCH)
             {
@@ -479,18 +495,21 @@ impl Supervised {
                 eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
             }
             let grace_end = Instant::now() + grace();
-            let mut left = queued;
-            while left > 0 {
-                let count = stdout.forward(left, &mut output);
+            let mut unread = queued;
+            while unread > 0 {
+                let count = stdout.forward(unread, &mut output);
                 if count == 0 {
                     break;
                 }
-                left -= count;
+                unread -= count;
             }
             output(HarnessOutput::Cutoff);
             stdout.drain(grace_end, true, &mut output);
         }
         let ended = Instant::now();
+        if let Some(left) = &mut left {
+            left.count([child.id() as libc::pid_t, group.0]);
+        }
         let cleanup = watch.shutdown();
         if let Err(cause) = &cleanup {
             eprintln!("cm work: cleaning up the process group: {cause}");
@@ -499,6 +518,9 @@ impl Supervised {
             }
         }
         let reaped = reap_before(&mut child, Instant::now() + REAP);
+        if let Some(left) = left {
+            left.end();
+        }
         let drain_end = Instant::now() + drain;
         match observed {
             Ok(ran) => {
@@ -724,9 +746,20 @@ impl From<Failure> for crate::error::Error {
 
 #[derive(Debug)]
 pub(crate) enum CleanupError {
-    CheckedGroup { signal: Signal, cause: io::Error },
-    SentSignal { signal: Signal, cause: io::Error },
+    CheckedGroup {
+        signal: Signal,
+        cause: io::Error,
+    },
+    SentSignal {
+        signal: Signal,
+        cause: io::Error,
+    },
     Reaping(io::Error),
+    Looking(io::Error),
+    StillRunning {
+        left: usize,
+        cause: Option<io::Error>,
+    },
 }
 
 impl fmt::Display for CleanupError {
@@ -737,6 +770,11 @@ impl fmt::Display for CleanupError {
             }
             Self::SentSignal { signal, cause } => write!(f, "sending {signal:?} to group: {cause}"),
             Self::Reaping(cause) => write!(f, "reaping child: {cause}"),
+            Self::Looking(cause) => write!(f, "looking for what the worker left: {cause}"),
+            Self::StillRunning { left, cause } => {
+                write!(f, "{left} the worker left still running after KILL")?;
+                cause.iter().try_for_each(|cause| write!(f, ": {cause}"))
+            }
         }
     }
 }
@@ -1088,91 +1126,30 @@ impl ProcessGroup {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    #[allow(
-        unsafe_code,
-        reason = "verify a macOS group contains no live member after EPERM"
-    )]
     fn has_live_members(self) -> io::Result<bool> {
-        let mut capacity = 32;
-        loop {
-            let size = libc::c_int::try_from(capacity * size_of::<libc::pid_t>())
-                .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
-            let mut pids = vec![0; capacity];
-            // SAFETY: The buffer holds `size` bytes. cm still owns the unreaped
-            // group leader, which is included even if it is a zombie.
-            let count = unsafe { libc::proc_listpgrppids(self.0, pids.as_mut_ptr().cast(), size) };
-            if count <= 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for pid in pids.into_iter().take(count as usize) {
-                let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-                let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-                // SAFETY: The buffer can hold one proc_bsdinfo. A zero arg asks
-                // for live processes only. A full return initializes the buffer.
-                let read = unsafe {
-                    libc::proc_pidinfo(
-                        pid,
-                        libc::PROC_PIDTBSDINFO,
-                        0,
-                        info.as_mut_ptr().cast(),
-                        size,
-                    )
-                };
-                if read == size {
-                    // SAFETY: proc_pidinfo wrote the full record. Check the PGID
-                    // in case a PID was reused after taking the snapshot.
-                    if unsafe { info.assume_init() }.pbi_pgid == self.0 as u32 {
-                        return Ok(true);
-                    }
-                    continue;
-                }
-                let cause = io::Error::last_os_error();
-                if cause.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(cause);
-                }
-            }
-            if (count as usize) < capacity {
-                return Ok(false);
-            }
-            capacity *= 2;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn has_live_members(self) -> io::Result<bool> {
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            if !entry
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
-                continue;
-            }
-            let stat = match std::fs::read(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(cause) if ended(&cause) => continue,
-                Err(cause) => return Err(cause),
-            };
-            // The process name may contain spaces or parentheses. After its last
-            // closing parenthesis, stat contains state, parent PID and group ID.
-            let Some(fields) = stat.rsplit(|byte| *byte == b')').next() else {
-                continue;
-            };
-            let mut fields = fields.split(|byte| *byte == b' ').skip(1);
-            let state = fields.next();
-            let group = fields
-                .nth(1)
-                .and_then(|bytes| std::str::from_utf8(bytes).ok());
-            if !matches!(state, Some(b"Z" | b"X"))
-                && group.and_then(|group| group.parse::<libc::pid_t>().ok()) == Some(self.0)
-            {
+        for pid in self.members()? {
+            // Check the group in case a PID was reused after taking the snapshot.
+            if leftovers::Process::read(pid)?.is_some_and(|process| process.group == self.0) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Zombies too, and on Linux every process there is.
+    #[cfg(target_os = "linux")]
+    fn members(self) -> io::Result<Vec<libc::pid_t>> {
+        leftovers::pids()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code, reason = "list a macOS group's members")]
+    fn members(self) -> io::Result<Vec<libc::pid_t>> {
+        // SAFETY: The buffer holds `size` bytes. cm still owns the unreaped
+        // group leader, which is included even if it is a zombie.
+        leftovers::listed(32, |buffer, size| unsafe {
+            libc::proc_listpgrppids(self.0, buffer, size)
+        })
     }
 }
 

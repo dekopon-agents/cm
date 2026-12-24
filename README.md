@@ -915,6 +915,16 @@ pass. A launch with no log here is left alone, since another machine may be runn
 also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings
 don't give the lane's `worktrees`.
 
+When a worker's harness ends, on its own, at the lease cutoff or on a cancellation, `cm` ends
+every process the harness started that is still running, in other process groups too. If there
+were any, the launch's log says so in one line, with the launch, the card, how many and the
+programs' names. Two programs that others share stay: the compiler cache's
+`kache-engine daemon run` and Git's `git fsmonitor--daemon`. If the
+worker itself was killed, the loop does this on its next pass, whatever became of the worker's
+claim, and says so in its own log. That goes for an adjudicator too. `cm` finds the processes by
+`CM_HARNESS_RUN` in their environment, and while the harness runs by their parents and process groups.
+A service a worker is meant to leave behind has to be started by something else, such as `launchctl`.
+
 A worker with a finished result reads `main` and the pull request before it pushes a branch. If
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
 the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.

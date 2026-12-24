@@ -221,6 +221,11 @@ impl Record {
         }
     }
 
+    fn read(path: &Path) -> Result<Self, Error> {
+        let text = fs::read(path).map_err(|e| Error::io(path, e))?;
+        serde_json::from_slice(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    }
+
     fn of(&self, epoch: &Id, line: &types::YieldLine) -> bool {
         same(&self.epoch, epoch.as_str())
             && same(&self.card, &line.card)
@@ -261,9 +266,7 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
         else {
             continue;
         };
-        let text = fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        let record = serde_json::from_slice(&text)
-            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
+        let record = Record::read(&path)?;
         let log = logs.join(format!("{launch}.log"));
         starts.push(Started {
             launch: launch.to_owned(),
@@ -286,6 +289,23 @@ fn locked(log: &Path) -> Result<bool, Error> {
 }
 
 impl Table {
+    /// The card of a launch recorded here whose session has ended, and its log's lock.
+    pub(super) fn ended(&self, launch: &str) -> Result<Option<(String, fs::File)>, Error> {
+        let Some(logs) = self.logs.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(None);
+        };
+        // It comes from a process's environment, and becomes a path component.
+        let launch: Id = launch.parse().map_err(Error::Input)?;
+        let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
+            let lock = super::super::setup::lock_log(&super::log_path(logs, &launch))?;
+            Ok(lock.map(|lock| (record.card, lock)))
+        });
+        match ended {
+            Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(None),
+            ended => ended,
+        }
+    }
+
     /// Only a recorded launch can own a session. Its name becomes a path component.
     pub(super) fn sessions(&self, epoch: &Id) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
         let (Some(logs), Some(root)) = (&self.logs, &self.sessions) else {

@@ -402,14 +402,16 @@ fn a_command_of_no_known_harness_keeps_its_time_and_bytes() {
     );
 }
 
-/// A process that left the command's group can hold its output open after it has ended.
+/// A shared program the command started can hold its output open after it has ended.
 #[test]
 fn the_time_ends_with_the_command_and_not_with_its_output() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let script = r#"perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!;
-        open my $f, ">", ".cm/left" or die $!; close $f; sleep 4' &
+        chdir ".cm" or die $!; open my $f, ">", "daemon" or die $!;
+        print $f ": > left; sleep 4\n"; close $f;
+        exec { "/bin/sh" } "kache-engine", "daemon", "run"' &
 until [ -e .cm/left ]; do sleep 0.01; done
 echo '{"ask":"decision"}' > .cm/result.json"#;
     let began = std::time::Instant::now();

@@ -464,6 +464,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     };
     // Confirmed launches can finish setup even when either API read fails.
     mode.refresh_setups(events.as_ref().map_or(&[], |e| e.entries.as_slice()));
+    // Before the pass can return early, and before it reads which sessions stalled.
+    if let Mode::Loop(pass) = &mode {
+        pass.end_leftovers();
+    }
     // One reading of each account serves the whole pass, taken before its first start.
     let mut gates = repeat::Gates::new();
     let sessions = match &mut mode {

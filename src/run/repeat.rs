@@ -3102,17 +3102,22 @@ fn detach(
     model: Option<(&str, &Kit)>,
 ) -> Result<Launch, Error> {
     let log_path = log_path(logs, launch);
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| Error::io(&log_path, e))?;
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| Error::io(&log_path, e))
+    };
+    let log = open()?;
     // The worker inherits the lock on its log until it exits. A new loop
     // process can tell whether the worker is still setting up after a restart.
     // An unlocked log would tell the next pass this worker already exited.
     log.try_lock()
         .map_err(|error| Error::io(&log_path, error.into()))?;
-    let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
+    // Its harness, and what that leaves running, inherit its stderr. A clone would give them
+    // the lock too, and the worker would seem to live as long as they do.
+    let stderr = open()?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
     telemetry::runner_child(&mut command, model.map(|(account, _)| account));
     let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
