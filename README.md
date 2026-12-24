@@ -1037,6 +1037,8 @@ config_free = ["apps/example/policy/"]   # optional: config here merges without 
 row = "example-client"             # another [release.<name>] in these settings
 document = "openapi/api.json"      # the API document that client is built from, in its repository
 serves = "api/openapi.json"        # the API document this release serves, in its own
+line = "minClient: {client}"       # optional, with branch: raise the oldest accepted client
+branch = "pins/min-client-{client}"
 
 [[release.dekopon.deploy.after]]   # the live checks after Argo CD's, in order; there may be none
 kind = "http"
@@ -1081,7 +1083,8 @@ at the tag it would deploy, and compares them as `cm api check` does: every rout
 is served, and it can read every answer. Until then it logs why and looks again next pass, and a
 newer release of either row is judged in its turn. While there is no such release, or a document
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
-rollback waits for no client.
+rollback waits for no client. With `line` and `branch` too, the loop also
+[raises the oldest client the app accepts](#raising-the-oldest-accepted-client).
 
 After the merge, the live check, within 30 minutes of looking from the pull request's
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
@@ -1170,6 +1173,44 @@ A rollback that fails, before its merge or at its live check, is not tried again
 is deployed for that release. A release that was rolled back is never deployed again; the next
 release supersedes it. The one line posted names the failed release and step, the release put back,
 the rollback's live check result and both merge commits.
+
+##### Raising the oldest accepted client
+
+An app can refuse clients older than a version its pin file names. With `line` and `branch` in the
+`client` table, the loop raises that version in a deploy of its own, which changes that line alone.
+Both keys hold `{client}`, the version, and one without the other is refused at startup. A cm older
+than the two keys refuses settings that have them, so upgrade the loop's cm before adding them.
+
+A release's own deploy never touches the line, so leave it out of `lines`. The loop is a client of
+the app too: raised before the loop runs that client, the line would have the app refuse the loop
+itself. So this only means something when `row` releases the cm the loop runs.
+
+`{client}` is the oldest release of `row` that reads the deployed release's document, as does every
+release after it, compared as above. Every tag of the row that has a GitHub release counts, one cut
+by hand too. When the newest release cannot read the document there is no value, and nothing
+happens. The raise opens when all of these hold:
+
+- no deploy of this row is in flight, its newest ready release was deployed, and the newest deploy
+  passed its live check. `deploy.json` records that since cm has this raise: a release deployed by
+  an older cm counts as not passed, so the first raise comes after the next release;
+- `main`'s pin file still holds that release's pin lines, and exactly one line like `line`, with an
+  older version. The line never goes down;
+- the loop first ran `{client}` or newer at least six hours ago and nothing older since, so the
+  workers it started on an older version have finished. `deploy.json` keeps the time under `ran`
+  while the row has a `client` table, and a restart or a handoff to a newer cm does not start it
+  again.
+
+Until then each pass logs why not, and that wait is never a stalled deploy. The raise goes through
+the same workflow, render check, merge and live check, with the deployed release's own values in
+their holes. The app's version and image do not change: what shows the new line is live is Argo CD
+comparing the app with it (step 2). The deploy repository's workflow must take the branch, and a
+lower version in the line when `rollback` is set.
+
+When its live check fails, the line its merge replaced goes back the same way, with `rollback =
+true`. When `main` no longer holds the raised line, nothing is put back. A raise that failed is not
+tried again until `{client}` changes. `deploy.json` keeps raises under `raised`, by client version,
+apart from the releases in `ended`, and the status file lists a failed one with the client's version.
+A release that becomes ready during a raise is deployed once the raise ended.
 
 ##### Config a release needs
 
