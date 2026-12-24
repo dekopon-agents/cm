@@ -311,16 +311,9 @@ fn a_killed_ship_is_given_back() {
     given_back(&api);
 }
 
-const FORGE: &str = r#"case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#;
-
 /// A finished build whose worker ended while the API was down: its folder's saved report.
 fn unsent(rig: &Rig) -> (StandIn, PathBuf) {
-    tool(&rig.path("bin"), "gh", FORGE);
+    tool(&rig.path("bin"), "gh", &format!("{REST}{OPENS_ONE}"));
     tool(
         &rig.path("bin"),
         "harness",

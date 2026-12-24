@@ -123,15 +123,6 @@ impl Named {
     }
 }
 
-/// The owner and name a remote's URL ends in: `https://host/o/r.git`, `git@host:o/r`, a path.
-pub(super) fn repository_of(url: &str) -> String {
-    let url = url.trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    let mut parts = url.rsplit(['/', ':']);
-    let name = parts.next().unwrap_or_default();
-    format!("{}/{name}", parts.next().unwrap_or_default())
-}
-
 /// One note the script writes, read back. Each names the forge's own ids.
 enum Note<'a> {
     /// Before the enqueue: the newest removal the read before it showed, so only another
@@ -320,7 +311,7 @@ enum Flow {
 }
 
 fn wrong_repository(url: &str, repo: &str) -> Option<String> {
-    let origin = repository_of(url);
+    let origin = worktree::repository_of(url);
     (!origin.eq_ignore_ascii_case(repo)).then(|| format!(
         "the checkout's origin is {origin}, not the claim's repository {repo}: the caller named the wrong folder"
     ))
@@ -1332,22 +1323,6 @@ impl<'a> Pass<'a> {
                 "{why}; the merge queue dropped the pull request ({drop}), and this pass ended before it could enqueue the head again"
             ))),
             _ => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_remote_names_its_repository_in_every_form() {
-        for url in [
-            "https://github.com/o/r.git",
-            "https://github.com/o/r",
-            "git@github.com:o/r.git",
-            "ssh://git@github.com/o/r/",
-            "/tmp/forge/o/r.git",
-        ] {
-            assert_eq!(super::repository_of(url), "o/r", "{url}");
         }
     }
 }

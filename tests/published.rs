@@ -1191,7 +1191,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             scene.local_commit(&scene.work, "card, second");
             scene.shape(&scene.work, shape, &first);
             let bin = scene.root.join("bin");
-            tool(&bin, "gh", GH);
+            tool(&bin, "gh", &format!("{REST}{OPENS_ONE}"));
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
             let mut env = vec![("PATH", path.as_str())];
             if shape == S::PagerInUse {
@@ -1547,14 +1547,6 @@ fn cm_env(url: &str, tokens: &Path, env: &[(&str, &str)], args: &[&str]) -> Outp
         .output()
         .unwrap()
 }
-
-/// A pull request stand-in: none open, one opened, and that one's head is the worktree's.
-const GH: &str = r#"case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#;
 
 /// The pinned plumbing diff from the merge base to `HEAD`, through `git patch-id
 /// --verbatim`, by the shell, of the stored objects: no replacement, no `textconv`, no

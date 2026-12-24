@@ -1042,6 +1042,8 @@ A worker with a finished result reads `main` and the pull request before it push
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
 the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
 If the card is cancelled in the meantime, it pushes and reports nothing.
+It finds, reads, opens and edits the pull request through the REST API of the host `origin` names,
+with `gh api`, so it also submits from a machine whose GitHub proxy refuses GraphQL.
 
 When a loop pass sees a card cancellation, it asks that card's worker to stop, even
 after a loop restart. The harness gets the same five-second grace period as at lease

@@ -1882,8 +1882,8 @@ async fn worked(
             let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
             let listed = bounds
                 .reread(|| match target.pull {
-                    Some(number) => worktree::adopted(dir, &repo.shown, number, name).map(Some),
-                    None => worktree::proposed(dir, &repo.shown, name, &head),
+                    Some(number) => worktree::adopted(dir, &repo, number, name).map(Some),
+                    None => worktree::proposed(dir, &repo, name, &head),
                 })
                 .await?;
             if merge.is_some() && listed.is_none() {
@@ -1895,7 +1895,7 @@ async fn worked(
             worktree::unleaked(dir, &tip, &head)?;
             // `reread` has just looked for a cancellation, so the push needs no look of its own.
             worktree::push_to(dir, &repo, name, &head, start)?;
-            let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
+            let pull = worktree::opened(dir, &repo, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
                     head: head.to_string(),

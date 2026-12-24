@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::PathBuf;
 
 use super::super::HOUR;
-use super::super::ship::{Merged, commit_tree, merged, repository_of};
+use super::super::ship::{Merged, commit_tree, merged};
 use super::super::wait::one_line;
 use super::{Config, MERGE, SHIP};
 use crate::api::types::{CardLine, EventView, LaneDemand, Logged, RevisionBody, StateWord};
@@ -156,7 +156,10 @@ impl<'a> Landing<'a> {
             Error::Input(format!("{} is not a pull request's address", body.pull))
         })?;
         let head = Oid::parse(&body.head).map_err(Error::Input)?;
-        Ok((repository_of(repository).to_ascii_lowercase(), head))
+        Ok((
+            worktree::repository_of(repository).to_ascii_lowercase(),
+            head,
+        ))
     }
 
     fn clash(&mut self, waiting: &str) -> Result<Option<Clash>, Error> {

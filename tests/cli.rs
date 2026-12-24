@@ -2592,21 +2592,17 @@ fn the_pull_request_reported_is_the_one_whose_head_was_pushed_here() {
     tool(
         &bin,
         "gh",
-        r#"fork=https://forge.example.invalid/fork/r/pull/9
-ours=https://forge.example.invalid/o/r/pull/1
-case "$1 $2" in
-"pr list")
-  case "$*" in *--jq*) echo "$fork"; exit 0 ;; esac
-  h=$(git rev-parse HEAD)
-  printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":true,"state":"OPEN"},' "$fork" "$h"
-  printf '{"url":"https://forge.example.invalid/o/r/pull/8","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"},' 0123456789abcdef0123456789abcdef01234567
-  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}]\n' "$ours" "$h" ;;
-"pr view")
-  [ "$3" = "$ours" ] || exit 1
-  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"old","body":"old"}\n' "$ours" "$(git rev-parse HEAD)" ;;
-"pr edit") [ "$3" = "$ours" ] ;;
+        &format!(
+            r#"{REST}
+h=$(git rev-parse HEAD)
+case $call in
+list)
+  echo "[$(from='{{"full_name":"fork/r"}}'; pull 9 "$h" OPEN),"
+  echo "$(pull 8 0123456789abcdef0123456789abcdef01234567 OPEN),$(pull 1 "$h" OPEN)]" ;;
+read|edit) [ "$number" = 1 ] && pull 1 "$h" OPEN ;;
 *) exit 1 ;;
-esac"#,
+esac"#
+        ),
     );
     let out = cm_with_path(
         &api.url,
@@ -2623,7 +2619,11 @@ esac"#,
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(!text(&out).1.contains("gh pr edit"), "{:?}", text(&out));
+    assert!(
+        !text(&out).1.contains("could not update"),
+        "{:?}",
+        text(&out)
+    );
     let sent = api.requests().last().unwrap().json();
     assert_eq!(
         sent["revision"]["pull"],
@@ -2958,8 +2958,7 @@ fn a_judged_tag_is_refused_before_the_worktree_is_reset() {
     assert!(work.join("untracked.txt").exists());
 }
 
-/// Pu2, Pu3, Pu7, Pu10 and V4 to V6 (G5): the list and the create name origin's repository
-/// and take up to 1000; the pull request is accepted only from a read that says it is open;
+/// Pu2, Pu3, Pu7, Pu10 and V4 to V6 (G5): the list and the create name origin's repository; the pull request is accepted only from a read that says it is open;
 /// and two push URLs name no one repository.
 #[test]
 fn every_forge_call_names_origin_and_only_an_open_pull_request_is_reported() {
@@ -2987,22 +2986,17 @@ fn every_forge_call_names_origin_and_only_an_open_pull_request_is_reported() {
         &bin,
         "gh",
         &format!(
-            r#"case "$1 $2" in
-"pr list"|"pr create")
-  case " $* " in *" -R {origin} "*) ;; *) echo "no -R origin: $*" >&2; exit 1 ;; esac ;;
-esac
-case "$1 $2" in
-"pr list")
-  case " $* " in *" --limit 1000 "*) ;; *) exit 1 ;; esac
-  if [ -e '{listed}' ]; then
-    printf '[{{"url":"https://forge.example.invalid/o/r/pull/2","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(git rev-parse HEAD)"
-  else echo '[]'; fi ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s","title":"old","body":"old"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
-"pr edit") echo "$*" >> '{edits}' ;;
+            r#"{REST}
+case "$2" in "repos/$(basename '{root}')/origin/pulls"*) ;; *) echo "not origin: $*" >&2; exit 1 ;; esac
+h=$(git rev-parse HEAD)
+case $call in
+list) if [ -e '{listed}' ]; then echo "[$(pull 2 "$h" OPEN)]"; else echo '[]'; fi ;;
+open) pull 1 "$h" OPEN ;;
+read) pull "$number" "$h" "$(cat '{state}')" ;;
+edit) echo "$*" >> '{edits}' ;;
 *) exit 1 ;;
 esac"#,
-            origin = origin.display(),
+            root = dir.path().display(),
             state = dir.path().join("state").display(),
             listed = dir.path().join("listed").display(),
             edits = dir.path().join("edits").display(),
@@ -3191,7 +3185,7 @@ fn a_gate_claim_submits_nothing_even_with_a_named_commit() {
 }
 
 /// A pull-request card claimed into a fresh worktree, with work left uncommitted, and a
-/// `gh` stand-in that logs every call to `gh.log` and runs `script`.
+/// `gh` stand-in that logs every call to `gh.log` and runs [`REST`] and `script`.
 fn pull_claimed(
     dir: &std::path::Path,
     script: &str,
@@ -3214,7 +3208,7 @@ fn pull_claimed(
     tool(
         &bin,
         "gh",
-        &format!("echo \"$*\" >> '{}'\n{script}", log.display()),
+        &format!("echo \"$*\" >> '{}'\n{REST}{script}", log.display()),
     );
     (api, work, tokens, bin)
 }
@@ -3254,16 +3248,18 @@ fn submit_pull(
 /// new commit before the push.
 const RECORD_EDIT: &str = r#"
   pushed=$(git --git-dir="$(git remote get-url origin)" rev-parse "refs/heads/$(git branch --show-current)") || exit 1
-  printf '%s\0' "$pushed" "$@" >> "$0.edits""#;
+  printf '%s\0' "$pushed" "$number" "$(cat "$0.edit")" >> "$0.edits"
+  pull "$number" "$pushed" OPEN"#;
 
-fn one_edit(bin: &std::path::Path, head: &str, url: &str, title: &str, body: &str) {
-    assert_eq!(
-        std::fs::read_to_string(bin.join("gh.edits")).unwrap(),
-        [
-            head, "pr", "edit", url, "--title", title, "--body", body, ""
-        ]
-        .join("\0")
-    );
+/// Pull request `number` was edited once, with `head` pushed, to `title` and `body`.
+fn one_edit(bin: &std::path::Path, head: &str, number: &str, title: &str, body: &str) {
+    let edits = std::fs::read_to_string(bin.join("gh.edits")).unwrap();
+    let [pushed, edited, sent, ""] = edits.split('\0').collect::<Vec<_>>()[..] else {
+        panic!("not one edit: {edits}");
+    };
+    assert_eq!((pushed, edited), (head, number));
+    let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+    assert_eq!(sent, json!({"title": title, "body": body}));
 }
 
 #[test]
@@ -3272,24 +3268,19 @@ fn a_resubmission_refreshes_the_pull_request_once_after_the_push() {
     let url = "https://forge.example.invalid/o/r/pull/1";
     let script = format!(
         r#"h=$(git rev-parse HEAD)
-case "$1 $2" in
-"pr list")
-  if [ -f "$0.open" ]; then
-    printf '[{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(cat "$0.open")"
-  else echo '[]'; fi ;;
-"pr create") echo "$h" > "$0.open"; echo {url} ;;
-"pr view")
-  fields=',"title":"First","body":"First"'
+case $call in
+list) if [ -f "$0.head" ]; then echo "[$(pull 1 "$(cat "$0.head")" OPEN)]"; else echo '[]'; fi ;;
+open) echo "$h" > "$0.head"; pull 1 "$h" OPEN ;;
+read)
+  title='"First"' body='"First"'
   if [ -f "$0.edits" ] && [ ! -f "$0.caught-up" ]; then
-    h=$(cat "$0.open")
+    h=$(cat "$0.head")
     touch "$0.caught-up"
   elif [ -f "$0.edits" ]; then
-    fields=',"title":"Second try","body":"Second try\n\nTwo tests passed.\n"'
+    title='"Second try"' body='"Second try\n\nTwo tests passed.\n"'
   fi
-  case ",$5," in *,title,*) ;; *) fields='' ;; esac
-  case ",$5," in *,body,*) ;; *) fields='' ;; esac
-  printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"%s}}\n' "$3" "$h" "$fields" ;;
-"pr edit") {RECORD_EDIT} ;;
+  pull "$number" "$h" OPEN ;;
+edit) {RECORD_EDIT} ;;
 *) exit 1 ;;
 esac"#
     );
@@ -3314,11 +3305,11 @@ esac"#
     submit(&next, "launch-2", summary);
     let head = sh(&work, &["rev-parse", "HEAD"]);
     assert_ne!(head, first);
-    one_edit(&bin, &head, url, "Second try", summary);
+    one_edit(&bin, &head, "1", "Second try", summary);
     // On retry the first view still shows the old commit and description.
     submit(&next, "launch-2", summary);
     assert!(bin.join("gh.caught-up").exists());
-    one_edit(&bin, &head, url, "Second try", summary);
+    one_edit(&bin, &head, "1", "Second try", summary);
 }
 
 #[test]
@@ -3326,22 +3317,24 @@ fn a_failed_pull_request_edit_is_printed_and_the_submission_is_registered() {
     for (title, body, failure, reason) in [
         (
             "Old",
-            "New",
+            r#""New""#,
             "echo 'edit refused by forge' >&2; exit 1",
             "edit refused by forge",
         ),
-        ("New", "Old", "exit 2", "exit status: 2"),
-        ("Old", "Old", "kill -TERM $$", "signal: 15"),
-        ("Old", "Old", "kill -KILL $$", "signal: 9"),
+        ("New", r#""Old""#, "exit 2", "exit status: 2"),
+        ("New", "null", "exit 2", "exit status: 2"),
+        ("Old", r#""Old""#, "kill -TERM $$", "signal: 15"),
+        ("Old", r#""Old""#, "kill -KILL $$", "signal: 9"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let url = "https://forge.example.invalid/o/r/pull/2";
         let script = format!(
-            r#"pull=$(printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"{title}","body":"{body}"}}' "$(git rev-parse HEAD)")
-case "$1 $2" in
-"pr list") echo "[$pull]" ;;
-"pr view") echo "$pull" ;;
-"pr edit") {failure} ;;
+            r#"title='"{title}"' body='{body}'
+found=$(pull 2 "$(git rev-parse HEAD)" OPEN)
+case $call in
+list) echo "[$found]" ;;
+read) echo "$found" ;;
+edit) {failure} ;;
 *) exit 1 ;;
 esac"#
         );
@@ -3349,7 +3342,10 @@ esac"#
         let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "New");
         assert!(out.status.success(), "{:?}", text(&out));
         let err = text(&out).1;
-        assert!(err.contains("gh pr edit") && err.contains(reason), "{err}");
+        assert!(
+            err.contains("/pulls/2 --method PATCH: ") && err.contains(reason),
+            "{err}"
+        );
         let sent = api.requests();
         assert_eq!(sent.len(), 2);
         assert!(sent[1].path.ends_with("/result"));
@@ -3361,6 +3357,153 @@ esac"#
     }
 }
 
+/// A branch's first pull request is opened by one REST call against the repository's default
+/// branch, with its title and description on standard input alone.
+#[test]
+fn a_new_pull_request_is_opened_over_rest_against_the_default_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+    let summary = "A \"quoted\" title\n\nTwo tests\npassed.\n";
+    let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", summary);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = std::fs::read(bin.join("gh.open")).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(
+        sent,
+        json!({"title": "A \"quoted\" title", "body": summary,
+            "head": "card/demo/card-1", "base": "trunk"})
+    );
+    let owner = dir.path().file_name().unwrap().to_str().unwrap();
+    let at = format!("api repos/{owner}/origin");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("gh.log")).unwrap(),
+        format!(
+            "{at}/pulls --method GET --hostname localhost -f head={owner}:card/demo/card-1 -f state=all -f per_page=100\n\
+             {at} --method GET --hostname localhost\n\
+             {at}/pulls --method POST --hostname localhost --input -\n\
+             {at}/pulls/1 --method GET --hostname localhost\n"
+        )
+    );
+}
+
+/// Every call goes to the host origin names, though `GH_HOST` names another: that one learns
+/// neither the repository nor the pull request's text.
+#[test]
+fn every_rest_call_goes_to_origins_host_whatever_gh_host_says() {
+    for (listed, last) in [("", "open"), (r#"$(pull 1 "$h" OPEN)"#, "edit")] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"h=$(git rev-parse HEAD)
+case $call in
+list) echo "[{listed}]" ;;
+open|read|edit) pull 1 "$h" OPEN ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        // Reaches the `origin.git` beside the worktree under another host's name.
+        tool(
+            &bin,
+            "ssh-here",
+            "for asked; do :; done\nexec sh -c \"$asked\"",
+        );
+        let origin = dir.path().join("origin.git");
+        let url = format!("git@ghe.example.invalid:{}", origin.display());
+        sh(&work, &["remote", "set-url", "origin", &url]);
+        let out = common::cm_command()
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("GIT_SSH_COMMAND", bin.join("ssh-here"))
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GH_HOST", "other.example.invalid")
+            .args(["submit", "--worktree", work.to_str().unwrap()])
+            .args(["--launch", "launch-1", "--summary", "s"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{last}: {:?}", text(&out));
+        assert!(bin.join(format!("gh.{last}")).exists(), "{last}");
+        let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
+        for call in calls.lines() {
+            assert!(
+                call.contains(" --hostname ghe.example.invalid"),
+                "{last}: {call}"
+            );
+        }
+    }
+}
+
+/// An answer that is not UTF-8 is one that does not read, never a description with its bytes
+/// replaced.
+#[test]
+fn a_pull_request_that_is_not_utf_8_stops_the_submit_before_the_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"[ $call = list ] || exit 1
+body=$(printf '"\377"'); echo "[$(pull 1 "$(git rev-parse HEAD)" OPEN)]""#;
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), script);
+    let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "s");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    assert!(said.contains("its answer does not read"), "{said}");
+    assert_eq!(card_branches(dir.path()), "", "nothing was pushed");
+}
+
+/// Of a branch's pull requests the submit takes the open one, though a merged one is newer. A
+/// merged one is no person's close, and one whose fork was deleted is from another repository:
+/// neither stops the submit from opening the card's own.
+#[test]
+fn only_an_open_pull_request_from_this_repository_is_the_cards() {
+    for (listed, taken) in [
+        (r#"$(pull 3 "$h" MERGED),$(pull 2 "$h" OPEN)"#, 2),
+        (r#"$(pull 3 "$h" MERGED)"#, 1),
+        (r#"$(from=null; pull 3 "$h" CLOSED)"#, 1),
+        (r#"$(from=null; pull 3 "$h" OPEN)"#, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"h=$(git rev-parse HEAD) title='"s"' body='"s"'
+case $call in
+list) echo "[{listed}]" ;;
+open) pull 1 "$h" OPEN ;;
+read) pull "$number" "$h" OPEN ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "s");
+        assert!(out.status.success(), "{listed}: {:?}", text(&out));
+        assert_eq!(
+            api.requests().last().unwrap().json()["revision"]["pull"],
+            format!("https://forge.example.invalid/o/r/pull/{taken}"),
+            "{listed}"
+        );
+        assert_eq!(bin.join("gh.open").exists(), taken == 1, "{listed}");
+    }
+}
+
+/// `gh api` prints only `Validation Failed` for a 422. cm adds what the answer says was invalid.
+#[test]
+fn a_refused_pull_request_says_what_was_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"[ $call != list ] || { echo '[]'; exit 0; }
+echo '{"message":"Validation Failed","errors":[{"message":"No commits between trunk and x"}],"status":"422"}'
+echo 'gh: Validation Failed (HTTP 422)' >&2
+exit 1"#;
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), script);
+    let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "s");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    assert!(
+        said.contains("/pulls --method POST: gh: Validation Failed (HTTP 422): ")
+            && said.contains("No commits between trunk and x"),
+        "{said}"
+    );
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
 /// In2, Fg6, Fg11 (K1, K5): a pull-request card's submit reads `--usage`, asks the forge's
 /// list, fetches main and takes the patch id, all before the card's branch is pushed.
 #[test]
@@ -3368,7 +3511,7 @@ fn a_pull_request_card_pushes_nothing_before_the_list_and_the_patch_id() {
     for (what, gh_script, git_fails) in [
         ("--usage x", "exit 1", false),
         (
-            "gh pr list",
+            "/origin/pulls --method GET: HTTP 401",
             "echo 'HTTP 401: Bad credentials' >&2; exit 1",
             false,
         ),
@@ -3425,33 +3568,25 @@ fn a_token_in_the_push_url_is_never_printed_or_passed_on() {
     let refuse = format!(
         "case \"$*\" in *{token_text}*) echo 'a secret in my arguments' >&2; exit 3 ;; esac"
     );
-    let view = |cross: &str| {
-        format!(
-            r#"printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":{cross},"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)""#
-        )
-    };
     let states = [
         (
-            "gh pr list -R file://localhost/",
-            "\"pr list\") echo 'HTTP 401: Bad credentials' >&2; exit 1 ;;".to_owned(),
+            "/origin/pulls --method GET: HTTP 401",
+            "list) echo 'HTTP 401: Bad credentials' >&2; exit 1 ;;",
         ),
         (
-            "gh pr create -R file://localhost/",
-            "\"pr list\") echo '[]' ;;\n\"pr create\") echo 'HTTP 422' >&2; exit 1 ;;".to_owned(),
+            "/origin/pulls --method POST: HTTP 422",
+            "list) echo '[]' ;;\nopen) echo 'HTTP 422' >&2; exit 1 ;;",
         ),
         (
             "from another repository than file://localhost/",
-            format!(
-                "\"pr list\") echo '[]' ;;\n\"pr create\") echo https://forge.example.invalid/o/r/pull/1 ;;\n\"pr view\") {} ;;",
-                view("true")
-            ),
+            "list) echo '[]' ;;\nopen|read) from=null; pull 1 \"$(git rev-parse HEAD)\" OPEN ;;",
         ),
-        ("2 push URLs", "*) exit 1 ;;".to_owned()),
-        ("no gh at all", String::new()),
+        ("2 push URLs", "*) exit 1 ;;"),
+        ("no gh at all", ""),
     ];
     for (what, cases) in states {
         let dir = tempfile::tempdir().unwrap();
-        let script = format!("{refuse}\ncase \"$1 $2\" in\n{cases}\n*) exit 1 ;;\nesac");
+        let script = format!("{refuse}\ncase $call in\n{cases}\n*) exit 1 ;;\nesac");
         let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
         let origin = dir.path().join("origin.git");
         let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
@@ -3510,14 +3645,14 @@ fn a_token_in_the_push_url_is_never_printed_or_passed_on() {
             );
         }
         let want = match what {
-            "no gh at all" => "gh pr list -R file://localhost/",
+            "no gh at all" => "/origin/pulls --method GET: ",
             what => what,
         };
         assert!(stderr.contains(want), "{what}: {stderr}");
     }
 }
 
-/// R7-1: a pull-request card's branch goes to the one push URL read before `gh pr list`,
+/// R7-1: a pull-request card's branch goes to the one push URL read before the list,
 /// though a second push URL is added to origin while the list is asked, and that URL's
 /// credentials are in no argument cm gives Git.
 #[test]
@@ -3534,15 +3669,11 @@ fn a_pull_request_card_pushes_only_to_the_url_it_read_before_the_list() {
     let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
     let other = format!("file://other:{token_text}@localhost{}", second.display());
     let script = format!(
-        r#"case "$1 $2" in
-"pr list")
+        r#"if [ $call = list ]; then
   '{real}' config --add remote.origin.pushurl '{url}'
   '{real}' config --add remote.origin.pushurl '{other}'
-  echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#
+fi
+{OPENS_ONE}"#
     );
     let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
     sh(
@@ -3585,15 +3716,6 @@ esac"#
     let (stdout, stderr) = text(&out);
     assert!(!stdout.contains(token_text) && !stderr.contains(token_text));
 }
-
-/// The `gh` stand-in for a pull-request card whose list is empty: it opens one pull request
-/// and reports it open at the worktree's `HEAD`.
-const OPENS_ONE: &str = r#"case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#;
 
 /// R8-1, R8-2 and R8-3: a pull-request card's branch is pushed as `origin`, so origin's
 /// `pre-push` hook sees the name `origin` and origin's `receivepack` runs, and to exactly the
@@ -3778,18 +3900,15 @@ fn a_pull_request_card_pushes_through_origins_proxy() {
 
 /// R9-1: a `git -c remote.origin.pushurl=` above cm (a Git alias that runs it), which Git
 /// passes on in `GIT_CONFIG_PARAMETERS`, does not clear the push's placeholder: the branch
-/// goes to the URL read before `gh pr list`, though origin's URL changes while it is asked.
+/// goes to the URL read before the list, though origin's URL changes while it is asked.
 #[test]
 fn a_pull_request_card_pushes_to_the_url_it_read_under_an_inherited_reset() {
     let dir = tempfile::tempdir().unwrap();
     let origin = dir.path().join("origin.git");
     let second = dir.path().join("second.git");
-    let script = OPENS_ONE.replace(
-        "\"pr list\") echo '[]' ;;",
-        &format!(
-            "\"pr list\") git config remote.origin.url '{}'; echo '[]' ;;",
-            second.display()
-        ),
+    let script = format!(
+        "[ $call != list ] || git config remote.origin.url '{}'\n{OPENS_ONE}",
+        second.display()
     );
     let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
     sh(
@@ -4772,17 +4891,21 @@ fn a_repeated_claim_keeps_the_floor_its_first_request_sent() {
 }
 
 /// A stand-in `gh` that answers a read of pull request 7 by its number as `state` from the
-/// branch `card/adopted`, any read by address as open at `HEAD`, and logs every call.
-fn adopted_gh(bin: &std::path::Path, state: &str, log: &std::path::Path) {
+/// branch `branch`, any read by address as open at `HEAD`, and logs every call.
+fn adopted_gh(
+    bin: &std::path::Path,
+    (state, from, branch): (&str, &str, &str),
+    log: &std::path::Path,
+) {
     tool(
         bin,
         "gh",
         &format!(
             r#"echo "$*" >> '{log}'
-case "$1 $2 $3" in
-"pr view 7") printf '{{"url":"https://forge.example.invalid/o/r/pull/7","headRefOid":"%s","isCrossRepository":false,"state":"{state}","headRefName":"card/adopted"}}\n' "$(git rev-parse HEAD)" ;;
-"pr view https"*) printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"{state}","title":"Old","body":"Old"}}\n' "$3" "$(git rev-parse HEAD)" ;;
-"pr edit "*) {RECORD_EDIT} ;;
+{REST}
+case "$call $number" in
+"read 7") from={from} branch={branch} title='"Old"' body='"Old"'; pull 7 "$(git rev-parse HEAD)" {state} ;;
+"edit 7") {RECORD_EDIT} ;;
 *) exit 1 ;;
 esac"#,
             log = log.display(),
@@ -4791,11 +4914,16 @@ esac"#,
 }
 
 /// Case table 13, Pl1: a card that adopts pull request 7 reads that one by its number before
-/// the push and after it, and never lists or opens another. Closed, it stops the submit with
-/// nothing pushed; open, its address is what the submit reports.
+/// the push and after it, and never lists or opens another. Closed, from a fork since deleted
+/// or from another branch, it stops the submit with nothing pushed; open, its address is what the submit reports.
 #[test]
 fn a_card_that_adopts_a_pull_request_never_opens_another() {
-    for state in ["CLOSED", "OPEN"] {
+    for (state, from, branch) in [
+        ("CLOSED", "$from", "card/adopted"),
+        ("OPEN", "null", "card/adopted"),
+        ("OPEN", "$from", "card/other"),
+        ("OPEN", "$from", "card/adopted"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(dir.path(), &[("src.txt", "a\n")]);
         let base = sh(&work, &["rev-parse", "HEAD"]);
@@ -4813,22 +4941,27 @@ fn a_card_that_adopts_a_pull_request_never_opens_another() {
         assert_eq!(sh(&work, &["branch", "--show-current"]), "card/adopted");
         std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
         let (bin, log) = (dir.path().join("bin"), dir.path().join("gh.log"));
-        adopted_gh(&bin, state, &log);
+        adopted_gh(&bin, (state, from, branch), &log);
         let summary = "Updated work\n\nTests passed.";
         let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", summary);
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
-            !calls.contains("pr create") && !calls.contains("pr list"),
+            calls.contains("/pulls/7 --method GET ") && !calls.contains("/pulls --method"),
             "{state}: {calls}"
         );
         let pushed = sh(&work, &["ls-remote", "origin", "refs/heads/card/adopted"]);
-        match state {
-            "CLOSED" => {
+        match (state, from, branch) {
+            ("CLOSED", ..) | (_, "null", _) | (.., "card/other") => {
                 assert!(!out.status.success());
                 let said = text(&out).1;
-                assert!(said.contains("#7") && said.contains("CLOSED"), "{said}");
+                assert!(said.contains("#7") && said.contains(state), "{said}");
+                let cross = format!(
+                    "from {branch} (from another repository: {})",
+                    from == "null"
+                );
+                assert!(said.contains(&cross), "{said}");
                 assert!(pushed.starts_with(&base), "nothing was pushed: {pushed}");
-                assert!(!calls.contains("pr edit"), "{calls}");
+                assert!(!calls.contains("PATCH"), "{calls}");
                 assert_eq!(api.requests().len(), 1, "only the claim reached the API");
             }
             _ => {
@@ -4838,7 +4971,7 @@ fn a_card_that_adopts_a_pull_request_never_opens_another() {
                 assert_eq!(sent["revision"]["pull"], url);
                 let head = sh(&work, &["rev-parse", "HEAD"]);
                 assert_ne!(head, base);
-                one_edit(&bin, &head, url, "Updated work", summary);
+                one_edit(&bin, &head, "7", "Updated work", summary);
             }
         }
     }
@@ -5177,25 +5310,16 @@ fn a_pull_request_a_person_closed_stops_the_submit_before_the_push() {
     let open = "https://forge.example.invalid/o/r/pull/4";
     for with_open in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let pull = |url: &str, state: &str| {
-            format!(
-                r#"{{"url":"{url}","headRefOid":"HEADOID","isCrossRepository":false,"state":"{state}"}}"#
-            )
-        };
-        let (all, open_only) = match with_open {
-            false => (format!("[{}]", pull(closed, "CLOSED")), "[]".to_owned()),
-            true => (
-                format!("[{},{}]", pull(closed, "CLOSED"), pull(open, "OPEN")),
-                format!("[{}]", pull(open, "OPEN")),
-            ),
+        let beside = if with_open {
+            r#",$(pull 4 "$h" OPEN)"#
+        } else {
+            ""
         };
         let script = format!(
-            r#"h=$(git rev-parse HEAD)
-case "$1 $2" in
-"pr list")
-  case " $* " in *" --state open "*) l='{open_only}' ;; *) l='{all}' ;; esac
-  printf '%s\n' "$l" | sed "s/HEADOID/$h/g" ;;
-"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"s","body":"s"}}\n' "$3" "$h" ;;
+            r#"h=$(git rev-parse HEAD) title='"s"' body='"s"'
+case $call in
+list) echo "[$(pull 3 "$h" CLOSED){beside}]" ;;
+read) pull "$number" "$h" OPEN ;;
 *) exit 1 ;;
 esac"#
         );
@@ -5215,7 +5339,7 @@ esac"#
             ],
         );
         let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
-        assert!(!calls.contains("pr create"), "{with_open}: {calls}");
+        assert!(!calls.contains("POST"), "{with_open}: {calls}");
         match with_open {
             false => {
                 assert!(!out.status.success(), "{:?}", text(&out));

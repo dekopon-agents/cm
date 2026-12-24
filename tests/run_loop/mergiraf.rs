@@ -43,8 +43,10 @@ case "$*" in
     if [ "$CHECKS" = none ]; then echo 'no checks reported on the branch' >&2; exit 1; fi
     echo "$CHECKS"
     exit 0 ;;
-"pr view "*title,body*) if [ "${UNREAD:-}" ] && ! [ -e "$HOME/told" ]; then echo 'not logged in' >&2; exit 1; fi ;;
-"pr edit "*) printf '%s\n' "$*" > "$HOME/edited"; exit 0 ;;
+esac
+case $call in
+list|read) if [ "${UNREAD:-}" ] && ! [ -e "$HOME/told" ]; then echo 'not logged in' >&2; exit 1; fi ;;
+edit) cp "$0.edit" "$HOME/edited"; pull "$number" 0 OPEN; exit 0 ;;
 esac
 "#;
 
@@ -105,7 +107,7 @@ fn scene(reviewed: &str, upstream: &str) -> Scene {
     let mut scene = Scene::of("lib.rs", [BEFORE, reviewed, upstream]);
     let bin = scene.rig.path("bin");
     tool(&bin, "mergiraf", MERGIRAF);
-    tool(&bin, "gh", &format!("{CHECKS}\n{FORGE}"));
+    tool(&bin, "gh", &format!("{REST}{CHECKS}\n{FORGE}"));
     scene.view = Some(seen(conflict(), &[]));
     let out = Command::new("git")
         .current_dir(scene.rig.path("work"))
@@ -181,11 +183,14 @@ fn cm_merges_two_functions_at_one_place_without_an_agent_even_while_main_moves()
         );
         // The pull request keeps its own title and body.
         let edited = home(&scene, "edited").unwrap();
+        let edited: Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(edited["title"], "Resolve the conflict");
+        let body = edited["body"].as_str().unwrap();
         for part in [
-            "--title Resolve the conflict --body Resolve the conflict\n\n## Merge with main\n",
+            "Resolve the conflict\n\n## Merge with main\n",
             "with mergiraf 0.20.0; Git alone conflicts in lib.rs",
         ] {
-            assert!(edited.contains(part), "{edited}");
+            assert!(body.contains(part), "{body}");
         }
         let [pushing, _] = attempt.notes.as_slice() else {
             panic!("{:?}", attempt.notes);
@@ -461,6 +466,17 @@ fn a_refused_submission_is_not_logged_as_merged_by_cm() {
     let attempt = merge(&scene, 1, "exit 1", &[("REFUSE", "yes")]);
     attempt.report("/result");
     assert!(attempt.said.is_empty(), "{:?}", attempt.said);
+}
+
+#[test]
+fn a_branch_with_no_pull_request_is_a_read_that_failed() {
+    let scene = scene(OURS, THEIRS);
+    let attempt = merge(&scene, 1, AGENT, &[("PULL_STATE", "MISSING")]);
+    attempt.report("/release");
+    assert_eq!(scene.tip(), scene.accepted);
+    let said = told_apart(&attempt, "goes to an agent: cm could not try mergiraf: ");
+    let why = format!("gh api repos/o/r/pulls --method GET: no pull request from {BRANCH}");
+    assert!(said.contains(&why), "{said}");
 }
 
 #[test]
