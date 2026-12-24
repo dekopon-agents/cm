@@ -1343,11 +1343,15 @@ moved, cm pushes once more. If it moved again, nothing is registered: run the co
 
 Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
 `<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
-lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
+lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`. `cm child`
+and `cm card create` both refuse a file whose first body line starting `Importance:` gives none of
+`must hold`, `should work`, `cheap guard` and `curiosity`. No such line means `should work`, and
+only the owner gives `must hold`.
 
 If the push lands and the registration doesn't, cm prints the commit. Run the command again with
 `--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
-a file on main is never edited. `--at` registers any file a commit on origin's main holds.
+a file on main is never edited. `--at` registers any file a commit on origin's main holds,
+its `Importance:` line alone checked.
 
 ### A card line refused twice
 

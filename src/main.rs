@@ -213,6 +213,10 @@ Example settings.toml prices in USD per million tokens
     /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
     /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
     /// is refused before anything is pushed.
+    ///
+    /// With or without `--at`, a body line starting `Importance:` must give `must hold` (only
+    /// the owner gives it), `should work`, `cheap guard` or `curiosity`. No line means
+    /// `should work`.
     #[command(
         after_help = "For example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
 --follows topic --file cards/rain/topic-2.md"
@@ -541,7 +545,9 @@ enum CardCommand {
     /// is filed on owner unless one is waiting.
     ///
     /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
-    /// card is refused, changing nothing.
+    /// card is refused, changing nothing. So is a body line starting `Importance:` that gives
+    /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
+    /// `curiosity`. No line means `should work`.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is

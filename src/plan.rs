@@ -9,7 +9,7 @@ mod sweep;
 mod trail;
 mod why;
 pub use first::first;
-pub(crate) use header::{Header, unfit};
+pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
 pub use preview::preview;
 pub use sweep::repin_behind;
@@ -194,7 +194,8 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
 }
 
 /// A card's registration: first the refusals of the line it says it is in counted, then its
-/// file's header checked, then the file pushed, or read at `at`, then the card created.
+/// file's header and Importance checked, then the file pushed, or read at `at`, then the card
+/// created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
@@ -238,24 +239,26 @@ pub async fn create_card(
     )?)
 }
 
-/// Refuses a new card's file whose header can't be read or names another card, before it is on
-/// main, where cm never changes it. A file with no header, or a header with no name, is the
-/// API's to judge.
+/// Refuses a new card's file whose header can't be read or names another card, or whose
+/// Importance is no level, before it is on main, where cm never changes it. A file with no
+/// header, or a header with no name, is the API's to judge.
 fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Error> {
-    let why = match Header::read(text) {
-        Err(Unheaded::Missing) => return Ok(()),
-        Err(why) => why.to_string(),
+    let unnamed = match Header::read(text) {
+        Err(Unheaded::Missing) => None,
+        Err(why) => Some(why.to_string()),
         Ok(header) => {
             let own = format!("cmrn:{epoch}:card/{card}");
-            match header.name.and_then(|name| header::misnamed(&name, &own)) {
-                Some(why) => why,
-                None => return Ok(()),
-            }
+            header.name.and_then(|name| header::misnamed(&name, &own))
         }
     };
-    Err(Error::Input(format!(
-        "{path}: {why}: nothing was pushed or registered"
-    )))
+    let whys: Vec<String> = unnamed.into_iter().chain(misjudged(text)).collect();
+    match whys.is_empty() {
+        true => Ok(()),
+        false => Err(Error::Input(format!(
+            "{path}: {}: nothing was pushed or registered",
+            whys.join("; ")
+        ))),
+    }
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
