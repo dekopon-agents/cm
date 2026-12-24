@@ -6196,9 +6196,9 @@ fn a_card_history_with_an_empty_opened_list_reads() {
     );
 }
 
-/// Every force carries what its caller read of the card: a release and a ship the lineage,
-/// generation and count of submissions, a cancel and a reset the lineage, so one read before
-/// a restore, a new claim or a submit is refused stale and never applied.
+/// Every force carries what its caller read of the card: a release, a ship, a resume and a
+/// continue the lineage, generation and count of submissions, a cancel and a reset the lineage,
+/// so one read before a restore, a new claim or a submit is refused stale and never applied.
 #[test]
 fn every_force_sends_what_it_read_of_the_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -6228,6 +6228,8 @@ fn every_force_sends_what_it_read_of_the_card() {
             vec!["--counter", "attempts"],
             json!({"lineage": "l-1"}),
         ),
+        ("resume", vec![], read.clone()),
+        ("continue", vec![], read.clone()),
     ] {
         let mut args = vec!["--epoch", "demo", "force", "--card", "card-1", form];
         args.extend(["--reason", "r"]);
@@ -6239,6 +6241,8 @@ fn every_force_sends_what_it_read_of_the_card() {
         assert_eq!(view.path, "/v1/epochs/demo/cards/card-1", "{form}");
         assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{form}");
         let body = force.json();
+        assert_eq!(body["form"], form, "{body}");
+        assert_eq!(body["reason"], "r", "{body}");
         for (key, value) in sent.as_object().unwrap() {
             assert_eq!(&body[key], value, "{form}: {key} in {body}");
         }
@@ -6249,6 +6253,41 @@ fn every_force_sends_what_it_read_of_the_card() {
                 "{form}: {body}"
             );
         }
+    }
+}
+
+#[test]
+fn a_resume_and_a_continue_need_a_reason_and_print_the_apis_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    for (form, code) in [("resume", "not_stopped"), ("continue", "not_ready")] {
+        let api = StandIn::start(move |req, _| match req.method.as_str() {
+            "GET" => (200, card_view(3, 2).to_string()),
+            _ => (409, problem(code, "card-1 can't go on")),
+        });
+        let args = ["--epoch", "demo", "force", "--card", "card-1", form];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(!out.status.success(), "{form}");
+        assert!(text(&out).1.contains("--reason"), "{:?}", text(&out));
+        assert!(api.requests().is_empty(), "{form}");
+
+        let out = cm(
+            &api.url,
+            dir.path(),
+            &[&args[..], &["--reason", "r"]].concat(),
+        );
+        assert!(!out.status.success(), "{form}");
+        let said = text(&out).1;
+        let refusal = format!("refused {code}: card-1 can't go on");
+        assert!(said.contains(&refusal), "{said}");
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2, "{form}");
+        let admin = std::fs::read_to_string(dir.path().join("demo/admin.jwt")).unwrap();
+        assert_eq!(
+            sent[1].header("authorization"),
+            Some(format!("Bearer {}", admin.trim()).as_str())
+        );
     }
 }
 

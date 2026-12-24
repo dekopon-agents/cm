@@ -168,6 +168,61 @@ fn a_swap_takes_no_reason() {
     );
 }
 
+const MODEL: &[&str] = &["card", "edit", "--card", "card-9", "--model"];
+
+#[test]
+fn a_model_edit_names_the_model_or_none_with_the_admin_token() {
+    let tokens = tokens();
+    let admin = std::fs::read_to_string(tokens.path().join("demo/admin.jwt")).unwrap();
+    for (name, sent) in [("model-b", json!("model-b")), ("default", Value::Null)] {
+        let api = api(view(), receipt("edited"));
+        let args = [MODEL, &[name]].concat();
+        let out = run(&api, tokens.path(), tokens.path(), &args);
+        assert!(out.status.success(), "{name}: {:?}", text(&out));
+        let writes = api.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path, format!("{CARD}/model"));
+        assert_eq!(
+            writes[0].header("authorization"),
+            Some(format!("Bearer {}", admin.trim()).as_str())
+        );
+        // The whole body: with `default` the key is there and null, not left out.
+        assert_eq!(
+            writes[0].json(),
+            json!({"model": sent, "edits": 3, "lineage": "l-1"})
+        );
+    }
+}
+
+#[test]
+fn a_model_edit_goes_alone_and_prints_the_apis_refusal() {
+    let tokens = tokens();
+    let sentence = "the card's lane does not list the model the card would name";
+    let api = api(view(), (409, problem("model_unlisted", sentence)));
+    let named = [MODEL, &["model-z"]].concat();
+    for extra in [
+        ["--reason", WHY],
+        ["--lane", "review"],
+        ["--swap", "card-2"],
+    ] {
+        let args = [&named[..], &extra].concat();
+        let out = run(&api, tokens.path(), tokens.path(), &args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert!(text(&out).1.contains("cannot be used with"), "{args:?}");
+    }
+    let out = run(&api, tokens.path(), tokens.path(), &MODEL[..4]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let choices = "<--lane <LANE>|--swap <SWAP>|--model <NAME>>";
+    assert!(text(&out).1.contains(choices), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+
+    let out = run(&api, tokens.path(), tokens.path(), &named);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    let refusal = format!("refused model_unlisted: {sentence}");
+    assert!(said.contains(&refusal), "{said}");
+}
+
 #[test]
 fn a_move_of_a_card_that_is_not_planned_prints_the_apis_sentence() {
     let tokens = tokens();

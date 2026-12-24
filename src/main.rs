@@ -352,7 +352,8 @@ Example settings.toml prices in USD per million tokens
     /// Template, rule and skill revisions.
     #[command(subcommand)]
     Revision(RevisionCommand),
-    /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
+    /// Release, ship, cancel, reset a counter of, resume or continue a card, with a reason
+    /// (admin and read tokens).
     Force(plan::ForceArgs),
     /// Put a daily copy back (admin token).
     #[command(
@@ -536,20 +537,26 @@ enum CardCommand {
         #[command(flatten)]
         said: line::Said,
     },
-    /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    /// Move a planned card to another lane, swap it with a card on its belt (plan, read), or
+    /// change which of its lane's models it names (admin, read).
     #[command(
-        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\""
+        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\"\n  cm card edit --card card-9 --model claude-opus-5-6",
+        group = clap::ArgGroup::new("change").required(true).args(["lane", "swap", "model"])
     )]
     Edit {
         #[arg(long)]
         card: Id,
-        #[arg(long, conflicts_with = "swap", required_unless_present = "swap")]
+        #[arg(long)]
         lane: Option<Id>,
         #[arg(long)]
         swap: Option<Id>,
+        /// The model a waiting work card names, one its lane lists, or `default` to name none.
+        /// Needs the admin token. A re-pin puts back the model the card's file names.
+        #[arg(long, value_name = "NAME")]
+        model: Option<String>,
         /// Why the card moves, in one line. Required with --lane, and kept in the card's
-        /// history. A swap takes none.
-        #[arg(long, conflicts_with = "swap")]
+        /// history. A swap and a model take none.
+        #[arg(long, conflicts_with_all = ["swap", "model"])]
         reason: Option<String>,
     },
     /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
@@ -895,8 +902,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             card,
             lane,
             swap,
+            model,
             reason,
-        }) => plan::edit(&ctx, &card, lane, swap, reason).await,
+        }) => plan::edit(&ctx, &card, lane, swap, model, reason).await,
         Command::Card(CardCommand::First { card, dry_run }) => {
             plan::first(&ctx, &card, dry_run).await
         }
