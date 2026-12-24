@@ -610,7 +610,7 @@ fn start(
         "cm adjudicate-worker",
         duty.logs,
         &launch,
-        Some(&account),
+        Some((&account, &duty.priced)),
     )?;
     Ok(launch)
 }

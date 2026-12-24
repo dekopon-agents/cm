@@ -469,7 +469,7 @@ fn pending_cards<'a>(
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        let (_, reserved, _) = history.candidates(
+        let found = history.candidates(
             row,
             (events, demand),
             count,
@@ -477,7 +477,7 @@ fn pending_cards<'a>(
             |_| false,
             |id| demand.stopped_before_claim(setups.and_then(|s| s.stopped(id))),
         );
-        in_flight.extend(reserved);
+        in_flight.extend(found.in_flight);
     }
     in_flight
 }
@@ -504,7 +504,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let (mut cards, _, _) = history::History::read(events).candidates(
+    let mut found = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,
@@ -512,8 +512,9 @@ fn wanted<'a>(
         |_| true,
         |id| demand.stopped_before_claim(stopped(id)),
     );
-    cards.truncate(ceiling.saturating_sub(hour));
-    Some(cards)
+    let slots = found.room.min(ceiling.saturating_sub(hour));
+    found.cards.truncate(slots);
+    Some(found.cards)
 }
 
 fn starts(

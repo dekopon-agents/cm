@@ -213,7 +213,8 @@ impl History {
     }
 
     /// A working claim on a card still listed in demand arrived between
-    /// reads. Claims absent from the list already used their capacity.
+    /// reads. Claims absent from the list already used their capacity. The caller cuts
+    /// `cards` to `room`, once it has passed over any it can't start.
     pub(super) fn candidates<'a>(
         &self,
         lane: &'a types::LaneDemand,
@@ -222,7 +223,7 @@ impl History {
         targets: &Targets,
         eligible: impl Fn(&str) -> bool,
         stopped_before_claim: impl Fn(&str) -> bool,
-    ) -> (Vec<&'a str>, Vec<&'a str>, bool) {
+    ) -> Candidates<'a> {
         let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
         let mut unclaimed = BTreeSet::new();
@@ -296,11 +297,16 @@ impl History {
             } else if unknown > 0 {
                 unknown -= 1;
                 in_flight.push(card);
-            } else if cards.len() < room && eligible(card) {
+            } else if room > 0 && eligible(card) {
                 cards.push(card);
             }
         }
-        (cards, in_flight, unknown_target)
+        Candidates {
+            cards,
+            room,
+            in_flight,
+            unknown_target,
+        }
     }
 
     pub(super) fn budget(
@@ -333,6 +339,17 @@ impl History {
         }
         budget
     }
+}
+
+/// What a lane's demand leaves to start.
+pub(super) struct Candidates<'a> {
+    /// Every card that may start, in the lane's order, or none without a free slot.
+    pub(super) cards: Vec<&'a str>,
+    /// The free slots.
+    pub(super) room: usize,
+    pub(super) in_flight: Vec<&'a str>,
+    /// A pending start could be any of the lane's cards.
+    pub(super) unknown_target: bool,
 }
 
 pub(super) async fn standing(epoch: &Id, card: &str) -> Result<types::CardView, Error> {
@@ -482,19 +499,16 @@ mod tests {
             requested: UNIX_EPOCH,
             received,
         };
-        History::read(&events.entries)
-            .candidates(
-                &lane,
-                (&events.entries, demand),
-                1,
-                targets,
-                |_| true,
-                |_| false,
-            )
-            .0
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        let found = History::read(&events.entries).candidates(
+            &lane,
+            (&events.entries, demand),
+            1,
+            targets,
+            |_| true,
+            |_| false,
+        );
+        let cards = found.cards.into_iter().take(found.room);
+        cards.map(str::to_owned).collect()
     }
 
     #[test]
