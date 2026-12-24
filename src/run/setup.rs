@@ -102,6 +102,17 @@ impl History {
 
     /// Keep the locations readable by a one-off pass and across settings changes.
     pub(super) fn register(&self, lane: &str, logs: &Path) -> Result<(), Error> {
+        // The same folder under another spelling of the settings' path. Registered twice, its
+        // logs would each be locked twice, and no worker would ever seem to have ended.
+        if let Ok(folder) = logs.canonicalize() {
+            let known = self.directories(lane)?;
+            if known
+                .iter()
+                .any(|known| known.canonicalize().is_ok_and(|known| known == folder))
+            {
+                return Ok(());
+            }
+        }
         let dirs = self.lane_dirs(lane)?;
         let target = std::path::absolute(logs).map_err(|e| Error::io(logs, e))?;
         fs::create_dir_all(&dirs).map_err(|e| Error::io(&dirs, e))?;
@@ -821,6 +832,24 @@ mod tests {
             "lane": "Build", "launch": format!("launch-{seq}"),
         }))
         .unwrap()
+    }
+
+    /// An older cm took the folder from the settings, and this one works it out from the path the
+    /// settings were given by, so the same folder can come under two names.
+    #[test]
+    fn a_folder_registered_under_two_paths_is_locked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        fs::create_dir_all(real.join("logs/build")).unwrap();
+        symlink(&real, &link).unwrap();
+        let history = history(&dir.path().join("state"));
+        let launch: Id = "launch-1".parse().unwrap();
+        fs::write(log_path(&real.join("logs/build"), &launch), "log").unwrap();
+        for root in [&real, &link] {
+            history.register("build", &root.join("logs/build")).unwrap();
+        }
+        assert_eq!(history.directories("build").unwrap().len(), 1);
+        assert_eq!(history.lock_logs("build", &launch).unwrap().len(), 1);
     }
 
     #[test]

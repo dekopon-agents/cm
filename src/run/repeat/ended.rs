@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tracing::Instrument;
 
-use super::{Config, History, Lane, Pass, SHIP, history};
+use super::{Config, History, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
@@ -51,11 +51,10 @@ impl Pass<'_> {
             return Ok((!locks.is_empty())
                 .then(|| (card.unwrap_or_else(|| "not recorded".to_owned()), locks)));
         }
-        let Some(table) = (self.config.ok()).and_then(|config| config.runner.adjudicate.as_ref())
-        else {
+        let Ok(config) = self.config else {
             return Ok(None);
         };
-        let ended = table.ended(launch)?;
+        let ended = adjudicate::ended(&config.folders, launch)?;
         Ok(ended.map(|(card, lock)| (card, vec![lock])))
     }
 
@@ -137,13 +136,8 @@ async fn close(
         None
     } else {
         // Without the folder there may be a report nobody has looked for.
-        let root = config
-            .map_err(|error| Error::Input(error.to_string()))?
-            .runner
-            .lane(lane)
-            .and_then(Lane::worktrees)
-            .ok_or_else(|| Error::Input(format!("no worktrees in settings for {lane}")))?;
-        Some(root.join(launch.as_str()))
+        let config = config.map_err(|error| Error::Input(error.to_string()))?;
+        Some(config.worktrees(lane).join(launch.as_str()))
     };
     let held = Held::Bare {
         epoch: epoch.clone(),

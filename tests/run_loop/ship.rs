@@ -7,13 +7,13 @@ const CLAIM: &str = "/ship/claims";
 
 pub(super) fn configure(rig: &Rig, ceiling: usize) {
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
+    script_lane(rig, "ship");
     rig.settings(
         &(default_harnesses()
             + &rig.lane_settings("build", "")
             + &format!(
                 r#"
 [lanes.ship]
-logs = "logs/ship"
 ceiling = {ceiling}
 "#
             )),
@@ -627,8 +627,9 @@ esac
 }
 
 #[test]
-fn missing_settings_and_pauses_are_distinct_notices() {
+fn the_apis_pause_and_the_settings_are_distinct_notices() {
     let rig = Rig::new();
+    configure(&rig, 0);
     let state = rig.basic(vec![lane("ship", &[GATE], 1, 0)]);
     let passes = Cell::new(0);
     let api = StandIn::start(move |req, _| {
@@ -652,7 +653,7 @@ fn missing_settings_and_pauses_are_distinct_notices() {
         .collect::<Vec<_>>();
     assert_eq!(held.len(), 3, "{stderr}");
     assert!(held[0].contains("paused"));
-    assert!(held[1].contains("set logs in [lanes.ship]"));
+    assert!(held[1].contains("paused by the settings: ceiling = 0 under [lanes.ship]"));
     assert!(held[2].contains("paused"));
     assert!(requests(&api, "/starts").is_empty());
 }

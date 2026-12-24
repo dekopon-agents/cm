@@ -23,7 +23,7 @@ impl Runner {
 pub(super) fn held(rig: &Rig, api: &StandIn) -> String {
     let claim = calls(api, "/claims", 1)[0].json();
     let launch = claim["launch"].as_str().unwrap().to_owned();
-    let ready = rig.path(&format!("trees/build/{launch}/worker-ready"));
+    let ready = rig.path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| ready.exists().then_some(()));
     launch
 }

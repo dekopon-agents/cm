@@ -23,7 +23,8 @@ enum Reason {
     /// Every account the lane lists, and what holds each.
     Accounts(Vec<(String, Cause)>),
     Fault,
-    MissingShip,
+    /// By the settings, not for anything wrong.
+    Paused,
 }
 
 #[derive(PartialEq, Eq)]
@@ -363,8 +364,8 @@ impl Notices {
         }
     }
 
-    pub(super) fn missing_ship(&mut self, lane: &str) {
-        self.say(lane, Reason::MissingShip, "set logs in [lanes.ship]");
+    pub(super) fn paused(&mut self, lane: &str, why: impl Display) {
+        self.say(lane, Reason::Paused, why);
     }
 
     pub(super) fn fault(&mut self, lane: &str, error: impl Display) {

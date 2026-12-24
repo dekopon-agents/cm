@@ -35,6 +35,7 @@ use tracing::Instrument;
 
 use crate::Ctx;
 use crate::api::{self, types};
+use crate::config::Config;
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::origins::Origins;
@@ -59,6 +60,9 @@ const DEAD: usize = 3;
 /// How long a start has to claim before it counts as one that made none: ten minutes, as the
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
+
+/// The default seconds from one of the loop's passes to the next.
+const EVERY: u64 = 60;
 
 /// The default hourly limit per lane.
 const DEFAULT_CEILING: usize = 6;
@@ -89,7 +93,7 @@ pub struct RunArgs {
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
-    #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
+    #[arg(long = "loop", id = "loop", requires = "key")]
     pub(crate) loop_mode: bool,
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = moved)]
     #[expect(dead_code, reason = "every value is refused")]
@@ -113,34 +117,43 @@ pub struct RunArgs {
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
     #[expect(dead_code, reason = "every value is refused")]
     reload_from: Option<Infallible>,
-    /// Seconds between pass starts.
+    /// Seconds between pass starts [default: 60].
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
     /// Signing key file used for token renewal before each pass.
     #[arg(long, requires = "loop")]
     key: Option<PathBuf>,
-    /// Lane table file, in the same format as cm epoch apply. It must be in a Git checkout of
+    /// Lane table file, in the same format as cm epoch apply. Defaults to the user's cm config or
+    /// lanes.toml beside it. It must be in a Git checkout of
     /// the card files' repository, with an origin: cm reads each card's repository from there.
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
-    /// TOML runner settings file with harness commands and lane directories.
+    /// TOML runner settings file with harness commands and prices. With --loop it defaults to
+    /// the user's cm config or settings.toml beside it.
     ///
-    /// A Claude lane or adjudicator's kit names its account with profile = "a", or several with
-    /// profiles = ["a", "b"], first choice first: a later one starts work only while every
-    /// earlier one is held or needs push_through.
+    /// Every model lane in the lane table runs, and ship, with no table here. Beside this file cm
+    /// keeps each lane's clones in trees.noindex/<lane> and logs in logs/<lane>, and the
+    /// adjudicator's in adjudicate/sessions and adjudicate/logs.
     ///
-    /// Set `ceiling` under `[lanes.<name>]` to limit wasted starts per hour (default: 6).
+    /// Set profiles = ["a", "b"] under [run] to name the logins every Claude lane and the
+    /// adjudicator may start on, first choice first: a later one starts work only while every
+    /// earlier one is held or needs push_through. A lane or an adjudicator's kit that differs
+    /// gives its own profiles.
+    ///
+    /// Set ceiling under [lanes.<name>] to limit that lane's wasted starts per hour, or under
+    /// [run] for every lane (default: 6). ceiling = 0 under [lanes.<name>] pauses that lane: it
+    /// starts nothing, and its running workers finish.
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
     ///
     /// Set `idle_minutes` under `[run]` (default: 60) for how long a lane may have nothing
     /// claimable and nothing working before the loop says `cm run: idle: <lane>` once.
     ///
-    /// Set [adjudicate] with skill, logs, sessions and [adjudicate.epochs.<epoch>] to start an
+    /// Set [adjudicate] with skill and [adjudicate.epochs.<epoch>] to start an
     /// adjudicator session for each yield; [run] adjudicate_tries (default: 2) stalls before
     /// the loop escalates the yield itself.
     ///
-    /// To ship, set logs under [lanes.ship]. Each ship clones its gate's repository.
+    /// Each ship clones its gate's repository.
     /// The ship lane judges a lane's check gate too, before its reviews: accept once the required
     /// checks pass, fix naming those that fail again after one re-run. It merges nothing. A
     /// check holds one of the lane's slots while CI runs. The loop runs no other script lane.
@@ -277,12 +290,14 @@ pub(crate) fn motorcade_traces(
 
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
 pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
+    // The first process of a loop that refreshes only picks the version that runs. That
+    // one reads them, so settings this version refuses do not stop it from going back.
+    if !args.loop_mode || args.refresh_from_brew && !repeat::handed_over() {
+        return Ok(None);
+    }
     match &args.settings {
-        // The first process of a loop that refreshes only picks the version that runs. That
-        // one reads them, so settings this version refuses do not stop it from going back.
-        Some(_) if args.refresh_from_brew && !repeat::handed_over() => Ok(None),
-        Some(settings) if args.loop_mode => repeat::telemetry(settings),
-        _ => Ok(None),
+        Some(settings) => repeat::telemetry(settings),
+        None => repeat::telemetry(&Config::read()?.settings()?),
     }
 }
 
@@ -318,23 +333,19 @@ pub(crate) fn go_back(
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    if args.check {
-        return repeat::check_start(ctx, epoch, &args);
-    }
     if args.loop_mode {
-        let (Some(every), Some(key), Some(lanes), Some(settings)) =
-            (args.every, args.key, args.lanes, args.settings)
-        else {
-            return Err(Error::Input(
-                "--loop requires --every, --key, --lanes and --settings".to_owned(),
-            ));
-        };
+        let key = args
+            .key
+            .ok_or_else(|| Error::Input("--loop requires --key".to_owned()))?;
         let inputs = LoopInputs {
-            every,
+            every: args.every.unwrap_or(EVERY),
             key,
-            lanes,
-            settings,
+            lanes: args.lanes.map_or_else(|| ctx.config()?.lanes(), Ok)?,
+            settings: args.settings.map_or_else(|| ctx.config()?.settings(), Ok)?,
         };
+        if args.check {
+            return repeat::check_start(ctx, epoch, &inputs);
+        }
         let refresh_from_brew = args.refresh_from_brew;
         return repeating(ctx, inputs, Work::Standing { refresh_from_brew }).await;
     }

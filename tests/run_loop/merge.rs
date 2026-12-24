@@ -147,7 +147,7 @@ impl Scene {
         }
         let mut claim = repositories::reply("card-1", "work", Some(target), None);
         claim["generation"] = json!(generation);
-        let root = rig.path(&format!("trees/{lane_name}"));
+        let root = rig.path(&format!("trees.noindex/{lane_name}"));
         let view = (self.view.clone()).unwrap_or_else(|| mergiraf::seen(Vec::new(), &[]));
         let merges = lane_name == "merge";
         let unread = env.contains(&("CARD", "unread"));
@@ -195,7 +195,7 @@ impl Scene {
         let runner = rig.run_with(command, if self.view.is_some() { "1" } else { "60" });
         let claims = calls(&api, "/claims", 1);
         let launch = claims[0].json()["launch"].as_str().unwrap().to_owned();
-        let tree = rig.path(&format!("trees/{lane_name}/{launch}"));
+        let tree = rig.path(&format!("trees.noindex/{lane_name}/{launch}"));
         let log = rig.path(&format!("logs/{lane_name}/{launch}.log"));
         // The worker keeps the log locked through its last request, even on a
         // setup release. A killed worker drops the lock without reporting.
@@ -472,7 +472,7 @@ fn merge_attempts_in_a_shared_root_do_not_make_build_recovery_ambiguous() {
     // A shared worktrees root contains both launch folders for this generation.
     fs::rename(
         &merge.tree,
-        rig.path("trees/build")
+        rig.path("trees.noindex/build")
             .join(merge.tree.file_name().unwrap()),
     )
     .unwrap();

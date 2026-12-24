@@ -31,7 +31,7 @@ fn clone_at(rig: &Rig, tree: &Path) {
 /// The clone of a launch whose claim no event has closed. The card, the launch and the claim
 /// share `name`.
 pub(super) fn open_claim(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
-    let tree = rig.path(&format!("trees/{lane}/{name}"));
+    let tree = rig.path(&format!("trees.noindex/{lane}/{name}"));
     clone_at(rig, &tree);
     let logs = rig.path(&format!("logs/{lane}"));
     create(&logs);
@@ -160,7 +160,7 @@ fn exit_clears_ignored_files_before_retry_and_preserves_the_source() {
         .as_str()
         .unwrap()
         .to_owned();
-    let retry = rig.path("trees/build").join(launch);
+    let retry = rig.path("trees.noindex/build").join(launch);
     assert_eq!(sh(&retry, &["rev-parse", "HEAD^"]), head);
     for path in [&tree, &retry] {
         assert_eq!(fs::read_to_string(path.join("source")).unwrap(), "edited");
@@ -172,7 +172,7 @@ fn exit_clears_ignored_files_before_retry_and_preserves_the_source() {
 fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
     let rig = scene();
     let mut service = rig.basic(vec![]);
-    let tree = |name: &str| rig.path("trees/build").join(name);
+    let tree = |name: &str| rig.path("trees.noindex/build").join(name);
     let gone = ["done", "judged", "forced", "cancelled", "later"];
     let kept = [
         "edit",
@@ -249,7 +249,7 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
     ] {
         let lines: Vec<_> = stderr
             .lines()
-            .filter(|l| l.contains(&format!("keeping trees/build/{name}:")))
+            .filter(|l| l.contains(&format!("keeping trees.noindex/build/{name}:")))
             .collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         assert!(lines[0].contains(reason), "{stderr}");
@@ -268,9 +268,9 @@ fn only_owned_unlocked_launches_are_cleaned_even_after_restart() {
     for name in ["stale", "missing", "no-log", "linked"] {
         kept.push(claim_clone(&rig, &mut service, "build", name));
     }
-    fs::remove_file(rig.path("trees/build/missing/.cm/claim.json")).unwrap();
+    fs::remove_file(rig.path("trees.noindex/build/missing/.cm/claim.json")).unwrap();
     fs::remove_file(rig.path("logs/build/no-log.log")).unwrap();
-    let linked = rig.path("trees/build/linked");
+    let linked = rig.path("trees.noindex/build/linked");
     fs::rename(&linked, rig.path("outside")).unwrap();
     symlink(rig.path("outside"), &linked).unwrap();
     let tree = claim_clone(&rig, &mut service, "build", "cancelled");
@@ -319,7 +319,10 @@ fn nested_checkouts_survive_both_steps_and_links_are_not_followed() {
     assert!(!tree.join("cache").exists());
     assert!(broken.join("cache/output").is_file());
     assert!(!broken.join("other.md").exists());
-    assert!(stderr.contains("keeping trees/build/broken:"), "{stderr}");
+    assert!(
+        stderr.contains("keeping trees.noindex/build/broken:"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -364,13 +367,11 @@ esac
 fn adjudicator_clones_wait_for_the_log_then_the_card() {
     let rig = scene();
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!(
-        "{settings}\n[adjudicate]\nlogs = 'logs/judge'\nsessions = 'sessions'\n"
-    ));
-    let logs = rig.path("logs/judge");
+    rig.settings(&format!("{settings}\n[adjudicate]\n"));
+    let logs = rig.path("adjudicate/logs");
     create(&logs);
     for name in ["later", "no-log", "no-record", "other"] {
-        let session = rig.path("sessions").join(name);
+        let session = rig.path("adjudicate/sessions").join(name);
         clone_at(&rig, &session.join("one"));
         if name != "no-log" {
             fs::write(logs.join(format!("{name}.log")), "log").unwrap();
@@ -381,7 +382,7 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
             fs::write(logs.join(format!("{name}.yield.json")), record.to_string()).unwrap();
         }
     }
-    let session = rig.path("sessions/later");
+    let session = rig.path("adjudicate/sessions/later");
     create(&session.join(".cm"));
     fs::write(session.join(".cm/packet.md"), "packet").unwrap();
     fs::write(session.join("notes.md"), "notes").unwrap();
@@ -390,7 +391,11 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     fs::write(session.join("dirty/source"), "edit").unwrap();
     clone_at(&rig, &session.join("outer"));
     clone_at(&rig, &session.join("outer/cache/deep/inner"));
-    symlink(rig.path("sessions/no-record"), session.join("link")).unwrap();
+    symlink(
+        rig.path("adjudicate/sessions/no-record"),
+        session.join("link"),
+    )
+    .unwrap();
     let lock = fs::File::open(logs.join("later.log")).unwrap();
     lock.try_lock().unwrap();
     let api = serve(rig.basic(vec![]));
@@ -421,7 +426,7 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     assert_eq!(requests(&api, "/cards/later").len(), 2);
     for name in ["no-log", "no-record", "other"] {
         assert!(
-            rig.path("sessions")
+            rig.path("adjudicate/sessions")
                 .join(name)
                 .join("one/cache/output")
                 .exists()
@@ -432,18 +437,16 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
 // Run each preservation case against both kinds of clone.
 fn finished_pair(rig: &Rig, service: &mut Api) -> [PathBuf; 2] {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!(
-        "{settings}\n[adjudicate]\nlogs = 'logs/judge'\nsessions = 'sessions'\n"
-    ));
-    create(&rig.path("logs/judge"));
-    fs::write(rig.path("logs/judge/session.log"), "log").unwrap();
+    rig.settings(&format!("{settings}\n[adjudicate]\n"));
+    create(&rig.path("adjudicate/logs"));
+    fs::write(rig.path("adjudicate/logs/session.log"), "log").unwrap();
     let record = json!({"epoch":"demo", "card":"done", "opened":1, "at":rig.now});
     fs::write(
-        rig.path("logs/judge/session.yield.json"),
+        rig.path("adjudicate/logs/session.yield.json"),
         record.to_string(),
     )
     .unwrap();
-    let session = rig.path("sessions/session/repo");
+    let session = rig.path("adjudicate/sessions/session/repo");
     clone_at(rig, &session);
     [claim_clone(rig, service, "build", "done"), session]
 }
@@ -802,7 +805,7 @@ fn an_ignored_gitignore_keeps_the_untracked_file_it_reveals() {
         .as_str()
         .unwrap()
         .to_owned();
-    let retry = rig.path("trees/build").join(launch);
+    let retry = rig.path("trees.noindex/build").join(launch);
     assert_eq!(
         fs::read_to_string(retry.join("fixtures/example.json"))
             .ok()

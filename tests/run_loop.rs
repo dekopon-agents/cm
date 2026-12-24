@@ -19,6 +19,8 @@ mod engines;
 mod gauges;
 #[path = "run_loop/idle.rs"]
 mod idle;
+#[path = "run_loop/lanes.rs"]
+mod lanes;
 #[path = "run_loop/logging.rs"]
 mod logging;
 #[path = "run_loop/merge.rs"]
@@ -186,7 +188,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
     }
 
     fn lane_settings(&self, lane: &str, extra: &str) -> String {
-        format!("\n[lanes.{lane}]\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",)
+        format!("\n[lanes.{lane}]\n{extra}\n")
     }
 
     fn status(&self) -> Value {
@@ -311,7 +313,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         let body = req.json();
         assert_eq!(body["card"], card);
         let launch = body["launch"].as_str().unwrap();
-        let tree = self.path(&format!("trees/{lane}/{launch}"));
+        let tree = self.path(&format!("trees.noindex/{lane}/{launch}"));
         let log = self.path(&format!("logs/{lane}/{launch}.log"));
         assert_eq!(
             fs::read_to_string(tree.join("source")).unwrap(),
@@ -590,7 +592,7 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
         lane("ship", &["gate-1"], 1, 0),
     ]);
     let logs = rig.path("logs/build");
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/build/starts") {
             let body = req.json();
@@ -624,7 +626,7 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     assert_eq!(fs::metadata(object).unwrap().nlink(), 1);
     let launch = started[0].json()["launch"].as_str().unwrap().to_owned();
     let status = Command::new("git")
-        .current_dir(rig.path(&format!("trees/build/{launch}")))
+        .current_dir(rig.path(&format!("trees.noindex/build/{launch}")))
         .args(["config", "--local", "--get", "cm.fixture"])
         .stdout(Stdio::null())
         .status()
@@ -640,7 +642,7 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     );
     assert_eq!(
         Path::new(path).canonicalize().unwrap(),
-        rig.path(&format!("trees/build/{launch}"))
+        rig.path(&format!("trees.noindex/build/{launch}"))
             .canonicalize()
             .unwrap()
     );
@@ -670,7 +672,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         rig.settings(
             &[
                 default_harnesses(),
-                rig.lane_settings("adopting", r#"profile = "account""#),
+                rig.lane_settings("adopting", r#"profiles = ["account"]"#),
                 rig.lane_settings("build", ""),
             ]
             .concat(),
@@ -719,7 +721,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
                 .json();
             assert_eq!(claim["launch"], launch);
             assert_eq!(claim["card"], card);
-            let clone = rig.path(&format!("trees/{lane}/{launch}"));
+            let clone = rig.path(&format!("trees.noindex/{lane}/{launch}"));
             let (fields, path) = lines.next().unwrap().split_once(" clone=").unwrap();
             assert_eq!(
                 fields,
@@ -955,7 +957,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
 "#
         ),
     );
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let restarted = rig.path("home/restarted");
     let work = rig.path("work");
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
@@ -1123,7 +1125,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     let claims = requests(&api, "/claims");
     assert_eq!(claims.len(), attempts);
     let tree = |claim: &Request| {
-        rig.path("trees/build")
+        rig.path("trees.noindex/build")
             .join(claim.json()["launch"].as_str().unwrap())
     };
     let old = tree(&claims[0]);
@@ -1323,7 +1325,7 @@ printf '%s' '{answer}' > .cm/result.json
         let claims = requests(&api, "/claims");
         let launch = |index: usize| claims[index].json()["launch"].as_str().unwrap().to_owned();
         assert_ne!(launch(0), launch(1));
-        let first = rig.path("trees/build").join(launch(0));
+        let first = rig.path("trees.noindex/build").join(launch(0));
         assert_eq!(fs::read_to_string(first.join(file)).unwrap(), "leftover\n");
         assert!(first.join("untracked").exists());
     }
@@ -1535,7 +1537,7 @@ fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
         assert!(requests(&api, "/starts").is_empty());
         assert!(
             stderr.contains(
-                "build held (fault: settings: settings.toml: line 19, column 11: run.ceiling"
+                "build held (fault: settings: settings.toml: line 17, column 11: run.ceiling"
             ),
             "{bad}: {stderr}"
         );
@@ -1686,12 +1688,12 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
         &[
             default_harnesses(),
             rig.lane_settings("unconfigured", ""),
-            rig.lane_settings("absent", r#"profile = "missing""#),
-            rig.lane_settings("memory", r#"profile = "memory""#),
-            rig.lane_settings("slash", r#"profile = "nested/profile""#),
-            rig.lane_settings("claudebuild", r#"profile = "account""#),
-            rig.lane_settings("customclaude", r#"profile = "custom""#),
-            rig.lane_settings("build", r#"profile = "missing-codex-profile""#),
+            rig.lane_settings("absent", r#"profiles = ["missing"]"#),
+            rig.lane_settings("memory", r#"profiles = ["memory"]"#),
+            rig.lane_settings("slash", r#"profiles = ["nested/profile"]"#),
+            rig.lane_settings("claudebuild", r#"profiles = ["account"]"#),
+            rig.lane_settings("customclaude", r#"profiles = ["custom"]"#),
+            rig.lane_settings("build", r#"profiles = ["missing-codex-profile"]"#),
         ]
         .concat(),
     );
@@ -1766,7 +1768,7 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
         rig.assert_worker(&req, lane, card, kit, &profile);
         // Claude runs without its file-diff watcher; Codex keeps the environment it was given.
         let launch = req.json()["launch"].as_str().unwrap().to_owned();
-        let seen = rig.path(&format!("trees/{lane}/{launch}/edit-diff-seen"));
+        let seen = rig.path(&format!("trees.noindex/{lane}/{launch}/edit-diff-seen"));
         let edit_diff = fs::read_to_string(seen).unwrap();
         assert_eq!(edit_diff, if lane == "build" { "1" } else { "0" }, "{lane}");
     }
@@ -1778,7 +1780,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     rig.configure(&[
         ("unsupported", "claude-cli", "model-a", "high"),
         ("uncommanded", "claude-print", "claude-model-a", "high"),
-        ("unconfigured", "codex-exec", "model-a", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
     create(&rig.path("home/.claude-example"));
@@ -1786,9 +1787,8 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         &[
             "[harnesses]\ncodex-exec = [\"harness\", \"{model}\", \"{effort}\"]\nclaude-cli = [\"harness\"]\n".to_owned(),
             PRICES.to_owned(),
-            rig.lane_settings("unsupported", r#"profile = "example""#),
-            rig.lane_settings("uncommanded", r#"profile = "example""#),
-            "\n[lanes.unconfigured]\nlogs = \"logs/unconfigured\"\n".to_owned(),
+            rig.lane_settings("unsupported", r#"profiles = ["example"]"#),
+            rig.lane_settings("uncommanded", r#"profiles = ["example"]"#),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -1798,7 +1798,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
             lane("unlisted", &["unlisted-card"], 1, 0),
             lane("unsupported", &["unsupported-card"], 1, 0),
             lane("uncommanded", &["uncommanded-card"], 1, 0),
-            lane("unconfigured", &["unconfigured-card"], 1, 0),
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
@@ -1810,7 +1809,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         "unlisted held (fault: no model row in the lane table",
         "unsupported held (fault: unsupported harness claude-cli",
         "uncommanded held (fault: harness claude-print has no command",
-        "unconfigured held (fault: no worktrees in settings",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -1879,7 +1877,7 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     fs::write(rig.path(LANES), table).unwrap();
     create(&rig.path("home/.claude-other"));
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofile = 'other'\n"));
+    rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofiles = ['other']\n"));
     let state = rig.basic(vec![
         lane("first", &["first-card"], 1, 0),
         lane("second", &["second-card"], 1, 0),
@@ -1926,7 +1924,7 @@ fn a_pass_refuses_a_lane_table_that_names_a_model_alias() {
         &[
             default_harnesses(),
             "opus = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }\n".to_owned(),
-            rig.lane_settings("build", r#"profile = "account""#),
+            rig.lane_settings("build", r#"profiles = ["account"]"#),
         ]
         .concat(),
     );
@@ -2386,7 +2384,7 @@ fn interrupt_pending_start_with(
     command.env("CM_PATIENCE_SECONDS", "8");
     let runner = rig.run_with(command, "60");
     calls(&api, "/starts", 1);
-    assert!(!rig.path("trees/build").is_dir());
+    assert!(!rig.path("trees.noindex/build").is_dir());
     runner.interrupt();
     invalidate();
     release.send(()).unwrap();
@@ -2445,7 +2443,7 @@ fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() 
         launch
     );
     assert!(requests(&api, "/claims").is_empty());
-    assert!(stdout.is_empty() && !rig.path("trees").exists());
+    assert!(stdout.is_empty() && !rig.path("trees.noindex").exists());
     logging::has(&stderr, &[" INFO ", "sending again in 1s", &launch]);
     logging::has(
         &stderr,
@@ -2474,7 +2472,7 @@ fn interrupt_logs_a_final_refusal_and_spawns_no_worker() {
     let (stdout, stderr) = text(&out);
     assert_eq!(starts.len(), 1);
     assert!(requests(&api, "/claims").is_empty());
-    assert!(stdout.is_empty() && !rig.path("trees").exists());
+    assert!(stdout.is_empty() && !rig.path("trees.noindex").exists());
     assert!(
         stderr.lines().any(|line| line.contains(&launch)
             && line.contains("refused nothing_claimable: final refusal")),
@@ -2492,7 +2490,7 @@ fn interrupt_rejects_a_started_reply_for_another_launch() {
     let launch = body["launch"].as_str().unwrap();
     let (stdout, stderr) = text(&out);
     assert!(requests(&api, "/claims").is_empty());
-    assert!(stdout.is_empty() && !rig.path("trees").exists());
+    assert!(stdout.is_empty() && !rig.path("trees.noindex").exists());
     assert!(stderr.contains(&format!(
         "confirmed launch other on lane build, expected {launch}"
     )));
@@ -2521,7 +2519,7 @@ fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
             .any(|line| line.contains(&launch) && line.contains("cm work:")),
         "{stderr}"
     );
-    assert!(!rig.path(&format!("trees/build/{launch}")).exists());
+    assert!(!rig.path(&format!("trees.noindex/build/{launch}")).exists());
 }
 
 #[test]
@@ -2532,7 +2530,7 @@ fn a_running_cm_work_survives_an_interrupt_to_the_loop_group() {
     let runner = rig.run(&api, "60");
     let claims = calls(&api, "/claims", 1);
     let launch = claims[0].json()["launch"].as_str().unwrap().to_owned();
-    let ready = rig.path(&format!("trees/build/{launch}/worker-ready"));
+    let ready = rig.path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| ready.exists().then_some(()));
     runner.stop();
     assert!(requests(&api, "/asks").is_empty());
@@ -2571,7 +2569,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         ),
         ([loop_flags.as_slice(), &["--once"]].concat(), "--once"),
         (vec![], "--once"),
-        (vec!["--loop"], "--every"),
+        (vec!["--loop"], "--key"),
         (vec!["--once", "--refresh-from-brew"], "--loop"),
         (vec!["--once", "--card", "A"], "--loop"),
     ] {
@@ -3372,7 +3370,7 @@ printf '{"ask":"normal exit"}' > .cm/result.json
         start["launch"] = launch.clone();
         events.extend([start, claim_event(seq + 1, card, rig.now, launch, card, 1)]);
         let launch = launch.as_str().unwrap();
-        let tree = rig.path(&format!("trees/{card}/{launch}"));
+        let tree = rig.path(&format!("trees.noindex/{card}/{launch}"));
         let log = rig.path(&format!("logs/{card}/{launch}.log"));
         until(|| tree.join("ready").exists().then_some(()));
         workers.insert(card.to_owned(), (tree, log));

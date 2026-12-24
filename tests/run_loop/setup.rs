@@ -385,7 +385,7 @@ esac
     let claims = requests(&api, "/claims");
     assert_eq!(claims.len(), 2, "{stderr}");
     let clone = rig
-        .path("trees/build")
+        .path("trees.noindex/build")
         .join(claims[1].json()["launch"].as_str().unwrap());
     assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), judged);
     assert_eq!(
@@ -1159,7 +1159,7 @@ fi
     calls(&api, "/claims", 3);
     fs::write(rig.path("home/checkout"), "").unwrap();
     let tree = |i: usize| {
-        rig.path("trees/build")
+        rig.path("trees.noindex/build")
             .join(starts[i].json()["launch"].as_str().unwrap())
     };
     until(|| {

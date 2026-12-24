@@ -29,7 +29,7 @@ use time::OffsetDateTime;
 use tracing::Instrument;
 
 use super::gauge::{
-    self, Account, Allows, Gate, Held, Named, Next, Override, Permission, Reserve, ResetTime, Why,
+    self, Account, Allows, Gate, Held, Next, Override, Permission, Reserve, ResetTime, Why,
 };
 use super::history::{self, Budget, Targets};
 use super::release::{self, PrepareError};
@@ -245,22 +245,19 @@ pub(super) async fn run(
             notices
                 .refresh_spend(config.runner.run.spend_limit_usd)
                 .await;
-            for (lane, settings) in &config.runner.lanes {
-                if let Some(logs) = settings.logs() {
-                    let location = (lane.to_ascii_lowercase(), logs.to_owned());
-                    if !registered.contains(&location) {
-                        match history.register(lane, logs) {
-                            Ok(()) => {
-                                registered.insert(location);
-                            }
-                            Err(error) => {
-                                tracing::info!(
-                                    lane,
-                                    "cm run: cannot register setup logs on {lane}: {error}"
-                                )
-                            }
-                        }
+            for row in config.table.body.lanes.iter().filter(|row| runs(row)) {
+                let lane = row.head().name.as_str();
+                if registered.contains(&lane.to_ascii_lowercase()) {
+                    continue;
+                }
+                match history.register(lane, &config.logs(lane)) {
+                    Ok(()) => {
+                        registered.insert(lane.to_ascii_lowercase());
                     }
+                    Err(error) => tracing::info!(
+                        lane,
+                        "cm run: cannot register setup logs on {lane}: {error}"
+                    ),
                 }
             }
         }
@@ -371,14 +368,15 @@ pub(super) fn go_back(epoch: &Id, refused: &clap::Error) -> Result<(), Error> {
     image::refused_arguments(&setup::state_dir(epoch)?, epoch, &refused.to_string())
 }
 
-/// `cm run --loop --check`: everything a start would refuse, and every lane it would hold.
-/// A lane without settings is another loop's.
-pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Result<(), Error> {
-    let (Some(key), Some(lanes), Some(settings)) = (&args.key, &args.lanes, &args.settings) else {
-        return Err(Error::Input(
-            "--loop requires --every, --key, --lanes and --settings".to_owned(),
-        ));
-    };
+/// `cm run --loop --check`: everything a start would refuse, and every lane it would hold but
+/// those the settings pause.
+pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> Result<(), Error> {
+    let super::LoopInputs {
+        key,
+        lanes,
+        settings,
+        ..
+    } = inputs;
     let mut problems = Vec::new();
     if let Err(error) = tokens::read_key(key) {
         problems.push(format!("key: {error}"));
@@ -475,27 +473,70 @@ struct Config {
     lanes: PathBuf,
     table: crate::lanes::Lanes,
     runner: Settings,
+    folders: Folders,
     directs: Directs,
     origins: Origins,
     accounts: AccountEntries,
 }
 
-impl Config {
-    fn ship_capacity(&self) -> Option<usize> {
-        self.table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ScriptLane(row) if same(&row.lane.name, SHIP) => {
-                Some(row.limits.capacity as usize)
-            }
-            _ => None,
-        })
+/// The loop's folders, beside its settings file.
+struct Folders(PathBuf);
+
+impl Folders {
+    fn beside(settings: &Path) -> Self {
+        Self(settings.parent().unwrap_or(Path::new("")).to_owned())
     }
 
-    /// Why each lane that has settings, and the adjudicators, could start nothing.
+    fn worktrees(&self, lane: &str) -> PathBuf {
+        self.0.join("trees.noindex").join(lane)
+    }
+
+    fn logs(&self, lane: &str) -> PathBuf {
+        self.0.join("logs").join(lane)
+    }
+
+    fn adjudicator_logs(&self) -> PathBuf {
+        self.0.join("adjudicate/logs")
+    }
+
+    fn adjudicator_sessions(&self) -> PathBuf {
+        self.0.join("adjudicate/sessions")
+    }
+}
+
+/// Whether the loop starts workers for this kind of lane.
+fn runs(row: &types::LaneRow) -> bool {
+    match row {
+        types::LaneRow::ModelLane(_) => true,
+        types::LaneRow::ScriptLane(row) => same(&row.lane.name, SHIP),
+        types::LaneRow::PersonLane(_) => false,
+    }
+}
+
+impl Config {
+    /// The lane as the table spells it, which is how its folders are named.
+    fn spelled<'a>(&'a self, lane: &'a str) -> &'a str {
+        self.table
+            .row(lane)
+            .map_or(lane, |row| row.head().name.as_str())
+    }
+
+    fn worktrees(&self, lane: &str) -> PathBuf {
+        self.folders.worktrees(self.spelled(lane))
+    }
+
+    fn logs(&self, lane: &str) -> PathBuf {
+        self.folders.logs(self.spelled(lane))
+    }
+
+    /// Why each lane the settings do not pause, and the adjudicators, could start nothing.
     fn held_lanes(&self, epoch: &Id) -> Vec<String> {
         let mut problems = Vec::new();
         for row in &self.table.body.lanes {
             let lane = row.head().name.as_str();
-            if self.runner.lane(lane).is_none() {
+            let ceiling = self.runner.ceiling(lane);
+            // A paused lane can be another loop's, whose harnesses and logins these are not.
+            if let Ok(Hourly::Paused(_)) = ceiling {
                 continue;
             }
             if let types::LaneRow::ModelLane(_) = row
@@ -505,7 +546,7 @@ impl Config {
             }
             // A ceiling of zero is a pause someone asked for.
             if self.runner.run.ceiling != 0
-                && let Err(error) = self.runner.ceiling(lane)
+                && let Err(error) = ceiling
             {
                 problems.push(format!("lane {lane}: {error}"));
             }
@@ -514,12 +555,15 @@ impl Config {
         problems
     }
 
-    fn ship(&self) -> Option<Ship<'_>> {
-        let logs = self.runner.lane(SHIP)?.logs()?;
-        Some(Ship {
+    fn ship(&self) -> Result<Ship<'_>, Error> {
+        let Some(types::LaneRow::ScriptLane(row)) = self.table.row(SHIP) else {
+            return Err(Error::Input("no script row in the lane table".to_owned()));
+        };
+        Ok(Ship {
             origins: &self.origins,
-            logs,
+            logs: self.logs(SHIP),
             directs: &self.directs,
+            capacity: row.limits.capacity as usize,
         })
     }
 
@@ -535,6 +579,7 @@ impl Config {
         Ok(Self {
             lanes: lanes.to_owned(),
             table,
+            folders: Folders::beside(settings),
             directs,
             runner,
             origins,
@@ -1025,7 +1070,11 @@ impl<'p> Pass<'p> {
             .collect();
         let read = lanes
             .iter()
-            .filter(|row| row.capacity_left.is_some() && config.runner.lane(&row.lane).is_some())
+            .filter(|row| {
+                row.capacity_left.is_some()
+                    && config.table.row(&row.lane).is_some_and(runs)
+                    && !matches!(config.runner.ceiling(&row.lane), Ok(Hourly::Paused(_)))
+            })
             .map(|row| {
                 let busy = !row.claimable.is_empty()
                     || row.starts_pending > 0
@@ -1143,27 +1192,32 @@ impl<'p> Pass<'p> {
                     continue;
                 }
             };
-            let ship = if same(lane, SHIP) {
-                let Some(ship) = config.ship() else {
-                    self.notices.missing_ship(lane);
-                    continue;
-                };
-                // Demand already discounts active leases. Independently bound
-                // local workers by their log locks, including after a restart.
-                let capacity = config
-                    .ship_capacity()
-                    .unwrap_or(row.capacity_left.unwrap_or(0) as usize);
-                cards.truncate(room.min(capacity.saturating_sub(self.history.running_ships())));
-                Some(ship)
-            } else {
-                None
-            };
             let limit = match config.runner.ceiling(lane) {
-                Ok(limit) => limit,
+                Ok(Hourly::Limit(limit)) => limit,
+                Ok(Hourly::Paused(why)) => {
+                    self.notices.paused(lane, why);
+                    continue;
+                }
                 Err(error) => {
                     self.notices.fault(lane, error);
                     continue;
                 }
+            };
+            let ship = if same(lane, SHIP) {
+                let ship = match config.ship() {
+                    Ok(ship) => ship,
+                    Err(error) => {
+                        self.notices.fault(lane, error);
+                        continue;
+                    }
+                };
+                // Demand already discounts active leases. Independently bound
+                // local workers by their log locks, including after a restart.
+                let free = ship.capacity.saturating_sub(self.history.running_ships());
+                cards.truncate(room.min(free));
+                Some(ship)
+            } else {
+                None
             };
             if !cards.is_empty() {
                 history
@@ -1475,6 +1529,8 @@ struct RunSettings {
     /// How many adjudicator starts on one yield may end without a move before the loop
     /// escalates it.
     adjudicate_tries: usize,
+    /// The profiles every Claude lane and the adjudicator may start on, first choice first.
+    profiles: Option<Vec<String>>,
 }
 
 impl Default for RunSettings {
@@ -1484,6 +1540,7 @@ impl Default for RunSettings {
             spend_limit_usd: None,
             idle_minutes: DEFAULT_IDLE_MINUTES,
             adjudicate_tries: adjudicate::DEFAULT_TRIES,
+            profiles: None,
         }
     }
 }
@@ -1500,6 +1557,13 @@ fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usi
             "run.ceiling must be a non-negative integer: {error}"
         ))
     })
+}
+
+/// Adds the retired `key` of `table` to the lines to change, if it is there.
+fn note(lines: &mut Vec<String>, table: &str, key: &str, value: &Option<toml::Value>) {
+    if value.is_some() {
+        lines.push(format!("`{key}` under {table}"));
+    }
 }
 
 impl Settings {
@@ -1562,25 +1626,45 @@ impl Settings {
         }
     }
 
-    /// The keys an earlier cm read under a lane, each with its lane, in one sentence. Their
-    /// values can hold a credential, so it shows none.
+    /// The keys an earlier cm read, each with its table, and what replaced them, in one message.
+    /// Their values can hold a credential, so it shows none.
     fn retired(&self) -> Option<String> {
-        let lines: Vec<_> = self
-            .lanes
-            .iter()
-            .flat_map(|(name, lane)| {
-                let keys = [("origin", &lane.origin), ("checkout", &lane.checkout)];
-                keys.into_iter()
-                    .filter(|(_, value)| value.is_some())
-                    .map(move |(key, _)| format!("`{key}` under [lanes.{name}]"))
-            })
-            .collect();
-        (!lines.is_empty()).then(|| {
-            format!(
-                "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines: {}",
-                lines.join(", ")
-            )
-        })
+        let (mut origins, mut folders, mut profiles) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, lane) in &self.lanes {
+            let table = format!("[lanes.{name}]");
+            note(&mut origins, &table, "origin", &lane.origin);
+            note(&mut origins, &table, "checkout", &lane.checkout);
+            note(&mut folders, &table, "worktrees", &lane.worktrees);
+            note(&mut folders, &table, "logs", &lane.logs);
+            note(&mut profiles, &table, "profile", &lane.profile);
+        }
+        let mut duty = Vec::new();
+        if let Some(table) = &self.adjudicate {
+            table.retired(&mut duty, &mut profiles);
+        }
+        let said: Vec<_> = [
+            (
+                "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines",
+                origins,
+            ),
+            (
+                "cm keeps a lane's clones in trees.noindex/<lane> and its logs in logs/<lane>, beside the settings file. Delete these lines",
+                folders,
+            ),
+            (
+                "cm keeps the adjudicator's logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines",
+                duty,
+            ),
+            (
+                "`profiles` under [run] lists the logins of every Claude lane and the adjudicator, and one that differs has its own `profiles`. Replace these lines",
+                profiles,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(why, lines)| format!("{why}: {}", lines.join(", ")))
+        .collect();
+        (!said.is_empty()).then(|| said.join(". "))
     }
 
     /// Queue summaries and direct repositories from `[lanes.ship]`. Two
@@ -1633,11 +1717,11 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
-    fn named(&self, lane: &str) -> Named<'_> {
-        self.lane(lane).map_or_else(Named::default, |lane| Named {
-            profile: lane.profile.as_deref(),
-            profiles: lane.profiles.as_deref(),
-        })
+    /// The profiles a Claude lane may start on: its own, or every lane's.
+    fn profiles(&self, lane: &str) -> Option<&[String]> {
+        self.lane(lane)
+            .and_then(|lane| lane.profiles.as_deref())
+            .or(self.run.profiles.as_deref())
     }
 
     fn harness(&self, name: &str) -> Option<&[String]> {
@@ -1652,17 +1736,26 @@ impl Settings {
             .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
     }
 
-    fn ceiling(&self, lane: &str) -> Result<NonZeroUsize, Error> {
+    fn ceiling(&self, lane: &str) -> Result<Hourly, Error> {
         let mut problems = self
             .malformed_ceilings
             .get(&lane.to_ascii_lowercase())
             .cloned()
             .unwrap_or_default();
-        let mut values = self
+        let given: Vec<_> = self
             .lanes
             .iter()
             .filter(|(name, _)| same(name, lane))
-            .filter_map(|(_, config)| config.ceiling.as_ref());
+            .filter_map(|(name, config)| Some((name, config.ceiling.as_ref()?)))
+            .collect();
+        if problems.is_empty()
+            && let [(name, toml::Value::Integer(0))] = given[..]
+        {
+            return Ok(Hourly::Paused(format!(
+                "paused by the settings: ceiling = 0 under [lanes.{name}]"
+            )));
+        }
+        let mut values = given.into_iter().map(|(_, value)| value);
         let mut limit = NonZeroUsize::new(self.run.ceiling)
             .ok_or_else(|| Error::Input("run.ceiling = 0 pauses starts".to_owned()))?;
         if let Some(value) = values.next() {
@@ -1678,7 +1771,7 @@ impl Settings {
             }
         }
         if problems.is_empty() {
-            Ok(limit)
+            Ok(Hourly::Limit(limit))
         } else {
             Err(Error::Input(problems.join(". ")))
         }
@@ -1696,14 +1789,14 @@ impl Settings {
             let engines = row.engines();
             let harnesses: BTreeSet<_> = engines.iter().map(|e| e.harness.as_str()).collect();
             for harness in harnesses {
-                let (named, problems) = Account::listed(harness, self.named(lane));
+                let (named, problems) = Account::listed(harness, self.profiles(lane));
                 accounts.extend(named.iter().map(Account::to_string));
                 unassigned.extend(problems.iter().map(|error| format!("{lane}: {error}")));
             }
         }
-        let kits = self.adjudicate.iter().flat_map(adjudicate::Table::kits);
-        for (epoch, harness, named) in kits {
-            let (named, problems) = Account::listed(harness, named);
+        let kits = (self.adjudicate.iter()).flat_map(|table| table.kits(&self.run));
+        for (epoch, harness, profiles) in kits {
+            let (named, problems) = Account::listed(harness, profiles);
             accounts.extend(named.iter().map(Account::to_string));
             unassigned.extend(
                 problems
@@ -1810,6 +1903,13 @@ impl Settings {
     }
 }
 
+/// How many starts that come to nothing a lane may have in an hour.
+enum Hourly {
+    Limit(NonZeroUsize),
+    /// The settings give the lane a ceiling of 0. Holds what to say of it.
+    Paused(String),
+}
+
 /// What the settings file says of each account's gauge.
 #[derive(Default)]
 struct AccountEntries {
@@ -1900,14 +2000,13 @@ fn read_entries<T>(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lane {
-    /// Retired, and refused by [`Settings::retired`].
+    /// Retired, and refused by [`Settings::retired`], as are the next four.
     checkout: Option<toml::Value>,
-    /// Retired too.
     origin: Option<toml::Value>,
-    worktrees: Option<PathBuf>,
-    logs: Option<PathBuf>,
-    profile: Option<String>,
-    /// The profiles a Claude lane may start on, first choice first, in place of `profile`.
+    worktrees: Option<toml::Value>,
+    logs: Option<toml::Value>,
+    profile: Option<toml::Value>,
+    /// The profiles this Claude lane may start on, in place of `[run]`'s.
     profiles: Option<Vec<String>>,
     ceiling: Option<toml::Value>,
     /// Queue summaries and direct landings configured for ship.
@@ -1937,18 +2036,6 @@ pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
         .map_err(|error| Error::Input(format!("settings: {error}")))?
         .directs()
         .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
-}
-
-impl Lane {
-    fn logs(&self) -> Option<&Path> {
-        self.logs.as_deref().filter(|p| !p.as_os_str().is_empty())
-    }
-
-    fn worktrees(&self) -> Option<&Path> {
-        self.worktrees
-            .as_deref()
-            .filter(|p| !p.as_os_str().is_empty())
-    }
 }
 
 /// `[clobber]` in the settings file `path`, and where it says each repository is.
@@ -2248,9 +2335,9 @@ impl Login<String> {
 /// The accounts a lane or kit lists, in order, or every problem with them.
 fn logins<'a, T: From<&'a str>>(
     harness: &str,
-    named: Named<'a>,
+    profiles: Option<&'a [String]>,
 ) -> Result<Vec<Login<T>>, Vec<String>> {
-    let (accounts, problems) = Account::listed(harness, named);
+    let (accounts, problems) = Account::listed(harness, profiles);
     let mut problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
     let mut logins = Vec::new();
     for account in accounts {
@@ -2342,7 +2429,7 @@ pub(crate) fn review_plan(
     let runner = read_settings(settings)?;
     let kit = &row.kit;
     let command = runner.command(&kit.harness, &kit.model, &kit.effort);
-    let logins = logins::<String>(&kit.harness, runner.named(lane.as_str()));
+    let logins = logins::<String>(&kit.harness, runner.profiles(lane.as_str()));
     let entries = runner.overrides(settings);
     let origins = runner.origins();
     match (command, logins, entries, origins) {
@@ -2664,9 +2751,11 @@ pub(crate) fn manual(
         return Err(Error::WorkerWithoutKit(lane.clone()));
     }
     let runner = settings.map(read_settings).transpose()?;
-    let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
-    let checkout = match (checkout, config.and_then(Lane::worktrees)) {
-        (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
+    let checkout = match (checkout, settings) {
+        (Checkout::Default, Some(settings)) => {
+            let root = Folders::beside(settings).worktrees(&row.head().name);
+            Checkout::find(Some(root.join(launch.as_str())))?
+        }
         (checkout, _) => checkout,
     };
     let origins = match &runner {
@@ -2676,7 +2765,10 @@ pub(crate) fn manual(
     let (dir, missing) = match checkout {
         Checkout::Existing(dir) => (Ok(dir), false),
         Checkout::Missing(dir) => (Ok(dir), true),
-        Checkout::Default => (Err("no worktrees in settings. Give --worktree"), true),
+        Checkout::Default => (
+            Err("no settings file to put its worktree beside. Give --worktree"),
+            true,
+        ),
     };
     // Any engine that can't start is the lane's fault, whichever one this worker runs on.
     let chosen = match configured {
@@ -2759,8 +2851,10 @@ pub(crate) fn manual(
 
 struct Ship<'a> {
     origins: &'a Origins,
-    logs: &'a Path,
+    logs: PathBuf,
     directs: &'a Directs,
+    /// How many ships the lane may run at once.
+    capacity: usize,
 }
 
 enum Ready<'a> {
@@ -2771,8 +2865,8 @@ enum Ready<'a> {
 impl Ready<'_> {
     fn logs(&self) -> &Path {
         match self {
-            Self::Model(model) => model.logs,
-            Self::Ship(ship) => ship.logs,
+            Self::Model(model) => &model.logs,
+            Self::Ship(ship) => &ship.logs,
         }
     }
 }
@@ -2787,9 +2881,10 @@ enum Worker<'a> {
 struct Model<'a> {
     origins: &'a Origins,
     lanes: &'a Path,
-    worktrees: &'a Path,
-    attempt_roots: BTreeSet<&'a Path>,
-    logs: &'a Path,
+    worktrees: PathBuf,
+    /// Where a retried card's earlier attempt can be.
+    attempt_roots: Vec<PathBuf>,
+    logs: PathBuf,
     /// The lane's first engine, then those in `also`.
     engines: Vec<Engine<&'a str>>,
     direct: bool,
@@ -2817,7 +2912,7 @@ fn engines<'a, T: From<&'a str>>(
     lane: &str,
     rows: &[types::EngineRow],
 ) -> Result<Vec<Engine<T>>, EngineProblems> {
-    let named = || settings.map_or_else(Named::default, |settings| settings.named(lane));
+    let profiles = settings.and_then(|settings| settings.profiles(lane));
     let mut engines = Vec::new();
     let mut problems = EngineProblems::default();
     // Two engines may share a harness, or a model at different efforts.
@@ -2832,7 +2927,7 @@ fn engines<'a, T: From<&'a str>>(
             let command = settings.command(harness, &engine.model, &engine.effort)?;
             Some((settings.engine_kit(engine), command))
         });
-        match (command, logins(harness, named())) {
+        match (command, logins(harness, profiles)) {
             (Some((kit, command)), Ok(logins)) => engines.push(Engine {
                 kit,
                 also: index > 0,
@@ -2869,12 +2964,7 @@ impl<'a> Model<'a> {
             return Err(unrun_script(&config.table, lane)
                 .unwrap_or_else(|| Error::Input("no model row in the lane table".to_owned())));
         };
-        let origins = &config.origins;
-        let lanes = &config.lanes;
         let settings = &config.runner;
-        let config = settings.lane(lane);
-        let worktrees = config.and_then(Lane::worktrees);
-        let logs = config.and_then(Lane::logs);
         let rows = table_row.engines();
         let engines = engines(Some(settings), lane, &rows);
         let models: BTreeSet<&str> = rows.iter().map(|engine| engine.model.as_str()).collect();
@@ -2882,32 +2972,24 @@ impl<'a> Model<'a> {
             .into_iter()
             .filter_map(|model| settings.unpriced(model))
             .collect::<Vec<_>>();
-        let mut problems = Vec::new();
-        problems.extend(
-            worktrees
-                .is_none()
-                .then(|| "no worktrees in settings".to_owned()),
-        );
-        problems.extend(logs.is_none().then(|| "no logs in settings".to_owned()));
-        match (engines, worktrees, logs) {
-            (Ok(engines), Some(worktrees), Some(logs)) if unpriced.is_empty() => Ok(Self {
-                origins,
-                lanes,
-                worktrees,
-                attempt_roots: settings
-                    .lanes
-                    .iter()
-                    .filter(|(name, _)| !same(name, MERGE))
-                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                    .filter(|root| !root.as_os_str().is_empty())
+        match engines {
+            Ok(engines) if unpriced.is_empty() => Ok(Self {
+                origins: &config.origins,
+                lanes: &config.lanes,
+                worktrees: config.worktrees(lane),
+                attempt_roots: (config.table.body.lanes.iter())
+                    .filter(|row| matches!(row, types::LaneRow::ModelLane(_)))
+                    .map(|row| row.head().name.as_str())
+                    .filter(|name| !same(name, MERGE))
+                    .map(|name| config.folders.worktrees(name))
                     .collect(),
-                logs,
+                logs: config.logs(lane),
                 engines,
                 direct: row.lane.adopts,
             }),
-            (engines, ..) => {
+            engines => {
                 let engines = engines.err().unwrap_or_default();
-                let said = [engines.commands, problems, engines.accounts, unpriced];
+                let said = [engines.commands, engines.accounts, unpriced];
                 Err(Error::Input(said.concat().join(", ")))
             }
         }
@@ -2942,8 +3024,8 @@ impl<'a> Model<'a> {
         note: Option<&str>,
         history: &History,
     ) -> Result<(), Error> {
-        fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
-        let status = setup::path(self.logs, launch);
+        fs::create_dir_all(&self.logs).map_err(|e| Error::io(&self.logs, e))?;
+        let status = setup::path(&self.logs, launch);
         let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
         let mut command = worker_command(epoch, cm)?;
         command.arg("work");
@@ -2996,7 +3078,7 @@ impl<'a> Model<'a> {
         detach(
             command,
             "cm work",
-            self.logs,
+            &self.logs,
             launch,
             Some((&login.account().to_string(), &engine.kit)),
         )
@@ -3183,6 +3265,7 @@ fn launch_worker(
             origins,
             logs,
             directs,
+            ..
         }) => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
             let mut command = worker_command(epoch, cm)?;
@@ -3253,6 +3336,32 @@ fn launch_worker(
 mod tests {
     use super::*;
 
+    fn limit(settings: &Settings, lane: &str) -> usize {
+        match settings.ceiling(lane) {
+            Ok(Hourly::Limit(limit)) => limit.get(),
+            Ok(Hourly::Paused(why)) => panic!("{lane}: {why}"),
+            Err(error) => panic!("{lane}: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_ceiling_of_zero_pauses_its_lane_alone() {
+        let parse = |text: &str| {
+            parse_settings(text.to_owned()).unwrap_or_else(|(_, error)| panic!("{text}: {error}"))
+        };
+        for run in ["", "[run]\nceiling = 0\n"] {
+            let settings = parse(&format!("{run}[lanes.one]\nceiling = 0\n[lanes.two]\n"));
+            let Ok(Hourly::Paused(why)) = settings.ceiling("ONE") else {
+                panic!("{run}: not paused");
+            };
+            assert_eq!(why, "paused by the settings: ceiling = 0 under [lanes.one]");
+            assert!(!matches!(settings.ceiling("two"), Ok(Hourly::Paused(_))));
+        }
+        // Two tables that name one lane don't agree, so neither is taken at its word.
+        let settings = parse("[lanes.one]\nceiling = 0\n[lanes.ONE]\nceiling = 0\n");
+        assert!(settings.ceiling("one").is_err());
+    }
+
     #[test]
     fn identifies_bad_ceiling_lines_without_abandoning_other_settings() {
         for line in [
@@ -3265,7 +3374,6 @@ mod tests {
             "ceiling = \"two",
             "ceiling = 9999999999999999999999",
             "ceiling = -1",
-            "ceiling = 0",
             "ceiling = true",
             "ceiling = \"2\"",
             "ceiling = 2\nceiling = 3",
@@ -3274,8 +3382,8 @@ mod tests {
             let settings =
                 parse_settings(text).unwrap_or_else(|(_, error)| panic!("{line}: {error}"));
             assert!(settings.ceiling("ONE.build").is_err(), "{line}");
-            assert_eq!(settings.ceiling("two").unwrap().get(), 4, "{line}");
-            assert_eq!(settings.ceiling("default").unwrap().get(), 6, "{line}");
+            assert_eq!(limit(&settings, "two"), 4, "{line}");
+            assert_eq!(limit(&settings, "default"), 6, "{line}");
         }
         for text in [
             "lanes.one.ceiling =\n[lanes.two]\nceiling = 4\n",
@@ -3284,14 +3392,14 @@ mod tests {
         ] {
             let settings = parse_settings(text.to_owned()).unwrap();
             assert!(settings.ceiling("one").is_err());
-            assert_eq!(settings.ceiling("two").unwrap().get(), 4);
+            assert_eq!(limit(&settings, "two"), 4);
         }
         assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
     }
 
     #[test]
     fn the_ship_lane_names_its_direct_repositories() {
-        let text = "[lanes.ship]\nlogs = 'l'\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/queued']\ndirect = false\nworkflows = ['ci']\n";
+        let text = "[lanes.ship]\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/queued']\ndirect = false\nworkflows = ['ci']\n";
         let Ok(settings) = parse_settings(text.to_owned()) else {
             panic!("the settings do not read");
         };
@@ -3305,7 +3413,7 @@ mod tests {
 
     #[test]
     fn direct_repositories_that_clash_are_reported_together() {
-        let text = "[lanes.ship]\nlogs = 'l'\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/trail']\ndirect = false\n[lanes.build]\ndirect_wait_minutes = 3\n";
+        let text = "[lanes.ship]\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/trail']\ndirect = false\n[lanes.build]\ndirect_wait_minutes = 3\n";
         let Ok(settings) = parse_settings(text.to_owned()) else {
             panic!("the settings do not read");
         };
@@ -3361,31 +3469,42 @@ mod settings_tests {
     }
 
     #[test]
-    fn numeric_profile() {
+    fn numeric_profiles() {
         assert_settings_error(
-            "[lanes.build]\nprofile = 98765",
-            "line 2, column 11: invalid type, expected a string",
+            "[lanes.build]\nprofiles = 98765",
+            "line 2, column 12: invalid type, expected a sequence",
         );
     }
 
     #[test]
-    fn a_lanes_origin_and_checkout_are_refused_together_whatever_they_hold() {
-        const WHY: &str = "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines:";
-        for (text, lines) in [
+    fn every_retired_key_is_refused_in_one_message_whatever_it_holds() {
+        assert_settings_error(
+            "[lanes.build]\norigin = 'https://secret@example.invalid/r'\nworktrees = 5\nlogs = ''\nprofile = 98765\n[lanes.ship]\ncheckout = '/w'\nlogs = 'l'\n[adjudicate]\nlogs = []\nsessions = 's'\n[adjudicate.epochs.demo]\nharness = 'h'\nmodel = 'm'\neffort = 'e'\nprofile = 'p'",
+            "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines: `origin` under [lanes.build], `checkout` under [lanes.ship]. \
+             cm keeps a lane's clones in trees.noindex/<lane> and its logs in logs/<lane>, beside the settings file. Delete these lines: `worktrees` under [lanes.build], `logs` under [lanes.build], `logs` under [lanes.ship]. \
+             cm keeps the adjudicator's logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines: `logs` under [adjudicate], `sessions` under [adjudicate]. \
+             `profiles` under [run] lists the logins of every Claude lane and the adjudicator, and one that differs has its own `profiles`. Replace these lines: `profile` under [lanes.build], `profile` under [adjudicate.epochs.demo]",
+        );
+        for (table, key, why) in [
             (
-                "[lanes.build]\norigin = 'https://secret@example.invalid/r'",
-                "`origin` under [lanes.build]",
+                "lanes.build",
+                "origin",
+                "so a lane has no `origin` or `checkout`. Delete",
             ),
-            (
-                "[lanes.ship]\ncheckout = '/w'\nlogs = 'l'",
-                "`checkout` under [lanes.ship]",
-            ),
-            (
-                "[lanes.build]\norigin = 5\ncheckout = ''\n[lanes.plan]\norigin = '/r'",
-                "`origin` under [lanes.build], `checkout` under [lanes.build], `origin` under [lanes.plan]",
-            ),
+            ("lanes.build", "worktrees", "in trees.noindex/<lane>"),
+            ("adjudicate", "sessions", "in adjudicate/sessions"),
+            ("lanes.build", "profile", "`profiles` under [run]"),
         ] {
-            assert_settings_error(text, &format!("{WHY} {lines}"));
+            let Ok(settings) = parse_settings(format!("[{table}]\n{key} = 'x'")) else {
+                panic!("{key} does not read");
+            };
+            let said = settings.retired().unwrap();
+            assert!(said.contains(why), "{said}");
+            assert!(
+                said.ends_with(&format!("these lines: `{key}` under [{table}]")),
+                "{said}"
+            );
+            assert_eq!(said.matches("these lines").count(), 1, "{said}");
         }
     }
 

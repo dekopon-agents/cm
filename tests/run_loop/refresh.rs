@@ -356,7 +356,7 @@ fn a_worker_outlives_the_handoff_and_a_cleanup_and_the_next_runs_the_new_version
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let claim = calls(&api, "/claims", 1)[0].json();
     let ready = format!(
-        "trees/build/{}/worker-ready",
+        "trees.noindex/build/{}/worker-ready",
         claim["launch"].as_str().unwrap()
     );
     until(|| brew.rig.path(&ready).exists().then_some(()));
@@ -985,7 +985,9 @@ fn a_restart_is_accepted_while_a_worker_of_the_stopped_loop_runs() {
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let claim = calls(&api, "/claims", 1)[0].json();
     let launch = claim["launch"].as_str().unwrap();
-    let ready = brew.rig.path(&format!("trees/build/{launch}/worker-ready"));
+    let ready = brew
+        .rig
+        .path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| ready.exists().then_some(()));
     runner.stop();
 
@@ -1052,23 +1054,27 @@ fn a_start_can_be_checked_and_writes_nothing() {
     }
     let (code, (_, err)) = check(&["--card", "card-1"]);
     assert_eq!(code, Some(2), "{err}");
-    // A lane with no settings here is another loop's, and a ceiling of zero is a pause.
+    // A ceiling of zero is a pause, and a lane paused here can be another loop's, on a harness
+    // these settings don't have.
     let table = |kit| {
         [
             ("build", kit, "model-a", "high"),
-            ("other", "none", "model-a", "high"),
+            ("other", "none", "model-x", "high"),
         ]
     };
     brew.rig.lane_table(&table("codex-exec"), &[]);
-    let lane = brew.rig.lane_settings("build", "");
-    brew.rig.settings(&format!(
-        "[run]\nceiling = 0\n{}{lane}",
-        default_harnesses()
-    ));
-    assert_eq!(check(&[]).0, Some(0));
-    // Everything wrong is said together.
-    brew.rig.lane_table(&table("renamed"), &[]);
-    let lane = brew.rig.lane_settings("build", "ceiling = 0");
+    let paused = brew.rig.lane_settings("other", "ceiling = 0");
+    for run in ["", "[run]\nceiling = 0\n"] {
+        let harnesses = default_harnesses();
+        brew.rig.settings(&format!("{run}{harnesses}{paused}"));
+        let (code, (_, err)) = check(&[]);
+        assert_eq!(code, Some(0), "{err}");
+    }
+    // Everything wrong is said together, of a lane with a table and one without.
+    let mut lanes = table("renamed").to_vec();
+    lanes.push(("bare", "none", "model-a", "high"));
+    brew.rig.lane_table(&lanes, &[]);
+    let lane = brew.rig.lane_settings("build", "ceiling = -1") + &paused;
     let telemetry =
         "[telemetry]\ntraces_endpoint = \"http://127.0.0.1:9\"\nheaders_file = \"none\"";
     let adjudicate = "[adjudicate.epochs.demo]\nharness = \"codex-exec\"\nmodel = \"model-a\"\neffort = \"high\"";
@@ -1084,7 +1090,8 @@ fn a_start_can_be_checked_and_writes_nothing() {
         "[telemetry] headers_file ",
         "release: [release.app]: unknown field `renamed`",
         "lane build: ",
-        "ceiling must be positive",
+        "lane bare: ",
+        "invalid ceiling -1",
         "adjudicate: no skill in [adjudicate]",
     ] {
         assert!(err.contains(why), "{why} in {err}");

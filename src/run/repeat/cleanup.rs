@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Interrupt, Lane, Pass, SHIP, history};
+use super::{Interrupt, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::git;
@@ -76,10 +76,7 @@ impl Pass<'_> {
                 if sweep.over() {
                     return;
                 }
-                let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
-                    continue;
-                };
-                let dir = root.join(launch.as_str());
+                let dir = config.worktrees(lane).join(launch.as_str());
                 if same(lane, SHIP) || sweep.skips(&dir) {
                     continue;
                 }
@@ -96,8 +93,7 @@ impl Pass<'_> {
                         .await;
                 }
             }
-            let table = config.runner.adjudicate.as_ref();
-            let sessions = match table.map_or(Ok(Vec::new()), |table| table.sessions(epoch)) {
+            let sessions = match adjudicate::sessions(&config.folders, epoch) {
                 Ok(sessions) => sessions,
                 Err(error) => {
                     tracing::info!("cm run: cannot find adjudicator sessions: {error}");

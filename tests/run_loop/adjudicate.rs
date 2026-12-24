@@ -6,9 +6,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::sync::{Arc, Mutex};
 
-const YIELD: &str = "a~bug~1";
+pub(super) const YIELD: &str = "a~bug~1";
 const YIELDS: &str = "/v1/epochs/demo/yields";
-const MOVES: &str = "/v1/epochs/demo/yields/a~bug~1/moves";
+pub(super) const MOVES: &str = "/v1/epochs/demo/yields/a~bug~1/moves";
 
 /// The skill as campaign-trail would keep it, with what a rewrite could lose: trailing
 /// spaces, a tab, a section sign and no newline at the end.
@@ -73,12 +73,12 @@ fi
 /// Two dollars a million input tokens, for `model-j`.
 const PRICE: &str = "[prices.model-j]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
 
-fn yield_line(card: &str, opened: u64) -> Value {
+pub(super) fn yield_line(card: &str, opened: u64) -> Value {
     json!({"card": card, "kind": "round_cap", "lane": "owner", "subject": "a",
         "opened": opened, "age": 60})
 }
 
-fn yield_view(card: &str) -> Value {
+pub(super) fn yield_view(card: &str) -> Value {
     let mut view = json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
         "edits": 0, "generation": 3, "notes": [],
         "role": {"kind": "bug", "why": "cap_rounds",
@@ -99,6 +99,17 @@ fn yield_view(card: &str) -> Value {
     view
 }
 
+/// The moves the API offers on a yield.
+pub(super) fn move_list(card: &str) -> Value {
+    json!({"card": card, "kind": "round_cap",
+                    "moves": [
+                        {"move": "drop", "step": "cancel_card", "card": "a", "dependents": "cancel",
+                            "writes": {"repeated": false, "receipt": {"kind": "cancelled", "cards": ["a"]}, "opened": []}},
+                        {"move": "escalate", "step": "file_bug", "card": card,
+                            "writes": {"repeated": false, "receipt": {"kind": "filed", "bug": "b"}, "opened": ["b"]}}],
+                    "refused": []})
+}
+
 /// The yields listed now; a move on one takes it off the list.
 fn serve(rig: &Rig, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
     serve_with_workers(rig.basic(vec![]), yields)
@@ -115,16 +126,7 @@ fn serve_with_workers(state: Api, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec
             .and_then(|rest| rest.strip_suffix("/moves"));
         match (req.method.as_str(), card, moved) {
             ("GET", Some(card), _) => (200, yield_view(card).to_string()),
-            ("GET", _, Some(card)) => {
-                let moves = json!({"card": card, "kind": "round_cap",
-                    "moves": [
-                        {"move": "drop", "step": "cancel_card", "card": "a", "dependents": "cancel",
-                            "writes": {"repeated": false, "receipt": {"kind": "cancelled", "cards": ["a"]}, "opened": []}},
-                        {"move": "escalate", "step": "file_bug", "card": card,
-                            "writes": {"repeated": false, "receipt": {"kind": "filed", "bug": "b"}, "opened": ["b"]}}],
-                    "refused": []});
-                (200, moves.to_string())
-            }
+            ("GET", _, Some(card)) => (200, move_list(card).to_string()),
             ("POST", _, Some(card)) => {
                 kept.lock().unwrap().retain(|line| line["card"] != card);
                 let filed = json!({"repeated": false,
@@ -165,8 +167,6 @@ codex-exec = {command}
 
 [adjudicate]
 skill = {skill:?}
-logs = "logs/adjudicate"
-sessions = "sessions"
 
 [adjudicate.epochs.demo]
 harness = "codex-exec"
@@ -179,7 +179,7 @@ effort = "medium"
 
     /// Each start's launch, in the order the records were written.
     fn sessions(&self) -> Vec<(String, Value)> {
-        let Ok(entries) = fs::read_dir(self.path("logs/adjudicate")) else {
+        let Ok(entries) = fs::read_dir(self.path("adjudicate/logs")) else {
             return Vec::new();
         };
         let mut starts: Vec<(String, Value)> = entries
@@ -220,7 +220,7 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
     let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
     let runner = rig.run(&api, "1");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    let folder = rig.path(&format!("sessions/{launch}"));
+    let folder = rig.path(&format!("adjudicate/sessions/{launch}"));
     until(|| folder.join("session-ready").exists().then_some(()));
     // Passes while the session runs start no other for its yield.
     passes(&api, 3);
@@ -279,13 +279,13 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
     let hash = last.strip_prefix("sha256 ").unwrap();
     assert_eq!(hash, sha256(&format!("{packet}\n")));
 
-    let out = fs::read_to_string(rig.path(&format!("logs/adjudicate/{launch}.log"))).unwrap();
+    let out = fs::read_to_string(rig.path(&format!("adjudicate/logs/{launch}.log"))).unwrap();
     assert!(
         out.contains("kit=model-j medium epoch=demo model=model-j effort=medium"),
         "{out}"
     );
     fs::write(rig.path("home/end-session"), b"").unwrap();
-    let tokens = rig.path(&format!("sessions/{launch}.tokens"));
+    let tokens = rig.path(&format!("adjudicate/sessions/{launch}.tokens"));
     until(|| (!tokens.exists()).then_some(()));
 }
 
@@ -297,7 +297,7 @@ fn a_drain_waits_for_a_session_and_starts_none() {
     let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
     let mut runner = rig.run(&api, "1");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    let ready = rig.path(&format!("sessions/{launch}/session-ready"));
+    let ready = rig.path(&format!("adjudicate/sessions/{launch}/session-ready"));
     until(|| ready.exists().then_some(()));
     drain::drain(&runner, &api);
     listed.lock().unwrap().push(yield_line("b~bug~1", 42));
@@ -412,7 +412,7 @@ fn a_yield_its_session_decided_is_not_started_again() {
     assert!(listed.lock().unwrap().is_empty());
     let sessions = rig.sessions();
     assert_eq!(sessions.len(), 1, "{log}");
-    let folder = rig.path(&format!("sessions/{}", sessions[0].0));
+    let folder = rig.path(&format!("adjudicate/sessions/{}", sessions[0].0));
     // The move went with the token minted for the session.
     let token = fs::read_to_string(folder.join("adjudicate-seen.jwt")).unwrap();
     assert_eq!(bearer(&posted), token.trim());
@@ -479,7 +479,7 @@ fn an_epoch_kit_needs_a_full_claude_id_and_a_price() {
         assert!(settings.contains(kit), "{settings}");
         rig.settings(&settings.replace(
             kit,
-            &format!("harness = \"claude-print\"\nprofile = \"example\"\nmodel = {model:?}"),
+            &format!("harness = \"claude-print\"\nprofiles = [\"example\"]\nmodel = {model:?}"),
         ));
         let lanes = vec![lane("build", &["card-1"], 1, 0)];
         let (api, _) = serve_with_workers(rig.basic(lanes), vec![yield_line(YIELD, 41)]);
@@ -523,7 +523,7 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     assert!(listed.lock().unwrap().is_empty());
     assert_eq!(rig.sessions().len(), 1, "{log}");
     assert!(!log.contains("escalated"), "{log}");
-    let folder = rig.path(&format!("sessions/{launch}"));
+    let folder = rig.path(&format!("adjudicate/sessions/{launch}"));
     // The move is the session's, not the loop's.
     let token = fs::read_to_string(folder.join("adjudicate-seen.jwt")).unwrap();
     assert_eq!(bearer(&posted), token.trim());
@@ -688,7 +688,7 @@ fn another_epoch_s_stalled_starts_on_the_same_card_count_for_nothing_here() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 2");
     fs::write(rig.path("home/hold-session"), b"").unwrap();
-    let logs = rig.path("logs/adjudicate");
+    let logs = rig.path("adjudicate/logs");
     fs::create_dir_all(&logs).unwrap();
     for launch in ["other1", "other2"] {
         let record = json!({"epoch": "other", "card": YIELD, "opened": 41, "at": rig.now});
@@ -706,7 +706,7 @@ fn another_epoch_s_stalled_starts_on_the_same_card_count_for_nothing_here() {
             .find(|(_, record)| record["epoch"] == "demo")
     });
     until(|| {
-        rig.path(&format!("sessions/{launch}/session-ready"))
+        rig.path(&format!("adjudicate/sessions/{launch}/session-ready"))
             .exists()
             .then_some(())
     });
@@ -726,7 +726,7 @@ fn a_pass_another_loop_holds_starts_nothing_until_it_lets_go() {
     let rig = Rig::new();
     rig.adjudicating("");
     fs::write(rig.path("home/hold-session"), b"").unwrap();
-    let logs = rig.path("logs/adjudicate");
+    let logs = rig.path("adjudicate/logs");
     fs::create_dir_all(&logs).unwrap();
     let lock = fs::File::create(logs.join("adjudicate.lock")).unwrap();
     lock.try_lock().unwrap();
@@ -802,7 +802,12 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
                 .map(|(launch, _)| launch)
                 .find(|launch| !seen.contains(launch))
         });
-        until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+        until(|| {
+            (!rig
+                .path(&format!("adjudicate/sessions/{launch}.tokens"))
+                .exists())
+            .then_some(())
+        });
         passes(&api, 2);
         let log = text(&runner.stop()).1;
         assert_eq!(rig.sessions().len(), count, "{log}");
@@ -863,7 +868,12 @@ fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
     let runner = rig.run(&api, "60");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
     runner.stop();
-    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    until(|| {
+        (!rig
+            .path(&format!("adjudicate/sessions/{launch}.tokens"))
+            .exists())
+        .then_some(())
+    });
 }
 
 #[test]
@@ -874,7 +884,7 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let settings = read(rig.dir.path(), "settings.toml")
         .replace("codex-exec", "claude-print")
         .replace("model-j", "claude-model-j");
-    rig.settings(&(settings + "\nprofile = 'blue'\n"));
+    rig.settings(&(settings + "\nprofiles = ['blue']\n"));
     fs::write(rig.path("home/event"), refusals::paid_claude()).unwrap();
     tool(
         &rig.path("bin"),
@@ -884,7 +894,12 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
     let runner = rig.run(&api, "1");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    until(|| {
+        (!rig
+            .path(&format!("adjudicate/sessions/{launch}.tokens"))
+            .exists())
+        .then_some(())
+    });
     passes(&api, 2);
     let log = text(&runner.stop()).1;
     assert!(listed.lock().unwrap().is_empty(), "{log}");
@@ -899,7 +914,7 @@ fn a_claude_adjudicator_runs_without_the_file_diff_watcher() {
     let settings = read(rig.dir.path(), "settings.toml")
         .replace("codex-exec", "claude-print")
         .replace("model-j", "claude-model-j");
-    rig.settings(&(settings + "\nprofile = 'blue'\n"));
+    rig.settings(&(settings + "\nprofiles = ['blue']\n"));
     tool(
         &rig.path("bin"),
         "adjudicator",
@@ -910,9 +925,14 @@ fn a_claude_adjudicator_runs_without_the_file_diff_watcher() {
     command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
     let runner = rig.run_with(command, "60");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    until(|| {
+        (!rig
+            .path(&format!("adjudicate/sessions/{launch}.tokens"))
+            .exists())
+        .then_some(())
+    });
     runner.stop();
-    let folder = rig.path(&format!("sessions/{launch}"));
+    let folder = rig.path(&format!("adjudicate/sessions/{launch}"));
     assert_eq!(read(&folder, "edit-diff-seen"), "0");
 }
 
@@ -979,9 +999,14 @@ fn a_session_starts_on_the_second_account_while_the_first_is_held() {
     let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
     let runner = rig.run(&api, "60");
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    until(|| {
+        (!rig
+            .path(&format!("adjudicate/sessions/{launch}.tokens"))
+            .exists())
+        .then_some(())
+    });
     let log = text(&runner.stop()).1;
-    let session = fs::read_to_string(rig.path(&format!("logs/adjudicate/{launch}.log"))).unwrap();
+    let session = fs::read_to_string(rig.path(&format!("adjudicate/logs/{launch}.log"))).unwrap();
     assert!(session.contains("profile=.claude-two"), "{session}\n{log}");
     logging::has(
         &log,
@@ -1030,7 +1055,12 @@ printf '[{{"usage":{{"secondary":{{"usedPercent":%s}}}}}}]\n' "$used"
         let runner = rig.run(&api, "60");
         calls(&api, "/build/starts", 1);
         let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-        until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+        until(|| {
+            (!rig
+                .path(&format!("adjudicate/sessions/{launch}.tokens"))
+                .exists())
+            .then_some(())
+        });
         let log = text(&runner.stop()).1;
         let mut seen: Vec<_> = read(&rig.path("home"), "reads")
             .lines()

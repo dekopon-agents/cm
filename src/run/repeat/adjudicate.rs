@@ -6,10 +6,10 @@
 //! the yield itself, naming the stalled starts. The runner takes no other move and reads no
 //! rule of its own into the menu: what to escalate is the session's, by the skill.
 //!
-//! Each start leaves `<logs>/<launch>.log`, locked by its worker for as long as it runs,
+//! Each start leaves `<launch>.log` in `adjudicate/logs`, locked by its worker for as long as it runs,
 //! and `<launch>.yield.json` beside it, naming the yield and its epoch. A restarted loop
 //! checks those logs and the usage refusals before counting stalls. A pass holds
-//! `<logs>/adjudicate.lock` from reading them to writing its own, so
+//! `adjudicate.lock` there from reading them to writing its own, so
 //! two loops sharing the folder never both start a session for one yield, or both take the
 //! last start the hourly ceiling leaves.
 
@@ -22,12 +22,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::super::gauge::{Account, Named, Permission};
+use super::super::gauge::{Account, Permission};
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{
-    Config, Gates, Login, Pass, Pick, Refusals, Watch, all_held, detach, fill, logins,
-    worker_command,
+    Config, Folders, Gates, Login, Pass, Pick, Refusals, RunSettings, Watch, all_held, detach,
+    fill, logins, note, worker_command,
 };
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
@@ -57,14 +57,15 @@ const HOUR: u64 = 60 * 60;
 /// How many starts in a row may end without a move before the loop escalates the yield.
 pub(super) const DEFAULT_TRIES: usize = 2;
 
-/// `[adjudicate]` in the runner settings: where the skill, the logs and the sessions'
-/// folders are, and for each epoch that starts adjudicators, the harness and model.
+/// `[adjudicate]` in the runner settings: where the skill is, and for each epoch that starts
+/// adjudicators, the harness and model.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Table {
     skill: Option<PathBuf>,
-    logs: Option<PathBuf>,
-    sessions: Option<PathBuf>,
+    /// Retired, and refused by [`Table::retired`], as is the next.
+    logs: Option<toml::Value>,
+    sessions: Option<toml::Value>,
     #[serde(default)]
     epochs: BTreeMap<String, EpochKit>,
 }
@@ -78,42 +79,52 @@ impl Table {
     }
 }
 
-/// `[adjudicate.epochs.<epoch>]`: as a model lane's kit, with the Claude profile a
-/// `claude-print` harness needs.
+/// `[adjudicate.epochs.<epoch>]`: as a model lane's kit.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EpochKit {
     harness: String,
     model: String,
     effort: String,
-    profile: Option<String>,
-    /// The profiles its sessions may start on, first choice first, in place of `profile`.
+    /// Retired, and refused by [`Table::retired`].
+    profile: Option<toml::Value>,
+    /// The profiles its sessions may start on, in place of `[run]`'s.
     profiles: Option<Vec<String>>,
 }
 
 impl EpochKit {
-    fn named(&self) -> Named<'_> {
-        Named {
-            profile: self.profile.as_deref(),
-            profiles: self.profiles.as_deref(),
-        }
+    fn profiles<'a>(&'a self, run: &'a RunSettings) -> Option<&'a [String]> {
+        self.profiles.as_deref().or(run.profiles.as_deref())
     }
 }
 
 impl Table {
-    /// Each epoch's kit: its harness and the profiles it names.
-    pub(super) fn kits(&self) -> impl Iterator<Item = (&str, &str, Named<'_>)> {
+    /// Each epoch's kit: its harness and the profiles it may start on.
+    pub(super) fn kits<'a>(
+        &'a self,
+        run: &'a RunSettings,
+    ) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a [String]>)> {
         self.epochs
             .iter()
-            .map(|(epoch, kit)| (epoch.as_str(), kit.harness.as_str(), kit.named()))
+            .map(|(epoch, kit)| (epoch.as_str(), kit.harness.as_str(), kit.profiles(run)))
+    }
+
+    /// Adds each key an earlier cm read here to the lines to change.
+    pub(super) fn retired(&self, folders: &mut Vec<String>, profiles: &mut Vec<String>) {
+        note(folders, "[adjudicate]", "logs", &self.logs);
+        note(folders, "[adjudicate]", "sessions", &self.sessions);
+        for (epoch, kit) in &self.epochs {
+            let table = format!("[adjudicate.epochs.{epoch}]");
+            note(profiles, &table, "profile", &kit.profile);
+        }
     }
 }
 
 /// The duty as this pass's settings give it for the epoch.
 struct Duty<'a> {
     skill: PathBuf,
-    logs: &'a Path,
-    sessions: &'a Path,
+    logs: PathBuf,
+    sessions: PathBuf,
     kit: &'a EpochKit,
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
@@ -129,14 +140,12 @@ impl<'a> Duty<'a> {
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
         let (name, kit) = table.kit(epoch)?;
-        let given = |path: &'a Option<PathBuf>, key: &str| {
-            path.as_deref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .ok_or_else(|| format!("no {key} in [adjudicate]"))
-        };
-        let skill = given(&table.skill, "skill").and_then(|skill| {
-            std::path::absolute(skill).map_err(|e| format!("skill {}: {e}", skill.display()))
-        });
+        let skill = (table.skill.as_deref())
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "no skill in [adjudicate]".to_owned())
+            .and_then(|skill| {
+                std::path::absolute(skill).map_err(|e| format!("skill {}: {e}", skill.display()))
+            });
         let command = config
             .runner
             .harness(&kit.harness)
@@ -146,46 +155,31 @@ impl<'a> Duty<'a> {
                     .collect()
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
-        let logins = logins(&kit.harness, kit.named());
+        let logins = logins(&kit.harness, kit.profiles(&config.runner.run));
         // An alias is to be replaced, so its missing price is not worth a word.
         let model = lanes::alias(&kit.harness, &kit.model)
             .or_else(|| config.runner.unpriced(&kit.model))
             .map_or(Ok(()), |why| {
                 Err(format!("[adjudicate.epochs.{name}]: {why}"))
             });
-        match (
-            skill,
-            given(&table.logs, "logs"),
-            given(&table.sessions, "sessions"),
-            command,
-            logins,
-            model,
-        ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins), Ok(())) => {
-                Some(Ok(Self {
-                    skill,
-                    logs,
-                    sessions,
-                    kit,
-                    priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
-                    command,
-                    logins,
-                    tries: config.runner.run.adjudicate_tries,
-                    ceiling: config.runner.run.ceiling,
-                }))
-            }
-            (skill, logs, sessions, command, logins, model) => Some(Err([
-                skill.err(),
-                logs.err(),
-                sessions.err(),
-                command.err(),
-                model.err(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(logins.err().into_iter().flatten())
-            .collect::<Vec<_>>()
-            .join(", "))),
+        match (skill, command, logins, model) {
+            (Ok(skill), Ok(command), Ok(logins), Ok(())) => Some(Ok(Self {
+                skill,
+                logs: config.folders.adjudicator_logs(),
+                sessions: config.folders.adjudicator_sessions(),
+                kit,
+                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
+                command,
+                logins,
+                tries: config.runner.run.adjudicate_tries,
+                ceiling: config.runner.run.ceiling,
+            })),
+            (skill, command, logins, model) => Some(Err([skill.err(), command.err(), model.err()]
+                .into_iter()
+                .flatten()
+                .chain(logins.err().into_iter().flatten())
+                .collect::<Vec<_>>()
+                .join(", "))),
         }
     }
 
@@ -288,45 +282,39 @@ fn locked(log: &Path) -> Result<bool, Error> {
     }
 }
 
-impl Table {
-    /// The card of a launch recorded here whose session has ended, and its log's lock.
-    pub(super) fn ended(&self, launch: &str) -> Result<Option<(String, fs::File)>, Error> {
-        let Some(logs) = self.logs.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
-            return Ok(None);
-        };
-        // It comes from a process's environment, and becomes a path component.
-        let launch: Id = launch.parse().map_err(Error::Input)?;
-        let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
-            let lock = super::super::setup::lock_log(&super::log_path(logs, &launch))?;
-            Ok(lock.map(|lock| (record.card, lock)))
-        });
-        match ended {
-            Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(None),
-            ended => ended,
-        }
+/// The card of a launch recorded here whose session has ended, and its log's lock.
+pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, fs::File)>, Error> {
+    let logs = folders.adjudicator_logs();
+    // It comes from a process's environment, and becomes a path component.
+    let launch: Id = launch.parse().map_err(Error::Input)?;
+    let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
+        let lock = super::super::setup::lock_log(&super::log_path(&logs, &launch))?;
+        Ok(lock.map(|lock| (record.card, lock)))
+    });
+    match ended {
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(None),
+        ended => ended,
     }
+}
 
-    /// Only a recorded launch can own a session. Its name becomes a path component.
-    pub(super) fn sessions(&self, epoch: &Id) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
-        let (Some(logs), Some(root)) = (&self.logs, &self.sessions) else {
-            return Ok(Vec::new());
-        };
-        if logs.as_os_str().is_empty() || root.as_os_str().is_empty() {
-            return Ok(Vec::new());
+/// Only a recorded launch can own a session. Its name becomes a path component.
+pub(super) fn sessions(
+    folders: &Folders,
+    epoch: &Id,
+) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
+    let (logs, root) = (folders.adjudicator_logs(), folders.adjudicator_sessions());
+    let mut sessions = Vec::new();
+    for start in starts(&logs)? {
+        if !start.running && same(&start.record.epoch, epoch.as_str()) {
+            let launch = start.launch.parse::<Id>().map_err(Error::Input)?;
+            sessions.push((
+                root.join(launch.as_str()),
+                super::log_path(&logs, &launch),
+                start.record.card,
+            ));
         }
-        let mut sessions = Vec::new();
-        for start in starts(logs)? {
-            if !start.running && same(&start.record.epoch, epoch.as_str()) {
-                let launch = start.launch.parse::<Id>().map_err(Error::Input)?;
-                sessions.push((
-                    root.join(launch.as_str()),
-                    super::log_path(logs, &launch),
-                    start.record.card,
-                ));
-            }
-        }
-        Ok(sessions)
     }
+    Ok(sessions)
 }
 
 /// A yield with no session running, and its starts that stalled.
@@ -394,11 +382,11 @@ impl<'p> Pass<'p> {
         duty: Duty<'p>,
         gates: &mut Gates<'p, 'p>,
     ) -> Result<Option<Sessions<'p>>, Error> {
-        let Some(lock) = super::named::hold_pass(duty.logs, PASS_LOCK)? else {
+        let Some(lock) = super::named::hold_pass(&duty.logs, PASS_LOCK)? else {
             tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
             return Ok(None);
         };
-        let started = starts(duty.logs)?;
+        let started = starts(&duty.logs)?;
         self.notices.status.running = started
             .iter()
             .filter(|s| s.running && same(&s.record.epoch, epoch.as_str()))
@@ -418,7 +406,7 @@ impl<'p> Pass<'p> {
             // on this yield enter the escalation and its evidence.
             let mut stalled = Vec::new();
             for start in mine {
-                let marker = exemption(duty.logs, &start.launch);
+                let marker = exemption(&duty.logs, &start.launch);
                 if !marker.try_exists().map_err(|e| Error::io(&marker, e))? {
                     stalled.push(start.launch.clone());
                 }
@@ -589,7 +577,7 @@ fn start(
     let folder = absolute(duty.sessions.join(launch.as_str()))?;
     let tokens = absolute(duty.sessions.join(format!("{launch}.tokens")))?;
     fs::create_dir_all(&folder).map_err(|e| Error::io(&folder, e))?;
-    fs::create_dir_all(duty.logs).map_err(|e| Error::io(duty.logs, e))?;
+    fs::create_dir_all(&duty.logs).map_err(|e| Error::io(&duty.logs, e))?;
     let key = tokens::read_key(key)?;
     let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
     for grant in [
@@ -630,7 +618,7 @@ fn start(
             &line.card,
         ])
         .arg("--logs")
-        .arg(absolute(duty.logs.to_owned())?)
+        .arg(absolute(duty.logs.clone())?)
         .arg("--refusal")
         .arg(refusals.watch(&launch, login.account()).argument()?)
         .arg("--skill")
@@ -651,7 +639,7 @@ fn start(
     detach(
         command,
         "cm adjudicate-worker",
-        duty.logs,
+        &duty.logs,
         &launch,
         Some((&account, &duty.priced)),
     )?;

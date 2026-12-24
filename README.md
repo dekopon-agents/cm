@@ -337,7 +337,7 @@ runner lane table and settings file. Place them beside `config.toml` as `lanes.t
 `settings.toml`, set `lanes` and `settings` paths in `config.toml`, or pass `--lanes` and
 `--settings`. Relative config paths start at the config directory.
 
-The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
+The worktree defaults to `trees.noindex/<lane>/<launch>` beside the settings file. For a missing folder, including one named by
 `--worktree`, cm claims first, then clones the claim's repository as [described below](#runner).
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
@@ -407,7 +407,7 @@ The command reads the same epoch, lane table and runner settings as manual work.
 Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
 `--settings` to select the files. It checks the kit's account as `cm usage` does
 with those settings before cloning, but `[reserve]` applies only when you give
-`--settings`. If the lane lists several `profiles`, the first with room runs the review.
+`--settings`. The first of the lane's [`profiles`](#runner) with room runs the review.
 cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
@@ -442,7 +442,9 @@ use a fresh directory for another run. Only a successful run can approve a merge
 copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
-`cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+`cm --epoch <epoch> run --loop --key <file>`. A pass starts every 60 seconds unless you give
+`--every <seconds>`. The lane table and the settings file are the ones [manual work](#manual-work)
+uses, or those you give with `--lanes <table>` and `--settings <file>`.
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
@@ -501,8 +503,7 @@ The lane table uses the same format as `cm epoch apply` and supplies each lane's
 model and effort. Keep it in a Git checkout of the card files' repository: cm reads the card
 files from there. A `claude-print` kit, its `also` engines included, names each model by its
 full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
-can change without an edit. The runner settings map each harness to its command and each lane
-to its directories. Model lanes use either `codex-exec` or `claude-print`.
+can change without an edit. The runner settings map each harness to its command. Model lanes use either `codex-exec` or `claude-print`.
 For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
 `.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
@@ -521,7 +522,7 @@ list all run on the lane's first engine. A card whose engine's accounts are all 
 slot, so the next card on the lane goes, and it starts once its own account has room, even while
 the first engine's is held. A card that can't be read waits for the next pass. Every engine needs
 its harness in `[harnesses]` and an account: a lane with one that lacks either starts nothing and
-is held as a fault that names the harness. `codex-exec` ignores `profile` and `profiles`, so a
+is held as a fault that names the harness. `codex-exec` ignores `profiles`, so a
 Claude lane needs nothing more for a Codex engine. If the card's model changes between that read
 and the claim, the worker runs nothing and gives the claim back as a setup failure, which spends
 no attempt. The next pass reads the card again.
@@ -550,8 +551,8 @@ your config has changed since. Running workers finish on the version they starte
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
-adjudicators, whose settings could start nothing. It starts no work, calls no API and writes
-nothing, so you can run it on an edited settings file too:
+adjudicators, that could start nothing with these settings, but not a lane they pause. It starts
+no work, calls no API and writes nothing, so you can run it on an edited settings file too:
 
 ```text
 cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
@@ -587,6 +588,7 @@ installed.
 ```toml
 [run]
 ceiling = 6
+profiles = ["example"]   # the login of every Claude lane and the adjudicator
 
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
@@ -600,21 +602,40 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 [references]
 "owner/another-repository" = "/path/to/another-checkout"
 
-[lanes.example-worker]
-worktrees = "/path/to/worktrees"
-logs = "/path/to/logs"
+[lanes.example-worker]   # only a lane that differs
 ceiling = 2
 
-[lanes.ship]
-logs = "/path/to/ship-logs"
+[lanes.example-idle]
+ceiling = 0              # paused
 ```
+
+Every model lane in the lane table runs, and so does `ship`, whether or not the settings have a
+table for it. A lane's table is for a difference: its own `profiles` or `ceiling`, or what `ship`
+needs to know about a repository. To keep a lane quiet, or to leave it to another loop, set
+`ceiling = 0` in its table: it starts nothing, its running workers finish, and the log says
+once that the settings pause it.
+
+The loop keeps its folders beside the settings file, and makes them as it needs them:
+
+| Folder | What is in it |
+|---|---|
+| `trees.noindex/<lane>` | the lane's clones, one for each launch |
+| `logs/<lane>` | the lane's launch logs and setup records |
+| `adjudicate/sessions`, `adjudicate/logs` | the [adjudicator's](#adjudication) sessions and their logs |
+
+The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
+Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
+A lane those settings kept quiet by leaving it out now starts, unless it gets `ceiling = 0`.
+If yours were somewhere else, let the workers finish, then move each folder to its new place or
+link it there, before you start the loop: it looks for saved reports and earlier attempts only
+there.
 
 `[prices]` needs a row for every model a model lane's kit names, `also` engines and Claude
 models included, in US dollars per million tokens. The loop reports a lane without one as a
 fault, `model example-model has no [prices] row`, and starts nothing on it until a pass finds
 the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
-Shipping is optional. Set `logs` under `[lanes.ship]` to turn it on. After claiming, each
+Ships start once the lane table has a `ship` lane. After claiming, each ship
 worker makes its own temporary clone of the gate's repository. If the clone fails, the worker
 gives the claim back with a reason that names the repository and its address, without spending
 an attempt. The loop skips shipping on the next pass that sees the gate available again, then
@@ -623,7 +644,7 @@ the backoff but leaves the skip in place.
 
 The loop fills the ship capacity in the lane table as demand allows. Each ship
 uses the ship token and the target repository's merge queue, writes to
-`<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
+`logs/ship/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 
@@ -676,13 +697,11 @@ run lands a revert as a new commit and ends the gate in `conflict`, naming the r
 revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
 on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
-Ships use no model or usage gauge. The `logs` path can be relative to
-the runner's working directory. With incomplete settings the loop announces waiting
-ship work once until the reason changes.
+Ships use no model or usage gauge.
 
 Each model or ship lane has a rolling hourly ceiling of six wasted starts by default. Set
 `ceiling` to a positive integer in the lane's table to override the default on the
-next pass. A malformed ceiling line holds just that lane. The optional `[run] ceiling`
+next pass, or to 0 to pause the lane. A malformed ceiling line holds just that lane. The optional `[run] ceiling`
 sets the shared default. Zero there pauses all starts.
 
 The loop charges a start when its claim is released or lapses without a submission,
@@ -704,8 +723,7 @@ The optional `[repositories]` table is for a repository that lives somewhere els
 ignore case, with one entry per repository, and each origin is an absolute local path or a
 network address. Use Git's credential helpers or SSH keys for authentication: an origin must
 omit inline credentials. A lane has no `origin` or `checkout` of its own. cm refuses settings
-that still have one, naming each lane and line to delete. The
-`worktrees` and `logs` directories can be relative to the runner's working directory.
+that still have one, naming each lane and line to delete.
 
 If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
 on this machine by absolute path. When the
@@ -715,27 +733,32 @@ objects, so the copy can change or go away. The commit still comes from the orig
 copy only saves less time. If the path holds no repository Git can use, such as a missing or
 shallow one, the clone is an ordinary one. Manual starts do not use these entries.
 
-A `claude-print` lane requires a `profile` that names an existing
-`~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
+A `claude-print` lane needs a login: `profiles` under `[run]` lists the ones every Claude lane and
+the adjudicator may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
 starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
 watcher, a `git fsmonitor--daemon` that can outlive its session.
 
-To give a Claude lane more than one account, list them in `profiles`, first choice first, in
-place of `profile`:
+Give more than one account in order of preference. A lane that differs has its own `profiles`,
+which then stand in place of `[run]`'s for that lane alone:
 
 ```toml
-[lanes.review]
+[run]
 profiles = ["first", "second"]
+
+[lanes.review]
+profiles = ["second"]
 ```
+
+A Claude lane with no login named in either place is held, and the log says so.
 
 Each pass starts the lane's workers on the first account with room: one below both ceilings, or
 unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
 room does it use the first account a live `push_through` lets start. A later account's gauge is
 read only when every earlier one is held or needs a push-through. If the account runs out during
 a pass, its engine's starts end there and the next pass picks again. A running worker is never
-moved. Every name in the list must be one `profile` accepts. An empty list, a name given twice,
-a missing directory, or both keys together stop that lane alone.
+moved. An empty list, a name given twice or a missing directory stops the lanes that use the
+list, and no other.
 
 Before the pass sends any starts, it reads each account needed for those starts, a lane's or an
 adjudication session's, once with `codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
@@ -782,7 +805,7 @@ event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
 
 For each lane with work left, the loop logs
-a hold once for a fault, an account gauge or an hourly ceiling. A different
+a hold once for a fault, a pause in the settings, an account gauge or an hourly ceiling. A different
 account, window or time when a slot frees changes the reason. Changes in gauge readings,
 resets and error wording do not. A worker launch, a pass with no claimable cards on
 the lane or a restart lets the loop announce that hold again. An observed gauge
@@ -927,14 +950,15 @@ under `landing` in the epoch's state folder. The log names the change and a file
 compare them, the merge starts and the log says why. `cm motorcade` never steps over one.
 
 Workers fetch and push through the origin they cloned. Each worker uses
-an independent clone at `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
+an independent clone at `trees.noindex/<lane>/<launch>` and appends output to
+`logs/<lane>/<launch>.log`.
 For ordinary work on a branch, the next attempt starts in its own clone with the commits
 on that branch from the newest matching earlier clone. If the earlier clone has that
 branch checked out and no merge in progress, `cm` commits its pending changes in the
 new clone before the worker starts. If no matching clone remains, the retry starts from
 origin. All other attempts, including direct work, start clean.
 If a restore leaves two matching clones for the same earlier generation of a card, `cm`
-releases each retry as ambiguous until someone moves the stale clone out of `worktrees`.
+releases each retry as ambiguous until someone moves the stale clone out of `trees.noindex`.
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
@@ -945,8 +969,7 @@ sends the report saved in the clone's `.cm/unsent.json`. If there is none, or th
 the loop releases the claim with the reason, which spends an attempt, and the card can start
 again on the next pass. If the API doesn't answer, the claim and the report stay for the next
 pass. A launch with no log here is left alone, since another machine may be running it. The loop
-also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings
-don't give the lane's `worktrees`.
+also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings.
 
 When a worker's harness ends, on its own, at the lease cutoff or on a cancellation, `cm` ends
 every process the harness started that is still running, in other process groups too. If there
@@ -1946,24 +1969,20 @@ The loop starts adjudicators for an epoch its settings name:
 ```toml
 [adjudicate]
 skill = "/path/to/skills/cm-adjudicator/SKILL.md"
-logs = "/path/to/logs/adjudicate"
-sessions = "/path/to/adjudicate"
 
 [adjudicate.epochs.example]
 harness = "claude-print"
 model = "claude-opus-5-6"
 effort = "high"
-profile = "example"
 ```
 
-A `claude-print` kit takes `profiles`, in order of preference, in place of `profile`, as a lane
-does. As in a lane table, it names its model by full ID, and every kit's model needs a
+A `claude-print` kit starts on [`[run]`'s `profiles`](#runner), or on its own if it has them. As in a lane table, it names its model by full ID, and every kit's model needs a
 `[prices]` row. Otherwise the loop says what is wrong and starts no adjudicator for the epoch,
 while the lanes go on.
 
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
-fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
-The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
+fresh session with the epoch's harness from `[harnesses]`, in its own folder under
+`adjudicate/sessions` beside the settings file. The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
 hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
 to make one successful `cm decide` or `cm escalate` and end, and carries the skill file as read and the
 yield's packet. With `codex exec`, cm adds `--skip-git-repo-check`, since the folder is no Git
@@ -1971,15 +1990,15 @@ checkout, and no result file or schema: the session ends with its write. The har
 after an hour, and its tokens are removed when it ends. Each run's usage goes into `cm spend`
 under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
-skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
-its epoch. The loop remembers these and usage refusals across restarts. A pass holds
-`<logs>/adjudicate.lock` from reading them, before its lanes' starts, to writing them, so loops
-sharing `logs` take turns. A session that ends
+skill. Each start writes `<launch>.log` in `adjudicate/logs`, and `<launch>.yield.json`, naming
+the yield and its epoch. The loop remembers these and usage refusals across restarts. A pass holds
+`adjudicate.lock` there from reading them, before its lanes' starts, to writing them, so loops
+sharing the folder take turns. A session that ends
 with its yield still listed has stalled unless the vendor refused it before any token use.
 The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
-`[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
+`[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
 
 ## Reviewing rewrites

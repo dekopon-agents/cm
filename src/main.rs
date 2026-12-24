@@ -300,8 +300,8 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check 5-hour and weekly usage for model workers and start ships
-    /// configured in [lanes.ship]. With --once, print the start counts and exit non-zero
+    /// With --loop, renew tokens, check 5-hour and weekly usage and start the lane table's model
+    /// workers and ships. With --once, print the start counts and exit non-zero
     /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
@@ -604,7 +604,7 @@ enum CardCommand {
     ///
     /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
-    /// judge's profile in settings, or the first of its profiles with room. Without a lane
+    /// judge's profiles in settings, or [run]'s: the first with room. Without a lane
     /// table it uses [lanes.preflight].
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict

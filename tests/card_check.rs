@@ -79,9 +79,9 @@ impl Draft {
 codex-exec = ['{0}/codex', 'exec', '--json', '--model={{model}}', 'effort={{effort}}', '-']
 claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']
 [lanes.destination]
-profile = 'wrong'
+profiles = ['wrong']
 [lanes.preflight]
-profile = 'judge'
+profiles = ['judge']
 "#,
                 dir.display()
             ),
@@ -913,7 +913,7 @@ fn a_check_judges_on_the_second_listed_account_while_the_first_is_held() {
     fs::create_dir(dir.join(".claude-spent")).unwrap();
     let settings = draft
         .read("settings.toml")
-        .replace("profile = 'judge'", "profiles = ['spent', 'judge']");
+        .replace("profiles = ['judge']", "profiles = ['spent', 'judge']");
     fs::write(dir.join("settings.toml"), settings).unwrap();
     tool(
         dir,

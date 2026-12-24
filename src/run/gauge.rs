@@ -41,8 +41,11 @@ impl<'a> Account<'a> {
     }
 
     /// The accounts a lane or an adjudicator's kit may start on, first choice first, with
-    /// every problem in how they are named. Codex has one account and ignores both keys.
-    pub(super) fn listed(harness: &str, named: Named<'a>) -> (Vec<Self>, Vec<AccountError>) {
+    /// every problem in how they are named. Codex has one account and ignores `profiles`.
+    pub(super) fn listed(
+        harness: &str,
+        profiles: Option<&'a [String]>,
+    ) -> (Vec<Self>, Vec<AccountError>) {
         match harness {
             "claude-print" => {}
             "codex-exec" => return (vec![Self::Codex], Vec::new()),
@@ -54,18 +57,15 @@ impl<'a> Account<'a> {
             }
         }
         let mut problems = Vec::new();
-        match (named.profile, named.profiles) {
-            (None, None) => problems.push(AccountError::NoProfile),
-            (Some(_), Some(_)) => problems.push(AccountError::BothKeys),
-            _ => {}
-        }
-        if named.profiles.is_some_and(<[String]>::is_empty) {
-            problems.push(AccountError::EmptyList);
+        match profiles {
+            None => problems.push(AccountError::NoProfile),
+            Some([]) => problems.push(AccountError::EmptyList),
+            Some(_) => {}
         }
         let mut seen = BTreeSet::new();
         let mut repeated = BTreeSet::new();
         let mut accounts = Vec::new();
-        for name in named.profiles.into_iter().flatten().map(String::as_str) {
+        for name in profiles.into_iter().flatten().map(String::as_str) {
             if !seen.insert(name) {
                 if repeated.insert(name) {
                     problems.push(AccountError::RepeatedProfile(name.to_owned()));
@@ -77,21 +77,8 @@ impl<'a> Account<'a> {
                 Err(error) => problems.push(error),
             }
         }
-        if let Some(name) = named.profile.filter(|name| !seen.contains(name)) {
-            match Self::claude(name) {
-                Ok(account) => accounts.push(account),
-                Err(error) => problems.push(error),
-            }
-        }
         (accounts, problems)
     }
-}
-
-/// `profile` and `profiles` as a lane or an adjudicator's kit gives them.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Named<'a> {
-    pub(super) profile: Option<&'a str>,
-    pub(super) profiles: Option<&'a [String]>,
 }
 
 /// What an account allows a start now.
@@ -215,7 +202,6 @@ impl fmt::Display for Account<'_> {
 pub(crate) enum AccountError {
     InvalidAccount(String),
     NoProfile,
-    BothKeys,
     EmptyList,
     RepeatedProfile(String),
     InvalidProfile(String),
@@ -228,8 +214,9 @@ impl fmt::Display for AccountError {
             Self::InvalidAccount(name) => {
                 write!(f, "expected codex or claude:<profile>, got {name:?}")
             }
-            Self::NoProfile => f.write_str("no Claude profile in settings"),
-            Self::BothKeys => f.write_str("both profile and profiles in settings, give one"),
+            Self::NoProfile => {
+                f.write_str("no Claude profile in settings: list one in profiles under [run]")
+            }
             Self::EmptyList => f.write_str("profiles names no Claude profile"),
             Self::RepeatedProfile(name) => write!(f, "profiles names {name:?} twice"),
             Self::InvalidProfile(name) => write!(f, "refused Claude profile {name:?}"),

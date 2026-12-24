@@ -23,7 +23,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &[
                 default_harnesses(),
                 rig.lane_settings("build", ""),
-                rig.lane_settings("review", "profile = 'second'"),
+                rig.lane_settings("review", "profiles = ['second']"),
                 rig.lane_settings("full", ""),
                 rig.lane_settings("hourly", "ceiling = 1"),
             ]

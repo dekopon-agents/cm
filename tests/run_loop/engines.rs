@@ -23,7 +23,7 @@ impl Rig {
                 r#"claude-print = ["harness""#,
                 r#"claude-print = ["second""#
             ),
-            self.lane_settings("build", "profile = 'other'"),
+            self.lane_settings("build", "profiles = ['other']"),
         ));
     }
 
@@ -351,8 +351,8 @@ fn a_second_engine_without_a_command_or_a_login_is_the_lanes_fault() {
             "harness claude-print has no command in settings",
         ),
         (
-            "profile = 'other'",
-            "harness claude-print: no Claude profile in settings",
+            "profiles = ['other']",
+            "harness claude-print: no Claude profile in settings: list one in profiles under [run]",
         ),
     ] {
         let rig = Rig::new();
