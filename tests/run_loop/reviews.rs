@@ -77,7 +77,7 @@ fn a_mapped_work_card_gets_its_review_note_before_the_harness() {
     let mut target = target(card, "a/mapped");
     target["base"] = json!({"from": "preflight", "commit": sh(&work, &["rev-parse", "HEAD"])});
     let reply = reply(card, "work", Some(target), None);
-    let root = rig.path("trees/build");
+    let root = rig.path("trees.noindex/build");
     let launch = RefCell::new(None::<String>);
     let standin = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
@@ -107,7 +107,7 @@ fn a_mapped_work_card_gets_its_review_note_before_the_harness() {
     let claim = claim_for(&standin, card).json();
     assert!(claim.get("base").is_none(), "{claim}");
     let launch = claim["launch"].as_str().unwrap();
-    let root = rig.path("trees/build");
+    let root = rig.path("trees.noindex/build");
     let clone = root.join(launch);
     assert_eq!(
         sh(&clone, &["remote", "get-url", "origin"]),
@@ -148,7 +148,7 @@ fn only_non_narrowing_reviews_warn_and_note_before_the_harness() {
     api.verdict("growing~review-a~2", "fix", 3);
     api.submit("growing", 3);
     api.verdict("growing~review-b~3", "fix", 4);
-    let root = rig.path("trees/build");
+    let root = rig.path("trees.noindex/build");
     let launches = RefCell::new(BTreeMap::new());
     let standin = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
@@ -481,7 +481,7 @@ fn a_released_round_warns_again_and_notes_follow_the_events() {
         assert_eq!(claims.len(), 3);
         for (claim, release) in claims.iter().zip(releases) {
             let launch = claim.json()["launch"].as_str().unwrap().to_owned();
-            assert!(harness_marker(&rig.path("trees/build"), &launch).exists());
+            assert!(harness_marker(&rig.path("trees.noindex/build"), &launch).exists());
             assert!(
                 release.json()["reason"]
                     .as_str()

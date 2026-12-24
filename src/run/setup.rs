@@ -118,6 +118,8 @@ impl History {
         Ok(self.root.join("setup-logs").join(lane.as_str()))
     }
 
+    /// The lane's registered folders, each once, however many paths it was registered by. Its
+    /// logs would otherwise be locked twice, and no worker would ever seem to have ended.
     fn directories(&self, lane: &str) -> Result<Vec<PathBuf>, Error> {
         let dirs = self.lane_dirs(lane)?;
         let entries = match fs::read_dir(&dirs) {
@@ -125,13 +127,18 @@ impl History {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(Error::io(&dirs, error)),
         };
-        entries
-            .map(|entry| {
-                entry
-                    .map(|entry| entry.path())
-                    .map_err(|e| Error::io(&dirs, e))
-            })
-            .collect()
+        let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
+        for entry in entries {
+            let dir = entry.map_err(|e| Error::io(&dirs, e))?.path();
+            // One that can't be resolved stays: whatever is wrong shows when a log is read.
+            if dir
+                .canonicalize()
+                .map_or(true, |folder| seen.insert(folder))
+            {
+                found.push(dir);
+            }
+        }
+        Ok(found)
     }
 
     pub(super) fn recover(&mut self, events: &[Logged]) {
@@ -821,6 +828,26 @@ mod tests {
             "lane": "Build", "launch": format!("launch-{seq}"),
         }))
         .unwrap()
+    }
+
+    /// An older cm took the folder from the settings, and this one works it out from the path the
+    /// settings were given by, so the same folder can come under two names.
+    #[test]
+    fn a_folder_registered_under_two_paths_is_locked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        let history = history(&dir.path().join("state"));
+        // Before the lane's first launch makes the folder.
+        for root in [&real, &link] {
+            history.register("build", &root.join("logs/build")).unwrap();
+        }
+        let launch: Id = "launch-1".parse().unwrap();
+        fs::create_dir_all(real.join("logs/build")).unwrap();
+        fs::write(log_path(&real.join("logs/build"), &launch), "log").unwrap();
+        assert_eq!(history.directories("build").unwrap().len(), 1);
+        assert_eq!(history.lock_logs("build", &launch).unwrap().len(), 1);
     }
 
     #[test]

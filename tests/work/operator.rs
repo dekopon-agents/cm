@@ -8,6 +8,9 @@ cat > .cm/packet-seen
 printf '{"ask":"Human decision needed"}\n' > .cm/result.json
 "#;
 
+/// Where a manual start on `lane-a` makes its clone: beside the settings file.
+const TREES: &str = "config/cm/trees.noindex/lane-a";
+
 pub(super) struct Operator {
     dir: tempfile::TempDir,
     work: PathBuf,
@@ -68,12 +71,13 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         );
     }
 
+    /// The harness's command. The lane has a table and nothing in it.
     fn settings(&self, command: &str) {
         std::fs::write(
             self.path("config/cm/settings.toml"),
             format!(
                 "[harnesses]\ncodex-exec = {command}\n\
-                 [lanes.lane-a]\nworktrees = 'clones'\n",
+                 [lanes.lane-a]\n",
             ),
         )
         .unwrap();
@@ -137,7 +141,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
                 .replace("codex-exec", "claude-print")
                 .replace("\"test-model\"", "\"claude-test-model\"");
             if file == "settings.toml" {
-                text.push_str("profile = 'testing'\n");
+                text.push_str("profiles = ['testing']\n");
             }
             std::fs::write(path, text).unwrap();
         }
@@ -214,7 +218,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
     }
 
     fn clone_of(&self, start: &Request) -> PathBuf {
-        self.path("clones")
+        self.path(TREES)
             .join(start.json()["launch"].as_str().unwrap())
     }
 }
@@ -652,7 +656,7 @@ fn new_work_refuses_commands_and_kitless_lanes_before_demand_or_setup() {
                     );
                 }
                 assert!(api.requests().is_empty(), "{err}");
-                for path in ["gauge-calls", "clones", "ran"] {
+                for path in ["gauge-calls", TREES, "ran"] {
                     assert!(!op.path(path).exists(), "{path}: {err}");
                 }
             }
@@ -1257,7 +1261,7 @@ fi"#,
         "provider refused twice",
         "codex-exec",
         "test-model",
-        work.canonicalize().unwrap().to_str().unwrap(),
+        work.to_str().unwrap(),
         "Only the owner may release, change or drop the card",
         REFUSAL,
     ] {
@@ -1480,7 +1484,9 @@ fn printed_retry_checks_the_current_profile_harness_and_push_through() {
     assert!(seen[0].path.ends_with("/starts"));
     assert!(seen[1].path.ends_with("/claims"));
     assert_eq!(seen[0].json()["launch"], seen[1].json()["launch"]);
-    let work = op.clone_of(&seen[0]);
+    // Its clone goes beside the settings it was given, not the config's.
+    let launch = seen[0].json()["launch"].as_str().unwrap().to_owned();
+    let work = op.path("trees.noindex/lane-a").join(launch);
     let other = op.path(".claude-other");
     std::fs::create_dir(&other).unwrap();
     let reset = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
@@ -1920,7 +1926,7 @@ fn check_unclaimed(answer: (u16, String), message: &str) {
 fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
     for replace in [true, false] {
         let op = Operator::new(false, FILES);
-        let work = op.path("clones/recorded");
+        let work = op.path(&format!("{TREES}/recorded"));
         let dir = work.clone();
         let view = op.card_files("o/r");
         let api = with_client_base(view, move |_| {
@@ -1941,7 +1947,7 @@ fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
         assert!(out.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("nothing claimable"));
         assert!(stderr.contains("could not remove unused clone"), "{stderr}");
-        assert!(stderr.contains("clones/recorded"), "{stderr}");
+        assert!(stderr.contains(&format!("{TREES}/recorded")), "{stderr}");
         assert!(work.join(".git").is_dir());
         if !replace {
             assert_eq!(
@@ -2026,7 +2032,7 @@ fn interrupted_removal_leaves_the_launch_path_ready_for_retry() {
 
     let op = Operator::new(false, FILES);
     let view = op.card_files("o/r");
-    let root = op.path("clones");
+    let root = op.path(TREES);
     let clones = root.clone();
     let api = with_client_base(view, move |req| {
         // Stop recursive removal inside .git, without racing the unlink calls.
@@ -2100,7 +2106,7 @@ fn the_printed_retry_finishes_unanswered_starts_and_claims_and_keeps_a_clone() {
         let body = start.json();
         let launch = body["launch"].as_str().unwrap();
         assert!(
-            retry.contains(&format!("--worktree clones/{launch} ")),
+            retry.contains(&format!("--worktree {} ", dir.display())),
             "{retry}"
         );
         let marker = dir.join(".git/kept");
@@ -2167,9 +2173,7 @@ fn invalid_runner_settings_leave_no_start_and_a_failed_clone_gives_the_claim_bac
     let out = op.work(&api).output().unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let err = text(&out).1;
-    for missing in ["no worktrees", "has no command"] {
-        assert!(err.contains(missing), "{err}");
-    }
+    assert!(err.contains("has no command"), "{err}");
     assert!(api.requests().is_empty());
 
     op.settings(r#"["harness"]"#);
@@ -2586,7 +2590,7 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
     let settings = std::fs::read_to_string(&path).unwrap();
     let invalid = "https://userinfo@example.invalid/r";
     let mapped = format!("{settings}[repositories]\n'o/r' = '{invalid}'\n");
-    let retired = settings.replace("worktrees", &format!("origin = '{invalid}'\nworktrees"));
+    let retired = format!("{settings}origin = '{invalid}'\n");
     for (config, error) in [
         (mapped, "inline credentials"),
         (retired, "Delete these lines: `origin` under [lanes.lane-a]"),
@@ -2774,7 +2778,7 @@ fn kitless_replay_uses_an_existing_pull_branch_without_a_base() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    let dir = op.path("clones/recorded");
+    let dir = op.path(&format!("{TREES}/recorded"));
     assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), op.base);
     assert_eq!(sh(&dir, &["branch", "--show-current"]), branch);
     assert!(dir.join(".cm/packet-seen").exists());
@@ -3373,7 +3377,7 @@ fn a_manual_start_takes_the_second_listed_account_while_the_first_is_held() {
     let path = op.path("config/cm/settings.toml");
     let settings = std::fs::read_to_string(&path)
         .unwrap()
-        .replace("profile = 'testing'", "profiles = ['testing', 'second']");
+        .replace("profiles = ['testing']", "profiles = ['testing', 'second']");
     std::fs::write(&path, settings).unwrap();
     tool(
         &op.path("bin"),
@@ -3470,7 +3474,7 @@ fn two_engines() -> Operator {
         "[harnesses]\n",
         "[harnesses]\nclaude-print = ['harness', '{model}', '{effort}']\n",
     );
-    std::fs::write(settings, format!("{text}profile = 'testing'\n")).unwrap();
+    std::fs::write(settings, format!("{text}profiles = ['testing']\n")).unwrap();
     tool(
         &op.path("bin"),
         "codexbar",
@@ -3580,7 +3584,7 @@ fn a_manual_worker_starts_nothing_on_a_lane_with_an_engine_that_cannot_start() {
             "harness claude-print has no command in settings",
         ),
         (
-            "profile = 'testing'\n",
+            "profiles = ['testing']\n",
             false,
             &[],
             "harness claude-print: no Claude profile in settings",

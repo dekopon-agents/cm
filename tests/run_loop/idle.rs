@@ -3,13 +3,21 @@ use super::*;
 const IDLE: &str = "cm run: idle: build nothing claimable for 0m";
 
 /// The lane is idle for passes 1 and 2, has a card working on passes 3 and 4, and is idle
-/// again from pass 5. `other` has no runner settings, so the loop starts no workers for it.
+/// again from pass 5. `other` is paused by the settings and `person` has no row here that the
+/// loop starts workers for, so neither is said.
 #[test]
 fn an_idle_lane_is_said_once_per_idle_stretch() {
     let rig = Rig::new();
-    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!("[run]\nidle_minutes = 0\n{settings}"));
-    let state = rig.basic(vec![lane("build", &[], 10, 0), lane("other", &[], 10, 0)]);
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    rig.settings(&format!(
+        "[run]\nidle_minutes = 0\n{}[lanes.other]\nceiling = 0\n",
+        default_harnesses()
+    ));
+    let lanes = ["build", "other", "person"].map(|name| lane(name, &[], 10, 0));
+    let state = rig.basic(lanes.to_vec());
     let passes = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         let path = req.path.split('?').next().unwrap();

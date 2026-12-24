@@ -45,10 +45,10 @@ impl Scene {
         let waiting = branch(&work, "card-1", &[("source", "one\n"), ("shared", "one\n")]);
         let head = branch(&work, "card-2", ahead);
         commit(&work, &[("shared", "main\n")], "main moves on");
-        let settings = "[lanes.ship]\nlogs = \"logs/ship\"\n".to_owned();
+        script_lane(&rig, "ship");
         Self {
             rig,
-            settings,
+            settings: String::new(),
             submitted: vec![
                 ("card-1", "o/r".to_owned(), waiting),
                 ("card-2", "o/r".to_owned(), head),

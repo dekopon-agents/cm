@@ -317,7 +317,7 @@ fi
 
     let response = result.json();
     let launch = |n| fs::read_to_string(rig.path(&format!("home/launch-{n}"))).unwrap();
-    let tree = |n| rig.path("trees/build").join(launch(n));
+    let tree = |n| rig.path("trees.noindex/build").join(launch(n));
     let old = tree(1);
     let middle = tree(2);
     let new = tree(attempts);

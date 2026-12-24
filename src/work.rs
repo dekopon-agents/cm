@@ -2547,7 +2547,7 @@ fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, 
 #[derive(clap::Args)]
 pub struct WorkArgs {
     /// The card's own worktree: one lane's, holding its newest claim in `.cm/claim.json`.
-    /// Defaults to the lane's worktrees directory followed by the launch id.
+    /// Defaults to trees.noindex/<lane>/<launch> beside the runner settings file.
     #[arg(long)]
     worktree: Option<PathBuf>,
     /// Send the report kept in the worktree's `.cm/unsent.json`, and nothing else. A receipt
@@ -2579,8 +2579,8 @@ pub struct Worker {
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
     /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
     /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
-    /// A Claude lane names its account with profile = "a", or several with
-    /// profiles = ["a", "b"]: cm starts on the first with room and names each if all are held.
+    /// profiles = ["a", "b"] under [run], or under a Claude lane that differs, names its
+    /// logins: cm starts on the first with room and names each if all are held.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]

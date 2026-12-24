@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use tracing::Instrument;
 
-use super::{Config, History, Lane, Pass, SHIP, history};
+use super::{Config, History, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::run::setup;
 use crate::spawn::leftovers;
 use crate::work::Held;
 use crate::work::ended::{self, Closed};
@@ -51,11 +52,10 @@ impl Pass<'_> {
             return Ok((!locks.is_empty())
                 .then(|| (card.unwrap_or_else(|| "not recorded".to_owned()), locks)));
         }
-        let Some(table) = (self.config.ok()).and_then(|config| config.runner.adjudicate.as_ref())
-        else {
+        let Ok(config) = self.config else {
             return Ok(None);
         };
-        let ended = table.ended(launch)?;
+        let ended = adjudicate::ended(&config.folders, launch)?;
         Ok(ended.map(|(card, lock)| (card, vec![lock])))
     }
 
@@ -106,7 +106,9 @@ impl Pass<'_> {
     }
 }
 
-/// Closes the start's claim if its worker has ended here and the claim is still open.
+/// Closes the start's claim if its worker has ended here and the claim is still open. Loops with
+/// settings in different folders find each other's logs, and only the one whose folder has the
+/// worker's knows where to look for a report it saved. The others leave the claim to that one.
 async fn close(
     history: &History,
     config: Result<&Config, &Error>,
@@ -137,13 +139,16 @@ async fn close(
         None
     } else {
         // Without the folder there may be a report nobody has looked for.
-        let root = config
-            .map_err(|error| Error::Input(error.to_string()))?
-            .runner
-            .lane(lane)
-            .and_then(Lane::worktrees)
-            .ok_or_else(|| Error::Input(format!("no worktrees in settings for {lane}")))?;
-        Some(root.join(launch.as_str()))
+        let config = config.map_err(|error| Error::Input(error.to_string()))?;
+        let log = setup::log_path(&config.folders.logs(lane), launch);
+        if !log.try_exists().map_err(|error| Error::io(&log, error))? {
+            tracing::debug!(
+                "cm run: another loop started this worker: no {}",
+                log.display()
+            );
+            return Ok(None);
+        }
+        Some(config.folders.worktrees(lane).join(launch.as_str()))
     };
     let held = Held::Bare {
         epoch: epoch.clone(),

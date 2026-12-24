@@ -3,7 +3,7 @@
 use super::*;
 use std::io::{Read, Write};
 
-const FAR: u64 = 4_000_000_000;
+pub(super) const FAR: u64 = 4_000_000_000;
 
 /// The API's side of one card: who holds it, what the events say, and whether it is on offer.
 /// `reply` answers a claim and `view` the card's read, each with the holder filled in. A route
@@ -116,8 +116,12 @@ fn first_worker_ends(rig: &Rig, lane: &str, api: &StandIn, command: Command) -> 
 
 /// One whole pass of a restarted loop, and what it logged.
 fn one_pass(rig: &Rig, api: &StandIn) -> String {
+    one_pass_on(rig, api, "settings.toml")
+}
+
+fn one_pass_on(rig: &Rig, api: &StandIn, settings: &str) -> String {
     let passes = requests(api, "/health").len();
-    let runner = rig.run(api, "60");
+    let runner = rig.run_with_settings(rig.cmd(api), "60", settings, &[]);
     calls(api, "/health", passes + 1);
     text(&runner.stop()).1
 }
@@ -284,7 +288,7 @@ fn a_merge_killed_while_its_conflict_is_half_resolved_is_given_back() {
     calls(&api, "/claim-2/asks", 1);
     runner.stop();
     given_back(&api);
-    let tree = rig.path(&format!("trees/merge/{launch}"));
+    let tree = rig.path(&format!("trees.noindex/merge/{launch}"));
     assert!(tree.join(".git/MERGE_HEAD").exists(), "the work is kept");
 }
 
@@ -327,7 +331,7 @@ fn unsent(rig: &Rig) -> (StandIn, PathBuf) {
     let mut command = rig.cmd(&api);
     command.env("CM_PATIENCE_SECONDS", "0");
     let launch = first_worker_ends(rig, "build", &api, command);
-    let kept = rig.path(&format!("trees/build/{launch}/.cm/unsent.json"));
+    let kept = rig.path(&format!("trees.noindex/build/{launch}/.cm/unsent.json"));
     assert!(kept.exists());
     assert_eq!(requests(&api, "/result").len(), 1);
     (api, kept)
@@ -370,6 +374,29 @@ fn a_saved_report_is_sent_once_a_pass_until_the_api_answers() {
     assert!(requests(&api, "/release").is_empty());
 }
 
+/// Two loops share an epoch, each with its own settings folder and the other's lanes paused. The
+/// one that did not start the worker cannot see the report, so it must not give the card back.
+#[test]
+fn a_loop_with_another_settings_folder_leaves_the_claim_and_its_saved_report() {
+    let rig = Rig::new();
+    let (api, kept) = unsent(&rig);
+    accept(&rig, "result");
+    create(&rig.path("beside"));
+    let paused = default_harnesses() + "[lanes.build]\nceiling = 0\n";
+    fs::write(rig.path("beside/settings.toml"), &paused).unwrap();
+    let stderr = one_pass_on(&rig, &api, "beside/settings.toml");
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
+    assert_eq!(requests(&api, "/result").len(), 1, "{stderr}");
+    assert!(kept.exists());
+
+    // The loop it belongs to sends it, though its own settings pause the lane by now.
+    rig.settings(&paused);
+    let stderr = one_pass(&rig, &api);
+    assert_eq!(requests(&api, "/claim-1/result").len(), 2, "{stderr}");
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
+    assert!(!kept.exists());
+}
+
 #[test]
 fn a_saved_report_the_api_refuses_gives_the_card_back() {
     let rig = Rig::new();
@@ -400,20 +427,18 @@ fn only_a_claim_still_open_whose_worker_provably_ended_here_is_closed() {
         ("build", "codex-exec", "model-a", "high"),
         ("other", "codex-exec", "model-a", "high"),
     ]);
-    let settings = rig
-        .lane_settings("other", "")
-        .replace("worktrees = \"trees/other\"\n", "");
-    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "") + &settings));
+    // Neither lane has a table, and one is paused: its worker's claim is closed all the same.
+    rig.settings(&(default_harnesses() + "[lanes.other]\nceiling = 0\n"));
     let mut service = rig.basic(vec![]);
     for name in ["alive", "no-log", "reported", "newer", "unreadable", "dead"] {
         cleanup::open_claim(&rig, &mut service, "build", name);
     }
-    cleanup::open_claim(&rig, &mut service, "other", "no-folder");
+    cleanup::open_claim(&rig, &mut service, "other", "paused");
     let log = |name: &str| rig.path(&format!("logs/build/{name}.log"));
     let alive = fs::File::open(log("alive")).unwrap();
     alive.try_lock().unwrap();
     fs::remove_file(log("no-log")).unwrap();
-    let kept = rig.path("trees/build/unreadable/.cm/unsent.json");
+    let kept = rig.path("trees.noindex/build/unreadable/.cm/unsent.json");
     fs::write(&kept, "half a rep").unwrap();
     let api = StandIn::start(move |req, _| {
         let Some(name) = req.path.strip_prefix("/v1/epochs/demo/cards/") else {
@@ -438,15 +463,13 @@ fn only_a_claim_still_open_whose_worker_provably_ended_here_is_closed() {
     };
     assert_eq!(
         released(&api),
-        ["/v1/epochs/demo/claims/claim-dead/release"]
+        ["dead", "paused"].map(|name| format!("/v1/epochs/demo/claims/claim-{name}/release"))
     );
     for untouched in ["alive", "no-log"] {
         assert!(requests(&api, &format!("/cards/{untouched}")).is_empty());
         assert!(!stderr.contains(untouched), "{stderr}");
     }
-    for said in ["left on unreadable", "left on no-folder"] {
-        assert!(stderr.contains(said), "{stderr}");
-    }
+    assert!(stderr.contains("left on unreadable"), "{stderr}");
     assert!(kept.exists());
     drop(alive);
     // Another test's process can briefly inherit the descriptor between fork and exec.

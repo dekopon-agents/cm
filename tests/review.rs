@@ -50,7 +50,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
 codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{model}", "{effort}", "-"]
 claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{model}", "{effort}"]
 [lanes.other]
-profile = "test"
+profiles = ["test"]
 [prices.sample]
 input = 1.0
 cached_input = 0.5
@@ -850,7 +850,7 @@ fn a_review_runs_on_the_second_listed_account_while_the_first_is_held() {
     fs::create_dir(root.join(".claude-spent")).unwrap();
     let settings = r
         .read("cm/settings.toml")
-        .replace("profile = \"test\"", "profiles = [\"spent\", \"test\"]");
+        .replace("profiles = [\"test\"]", "profiles = [\"spent\", \"test\"]");
     fs::write(root.join("cm/settings.toml"), settings).unwrap();
     tool(
         &root.join("bin"),

@@ -183,7 +183,7 @@ impl CheckDraft {
             "preflight".parse().map_err(Error::Input)?
         };
         let command = settings.command(&engine.harness, &engine.model, &engine.effort);
-        let logins = logins(&engine.harness, settings.named(lane.as_str()));
+        let logins = logins(&engine.harness, settings.profiles(lane.as_str()));
         let overrides = settings.overrides(&self.settings);
         let (command, logins, overrides) = match (command, logins, overrides) {
             (Some(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),

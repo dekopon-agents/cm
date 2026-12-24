@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::release::Version;
-use super::{Config, LaneFault, Model, SHIP};
+use super::{Config, Hourly, LaneFault, Model, SHIP};
 use crate::api::{
     self,
     types::{CardLine, LaneDemand, StateView, StateWord},
@@ -424,15 +424,12 @@ fn unavailable(config: &Config, lane: &str) -> Option<String> {
     if let Some(unrun) = super::unrun_script(&config.table, lane) {
         return Some(unrun.to_string());
     }
-    if config.runner.lane(lane).is_none() {
-        return Some(format!("missing [lanes.{lane}]"));
+    if let Ok(Hourly::Paused(why)) = config.runner.ceiling(lane) {
+        return Some(why);
     }
-    if same(lane, SHIP) {
-        config
-            .ship()
-            .is_none()
-            .then(|| "no logs in settings".into())
-    } else {
-        Model::lane(config, lane).err().map(|e| e.to_string())
-    }
+    let unready = match same(lane, SHIP) {
+        true => config.ship().err(),
+        false => Model::lane(config, lane).err(),
+    };
+    unready.map(|error| error.to_string())
 }

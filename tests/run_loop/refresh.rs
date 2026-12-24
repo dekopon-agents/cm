@@ -356,7 +356,7 @@ fn a_worker_outlives_the_handoff_and_a_cleanup_and_the_next_runs_the_new_version
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let claim = calls(&api, "/claims", 1)[0].json();
     let ready = format!(
-        "trees/build/{}/worker-ready",
+        "trees.noindex/build/{}/worker-ready",
         claim["launch"].as_str().unwrap()
     );
     until(|| brew.rig.path(&ready).exists().then_some(()));
@@ -925,6 +925,69 @@ fi"#;
     assert!(!brew.rig.path("state/cm/other").exists());
 }
 
+/// `--key` alone: the epoch, lane table and settings are the user's defaults, and those name
+/// another epoch's by the time a release is checked. Its settings run the lane this loop pauses.
+#[test]
+fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let paused = default_harnesses() + "[lanes.build]\nceiling = 0\n";
+    rig.settings(&paused);
+    fs::write(rig.path("other.toml"), default_harnesses()).unwrap();
+    let config = rig.path("config/cm");
+    create(&config);
+    let defaults = |epoch: &str, settings: &str| {
+        let (lanes, settings) = (rig.path(LANES), rig.path(settings));
+        format!("epoch = '{epoch}'\nlanes = {lanes:?}\nsettings = {settings:?}\n")
+    };
+    fs::write(config.join("other"), defaults("other", "other.toml")).unwrap();
+    let edit = r#"if [ "$1" = api ]; then cp "$XDG_CONFIG_HOME/cm/other" "$XDG_CONFIG_HOME/cm/config.toml"; fi"#;
+    let checks = on_check(r#"echo "$*" >> "$HOME/start-checks""#);
+    brew.release(NEW, &format!("{edit}\n{checks}"));
+    let api = brew.serve(&["card-1"]);
+    let start = || {
+        fs::write(
+            config.join("config.toml"),
+            defaults("demo", "settings.toml"),
+        )
+        .unwrap();
+        let mut command = brew.command(&api, &[]);
+        command
+            .env_remove("CM_EPOCH")
+            .env("XDG_CONFIG_HOME", rig.path("config"))
+            .args(["run", "--loop", "--refresh-from-brew", "--key"])
+            .arg(&rig.key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        Runner(Some(command.spawn().unwrap()))
+    };
+    let kept = format!(
+        "--epoch demo run --loop --refresh-from-brew --key {} --every 60 --lanes {} --settings {}",
+        rig.key.display(),
+        rig.path(LANES).display(),
+        rig.path("settings.toml").display()
+    );
+
+    // One pass of the old version, the handoff at once after it, and one pass of the new.
+    let runner = start();
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    let loops = brew.lines("loops");
+    assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
+    assert_eq!(brew.lines("start-checks"), [format!("{kept} --check")]);
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+
+    // A restart continues as the copy that worked, with the files it was started on.
+    let runner = start();
+    calls(&api, "/health", 3);
+    runner.stop();
+    let loops = brew.lines("loops");
+    assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
 /// The first loop is as it was started, then as a handoff left it.
 #[test]
 fn a_second_refreshing_loop_is_refused_and_the_first_goes_on() {
@@ -985,7 +1048,9 @@ fn a_restart_is_accepted_while_a_worker_of_the_stopped_loop_runs() {
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let claim = calls(&api, "/claims", 1)[0].json();
     let launch = claim["launch"].as_str().unwrap();
-    let ready = brew.rig.path(&format!("trees/build/{launch}/worker-ready"));
+    let ready = brew
+        .rig
+        .path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| ready.exists().then_some(()));
     runner.stop();
 
@@ -1052,23 +1117,27 @@ fn a_start_can_be_checked_and_writes_nothing() {
     }
     let (code, (_, err)) = check(&["--card", "card-1"]);
     assert_eq!(code, Some(2), "{err}");
-    // A lane with no settings here is another loop's, and a ceiling of zero is a pause.
+    // A ceiling of zero is a pause, and a lane paused here can be another loop's, on a harness
+    // these settings don't have.
     let table = |kit| {
         [
             ("build", kit, "model-a", "high"),
-            ("other", "none", "model-a", "high"),
+            ("other", "none", "model-x", "high"),
         ]
     };
     brew.rig.lane_table(&table("codex-exec"), &[]);
-    let lane = brew.rig.lane_settings("build", "");
-    brew.rig.settings(&format!(
-        "[run]\nceiling = 0\n{}{lane}",
-        default_harnesses()
-    ));
-    assert_eq!(check(&[]).0, Some(0));
-    // Everything wrong is said together.
-    brew.rig.lane_table(&table("renamed"), &[]);
-    let lane = brew.rig.lane_settings("build", "ceiling = 0");
+    let paused = brew.rig.lane_settings("other", "ceiling = 0");
+    for run in ["", "[run]\nceiling = 0\n"] {
+        let harnesses = default_harnesses();
+        brew.rig.settings(&format!("{run}{harnesses}{paused}"));
+        let (code, (_, err)) = check(&[]);
+        assert_eq!(code, Some(0), "{err}");
+    }
+    // Everything wrong is said together, of a lane with a table and one without.
+    let mut lanes = table("renamed").to_vec();
+    lanes.push(("bare", "none", "model-a", "high"));
+    brew.rig.lane_table(&lanes, &[]);
+    let lane = brew.rig.lane_settings("build", "ceiling = -1") + &paused;
     let telemetry =
         "[telemetry]\ntraces_endpoint = \"http://127.0.0.1:9\"\nheaders_file = \"none\"";
     let adjudicate = "[adjudicate.epochs.demo]\nharness = \"codex-exec\"\nmodel = \"model-a\"\neffort = \"high\"";
@@ -1084,7 +1153,8 @@ fn a_start_can_be_checked_and_writes_nothing() {
         "[telemetry] headers_file ",
         "release: [release.app]: unknown field `renamed`",
         "lane build: ",
-        "ceiling must be positive",
+        "lane bare: ",
+        "invalid ceiling -1",
         "adjudicate: no skill in [adjudicate]",
     ] {
         assert!(err.contains(why), "{why} in {err}");

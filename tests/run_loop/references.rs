@@ -91,7 +91,7 @@ fn a_clone_borrows_from_a_stale_local_copy_and_outlives_it() {
                 _ => (claim, (&locals[1], &by_name)),
             })
     {
-        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let clone = clone_path(&rig.path("trees.noindex/build"), &claim);
         assert!(
             clones
                 .iter()
@@ -186,7 +186,7 @@ fn clone_twice(first: First) {
     runner.stop();
     let claims = requests(&api, "/claims");
     assert_eq!(claims.len(), 1, "{first:?}");
-    let clone = clone_path(&rig.path("trees/build"), &claims[0].json());
+    let clone = clone_path(&rig.path("trees.noindex/build"), &claims[0].json());
     let clones = clones(&rig);
     let tries = if first == First::Absent { 1 } else { 2 };
     assert_eq!(clones.len(), tries, "{first:?}: {clones:?}");
@@ -253,5 +253,8 @@ fn a_preflight_borrows_for_its_clone_before_the_claim() {
         clone.contains(&format!("-- {} ", origin.display())),
         "{clone}"
     );
-    stands_alone(&clone_path(&rig.path("trees/preflight"), &claim), &origin);
+    stands_alone(
+        &clone_path(&rig.path("trees.noindex/preflight"), &claim),
+        &origin,
+    );
 }

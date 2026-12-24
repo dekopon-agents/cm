@@ -62,7 +62,7 @@ fn configure(rig: &Rig, account: &str, until: &str) {
     let profile = if account == "codex" {
         ""
     } else {
-        "profile = 'blue'"
+        "profiles = ['blue']"
     };
     rig.configure(&[
         ("build", harness, build, "high"),
@@ -79,7 +79,7 @@ gauge_override = [{{account = "{account}", used = 2, until = "{until}"}}]
         default_harnesses(),
         rig.lane_settings("build", profile),
         rig.lane_settings("check", profile),
-        rig.lane_settings("other", "profile = 'green'")
+        rig.lane_settings("other", "profiles = ['green']")
     ));
 }
 

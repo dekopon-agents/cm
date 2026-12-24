@@ -32,6 +32,7 @@ use super::release::Version;
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::Id;
+use crate::run::LoopInputs;
 use crate::spawn::{self, Class, Mode, Spec};
 
 const FORMULA: &str = "dekopon-agents/tap/cm";
@@ -101,16 +102,31 @@ fn installed_as(file: &Path) -> Option<Version> {
         .then(|| Version::parse(name.split('_').next()?))?
 }
 
-/// This loop's arguments for another cm, always with its epoch. The default one can change in
-/// the user's config while the loop runs, and its folder belongs to the epoch it started with.
-fn arguments(epoch: &Id) -> Vec<OsString> {
+/// This loop's arguments for another cm, always with its epoch, lane table, settings and
+/// interval. The defaults can change in the user's config while the loop runs, and its folder
+/// belongs to the epoch it started with. A command line this cm refused has no `inputs`: the
+/// version gone back to resolves what it leaves out.
+fn arguments(epoch: &Id, inputs: Option<&LoopInputs>) -> Vec<OsString> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let given = |arg: &OsString| {
-        arg.to_str()
-            .is_some_and(|arg| arg == "--epoch" || arg.starts_with("--epoch="))
+    let given = |args: &[OsString], flag: &str| {
+        args.iter().any(|arg| {
+            let rest = arg.as_encoded_bytes().strip_prefix(flag.as_bytes());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(b"="))
+        })
     };
-    if !args.iter().any(given) {
+    if !given(&args, "--epoch") {
         args.splice(0..0, ["--epoch".into(), epoch.as_str().into()]);
+    }
+    if let Some(inputs) = inputs {
+        for (flag, value) in [
+            ("--every", OsString::from(inputs.every.to_string())),
+            ("--lanes", inputs.lanes.clone().into()),
+            ("--settings", inputs.settings.clone().into()),
+        ] {
+            if !given(&args, flag) {
+                args.extend([flag.into(), value]);
+            }
+        }
     }
     args
 }
@@ -150,17 +166,13 @@ impl Handoff {
         }
     }
 
-    /// Replaces this process with the slot's cm, the same arguments and `epoch`. Returns only
-    /// on failure.
-    fn exec(&self, epoch: &Id) -> Error {
+    /// Replaces this process with the slot's cm and these arguments. Returns only on failure.
+    fn exec(&self, args: &[OsString]) -> Error {
         let text = match serde_json::to_string(self) {
             Ok(text) => text,
             Err(error) => return Error::Input(format!("passing {HANDOFF}: {error}")),
         };
-        let cause = Spec::new(&self.cm)
-            .args(arguments(epoch))
-            .env(HANDOFF, text)
-            .exec();
+        let cause = Spec::new(&self.cm).args(args).env(HANDOFF, text).exec();
         Error::io(&self.cm, cause)
     }
 }
@@ -172,7 +184,6 @@ pub(super) fn handed_over() -> bool {
 
 /// The folder of the epoch's loop that refreshes, held by this process.
 struct Hold {
-    epoch: Id,
     home: PathBuf,
     /// Held until this is dropped or the process is replaced.
     _lock: File,
@@ -184,17 +195,13 @@ impl Hold {
     }
 
     /// None while another process has it.
-    fn take(dir: &Path, epoch: &Id) -> Result<Option<Self>, Error> {
+    fn take(dir: &Path) -> Result<Option<Self>, Error> {
         let home = Self::path(dir);
         let Some(lock) = hold_pass(&home, "lock")? else {
             return Ok(None);
         };
         let home = home.canonicalize().map_err(|e| Error::io(&home, e))?;
-        Ok(Some(Self {
-            epoch: epoch.clone(),
-            home,
-            _lock: lock,
-        }))
+        Ok(Some(Self { home, _lock: lock }))
     }
 }
 
@@ -255,6 +262,7 @@ impl Working {
 pub(super) async fn start(
     dir: &Path,
     epoch: &Id,
+    inputs: &LoopInputs,
     refresh: bool,
     interrupt: &mut Interrupt,
 ) -> Result<Option<(PathBuf, Option<Refresh>)>, Error> {
@@ -265,15 +273,16 @@ pub(super) async fn start(
         fs::rename(part, &slot).map_err(|e| Error::io(&slot, e))?;
         return Ok(Some((slot, None)));
     }
-    let hold = Hold::take(dir, epoch)?.ok_or_else(|| {
+    let hold = Hold::take(dir)?.ok_or_else(|| {
         Error::Input(format!(
             "another loop with --refresh-from-brew already runs for {epoch} on this machine: \
              stop it first, or start this one without the option"
         ))
     })?;
+    let args = arguments(epoch, Some(inputs));
     if let Some(handoff) = Handoff::received() {
         let cm = handoff.cm.clone();
-        return Ok(Some((cm, Some(Refresh::new(handoff, hold)?))));
+        return Ok(Some((cm, Some(Refresh::new(handoff, hold, args)?))));
     }
     let source = own_file()?;
     let [a, b] = slots(&hold.home);
@@ -283,7 +292,7 @@ pub(super) async fn start(
             if interrupt.halted().await {
                 return Ok(None);
             }
-            return Err(working.handoff(None).exec(epoch));
+            return Err(working.handoff(None).exec(&args));
         }
         Ok(working) => {
             let first = working.is_none();
@@ -300,12 +309,12 @@ pub(super) async fn start(
     };
     // A refresh refuses a release under the version Homebrew installed it as, and so does this.
     let version = installed_as(&source).unwrap_or(running);
-    let (from, slot, of) = (source.clone(), next.clone(), epoch.clone());
+    let (from, slot, with) = (source.clone(), next.clone(), args.clone());
     let fitted = cancellable(interrupt, move |cancelled| {
         let part = place(&from, &slot, Take::Copy).map_err(Unfit::Copy)?;
         // A first start has nothing to go back to, and refuses for itself.
         if !first {
-            check(&part, version, &of, cancelled)?;
+            check(&part, version, &with, cancelled)?;
         }
         fs::rename(&part, &slot).map_err(|e| Unfit::Copy(Error::io(&slot, e)))
     })
@@ -331,13 +340,13 @@ pub(super) async fn start(
                 refreshed: false,
                 kept: None,
             }
-            .exec(epoch);
+            .exec(&args);
             Held::Handoff { version, why }
         }
         Err(why) => Held::Candidate { version, why },
     };
     Err(match working {
-        Some(working) => working.handoff(Some(&held)).exec(epoch),
+        Some(working) => working.handoff(Some(&held)).exec(&args),
         None => Error::Input(held.to_string()),
     })
 }
@@ -350,7 +359,7 @@ pub(super) fn refused_arguments(dir: &Path, epoch: &Id, refused: &str) -> Result
         return Ok(());
     }
     // Another loop runs, so nothing takes this one's place.
-    let Some(hold) = Hold::take(dir, epoch)? else {
+    let Some(hold) = Hold::take(dir)? else {
         return Ok(());
     };
     let version = running()?;
@@ -362,7 +371,7 @@ pub(super) fn refused_arguments(dir: &Path, epoch: &Id, refused: &str) -> Result
             });
             Err(working
                 .handoff(Some(&Held::Candidate { version, why }))
-                .exec(epoch))
+                .exec(&arguments(epoch, None)))
         }
         _ => Ok(()),
     }
@@ -548,6 +557,8 @@ struct Candidate {
 pub(super) struct Refresh {
     version: Version,
     hold: Hold,
+    /// What every cm that replaces this one starts with.
+    args: Vec<OsString>,
     cm: PathBuf,
     /// The file the running slot was copied from.
     source: PathBuf,
@@ -560,7 +571,7 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
-    fn new(handoff: Handoff, hold: Hold) -> Result<Self, Error> {
+    fn new(handoff: Handoff, hold: Hold, args: Vec<OsString>) -> Result<Self, Error> {
         let Handoff {
             cm,
             source,
@@ -571,6 +582,7 @@ impl Refresh {
         let refresh = Self {
             version: running()?,
             hold,
+            args,
             cm,
             source,
             recorded: false,
@@ -662,9 +674,9 @@ impl Refresh {
             // The other slot can hold the version recorded, so nothing is copied over it.
             self.keep(&held);
         } else if self.due() && !interrupt.draining() {
-            let (version, next, epoch) = (self.version, self.next(), self.hold.epoch.clone());
+            let (version, next, args) = (self.version, self.next(), self.args.clone());
             let found = cancellable(interrupt, move |flag| {
-                candidate(version, &next, &epoch, flag)
+                candidate(version, &next, &args, flag)
             })
             .await
             .unwrap_or_else(|why| {
@@ -716,7 +728,7 @@ impl Refresh {
             refreshed: true,
             kept: None,
         }
-        .exec(&self.hold.epoch);
+        .exec(&self.args);
         Held::Handoff { version, why }
     }
 }
@@ -837,7 +849,7 @@ fn read_info(text: &str) -> Result<(Version, bool), Held> {
 fn candidate(
     running: Version,
     next: &Path,
-    epoch: &Id,
+    args: &[OsString],
     cancelled: &AtomicBool,
 ) -> Result<Candidate, Held> {
     let bound = Some(patience());
@@ -862,7 +874,7 @@ fn candidate(
         .canonicalize()
         .map_err(|e| unfit(Unfit::Copy(Error::io(&installed, e))))?;
     let part = place(&source, next, Take::Copy).map_err(|e| unfit(Unfit::Copy(e)))?;
-    let commit = check(&part, version, epoch, cancelled).map_err(unfit)?;
+    let commit = check(&part, version, args, cancelled).map_err(unfit)?;
     fs::rename(&part, next).map_err(|e| unfit(Unfit::Copy(Error::io(next, e))))?;
     Ok(Candidate {
         version,
@@ -875,10 +887,15 @@ fn candidate(
 /// version Homebrew says and names its commit, and it takes the live API and this loop's own
 /// arguments, settings and lanes. A release that refused one of those would exit after it had
 /// replaced the loop, or hold every lane.
-fn check(cm: &Path, version: Version, epoch: &Id, cancelled: &AtomicBool) -> Result<Oid, Unfit> {
+fn check(
+    cm: &Path,
+    version: Version,
+    args: &[OsString],
+    cancelled: &AtomicBool,
+) -> Result<Oid, Unfit> {
     let commit = commit(cm, version, cancelled).map_err(Unfit::Version)?;
     api_check(cm, cancelled).map_err(Unfit::Api)?;
-    start_check(cm, epoch, cancelled).map_err(Unfit::Start)?;
+    start_check(cm, args, cancelled).map_err(Unfit::Start)?;
     Ok(commit)
 }
 
@@ -929,11 +946,12 @@ fn api_check(cm: &Path, cancelled: &AtomicBool) -> Result<(), Error> {
 }
 
 /// Every later release must keep `--check`, or no loop takes it.
-fn start_check(cm: &Path, epoch: &Id, cancelled: &AtomicBool) -> Result<(), Error> {
-    let output = Spec::new(cm)
-        .args(arguments(epoch))
-        .arg("--check")
-        .start_until(START_CHECK, Mode::run(Class::Probe), cancelled)?;
+fn start_check(cm: &Path, args: &[OsString], cancelled: &AtomicBool) -> Result<(), Error> {
+    let output = Spec::new(cm).args(args).arg("--check").start_until(
+        START_CHECK,
+        Mode::run(Class::Probe),
+        cancelled,
+    )?;
     if output.status.success() {
         return Ok(());
     }

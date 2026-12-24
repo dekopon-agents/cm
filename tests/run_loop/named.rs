@@ -33,6 +33,17 @@ fn named(rig: &Rig, api: &StandIn) -> Runner {
 
 #[test]
 fn only_named_trees_take_slots_behind_other_heads() {
+    every_kind_of_card(false);
+}
+
+/// The standing loop runs a preflight, a build, a bug, a merge, both reviews, a ship and an
+/// adjudication on settings with no `[lanes]` at all, each in its lane's folders beside them.
+#[test]
+fn settings_without_lanes_run_every_kind_of_card() {
+    every_kind_of_card(true);
+}
+
+fn every_kind_of_card(standing: bool) {
     use repositories::{reply, target};
     let scene = merge::Scene::new();
     let rig = &scene.rig;
@@ -41,14 +52,33 @@ fn only_named_trees_take_slots_behind_other_heads() {
         ("build", "a"),
         ("triage", "issue"),
         ("merge", "card-1"),
+        ("second", "judge-2"),
         ("review", "judge"),
         ("ship", "land"),
     ];
     let lanes = ["build", "preflight", "triage", "review", "merge"];
-    rig.configure(&lanes.map(|name| (name, "codex-exec", "model-a", "high")));
+    let mut kits = lanes
+        .map(|name| (name, "codex-exec", "model-a", "high"))
+        .to_vec();
+    kits.push(("second", "claude-print", "claude-model-a", "high"));
+    rig.configure(&kits);
+    script_lane(rig, "ship");
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
-    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!("{settings}\n[lanes.ship]\nlogs = 'logs/ship'\n"));
+    create(&rig.path("home/.claude-account"));
+    fs::write(rig.path("skill.md"), "Adjudicate the yield.\n").unwrap();
+    rig.settings(&format!(
+        r#"{}
+[run]
+profiles = ["account"]
+[adjudicate]
+skill = "skill.md"
+[adjudicate.epochs.demo]
+harness = "claude-print"
+model = "claude-model-b"
+effort = "low"
+"#,
+        default_harnesses()
+    ));
     tool(
         &rig.path("bin"),
         "harness",
@@ -60,6 +90,7 @@ case "$(cat)" in
     build) echo '{{"ask":"test worker finished"}}' > .cm/result.json ;;
     bug) echo '{{"result":"none"}}' > .cm/result.json ;;
     work) {} ;;
+    *Adjudicate*) echo session on $1 $CLAUDE_CONFIG_DIR ;;
     *) exit 1 ;;
 esac
 "#,
@@ -87,10 +118,24 @@ esac
     let work = rig.path("work");
     let step = Cell::new(0);
     let revision = RefCell::new(Value::Null);
+    // Only the standing loop takes a lane's cards in order, and adjudicates.
+    let head = (!standing).then_some("head");
     let api = serve(move |req| {
         let path = req.path.as_str();
+        if path == "/v1/epochs/demo/yields" {
+            let line = adjudicate::yield_line(adjudicate::YIELD, 41);
+            return (200, json!({ "yields": [line] }).to_string());
+        }
         if path == "/health" {
             return health("0.2.11");
+        }
+        // The adjudicator's packet reads the yield and the card it is about.
+        if let Some(card @ ("a" | adjudicate::YIELD)) = path.strip_prefix("/v1/epochs/demo/cards/")
+        {
+            return (200, adjudicate::yield_view(card).to_string());
+        }
+        if path == adjudicate::MOVES {
+            return (200, adjudicate::move_list(adjudicate::YIELD).to_string());
         }
         let Some(&(worker, id)) = steps.get(step.get()) else {
             if path == BOARD {
@@ -101,10 +146,11 @@ esac
         if path == DEMAND {
             let row = if state.starts.borrow().contains_key(worker) {
                 lane(worker, &["head"], 0, 0)
-            } else if worker == "triage" {
+            } else if worker == "triage" && !standing {
                 lane(worker, &["pending", "earlier", id], 2, 1)
             } else {
-                lane(worker, &["head", id], 1, 0)
+                let cards: Vec<_> = head.into_iter().chain([id]).collect();
+                lane(worker, &cards, 1, 0)
             };
             return (200, json!({"lanes":[row]}).to_string());
         }
@@ -117,7 +163,7 @@ esac
                 // disappear in turn as the gates on the replacement open.
                 "triage" => line["subject"] = json!("b"),
                 "merge" => line["parent"] = json!("ISSUE"),
-                "review" | "ship" => {
+                "second" | "review" | "ship" => {
                     line["subject"] = json!("card-1");
                     let mut child = card("card-1", "merge");
                     child["parent"] = json!("issue");
@@ -147,8 +193,9 @@ esac
                     target["base"] = json!({"from":"accepted","commit":accepted});
                     reply(id, "work", Some(target), None)
                 }
-                "review" | "ship" => {
-                    let mut claim = reply(id, worker, Some(target), None);
+                "second" | "review" | "ship" => {
+                    let kind = if worker == "second" { "review" } else { worker };
+                    let mut claim = reply(id, kind, Some(target), None);
                     claim["judges"] = revision.borrow().clone();
                     claim
                 }
@@ -195,9 +242,14 @@ esac
     command
         .env("ACCEPTED", &scene.accepted)
         .env("CM_SHIP_MINUTE_MS", "200");
-    let runner = rig.run_with_args(command, "1", &["--card", "A", "--card", "B"]);
+    let cards: &[&str] = if standing {
+        &[]
+    } else {
+        &["--card", "A", "--card", "B"]
+    };
+    let runner = rig.run_with_args(command, "1", cards);
     // Each worker now delivers its run before reporting. Bound the wait for
-    // each step, including the build's ask, across the six sequential starts.
+    // each step, including the build's ask, across the sequential starts.
     for completed in 1..=steps.len() {
         until(|| {
             let reports = requests(&api, "/result").len() + requests(&api, "/asks").len();
@@ -210,9 +262,21 @@ esac
         "{:?}",
         releases.iter().map(Request::json).collect::<Vec<_>>()
     );
-    let out = runner.finish();
+    let out = if standing {
+        let logs = rig.path("adjudicate/logs");
+        until(|| {
+            let ran = fs::read_dir(&logs).ok()?.any(|entry| {
+                let log = fs::read_to_string(entry.unwrap().path()).unwrap();
+                log.contains("session on claude-model-b") && log.contains(".claude-account")
+            });
+            ran.then_some(())
+        });
+        runner.stop()
+    } else {
+        runner.finish()
+    };
     let (stdout, log) = text(&out);
-    assert!(log.contains("nothing live under A, B"), "{log}");
+    assert_eq!(log.contains("nothing live under A, B"), !standing, "{log}");
     assert_eq!(
         requests(&api, "/starts").len(),
         steps.len(),
@@ -221,13 +285,20 @@ esac
     assert_eq!(requests(&api, "/claims").len(), steps.len());
     for (lane, name) in steps {
         let claim = requests(&api, &format!("/{lane}/claims"));
-        assert_eq!(claim[0].json()["card"], name, "{stdout}\n{log}");
+        let claim = claim[0].json();
+        assert_eq!(claim["card"], name, "{stdout}\n{log}");
+        let launch = claim["launch"].as_str().unwrap();
+        assert!(rig.path(&format!("logs/{lane}/{launch}.log")).is_file());
+        let tree = rig.path(&format!("trees.noindex/{lane}/{launch}"));
+        assert_eq!(tree.is_dir(), lane != "ship", "{lane}: {log}");
     }
     let result = |card| requests(&api, &format!("/claim-{card}/result"))[0].json();
     let head = scene.tip();
     assert_ne!(head, scene.accepted);
     assert_eq!(result("card-1")["revision"]["head"], head);
-    assert_eq!(result("judge")["verdict"], "accept");
+    for judge in ["judge", "judge-2"] {
+        assert_eq!(result(judge)["verdict"], "accept");
+    }
     assert_eq!(
         fs::read_to_string(rig.path("home/r-enqueued"))
             .unwrap()
@@ -300,7 +371,7 @@ fn standing_loop_yields_until_the_named_process_dies() {
     let first = calls(&standing, "/claims", 1);
     let launch = first[0].json()["launch"].as_str().unwrap().to_owned();
     until(|| {
-        rig.path(&format!("trees/build/{launch}/worker-ready"))
+        rig.path(&format!("trees.noindex/build/{launch}/worker-ready"))
             .exists()
             .then_some(())
     });
@@ -514,8 +585,6 @@ fn renews_tokens_without_epoch_duties() {
         r#"{settings}
 [adjudicate]
 skill = "skill.md"
-logs = "logs/adjudicate"
-sessions = "sessions"
 [adjudicate.epochs.demo]
 harness = "codex-exec"
 model = "model-j"
@@ -769,7 +838,7 @@ fn cancels_a_standing_worker_before_finishing() {
     let launch = calls(&first, "/claims", 1)[0].json()["launch"].clone();
     let id = launch.as_str().unwrap();
     until(|| {
-        rig.path(&format!("trees/build/{id}/worker-ready"))
+        rig.path(&format!("trees.noindex/build/{id}/worker-ready"))
             .exists()
             .then_some(())
     });
@@ -804,24 +873,24 @@ fn cancels_a_standing_worker_before_finishing() {
     assert!(requests(&first, "/asks").is_empty());
 }
 
+/// Without the settings' pause among the blockers, the run would wait for a start that never
+/// comes, and hold the standing loop with it.
 #[test]
-fn paused_and_unconfigured_lanes_end_the_hold() {
+fn lanes_paused_by_the_api_and_by_the_settings_end_the_hold() {
     let rig = Rig::new();
     rig.lane_table(
         &[
             ("build", "codex-exec", "model-a", "high"),
-            ("unconfigured", "codex-exec", "model-a", "high"),
+            ("quiet", "codex-exec", "model-a", "high"),
         ],
         &[],
     );
-    let state = rig.basic(vec![
-        lane("build", &[], 1, 0),
-        lane("unconfigured", &["B"], 1, 0),
-    ]);
+    rig.settings(&(default_harnesses() + "[lanes.quiet]\nceiling = 0\n"));
+    let state = rig.basic(vec![lane("build", &[], 1, 0), lane("quiet", &["B"], 1, 0)]);
     let mut fault = card("repair", "owner");
     fault["subject_lane"] = json!("BUILD");
     let mut paused = board(json!([{"lane":"build","paused":true}]));
-    paused["cards"] = json!([card("A", "build"), card("B", "unconfigured"), fault]);
+    paused["cards"] = json!([card("A", "build"), card("B", "quiet"), fault]);
     let first = Cell::new(true);
     let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),
@@ -830,7 +899,8 @@ fn paused_and_unconfigured_lanes_end_the_hold() {
     });
     let log = text(&named(&rig, &api).finish()).1;
     assert_eq!(requests(&api, BOARD).len(), 1, "{log}");
-    for why in ["A", "paused", "repair", "B", "unconfigured", "settings"] {
+    let settings = "B quiet settings: paused by the settings: ceiling = 0 under [lanes.quiet]";
+    for why in ["A", "paused", "repair", settings] {
         assert!(log.contains(why), "{why}: {log}");
     }
     assert!(requests(&api, "/starts").is_empty());

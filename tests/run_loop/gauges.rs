@@ -16,7 +16,7 @@ impl Rig {
         settings.push_str(&self.lane_settings("build", ""));
         for &(lane, profile) in profiles {
             create(&self.path(&format!("home/.claude-{profile}")));
-            settings.push_str(&self.lane_settings(lane, &format!("profile = {profile:?}")));
+            settings.push_str(&self.lane_settings(lane, &format!("profiles = [{profile:?}]")));
         }
         self.settings(&settings);
     }
@@ -715,7 +715,7 @@ fn rejected_entries_keep_the_reasons_lanes_have_no_account() {
         &(entry("claude:memory", &until)
             + &default_harnesses()
             + &rig.lane_settings("build", "")
-            + &rig.lane_settings("reserved", r#"profile = "memory""#)),
+            + &rig.lane_settings("reserved", r#"profiles = ["memory"]"#)),
     );
     let api = rig.basic(vec![lane_demand("build", 1)]).serve();
     let runner = rig.run(&api, "60");
@@ -820,7 +820,7 @@ fn crossing_boundary_during_client_setup(until_first: bool) {
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
     assert!(start_lanes(&api).is_empty(), "{stderr}");
-    assert!(!rig.path("trees/build").exists());
+    assert!(!rig.path("trees.noindex/build").exists());
     assert!(!stderr.contains("pushed through"), "{stderr}");
     let lines = hold_lines(&stderr, "codex");
     assert_eq!(lines.len(), 1, "{stderr}");
@@ -846,7 +846,7 @@ fn crossing_boundary(until_first: bool) {
     let base = default_harnesses()
         + &rig.lane_settings("build", "")
         + &rig.lane_settings("second", "")
-        + &rig.lane_settings("review", r#"profile = "example""#);
+        + &rig.lane_settings("review", r#"profiles = ["example"]"#);
     let mut api = rig.basic(vec![
         lane_demand("build", 2),
         lane_demand("second", 1),
@@ -894,7 +894,7 @@ fn crossing_boundary(until_first: bool) {
         wall_seconds() < boundary,
         "the first start must precede the boundary"
     );
-    assert!(!rig.path("trees/build").exists());
+    assert!(!rig.path("trees.noindex/build").exists());
     until_passes(boundary);
     // This account was below its ceiling when the pass read it.
     rig.gauge("claude:example", 99.0, None);
@@ -1120,7 +1120,7 @@ fi
     let runner = rig.run(&api, "1");
     let claim = calls(&api, "/claims", 1).remove(0).json();
     let launch = claim["launch"].as_str().unwrap();
-    let ready = rig.path(&format!("trees/build/{launch}/worker-ready"));
+    let ready = rig.path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| (next_read.exists() && ready.exists()).then_some(()));
     fs::write(rig.path("home/gauge-codex.json"), reading).unwrap();
     fs::write(updated, b"").unwrap();
@@ -2344,11 +2344,7 @@ fn an_account_held_part_way_ends_the_pass_and_the_next_one_picks_again() {
 #[test]
 fn a_bad_list_of_profiles_stops_only_its_own_lane() {
     for (keys, details) in [
-        (
-            "profile = 'one'\nprofiles = ['two']",
-            &["both profile and profiles in settings, give one"][..],
-        ),
-        ("profiles = []", &["profiles names no Claude profile"]),
+        ("profiles = []", &["profiles names no Claude profile"][..]),
         (
             "profiles = ['one', 'two', 'one', 'one']",
             &[r#"profiles names "one" twice"#],
@@ -2362,14 +2358,6 @@ fn a_bad_list_of_profiles_stops_only_its_own_lane() {
                 ".claude-gone: ",
                 ".claude-lost: ",
                 r#"profiles names "one" twice"#,
-            ],
-        ),
-        (
-            "profile = 'memory'\nprofiles = []",
-            &[
-                "both profile and profiles",
-                "names no Claude profile",
-                r#"refused Claude profile "memory""#,
             ],
         ),
     ] {

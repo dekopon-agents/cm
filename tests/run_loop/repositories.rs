@@ -191,7 +191,7 @@ esac > .cm/result.json
         })
         .collect();
     let state = rig.basic(vec![lane("build", &cards, cards.len() as u32, 0)]);
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let api = StandIn::start({
         let trees = trees.clone();
         move |req, _| {
@@ -421,7 +421,7 @@ esac
     assert!(requests(&api, "/release").is_empty());
     assert!(requests(&api, "/faults").is_empty());
     let claims = requests(&api, "/claims");
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let bug = clone_path(&trees, &claims[0].json());
     assert_eq!(
         sh(&bug, &["rev-parse", "HEAD"]),
@@ -474,7 +474,7 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     ];
     let cards = cases.each_ref().map(|(card, ..)| *card);
     let state = rig.basic(vec![lane("build", &cards, cards.len() as u32, 0)]);
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let served = cases
         .each_ref()
         .map(|(card, result, _, commit)| (*card, *result, commit.clone()));
@@ -558,7 +558,7 @@ fn no_base_claims_again_and_releases_a_target_edited_to_another_repository() {
         }
         let work = filed(&rig, "work", repo);
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
-        let trees = rig.path("trees/build");
+        let trees = rig.path("trees.noindex/build");
         let tip = state.base.clone();
         let api = StandIn::start({
             let trees = trees.clone();
@@ -692,7 +692,7 @@ fn a_claim_that_needs_a_base_gets_it_from_its_cards_own_repository_the_first_tim
         assert_eq!(claim["card"], card);
         let tip = sh(origin, &["rev-parse", "main"]);
         assert_eq!(claim["base"], tip, "{card}");
-        let dir = clone_path(&rig.path("trees/preflight"), claim);
+        let dir = clone_path(&rig.path("trees.noindex/preflight"), claim);
         assert_eq!(
             sh(&dir, &["remote", "get-url", "origin"]),
             origin.to_str().unwrap()
@@ -839,7 +839,7 @@ fn no_claim_is_held_when_the_cards_file_does_not_name_its_repository() {
             assert!(claim.json().get("base").is_none(), "{case}");
         }
         assert!(requests(&api, "/release").is_empty(), "{case}");
-        assert!(!clone_path(&rig.path("trees/preflight"), &claim).exists());
+        assert!(!clone_path(&rig.path("trees.noindex/preflight"), &claim).exists());
         let setup = setup_of(&rig, "preflight", &claim);
         assert_eq!(setup["setup"], "failed", "{case}: {setup}");
         assert_eq!(setup["stage"], "before_claim", "{case}: {setup}");
@@ -923,7 +923,7 @@ fn a_base_for_a_bug_cards_review_follows_what_the_review_reads() {
             .find(|body| body["card"] == card && body.get("base").is_some())
             .unwrap();
         assert_eq!(claim["base"], sh(&origin, &["rev-parse", "main"]), "{card}");
-        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let clone = clone_path(&rig.path("trees.noindex/build"), &claim);
         assert_eq!(
             sh(&clone, &["remote", "get-url", "origin"]),
             origin.to_str().unwrap()
@@ -1085,7 +1085,7 @@ done
         assert!(requests(&api, "/asks").is_empty());
         let claims = requests(&api, "/claims");
         assert_eq!(claims.len(), 1);
-        let clone = clone_path(&rig.path("trees/build"), &claims[0].json());
+        let clone = clone_path(&rig.path("trees.noindex/build"), &claims[0].json());
         assert!(!clone.join("packet-seen").exists());
         assert!(!clone.join(".cm/claim.json").exists());
         let reason = reason(&releases[0]);
@@ -1126,14 +1126,14 @@ fn a_target_the_table_lacks_is_never_cloned_from_another_repository() {
     let named = "could not prepare repository a/y from \"git@github.com:a/y.git\": git clone";
     assert!(reason.contains(named), "{reason}");
     let claim = requests(&api, "/claims")[0].json();
-    let clone = clone_path(&rig.path("trees/build"), &claim);
+    let clone = clone_path(&rig.path("trees.noindex/build"), &claim);
     assert!(!clone.exists(), "{}", clone.display());
     let setup = setup_of(&rig, "build", &claim);
     assert_eq!(setup["setup"], "failed", "{setup}");
 }
 
 #[test]
-fn settings_with_a_lanes_own_origin_or_checkout_start_nothing_and_name_each_line() {
+fn settings_with_a_lanes_retired_keys_start_nothing_and_name_each_line() {
     let rig = Rig::new();
     let marker = "SYNTHETIC_USERINFO";
     let origin = format!("origin = 'https://{marker}@example.invalid/r'");
@@ -1141,7 +1141,7 @@ fn settings_with_a_lanes_own_origin_or_checkout_start_nothing_and_name_each_line
         &[
             default_harnesses(),
             rig.lane_settings("build", &origin),
-            "[lanes.ship]\ncheckout = 'work'\nlogs = 'logs/ship'\n".to_owned(),
+            format!("[lanes.ship]\ncheckout = 'work'\nlogs = 'https://{marker}@example.invalid'\n"),
         ]
         .concat(),
     );
@@ -1149,8 +1149,12 @@ fn settings_with_a_lanes_own_origin_or_checkout_start_nothing_and_name_each_line
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     let (stdout, stderr) = text(&runner.stop());
-    let delete = "Delete these lines: `origin` under [lanes.build], `checkout` under [lanes.ship]";
-    assert!(stderr.contains(delete), "{stderr}");
+    for delete in [
+        "Delete these lines: `origin` under [lanes.build], `checkout` under [lanes.ship]",
+        "beside the settings file. Delete these lines: `logs` under [lanes.ship]",
+    ] {
+        assert!(stderr.contains(delete), "{stderr}");
+    }
     assert!(!format!("{stdout}{stderr}").contains(marker), "{stderr}");
     assert!(requests(&api, "/starts").is_empty());
 }
@@ -1205,7 +1209,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         rig.github("a/old", "origin.git");
         let work = filed(&rig, "work", "a/old");
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
-        let trees = rig.path("trees/build");
+        let trees = rig.path("trees.noindex/build");
         let protected = outside.clone();
         let claimed = Cell::new(false);
         let api = StandIn::start(move |req, _| {
@@ -1269,7 +1273,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         runner.stop();
         let claims = requests(&api, "/claims");
         let claim = claims.last().unwrap().json();
-        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let clone = clone_path(&rig.path("trees.noindex/build"), &claim);
         if case == "failed-checkout" {
             let reason = reason(release);
             assert!(reason.contains("repository a/x"), "{reason}");
@@ -1414,7 +1418,7 @@ done
         assert_eq!(release.json()["setup"], true);
         let saved = requests(&api, "/claims");
         let claim = saved[0].json();
-        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let clone = clone_path(&rig.path("trees.noindex/build"), &claim);
         let log_path = rig.path(&format!(
             "logs/build/{}.log",
             claim["launch"].as_str().unwrap()
@@ -1466,7 +1470,7 @@ fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
     let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
     let (disconnect, first_reply) = mpsc::channel();
     let first = RefCell::new(None);
-    let trees = rig.path("trees/build");
+    let trees = rig.path("trees.noindex/build");
     let api = StandIn::start_with({
         let trees = trees.clone();
         move |req, _| {
