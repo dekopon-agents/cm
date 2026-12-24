@@ -24,6 +24,7 @@ mod adjudicate;
 mod api;
 mod auth;
 mod board;
+mod card_files;
 mod clobber;
 mod compat;
 mod config;

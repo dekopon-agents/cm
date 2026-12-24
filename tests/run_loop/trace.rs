@@ -815,7 +815,7 @@ fn configured_manual_workers_use_the_same_relay() {
                 "--card",
                 "work",
                 "--lanes",
-                "lanes.toml",
+                LANES,
                 "--settings",
                 "settings.toml",
             ])
@@ -845,7 +845,7 @@ fn explicit_codex(rig: &Rig, otlp: &StandIn, args: &[&str]) {
             "--card",
             "work",
             "--lanes",
-            "lanes.toml",
+            LANES,
             "--settings",
             "settings.toml",
             "--",
@@ -1180,7 +1180,11 @@ fn a_claim_sent_again_with_a_base_stays_in_its_span() {
     let origin = rig.path("origin.git");
     repositories::settings(&rig, &format!("\"o/r\" = {origin:?}"));
     let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let work = repositories::filed(&rig, "work", "o/r");
     let api = StandIn::start(move |req, _| {
+        if req.path == "/v1/epochs/demo/cards/work" {
+            return (200, work.clone());
+        }
         if !req.path.ends_with("/claims") {
             return state.answer(req);
         }

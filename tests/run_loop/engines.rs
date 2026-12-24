@@ -9,7 +9,7 @@ impl Rig {
     /// `build` on Codex with a Claude second engine, and a `[reserve]` that names the account
     /// only the second uses.
     fn two_engines(&self) {
-        let table = self.path("lanes.toml");
+        let table = self.path(LANES);
         let text = fs::read_to_string(&table).unwrap();
         let first = r#"effort = "high", "#;
         assert!(text.contains(first));
@@ -159,7 +159,7 @@ fn a_card_runs_on_the_engine_it_names_and_its_records_say_so() {
 #[test]
 fn a_card_is_priced_at_the_rates_of_the_engine_it_names() {
     let rig = Rig::new();
-    let table = rig.path("lanes.toml");
+    let table = rig.path(LANES);
     let text = fs::read_to_string(&table).unwrap();
     let first = r#"effort = "high", "#;
     let also = r#"effort = "high", also = [{ harness = "codex-exec", model = "model-b", effort = "low" }], "#;

@@ -870,6 +870,7 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
         if site == "no-base fallback" {
             repositories::settings(&rig, "");
         }
+        let bug = repositories::filed(&rig, "bug", "o/r");
         let events = RefCell::new(history);
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/starts") {
@@ -888,6 +889,9 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
             if req.path.ends_with("/claims") {
                 assert_eq!(site, "no-base fallback");
                 return (409, problem("no_base", "a work card needs a base"));
+            }
+            if req.path == "/v1/epochs/demo/cards/bug" {
+                return (200, bug.clone());
             }
             if req.path == "/v1/epochs/demo/board?setup=true" {
                 return empty_board();
@@ -1026,6 +1030,7 @@ fn a_one_off_watchdog_uses_the_loops_setup_records() {
 fn concurrent_starts_claim_in_order_through_no_base_and_refill_one_slot() {
     let rig = Rig::new();
     repositories::settings(&rig, "");
+    let one = repositories::filed(&rig, "one", "o/r");
     tool(
         &rig.path("bin"),
         "harness",
@@ -1050,6 +1055,12 @@ fn concurrent_starts_claim_in_order_through_no_base_and_refill_one_slot() {
         }
         if req.path.ends_with("/starts") {
             record_start(&events, req, seconds());
+        }
+        if req.path.ends_with("/queue") {
+            return (200, queue("build", &cards[next.get()..]));
+        }
+        if req.path == "/v1/epochs/demo/cards/one" {
+            return (200, one.clone());
         }
         if req.path.ends_with("/claims") {
             let body = req.json();

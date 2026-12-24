@@ -18,8 +18,8 @@ pub(crate) use gauge::Account;
 pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{
-    AdjudicateWorker, CheckDraft, WorkerPlan, clobbers, manual, prices, read_lanes, review_plan,
-    usage,
+    AdjudicateWorker, CheckDraft, WorkerPlan, absolute_or_remote, clobbers, has_inline_credentials,
+    manual, prices, read_lanes, review_plan, usage,
 };
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;
@@ -119,7 +119,8 @@ pub struct RunArgs {
     /// Signing key file used for token renewal before each pass.
     #[arg(long, requires = "loop")]
     key: Option<PathBuf>,
-    /// Lane table file, in the same format as cm epoch apply.
+    /// Lane table file, in the same format as cm epoch apply. It must be in a Git checkout of
+    /// the card files' repository, with an origin: cm reads each card's repository from there.
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.

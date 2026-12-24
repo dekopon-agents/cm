@@ -22,6 +22,8 @@ pub(crate) enum Stage {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "setup", rename_all = "snake_case")]
 pub(crate) enum Outcome {
+    /// `retry_base` is in the logs of an older cm, which gave a claim back to learn its repository.
+    #[serde(alias = "retry_base")]
     Unclaimed,
     Ready,
     Reading,
@@ -33,10 +35,6 @@ pub(crate) enum Outcome {
         reason: String,
     },
     Unlisted {
-        repository: String,
-    },
-    RetryBase {
-        card: String,
         repository: String,
     },
     /// The claim's commit is not in the origin it was cloned from. Set up again, the claim
@@ -239,4 +237,22 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<(SystemTim
         .and_then(|meta| meta.modified())
         .map_err(|e| Error::io(path, e))?;
     Ok(Some((at, outcome)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_an_older_cm_gave_back_for_another_base_reads_as_unclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.setup.json");
+        fs::write(
+            &path,
+            r#"{"setup":"retry_base","card":"x","repository":"a/x"}"#,
+        )
+        .unwrap();
+        let read = read::<Outcome>(&path);
+        assert!(matches!(read, Ok(Some((_, Outcome::Unclaimed)))));
+    }
 }

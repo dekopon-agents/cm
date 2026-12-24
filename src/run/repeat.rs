@@ -43,6 +43,7 @@ use super::{
 };
 use crate::Ctx;
 use crate::api::{self, types};
+use crate::card_files::CardFiles;
 use crate::error::{EngineMismatch, Error};
 use crate::git::{self, References};
 use crate::id::{Id, same};
@@ -99,6 +100,7 @@ pub(super) async fn run(
         settings,
     } = &inputs;
     let (every, key) = (*every, key.as_path());
+    CardFiles::beside(lanes)?;
     let dir = setup::state_dir(epoch)?;
     let (mut scope, refreshes) = match work {
         super::Work::Standing { refresh_from_brew } => (Scope::Standing, refresh_from_brew),
@@ -215,7 +217,7 @@ pub(super) async fn run(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let config = table.and_then(|table| Config::read(table, settings, runner?));
+        let config = table.and_then(|table| Config::read((lanes, table), settings, runner?));
         let adjudicator = config
             .as_ref()
             .ok()
@@ -383,6 +385,9 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Resul
     let table = read_lanes(lanes)
         .map_err(|error| problems.push(format!("lanes: {error}")))
         .ok();
+    if let Err(error) = CardFiles::beside(lanes) {
+        problems.push(error.to_string());
+    }
     match read_settings(settings) {
         Err(error) => problems.push(format!("settings: {error}")),
         Ok(mut runner) => {
@@ -393,7 +398,7 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Resul
             if let Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) = releases {
                 problems.push(format!("release: {error}"));
             }
-            match table.map(|table| Config::read(table, settings, runner)) {
+            match table.map(|table| Config::read((lanes, table), settings, runner)) {
                 Some(Ok(config)) => problems.extend(config.held_lanes(epoch)),
                 Some(Err(error)) => problems.push(error.to_string()),
                 None => {}
@@ -465,6 +470,8 @@ pub(super) struct Pass<'a> {
 }
 
 struct Config {
+    /// The file `table` was read from.
+    lanes: PathBuf,
     table: crate::lanes::Lanes,
     runner: Settings,
     directs: Directs,
@@ -530,7 +537,11 @@ impl Config {
         Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)
     }
 
-    fn read(table: crate::lanes::Lanes, settings: &Path, runner: Settings) -> Result<Self, Error> {
+    fn read(
+        (lanes, table): (&Path, crate::lanes::Lanes),
+        settings: &Path,
+        runner: Settings,
+    ) -> Result<Self, Error> {
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let repositories = runner.repository_origins().map_err(invalid)?;
         if repositories.is_none() && runner.lane(MERGE).is_some() {
@@ -541,6 +552,7 @@ impl Config {
         let accounts = runner.account_entries(&table).map_err(invalid)?;
         let directs = runner.directs().map_err(invalid)?;
         Ok(Self {
+            lanes: lanes.to_owned(),
             table,
             directs,
             runner,
@@ -1471,9 +1483,6 @@ struct Settings {
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
     telemetry: Option<crate::telemetry::Settings>,
-    /// The `[repositories]` entry holding the card files. A review of a bug card's
-    /// `replace` is cloned from it, since the replace's commit holds the successor's file.
-    ledger: Option<String>,
     #[serde(skip)]
     malformed_ceilings: BTreeMap<String, Vec<String>>,
 }
@@ -1558,11 +1567,6 @@ impl Settings {
                     "repositories entry {repository:?}: origin must be an absolute path or a network address"
                 )),
             }
-        }
-        if let Some(ledger) = &self.ledger
-            && !seen.contains_key(&ledger.to_ascii_lowercase())
-        {
-            problems.push(format!("ledger {ledger:?} has no [repositories] entry"));
         }
         let mut references = References::default();
         for (repository, path) in &self.references {
@@ -2065,6 +2069,9 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
             format!("{message} {key}")
+        } else if message.starts_with("unknown field `ledger`") {
+            "`ledger` is gone: cm reads the card files from the Git checkout the lane table is in. Delete this line"
+                .to_owned()
         } else {
             settings_detail(message)
         };
@@ -2683,7 +2690,7 @@ impl<'a> WorkerGate<'a> {
 pub(crate) fn manual(
     (lane, engine): (&Id, usize),
     launch: &Id,
-    table: &crate::lanes::Lanes,
+    (lanes, table): (&Path, &crate::lanes::Lanes),
     settings: Option<&Path>,
     use_reserves: bool,
     checkout: Checkout,
@@ -2717,7 +2724,6 @@ pub(crate) fn manual(
         }
         Ok(Some(url.to_owned()))
     };
-    let ledger = runner.as_ref().and_then(|s| s.ledger.clone());
     let (dir, origin) = match checkout {
         Checkout::Existing(dir) => (Ok(dir), Ok(None)),
         Checkout::Missing(dir) => (Ok(dir), fallback()),
@@ -2759,8 +2765,7 @@ pub(crate) fn manual(
                         Some(WorkerClone::AfterClaim(CloneOrigins {
                             fallback,
                             repositories: repositories.origins,
-                            base_repository: None,
-                            ledger,
+                            lanes: lanes.to_owned(),
                             references: References::default(),
                         }))
                     }
@@ -2771,8 +2776,7 @@ pub(crate) fn manual(
                             &["config", "--local", "--get", "remote.origin.url"],
                         )?,
                         repositories: repositories.origins,
-                        base_repository: None,
-                        ledger,
+                        lanes: lanes.to_owned(),
                         references: References::default(),
                     })),
                     (None, None) => None,
@@ -2835,7 +2839,7 @@ enum Worker<'a> {
 struct Model<'a> {
     origin: &'a str,
     repositories: Option<&'a Repositories>,
-    ledger: Option<&'a str>,
+    lanes: &'a Path,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
@@ -2919,6 +2923,7 @@ impl<'a> Model<'a> {
                 .unwrap_or_else(|| Error::Input("no model row in the lane table".to_owned())));
         };
         let repositories = config.repositories.as_ref();
+        let lanes = &config.lanes;
         let settings = &config.runner;
         let config = settings.lane(lane);
         let origin = origin(config);
@@ -2943,7 +2948,7 @@ impl<'a> Model<'a> {
                 Ok(Self {
                     origin,
                     repositories,
-                    ledger: settings.ledger.as_deref(),
+                    lanes,
                     worktrees,
                     attempt_roots: settings
                         .lanes
@@ -3027,8 +3032,7 @@ impl<'a> Model<'a> {
                     fallback: self.origin.to_owned(),
                     repositories: repositories.origins.clone(),
                     references: repositories.references.clone(),
-                    base_repository: history.base_repository(card).map(str::to_owned),
-                    ledger: self.ledger.map(str::to_owned),
+                    lanes: std::path::absolute(self.lanes).map_err(|e| Error::io(self.lanes, e))?,
                 };
                 let arg = serde_json::to_string(&origins).map_err(|e| {
                     Error::Input(format!("could not pass clone origins to cm work: {e}"))
@@ -3128,14 +3132,14 @@ fn detach(
 
 /// Git accepts both URLs and SSH addresses of the form `[user@]host:path`.
 /// A slash before the first colon makes a relative argument a local path.
-pub(super) fn absolute_or_remote(origin: &str) -> bool {
+pub(crate) fn absolute_or_remote(origin: &str) -> bool {
     Path::new(origin).is_absolute()
         || origin
             .split_once(':')
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
-pub(super) fn has_inline_credentials(origin: &str) -> bool {
+pub(crate) fn has_inline_credentials(origin: &str) -> bool {
     let Some((scheme, rest)) = origin.split_once("://") else {
         return false;
     };
@@ -3400,39 +3404,6 @@ mod tests {
         assert_eq!(directs.wait_minutes, DIRECT_WAIT_MINUTES);
         let named: Vec<_> = directs.repositories.into_iter().collect();
         assert_eq!(named, [("o/trail".to_owned(), vec!["cm API".to_owned()])]);
-    }
-
-    #[test]
-    fn a_ledger_names_a_repositories_entry() {
-        let named = |text: &str| {
-            let Ok(settings) = parse_settings(text.to_owned()) else {
-                panic!("the settings do not read: {text}");
-            };
-            settings
-                .repository_origins()
-                .map_err(|error| error.to_string())
-        };
-        let mapped = named("ledger = 'O/Trail'\n[repositories]\n'o/trail' = '/trail.git'\n");
-        assert!(matches!(mapped, Ok(Some(named)) if named.origins.contains_key("o/trail")));
-        let Err(said) = named(
-            "ledger = 'o/missing'\n[repositories]\n'o/trail' = '/trail.git'\n'o/x' = 'relative'\n",
-        ) else {
-            panic!("a ledger with no entry reads");
-        };
-        assert!(
-            said.contains("ledger \"o/missing\" has no [repositories] entry"),
-            "{said}"
-        );
-        assert!(said.contains("repositories entry \"o/x\""), "{said}");
-        let Err(said) = named("ledger = 'o/trail'\n[references]\n'o/copied' = '/copy'\n") else {
-            panic!("a ledger and a reference without [repositories] read");
-        };
-        for name in ["ledger \"o/trail\"", "references entry \"o/copied\""] {
-            assert!(
-                said.contains(&format!("{name} has no [repositories] entry")),
-                "{said}"
-            );
-        }
     }
 
     #[test]

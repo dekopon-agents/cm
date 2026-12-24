@@ -314,7 +314,7 @@ fn two_loops_take_one_upgrade_and_then_stay() {
         let key = brew.rig.key.display();
         assert!(
             line.ends_with(&format!(
-                "--epoch {epoch} run --loop --every 1 --key {key} --lanes lanes.toml \
+                "--epoch {epoch} run --loop --every 1 --key {key} --lanes {LANES} \
                  --settings {settings} --refresh-from-brew"
             )),
             "{line}"
@@ -467,10 +467,11 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
         (
             "refusing a lane",
             |brew| {
-                let lanes = fs::read_to_string(brew.rig.path("lanes.toml")).unwrap();
+                let lanes = fs::read_to_string(brew.rig.path(LANES)).unwrap();
                 let lanes = lanes.replace("asks = 2", "renamed = 2");
-                fs::write(brew.rig.path("newer.toml"), lanes).unwrap();
-                brew.release(NEW, &checking("lanes.toml", "newer.toml"));
+                let newer = "cards/work/newer.toml";
+                fs::write(brew.rig.path(newer), lanes).unwrap();
+                brew.release(NEW, &checking(LANES, newer));
             },
             &[],
             "cm run --loop --check: lanes: lane row 1: ",

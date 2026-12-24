@@ -1,0 +1,70 @@
+//! The card files' repository, as the checkout of it that the lane table is in.
+
+use std::path::{Path, PathBuf};
+
+use crate::api::types::Pin;
+use crate::error::Error;
+use crate::git;
+use crate::id::Id;
+use crate::line::card_name;
+use crate::plan::Header;
+use crate::run;
+
+pub(crate) struct CardFiles {
+    root: PathBuf,
+    /// What a clone of the repository is made from.
+    pub(crate) origin: String,
+}
+
+impl CardFiles {
+    /// The checkout the lane table `lanes` is in, which needs an origin.
+    pub(crate) fn beside(lanes: &Path) -> Result<Self, Error> {
+        let found = || {
+            let (root, _) = git::locate(lanes)?;
+            let origin = git::origin(&root)?;
+            let refused = |why| Err(Error::Input(format!("{}: {why}", root.display())));
+            match &origin {
+                None => refused("no remote is named origin"),
+                Some(url) if run::has_inline_credentials(url) => {
+                    refused("origin must not contain inline credentials")
+                }
+                Some(url) if !run::absolute_or_remote(url) => {
+                    refused("origin must be an absolute path or a network address")
+                }
+                Some(url) => Ok(Self {
+                    origin: url.clone(),
+                    root,
+                }),
+            }
+        };
+        found().map_err(|why| Error::LanesOutsideCheckout {
+            lanes: lanes.to_owned(),
+            why: Box::new(why),
+        })
+    }
+
+    fn repository(&self, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
+        git::fetch_pinned(&self.root, pin)?;
+        let name = card_name(epoch, card.as_str());
+        let file = git::pinned_card(&self.root, pin, &format!("{card}.md"), &name)?;
+        Header::read(&file.text)
+            .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
+            .repo
+            .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))
+    }
+}
+
+/// The `repo` that the file of `card` names, at the commit it is registered at, read from the
+/// checkout the lane table `lanes` is in.
+pub(crate) fn repository(lanes: &Path, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
+    let unread = |checkout: &Path, why| Error::CardFile {
+        reference: pin.reference.clone(),
+        checkout: checkout.to_owned(),
+        why: Box::new(why),
+    };
+    let files = CardFiles::beside(lanes)
+        .map_err(|why| unread(lanes.parent().unwrap_or(Path::new("")), why))?;
+    files
+        .repository(epoch, card, pin)
+        .map_err(|why| unread(&files.root, why))
+}
