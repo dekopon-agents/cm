@@ -411,6 +411,15 @@ uses the ship token and the target repository's merge queue, writes to
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 
+When a lane's first stage is a check, the ship lane judges that too, before any review reads
+the change. It reads the required checks at the submitted head and gives `accept` once all
+have passed, or `fix` naming the ones that failed again after the one re-run. A pull request
+that conflicts with its base before its checks have passed is a `fix` as well, since its checks
+can't run. Checks that haven't all reported after two hours are a question. A check puts
+nothing in the merge queue and merges nothing. It holds one of the ship lane's slots while CI
+runs, so raise that lane's `capacity` when you add one. Name the gate `check` and its lane
+`ship`: the loop runs no other script lane, and reports one with waiting cards as a fault.
+
 For a queued repository, set `summary` to the required check that reports the results of
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check

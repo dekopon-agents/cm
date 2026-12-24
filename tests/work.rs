@@ -3433,7 +3433,7 @@ fn spend_empty_and_malformed_local_history() {
     );
 }
 
-/// This cm has no worker for a check card: a bare claim of one gives the claim back at once,
+/// This cm has the ship script does: a bare claim of one gives the claim back at once,
 /// saying why, and fails.
 #[test]
 fn a_bare_claim_of_a_check_card_is_given_back() {
@@ -3449,7 +3449,7 @@ fn a_bare_claim_of_a_check_card_is_given_back() {
     );
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(
-        text(&out).1.contains("no worker for a check card"),
+        text(&out).1.contains("the ship script does"),
         "{:?}",
         text(&out)
     );
@@ -3464,7 +3464,7 @@ fn a_bare_claim_of_a_check_card_is_given_back() {
         release.path
     );
     let reason = release.json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("no worker for a check card"), "{reason}");
+    assert!(reason.contains("the ship script does"), "{reason}");
 }
 
 /// A worktree already laid out for the claim the API hands back again is reused without
@@ -3520,7 +3520,7 @@ fn a_cached_check_claim_never_starts_the_worker() {
     };
     assert!(claim.path.ends_with("/claims"));
     let reason = release.json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("no worker for a check card"), "{reason}");
+    assert!(reason.contains("the ship script does"), "{reason}");
 }
 
 #[test]

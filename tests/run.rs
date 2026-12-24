@@ -5,6 +5,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "run/check.rs"]
+mod check;
 mod common;
 
 use std::path::{Path, PathBuf};

@@ -969,8 +969,9 @@ impl ClaimRequest<'_> {
             }
             Err(_) => {}
         }
-        // Every claim cm takes comes in here, so a check card, which this cm has no worker
-        // for, is given back before any clone, checkout or worker, even on a repeated claim.
+        // Every claim but the ship script's comes in here, so a check card, which only that
+        // script judges, is given back before any clone, checkout or worker, even on a
+        // repeated claim.
         let check = match &reply {
             Ok(Some(types::ClaimReply::Claimed(claimed)))
                 if claimed.card_kind == CardKind::Check =>

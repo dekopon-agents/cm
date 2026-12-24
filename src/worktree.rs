@@ -169,16 +169,14 @@ impl ClaimFile {
     }
 }
 
-/// A check gate is judged by a script, and its worker comes with a later cm: this one refuses
-/// a check card's claim as soon as the reply names one.
+/// A check gate is judged by the ship script, which makes its own claims: every other claim of
+/// a check card is refused as soon as the reply names one.
 pub(crate) fn no_check_worker() -> Error {
-    Error::BadReply {
-        operation: "claim",
-        why: format!(
-            "cm {} has no worker for a check card; a script check needs a later cm",
-            env!("CARGO_PKG_VERSION")
-        ),
-    }
+    Error::Input(
+        "no worker or person judges a check card: the ship script does, on the lane ship, in \
+         `cm run --loop` or `cm run --once --worktree <checkout>`"
+            .to_owned(),
+    )
 }
 
 /// The commit the target's work starts from, whether a preflight read it or a client gave it.
@@ -1431,8 +1429,8 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let refused = super::check_out(empty.path(), &file, true, false, None, &[]).unwrap_err();
         assert!(
-            matches!(&refused, crate::error::Error::BadReply { operation: "claim", why }
-                if why.contains("no worker for a check card")),
+            matches!(&refused, crate::error::Error::Input(why)
+                if why.contains("the ship script does")),
             "{refused}"
         );
         assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);

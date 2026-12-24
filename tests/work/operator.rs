@@ -2825,7 +2825,7 @@ fn manual_work_refuses_a_check_card_before_cloning() {
         let release = seen.last().unwrap();
         assert!(release.path.ends_with("/release"), "{}", release.path);
         let reason = release.json()["reason"].as_str().unwrap().to_owned();
-        assert!(reason.contains("no worker for a check card"), "{reason}");
+        assert!(reason.contains("the ship script does"), "{reason}");
     }
 }
 

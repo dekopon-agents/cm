@@ -6,6 +6,8 @@
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 //! A repository the settings name direct has no queue: `direct` lands it by a commit of its own.
+//! A check gate, which comes before any review, is judged here too: the same required checks at
+//! the submitted head, the same one re-run and the same wait, and nothing armed or merged.
 
 mod direct;
 mod machine;
@@ -29,7 +31,10 @@ use crate::work::Held;
 /// How a pass ends: its report, a give-back, or cancellation without a report.
 pub enum End {
     Cancelled,
+    /// A ship gate's accept, with the merge it saw.
     Accept(Oid),
+    /// A check gate's accept: the required checks passed, and nothing merged.
+    Passed,
     Fix(String),
     Conflict(String),
     Ask(String),
@@ -67,16 +72,28 @@ impl From<Failed> for Halt {
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
 const CONFLICT: &str = "conflicts with the base";
+/// Why a check gate sends back a head whose checks have not all passed: GitHub starts no
+/// `pull_request` run while the pull request conflicts.
+const UNRUNNABLE: &str = "conflicts with the base, so its checks can't run";
 
-/// What the claim names: the repository, the pull request's number and `R`.
+/// The gate the claim judges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Ship,
+    /// Before any review: it reads the required checks, and re-runs them, and that is all.
+    Check,
+}
+
+/// What the claim names: the gate, the repository, the pull request's number and `R`.
 struct Named {
+    gate: Gate,
     repo: String,
     number: u64,
     reviewed: Oid,
 }
 
 impl Named {
-    fn read(claimed: &types::ClaimReplyClaimed, repo: &str) -> Result<Self, String> {
+    fn read(gate: Gate, claimed: &types::ClaimReplyClaimed, repo: &str) -> Result<Self, String> {
         let Some(types::RevisionBody::PullBody(pull)) = &claimed.judges else {
             return Err("the claim judges no pull request".to_owned());
         };
@@ -86,6 +103,7 @@ impl Named {
             pull.pull
         ))?;
         Ok(Self {
+            gate,
             repo: repo.to_owned(),
             number,
             reviewed,
@@ -193,7 +211,8 @@ enum Checks {
     Resume(BTreeMap<String, u64>),
     /// Timed out or cancelled with no Actions job its link names: the first one's name.
     Late(String),
-    Failed(String),
+    /// Failed with no re-run left to make: every check that shows a failure.
+    Failed(Vec<String>),
 }
 
 /// A required check that ran as an Actions job and did not pass.
@@ -385,12 +404,15 @@ pub(super) async fn run(
     status: Option<&Path>,
     directs: &Directs,
 ) -> Result<End, Error> {
-    if claimed.card_kind != types::CardKind::Ship {
-        return Ok(End::Release(format!(
-            "the claim is a {} card's, not a ship gate's",
-            claimed.card_kind
-        )));
-    }
+    let gate = match claimed.card_kind {
+        types::CardKind::Ship => Gate::Ship,
+        types::CardKind::Check => Gate::Check,
+        kind => {
+            return Ok(End::Release(format!(
+                "the claim is a {kind} card's, not a ship gate's or a check's"
+            )));
+        }
+    };
     // Resolve the claim before reading notes or contacting the forge. A mapped
     // origin can be a local mirror whose path does not end in owner/repository.
     let Some(target) = &claimed.target else {
@@ -420,7 +442,7 @@ pub(super) async fn run(
         },
     };
     setup::publish(status, &Outcome::Ready);
-    let named = match Named::read(claimed, repository) {
+    let named = match Named::read(gate, claimed, repository) {
         Ok(named) => named,
         Err(why) => return Ok(End::Release(why)),
     };
@@ -435,7 +457,9 @@ pub(super) async fn run(
     {
         return Ok(End::Release(why));
     }
-    match directs.workflows(&pass.forge.repo) {
+    // Only a ship lands: a check reads the pull request's checks, whatever way it ships.
+    let workflows = directs.workflows(&pass.forge.repo);
+    match workflows.filter(|_| gate == Gate::Ship) {
         Some(workflows) => pass.direct(workflows, directs.wait_minutes).await,
         None => pass.run().await,
     }
@@ -445,6 +469,7 @@ struct Pass<'a> {
     summary: Option<&'a str>,
     status: Option<&'a Path>,
     card: String,
+    gate: Gate,
     epoch: &'a Id,
     held: &'a Held,
     forge: Forge<'a>,
@@ -490,6 +515,7 @@ impl<'a> Pass<'a> {
             summary,
             status,
             card: card.to_owned(),
+            gate: named.gate,
             epoch,
             held,
             forge: Forge {
@@ -736,12 +762,24 @@ impl<'a> Pass<'a> {
 
     /// The one decision, from the notes in order and one read of the pull request.
     fn decide(&self, pull: &Pull) -> Next {
-        match pull.state {
-            State::Merged => return Next::Accept,
-            State::Closed => return Next::End(End::Fix(CLOSED.to_owned())),
-            State::Open => {}
-        }
         let moved = pull.head_ref_oid != self.head();
+        match (self.gate, pull.state) {
+            (_, State::Closed) => return Next::End(End::Fix(CLOSED.to_owned())),
+            (Gate::Ship, State::Merged) => return Next::Accept,
+            (Gate::Ship, State::Open) => {}
+            (Gate::Check, State::Merged) => {
+                return Next::End(End::Ask(
+                    "the pull request was merged before its required checks were judged".to_owned(),
+                ));
+            }
+            (Gate::Check, State::Open) if moved => {
+                return Next::End(End::Fix(
+                    "the branch changed after it was submitted".to_owned(),
+                ));
+            }
+            // Neither the queue nor a conflict bears on checks that have passed.
+            (Gate::Check, State::Open) => return Next::Checks,
+        }
         if let Some(entry) = &pull.merge_queue_entry {
             return match (self.whose(entry, &pull.viewer), moved) {
                 (Whose::Other, true) => Next::End(End::Fix(MOVED.to_owned())),
@@ -820,6 +858,12 @@ impl<'a> Pass<'a> {
         )))
     }
 
+    /// A check gate's end for a conflicting pull request whose checks have not all passed.
+    fn unrunnable(&self, pull: &Pull) -> Option<End> {
+        (self.gate == Gate::Check && pull.mergeable == Mergeable::Conflicting)
+            .then(|| End::Fix(UNRUNNABLE.to_owned()))
+    }
+
     /// Before spending the head's retry, distinguish a miss where every unsuccessful
     /// job lacked a machine. An old check can outlive the attempt that reported it.
     async fn classify(&self, mut missing: BTreeSet<String>) -> Result<Checks, Halt> {
@@ -839,6 +883,9 @@ impl<'a> Pass<'a> {
         let mut unassigned = true;
         let mut late = None;
         let mut missed = Vec::new();
+        // Every check that shows a failure, and whether one of them has no re-run left.
+        let mut failing = Vec::new();
+        let mut failed = false;
         for check in checks {
             missing.remove(check.name.as_str());
             let cancelled = check.bucket == "cancel" || check.state == "CANCELLED";
@@ -852,10 +899,12 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let Some((run, job)) = check.ids().map(|(r, j)| (r.to_owned(), j.to_owned())) else {
-                match timed {
-                    true => late.get_or_insert(check.name),
-                    false => return Ok(Checks::Failed(check.name)),
-                };
+                if timed {
+                    late.get_or_insert(check.name);
+                } else {
+                    failed = true;
+                    failing.push(check.name);
+                }
                 continue;
             };
             let mut jobs = vec![forge::Unpassed {
@@ -888,7 +937,7 @@ impl<'a> Pass<'a> {
                                 needs_machine = true;
                             }
                             forge::Summary::Failed(_) if !timed && self.retry().is_some() => {
-                                return Ok(Checks::Failed(check.name));
+                                failed = true;
                             }
                             forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
                                 needs_machine = false;
@@ -899,7 +948,10 @@ impl<'a> Pass<'a> {
                         }
                     }
                 } else if !timed && self.retry().is_some() {
-                    return Ok(Checks::Failed(check.name));
+                    failed = true;
+                }
+                if !timed && !needs_machine {
+                    failing.push(check.name.clone());
                 }
             }
             if !needs_machine {
@@ -914,6 +966,9 @@ impl<'a> Pass<'a> {
                 link: check.link,
                 jobs,
             });
+        }
+        if failed {
+            return Ok(Checks::Failed(failing));
         }
         if !missing.is_empty() || pending {
             let missing = missing.into_iter().collect();
@@ -959,6 +1014,11 @@ impl<'a> Pass<'a> {
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
         let required = self.patient(|f| f.required_checks(before)).await?;
         let checks = self.classify(required.clone()).await?;
+        if !matches!(checks, Checks::Passed)
+            && let Some(end) = self.unrunnable(before)
+        {
+            return Ok(Flow::End(end));
+        }
         match checks {
             Checks::Pending(missing) => return Ok(Flow::PendingChecks { missing }),
             // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
@@ -986,7 +1046,10 @@ impl<'a> Pass<'a> {
         match checks {
             Checks::Passed => {
                 self.over("passed").await?;
-                self.arm(&pull).await
+                match self.gate {
+                    Gate::Ship => self.arm(&pull).await,
+                    Gate::Check => Ok(Flow::End(End::Passed)),
+                }
             }
             Checks::OtherPending(missing) => {
                 self.note(format!("machine wait ended for {}", self.reviewed))
@@ -1043,8 +1106,13 @@ impl<'a> Pass<'a> {
                 self.over(&format!("did not pass: {why}")).await?;
                 Err(Halt::Out(why))
             }
-            Checks::Failed(name) => {
-                let why = format!("the required check {name} on {} failed", self.reviewed);
+            Checks::Failed(names) => {
+                let checks = if names.len() == 1 { "check" } else { "checks" };
+                let why = format!(
+                    "the required {checks} {} on {} failed",
+                    names.join(", "),
+                    self.reviewed
+                );
                 self.over(&format!("did not pass: {why}")).await?;
                 if self.arming().is_some() {
                     // An interrupted enqueue may still show an entry on the final read.
@@ -1209,6 +1277,7 @@ impl<'a> Pass<'a> {
             Next::Accept => Some(self.accept(pull).unwrap_or_else(|read| {
                 End::Ask(format!("{why}; the merge could not be read: {read}"))
             })),
+            Next::Checks => self.unrunnable(pull),
             _ => None,
         }
     }

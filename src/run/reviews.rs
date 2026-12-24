@@ -40,7 +40,8 @@ pub(super) fn warning(card: &str, events: &[Logged]) -> Option<Warning> {
                 else {
                     continue;
                 };
-                if !same(subject, card) || same(gate, "pre") {
+                // Neither a preflight nor a check is a review of the change.
+                if !same(subject, card) || same(gate, "pre") || same(gate, super::CHECK) {
                     continue;
                 }
                 if same(gate, super::SHIP) {
