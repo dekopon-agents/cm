@@ -1161,16 +1161,12 @@ fn gh_fed(
 pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
     let (command, out) = gh_output(dir, class, args)?;
     match out.status.success() {
-        true => Ok(printed(&out)),
+        true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
             command,
             why: complaint(&out),
         }),
     }
-}
-
-fn printed(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn complaint(out: &Output) -> String {
@@ -1180,18 +1176,21 @@ fn complaint(out: &Output) -> String {
     }
 }
 
-/// One REST call through `gh api`, on `path`. GraphQL is not asked: the proxy a cloud session
-/// reaches GitHub through refuses it. `body` goes on standard input, so no title or
-/// description is ever an argument. `gh` prints only the message of a refusal, such as
+/// One REST call through `gh api`, on `path` under `repo`, at `repo`'s own host: without
+/// `--hostname`, `gh` would ask the one `GH_HOST` names, or github.com. GraphQL is not asked: the
+/// proxy a cloud session reaches GitHub through refuses it. `body` goes on standard input, so no
+/// title or description is ever an argument. `gh` prints only the message of a refusal, such as
 /// `Validation Failed`: what was invalid is in the answer's `errors`, so they are kept.
 fn rest<T: serde::de::DeserializeOwned + Serialize>(
     dir: &Path,
+    repo: &Destination,
     class: Class,
     (method, path): (&str, &str),
     fields: &[&str],
     body: Option<&serde_json::Value>,
 ) -> Result<T, Error> {
-    let mut args = vec!["api", path, "--method", method];
+    let (path, host) = (format!("{}{path}", repo.path()), host_of(&repo.shown));
+    let mut args = vec!["api", &path, "--method", method, "--hostname", &host];
     for field in fields {
         args.extend(["-f", field]);
     }
@@ -1208,7 +1207,7 @@ fn rest<T: serde::de::DeserializeOwned + Serialize>(
         return Err(Error::Tool { command, why });
     }
     // An answer, though unreadable: only a command that failed is an `Error::Tool`, tried again.
-    crate::strict::subset(printed(&out).as_bytes())
+    crate::strict::subset(&out.stdout)
         .map_err(|e| Error::Input(format!("{command}: its answer does not read: {e}")))
 }
 
@@ -1308,6 +1307,29 @@ pub(crate) fn repository_of(url: &str) -> String {
     format!("{}/{name}", parts.next().unwrap_or_default())
 }
 
+/// The host a remote's URL names, as `gh` knows it: without a login, a port or `www.`. A path is
+/// on this machine, so no other host is ever asked about it.
+fn host_of(url: &str) -> String {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next().unwrap_or_default(),
+        // Git's rule for `git@host:o/r`: a colon before any slash.
+        None => match url.split_once(':') {
+            Some((login, _)) if !login.contains('/') => login,
+            _ => "",
+        },
+    };
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match host.strip_prefix("www.").unwrap_or(&host) {
+        "" => "localhost".to_owned(),
+        host => host.to_owned(),
+    }
+}
+
 /// `url` without the credentials an `http`, `https` or `file` URL may carry before its host
 /// (`user:token@`); an `ssh` URL keeps its login name and loses any password. Any other
 /// form is as Git gave it: an scp-like address carries a login name and no secret.
@@ -1405,8 +1427,9 @@ fn listed(dir: &Path, repo: &Destination, name: &str) -> Result<Vec<Pull>, Error
     let head = format!("head={owner}:{name}");
     let mut pulls: Vec<Pull> = rest(
         dir,
+        repo,
         Class::Local,
-        ("GET", &format!("{}/pulls", repo.path())),
+        ("GET", "/pulls"),
         &[&head, "state=all", "per_page=100"],
         None,
     )?;
@@ -1415,8 +1438,8 @@ fn listed(dir: &Path, repo: &Destination, name: &str) -> Result<Vec<Pull>, Error
 }
 
 fn read_pull(dir: &Path, repo: &Destination, number: u64) -> Result<Pull, Error> {
-    let path = format!("{}/pulls/{number}", repo.path());
-    rest(dir, Class::Local, ("GET", &path), &[], None)
+    let path = format!("/pulls/{number}");
+    rest(dir, repo, Class::Local, ("GET", &path), &[], None)
 }
 
 /// Before the card's branch is pushed: the number of the open pull request of the branch
@@ -1484,16 +1507,15 @@ pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String),
 /// Opens a pull request from `name` against the repository's default branch, which REST, unlike
 /// `gh pr create`, has to be told. Its number.
 fn open(dir: &Path, repo: &Destination, name: &str, title: &str, body: &str) -> Result<u64, Error> {
-    let path = repo.path();
-    let view: RepositoryView = rest(dir, Class::Local, ("GET", &path), &[], None)?;
+    let view: RepositoryView = rest(dir, repo, Class::Local, ("GET", ""), &[], None)?;
     let asked = serde_json::json!({
         "title": title,
         "body": body,
         "head": name,
         "base": view.default_branch,
     });
-    let path = format!("{path}/pulls");
-    let made: Pull = rest(dir, Class::Network, ("POST", &path), &[], Some(&asked))?;
+    let post = ("POST", "/pulls");
+    let made: Pull = rest(dir, repo, Class::Network, post, &[], Some(&asked))?;
     Ok(made.number)
 }
 
@@ -1523,10 +1545,16 @@ pub fn opened(
         match (pull.state(), pull.is_cross_repository(), at) {
             (PullState::Open, false, true) => {
                 if proposed.is_some() && (pull.title != title || pull.body() != body) {
-                    let path = format!("{}/pulls/{number}", repo.path());
+                    let path = format!("/pulls/{number}");
                     let asked = serde_json::json!({ "title": title, "body": body });
-                    let edited: Result<Pull, Error> =
-                        rest(dir, Class::Network, ("PATCH", &path), &[], Some(&asked));
+                    let edited: Result<Pull, Error> = rest(
+                        dir,
+                        repo,
+                        Class::Network,
+                        ("PATCH", &path),
+                        &[],
+                        Some(&asked),
+                    );
                     if let Err(error) = edited {
                         eprintln!("cm: could not update {url}: {error}");
                     }
@@ -1563,7 +1591,9 @@ pub fn opened(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClaimFile, NewClone, commit_all, idle, patch_id, repository_of, uncredentialed};
+    use super::{
+        ClaimFile, NewClone, commit_all, host_of, idle, patch_id, repository_of, uncredentialed,
+    };
     use crate::git::{Oid, git};
     use std::process::Command;
 
@@ -1592,6 +1622,29 @@ mod tests {
             "/tmp/forge/o/r.git",
         ] {
             assert_eq!(repository_of(url), "o/r", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_remote_names_its_host_in_every_form() {
+        for (url, host) in [
+            ("https://github.com/o/r.git", "github.com"),
+            ("https://www.GitHub.com/o/r", "github.com"),
+            (
+                "https://user:token@ghe.example.invalid:8443/o/r",
+                "ghe.example.invalid",
+            ),
+            (
+                "ssh://git@ghe.example.invalid:2222/o/r.git",
+                "ghe.example.invalid",
+            ),
+            ("git@ghe.example.invalid:o/r.git", "ghe.example.invalid"),
+            ("ghe.example.invalid:o/r", "ghe.example.invalid"),
+            ("file:///tmp/o/r.git", "localhost"),
+            ("/tmp/forge/o:p/r.git", "localhost"),
+            ("../o/r.git", "localhost"),
+        ] {
+            assert_eq!(host_of(url), host, "{url}");
         }
     }
 

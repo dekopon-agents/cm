@@ -3378,12 +3378,77 @@ fn a_new_pull_request_is_opened_over_rest_against_the_default_branch() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("gh.log")).unwrap(),
         format!(
-            "{at}/pulls --method GET -f head={owner}:card/demo/card-1 -f state=all -f per_page=100\n\
-             {at} --method GET\n\
-             {at}/pulls --method POST --input -\n\
-             {at}/pulls/1 --method GET\n"
+            "{at}/pulls --method GET --hostname localhost -f head={owner}:card/demo/card-1 -f state=all -f per_page=100\n\
+             {at} --method GET --hostname localhost\n\
+             {at}/pulls --method POST --hostname localhost --input -\n\
+             {at}/pulls/1 --method GET --hostname localhost\n"
         )
     );
+}
+
+/// Every call goes to the host origin names, though `GH_HOST` names another: that one learns
+/// neither the repository nor the pull request's text.
+#[test]
+fn every_rest_call_goes_to_origins_host_whatever_gh_host_says() {
+    for (listed, last) in [("", "open"), (r#"$(pull 1 "$h" OPEN)"#, "edit")] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"h=$(git rev-parse HEAD)
+case $call in
+list) echo "[{listed}]" ;;
+open|read|edit) pull 1 "$h" OPEN ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        // Reaches the `origin.git` beside the worktree under another host's name.
+        tool(
+            &bin,
+            "ssh-here",
+            "for asked; do :; done\nexec sh -c \"$asked\"",
+        );
+        let origin = dir.path().join("origin.git");
+        let url = format!("git@ghe.example.invalid:{}", origin.display());
+        sh(&work, &["remote", "set-url", "origin", &url]);
+        let out = common::cm_command()
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("GIT_SSH_COMMAND", bin.join("ssh-here"))
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GH_HOST", "other.example.invalid")
+            .args(["submit", "--worktree", work.to_str().unwrap()])
+            .args(["--launch", "launch-1", "--summary", "s"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{last}: {:?}", text(&out));
+        assert!(bin.join(format!("gh.{last}")).exists(), "{last}");
+        let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
+        for call in calls.lines() {
+            assert!(
+                call.contains(" --hostname ghe.example.invalid"),
+                "{last}: {call}"
+            );
+        }
+    }
+}
+
+/// An answer that is not UTF-8 is one that does not read, never a description with its bytes
+/// replaced.
+#[test]
+fn a_pull_request_that_is_not_utf_8_stops_the_submit_before_the_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"[ $call = list ] || exit 1
+body=$(printf '"\377"'); echo "[$(pull 1 "$(git rev-parse HEAD)" OPEN)]""#;
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), script);
+    let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "s");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    assert!(said.contains("its answer does not read"), "{said}");
+    assert_eq!(card_branches(dir.path()), "", "nothing was pushed");
 }
 
 /// Of a branch's pull requests the submit takes the open one, though a merged one is newer. A
@@ -4826,8 +4891,12 @@ fn a_repeated_claim_keeps_the_floor_its_first_request_sent() {
 }
 
 /// A stand-in `gh` that answers a read of pull request 7 by its number as `state` from the
-/// branch `card/adopted`, any read by address as open at `HEAD`, and logs every call.
-fn adopted_gh(bin: &std::path::Path, (state, from): (&str, &str), log: &std::path::Path) {
+/// branch `branch`, any read by address as open at `HEAD`, and logs every call.
+fn adopted_gh(
+    bin: &std::path::Path,
+    (state, from, branch): (&str, &str, &str),
+    log: &std::path::Path,
+) {
     tool(
         bin,
         "gh",
@@ -4835,7 +4904,7 @@ fn adopted_gh(bin: &std::path::Path, (state, from): (&str, &str), log: &std::pat
             r#"echo "$*" >> '{log}'
 {REST}
 case "$call $number" in
-"read 7") from={from} branch=card/adopted title='"Old"' body='"Old"'; pull 7 "$(git rev-parse HEAD)" {state} ;;
+"read 7") from={from} branch={branch} title='"Old"' body='"Old"'; pull 7 "$(git rev-parse HEAD)" {state} ;;
 "edit 7") {RECORD_EDIT} ;;
 *) exit 1 ;;
 esac"#,
@@ -4845,11 +4914,16 @@ esac"#,
 }
 
 /// Case table 13, Pl1: a card that adopts pull request 7 reads that one by its number before
-/// the push and after it, and never lists or opens another. Closed, or from a fork since
-/// deleted, it stops the submit with nothing pushed; open, its address is what the submit reports.
+/// the push and after it, and never lists or opens another. Closed, from a fork since deleted
+/// or from another branch, it stops the submit with nothing pushed; open, its address is what the submit reports.
 #[test]
 fn a_card_that_adopts_a_pull_request_never_opens_another() {
-    for (state, from) in [("CLOSED", "$from"), ("OPEN", "null"), ("OPEN", "$from")] {
+    for (state, from, branch) in [
+        ("CLOSED", "$from", "card/adopted"),
+        ("OPEN", "null", "card/adopted"),
+        ("OPEN", "$from", "card/other"),
+        ("OPEN", "$from", "card/adopted"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(dir.path(), &[("src.txt", "a\n")]);
         let base = sh(&work, &["rev-parse", "HEAD"]);
@@ -4867,21 +4941,24 @@ fn a_card_that_adopts_a_pull_request_never_opens_another() {
         assert_eq!(sh(&work, &["branch", "--show-current"]), "card/adopted");
         std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
         let (bin, log) = (dir.path().join("bin"), dir.path().join("gh.log"));
-        adopted_gh(&bin, (state, from), &log);
+        adopted_gh(&bin, (state, from, branch), &log);
         let summary = "Updated work\n\nTests passed.";
         let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", summary);
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
-            calls.contains("/pulls/7 --method GET\n") && !calls.contains("/pulls --method"),
+            calls.contains("/pulls/7 --method GET ") && !calls.contains("/pulls --method"),
             "{state}: {calls}"
         );
         let pushed = sh(&work, &["ls-remote", "origin", "refs/heads/card/adopted"]);
-        match (state, from) {
-            ("CLOSED", _) | (_, "null") => {
+        match (state, from, branch) {
+            ("CLOSED", ..) | (_, "null", _) | (.., "card/other") => {
                 assert!(!out.status.success());
                 let said = text(&out).1;
                 assert!(said.contains("#7") && said.contains(state), "{said}");
-                let cross = format!("from another repository: {}", from == "null");
+                let cross = format!(
+                    "from {branch} (from another repository: {})",
+                    from == "null"
+                );
                 assert!(said.contains(&cross), "{said}");
                 assert!(pushed.starts_with(&base), "nothing was pushed: {pushed}");
                 assert!(!calls.contains("PATCH"), "{calls}");

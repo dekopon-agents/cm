@@ -387,11 +387,11 @@ pub fn tool(bin: &Path, name: &str, script: &str) {
 pub const REST: &str = r#"
 number= call=other
 case "$*" in
-"api repos/"*"/pulls --method GET -f head="*":"*" -f state=all -f per_page=100") call=list ;;
-"api repos/"*"/pulls --method POST --input -") call=open ;;
-"api repos/"*"/pulls/"*" --method PATCH --input -") call=edit number=${2##*/} ;;
-"api repos/"*"/pulls/"*" --method GET") call=read number=${2##*/} ;;
-"api repos/"*" --method GET") echo '{"default_branch":"trunk"}'; exit 0 ;;
+"api repos/"*"/pulls --method GET --hostname "*" -f head="*":"*" -f state=all -f per_page=100") call=list ;;
+"api repos/"*"/pulls --method POST --hostname "*" --input -") call=open ;;
+"api repos/"*"/pulls/"*" --method PATCH --hostname "*" --input -") call=edit number=${2##*/} ;;
+"api repos/"*"/pulls/"*" --method GET --hostname "*) call=read number=${2##*/} ;;
+"api repos/"*" --method GET --hostname "*) echo '{"default_branch":"trunk"}'; exit 0 ;;
 "pr list "*|"pr view "*|"pr create "*|"pr edit "*) echo 'HTTP 403: GraphQL is refused' >&2; exit 1 ;;
 esac
 case $call in open|edit) cat > "$0.$call" ;; esac
