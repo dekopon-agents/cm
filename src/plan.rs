@@ -5,6 +5,7 @@ mod header;
 pub mod ideas;
 mod moves;
 mod preview;
+mod replace;
 mod sweep;
 mod trail;
 mod why;
@@ -12,6 +13,7 @@ pub use first::first;
 pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
 pub use preview::preview;
+pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
 pub use why::why;
 
@@ -195,7 +197,8 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
 
 /// A card's registration: first the refusals of the line it says it is in counted, then its
 /// file's header and Importance checked, then the file pushed, or read at `at`, then the card
-/// created.
+/// created. With `--replaces` the cards it names are read first of all, and the create is the one
+/// write that also ends them.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
@@ -203,9 +206,15 @@ pub async fn create_card(
     file: &Path,
     at: Option<&str>,
     said: crate::line::Said,
+    replaces: Replaces,
 ) -> Result<(), Error> {
     let follows = said.follows(lane)?;
+    let asked = replaces.asked()?;
     let epoch = ctx.epoch()?;
+    let replaced = match asked {
+        Some(asked) => Some(asked.read(epoch).await?),
+        None => None,
+    };
     // A line refused twice registers nothing, and its stop card is filed.
     if let Some(follows) = &follows {
         crate::line::check(epoch, follows, file).await?;
@@ -230,6 +239,9 @@ pub async fn create_card(
         follows: follows.map(Id::into),
         lane: lane.to_string(),
     };
+    if let Some(replaced) = replaced {
+        return replaced.send(ctx, &plan, &card, body).await;
+    }
     ctx.answer(&call!(
         plan,
         create_card,
@@ -556,19 +568,21 @@ fn newest(board: &types::Board, seen: &types::CardView) -> StateWord {
 
 impl Busy {
     fn of(seen: &types::CardView, state: StateWord) -> Self {
-        let claimed = seen
-            .history
-            .iter()
-            .rev()
-            .find(|e| e.verb == types::VerbWord::Claim)
-            .map(|e| e.at);
         Self {
             card: seen.line.card.clone(),
             state,
             submissions: seen.detail.submissions,
-            claimed,
+            claimed: claimed(seen),
         }
     }
+}
+
+/// When the card's newest claim began, as its history holds it.
+fn claimed(seen: &types::CardView) -> Option<u64> {
+    let mut newest = seen.history.iter().rev();
+    newest
+        .find(|e| e.verb == types::VerbWord::Claim)
+        .map(|e| e.at)
 }
 
 impl std::fmt::Display for InProgress {
@@ -660,10 +674,17 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         {
             text.push_str(&format!(", moved from {}", moves::name(pin)));
         }
-        if let types::StateView::CancelledView(cancelled) = &seen.detail.standing
-            && let Some(mark) = &cancelled.moved
-        {
-            text.push_str(&format!(", moved to {}", mark.to));
+        if let types::StateView::CancelledView(cancelled) = &seen.detail.standing {
+            if let Some(mark) = &cancelled.moved {
+                text.push_str(&format!(", moved to {}", mark.to));
+            }
+            if let Some(mark) = &cancelled.superseded {
+                text.push_str(&format!(", replaced by {}", mark.by));
+            }
+        }
+        if let Some(replaces) = &seen.detail.replaces {
+            let cards: Vec<&str> = replaces.cards.iter().map(replace::id).collect();
+            text.push_str(&format!(", replaced {}", cards.join(" and ")));
         }
         if !waits.is_empty() {
             text.push_str(&format!(", waits on {}", waits.join(", ")));

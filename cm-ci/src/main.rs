@@ -1,15 +1,19 @@
 //! `cm-ci`: checks and reports for CI and release workflows.
 
+mod crates;
 mod dependabot;
 mod git;
 mod registry;
 mod version;
 
+use std::fmt;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use reqwest::{Client, redirect};
+use reqwest::{Client, Url, redirect};
+use tokio::runtime::Runtime;
 
 use git::Git;
 use registry::{Chain, Check, Expect, Login};
@@ -43,6 +47,15 @@ enum Command {
     /// there says it, and the commit is on origin/main or changes no file but Cargo.toml and
     /// Cargo.lock on top of one that is.
     CheckTag { tag: String, commit: String },
+    /// Checks that crates.io has every crate a release publishes, before the release is tagged:
+    /// Trusted Publishing can't create one.
+    ///
+    /// Sends one public request a name, one at a time, with no login. Exits 0 when all exist, 1
+    /// when one is missing or crates.io doesn't answer (it says which), and 2 when FILE can't be
+    /// used. It can't see a crate that exists without a trusted publisher: crates.io shows that
+    /// only to the crate's owner.
+    #[command(after_help = "Example: cm-ci crate-names .github/release-crates.txt")]
+    CrateNames(CrateNames),
     /// Reads a Dependabot commit's message on stdin and prints `yes` when every dependency it
     /// lists is a patch, else `no`, with why on stderr. Both exit 0. For example:
     /// `git log -1 --format=%B <SHA> | cm-ci dependabot-patch`.
@@ -68,6 +81,15 @@ struct PrivatePackage {
     packages: Vec<String>,
 }
 
+#[derive(clap::Args)]
+struct CrateNames {
+    /// The crates.io to ask, as its base URL.
+    #[arg(long, value_name = "URL", default_value = "https://crates.io")]
+    registry: Url,
+    /// The names, one a line; `#` starts a comment.
+    file: PathBuf,
+}
+
 /// Prints `answer`, or each refusal.
 fn answered(answer: Result<String, Vec<version::Refusal>>) -> ExitCode {
     match answer {
@@ -82,6 +104,75 @@ fn answered(answer: Result<String, Vec<version::Refusal>>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Why no request could be sent at all.
+enum Unstarted {
+    Client(reqwest::Error),
+    Runtime(std::io::Error),
+}
+
+impl fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(error) => write!(f, "could not start an HTTP client: {}", Chain(error)),
+            Self::Runtime(error) => write!(f, "could not start a runtime: {}", Chain(error)),
+        }
+    }
+}
+
+/// The client every request goes through, and the runtime that runs them.
+fn http() -> Result<(Client, Runtime), Unstarted> {
+    let client = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("cm-ci/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(Unstarted::Client)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Unstarted::Runtime)?;
+    Ok((client, runtime))
+}
+
+fn crate_names(args: &CrateNames) -> ExitCode {
+    let file = args.file.display();
+    let names = match crates::read(&args.file) {
+        Ok(names) => names,
+        Err(unusable) => {
+            for problem in unusable {
+                eprintln!("cm-ci: {file}: {problem}");
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let (client, runtime) = match http() {
+        Ok(http) => http,
+        Err(error) => {
+            eprintln!("cm-ci: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let found = runtime.block_on(crates::ask(&client, &args.registry, &names));
+    if found.missing.is_empty() && found.stopped.is_none() {
+        println!("crates.io has every crate in {file}: {}", names.len());
+        return ExitCode::SUCCESS;
+    }
+    for name in &found.missing {
+        eprintln!("{name}: not on crates.io");
+    }
+    if !found.missing.is_empty() {
+        eprintln!(
+            "cm-ci: Trusted Publishing can't create a crate. For each one missing, its owner \
+             publishes it once by hand, then adds its trusted publisher in the crate's settings \
+             on crates.io. Do that before tagging the release"
+        );
+    }
+    if let Some(stopped) = found.stopped {
+        eprintln!("{stopped}");
+    }
+    ExitCode::FAILURE
 }
 
 /// An update that waits for a person is an answer, not a failure.
@@ -125,6 +216,7 @@ fn main() -> ExitCode {
             let checked = version::check(&Git::new("."), &tag, &commit);
             return answered(checked.map(|version| version.to_string()));
         }
+        Command::CrateNames(args) => return crate_names(&args),
         Command::DependabotPatch => return dependabot_patch(),
     };
     let login = Login::from_env(|name| std::env::var(name));
@@ -145,22 +237,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let client = Client::builder()
-        .redirect(redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .user_agent(concat!("cm-ci/", env!("CARGO_PKG_VERSION")))
-        .build();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let (client, runtime) = match (client, runtime) {
-        (Ok(client), Ok(runtime)) => (client, runtime),
-        (Err(error), _) => {
-            eprintln!("cm-ci: could not start an HTTP client: {}", Chain(&error));
-            return ExitCode::FAILURE;
-        }
-        (_, Err(error)) => {
-            eprintln!("cm-ci: could not start a runtime: {}", Chain(&error));
+    let (client, runtime) = match http() {
+        Ok(http) => http,
+        Err(error) => {
+            eprintln!("cm-ci: {error}");
             return ExitCode::FAILURE;
         }
     };

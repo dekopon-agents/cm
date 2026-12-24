@@ -677,7 +677,8 @@ impl Forge<'_> {
     }
 
     /// The required checks reported so far on the pull request's head. `gh pr checks` exits
-    /// 8 while one is pending and 1 when one failed, printing the list either way.
+    /// 8 while one is pending and 1 when one failed, printing the list either way. A head just
+    /// pushed, or one that conflicts with its base, can have no check of any kind yet.
     pub fn checks(&self) -> Result<Vec<Check>, Failed> {
         let number = self.number.to_string();
         let args = [
@@ -696,7 +697,9 @@ impl Forge<'_> {
         match out.status.code() {
             Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
             _ if said.contains("HTTP 401") => Err(Failed::Auth(format!("{command}: {said}"))),
-            _ if said.contains("no required checks") => Ok(Vec::new()),
+            _ if said.contains("no required checks") || said.contains("no checks reported") => {
+                Ok(Vec::new())
+            }
             Some(0 | 1 | 8) => read(&String::from_utf8_lossy(&out.stdout), "gh pr checks"),
             _ => Err(Failed::Other(format!("{command}: {said}"))),
         }

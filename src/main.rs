@@ -9,6 +9,17 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+/// The standard macro, but for its panic when standard error is closed, as by `2>&1 | head -n 1`:
+/// what cm still has to do, such as recording a run, does not depend on who reads its words.
+macro_rules! eprintln {
+    () => {
+        crate::say(format_args!(""))
+    };
+    ($($said:tt)*) => {
+        crate::say(format_args!($($said)*))
+    };
+}
+
 mod adjudicate;
 mod api;
 mod auth;
@@ -42,6 +53,7 @@ mod work;
 mod worktree;
 
 use std::cell::OnceCell;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -51,6 +63,12 @@ use serde_json::Value;
 
 use error::Error;
 use id::Id;
+
+fn say(line: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stderr(), "{line}") {
+        tracing::warn!(%error, "writing to standard error");
+    }
+}
 
 const CLI_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -177,6 +195,30 @@ enum Command {
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
     Review(review::Args),
+    /// Record a harness run cm did not start: run a command, or read a finished Claude session
+    /// (admin token).
+    ///
+    /// Either way the run is stored in the API under the --stage and --card you name, and counts
+    /// in `cm spend` and toward a loop's spend_limit_usd with its cost, which one long session
+    /// can move noticeably.
+    ///
+    /// After `--`, the command runs in this folder with this standard input, and its standard
+    /// output passes through unchanged. cm exits as it did, even if the run could not be sent,
+    /// and says on standard error what the run lacks. Counts need JSON output: --json for `codex
+    /// exec`, --output-format json or stream-json for `claude -p`.
+    ///
+    /// With a session file, cm sums the usage of each model's replies, subagents included, and
+    /// stores one run a model. Import a session once it has ended: a later import does not
+    /// replace the first.
+    #[command(
+        after_help = "Runs go with the epoch's admin token. Without one they wait in the local outbox, and the next\n\
+cm capture or cm spend push sends them. To mint one:\n  \
+cm token mint --key <file> --scope admin --for 10m\n\n\
+For example:\n  \
+cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md\n  \
+cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl"
+    )]
+    Capture(spend::capture::Args),
     /// Check the 5-hour and weekly limits for an account (no token or API).
     /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
     /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
@@ -403,7 +445,7 @@ enum ApiCommand {
 enum SpendCommand {
     /// Import old spend lines and retry outstanding sends.
     #[command(
-        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs. A session's run that met an earlier import counts as imported_before: that import stands.\nExample: cm spend push --settings settings.toml"
     )]
     Push {
         /// Runner settings for pricing old runs with unknown cost.
@@ -547,7 +589,7 @@ enum CardCommand {
     /// draft unregistered for batch review. The judge does not run.
     Check(run::CheckDraft),
     /// Create a card from its file at a commit on origin/main, on a lane (plan; with
-    /// --follows, read too).
+    /// --follows or --replaces, read too).
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
     /// refusals count; or --new-line if it isn't. A card on owner or mac takes neither.
@@ -563,13 +605,17 @@ enum CardCommand {
     /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
     /// `curiosity`. No line means `should work`.
     ///
+    /// To join or redo planned cards, write the whole new card and name them with --replaces and
+    /// a --reason. It is one write or none, and prints the new card's place in line, each card
+    /// it replaced and each card that now waits on it.
+    ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
     /// registered at the commit that last changed it, so running it again is safe; one main
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
     #[command(
-        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md"
+        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --new-line --file cards/both.md --replaces topic --replaces other --reason \"one change does both\""
     )]
     Create {
         /// The card's id; the file's name without its extension by default.
@@ -583,6 +629,8 @@ enum CardCommand {
         at: Option<String>,
         #[command(flatten)]
         said: line::Said,
+        #[command(flatten)]
+        replaces: plan::Replaces,
     },
     /// Move a planned card to another lane, swap it with a card on its belt (plan, read), or
     /// change which of its lane's models it names (admin, read).
@@ -948,9 +996,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             file,
             at,
             said,
+            replaces,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said, replaces).await
         }
         Command::Card(CardCommand::Edit {
             card,
@@ -1016,6 +1065,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Review(args) => review::run(ctx, args).await,
+        Command::Capture(args) => return spend::capture::run(&ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -1141,6 +1191,7 @@ async fn execute(cli: Cli) -> ExitCode {
         | Command::AdjudicateWorker(_)
         | Command::Work(_)
         | Command::Review(_)
+        | Command::Capture(_)
         | Command::Claim(_)
         | Command::Answer(_)
         | Command::Submit(_)

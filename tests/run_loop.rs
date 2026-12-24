@@ -1787,6 +1787,43 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     assert!(starts[0].path.ends_with("/build/starts"));
 }
 
+/// Adds `lane` to the table as a script's.
+fn script_lane(rig: &Rig, lane: &str) {
+    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    table.push_str(&format!(
+        r#"
+[[lanes]]
+worker = "script"
+kit = false
+limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
+lane = {{ name = "{lane}", asks = 0, preflight = false, after = [], adopts = false }}
+"#
+    ));
+    fs::write(rig.path("lanes.toml"), table).unwrap();
+}
+
+/// A check judged on a script lane the loop doesn't run is that lane's fault, saying what to
+/// change, and the lane beside it starts.
+#[test]
+fn a_second_script_lane_is_its_own_fault_and_the_others_start() {
+    let rig = Rig::new();
+    script_lane(&rig, "gates");
+    let api = rig
+        .basic(vec![
+            lane("gates", &["card-2~check~1"], 1, 0),
+            lane("build", &["card-1"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    let fault = "gates held (fault: a script judges this lane, and the loop runs only the script lane ship: name ship as the lane of its gates";
+    assert!(stderr.contains(fault), "{stderr}");
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].path.ends_with("/build/starts"));
+}
+
 /// One lane's first engine has no price and another's `also` engine has none. Each is a fault
 /// for its lane alone, until the row is there.
 #[test]

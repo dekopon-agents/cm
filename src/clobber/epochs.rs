@@ -83,21 +83,25 @@ fn created(epochs: &[Epoch]) -> (Vec<Created<'_>>, BTreeSet<String>) {
     let (mut made, mut ids) = (Vec::new(), BTreeSet::new());
     for epoch in epochs {
         for row in &epoch.events {
-            if let (Some(EventView::CreateView(event)), Some(Receipt::Created(receipt))) =
-                (&row.event, &row.receipt)
-            {
-                ids.insert(receipt.card.to_ascii_lowercase());
-                let mut live = epoch.board.cards.iter();
-                let lane = live
-                    .find(|l| same(&l.card, &receipt.card))
-                    .map_or(&event.lane, |l| &l.lane);
-                if !person(lane) {
-                    made.push(Created {
-                        card: &receipt.card,
-                        follows: event.follows.as_deref(),
-                        parent: event.parent.as_ref().map(|p| p.card.as_str()),
-                    });
+            let (card, lane, follows, parent) = match (&row.event, &row.receipt) {
+                (Some(EventView::CreateView(event)), Some(Receipt::Created(receipt))) => {
+                    (&receipt.card, &event.lane, &event.follows, &event.parent)
                 }
+                (Some(EventView::SupersedeView(event)), Some(Receipt::Superseded(receipt))) => {
+                    let new = &event.create;
+                    (&receipt.card, &new.lane, &new.follows, &new.parent)
+                }
+                _ => continue,
+            };
+            ids.insert(card.to_ascii_lowercase());
+            let mut live = epoch.board.cards.iter();
+            let lane = live.find(|l| same(&l.card, card)).map_or(lane, |l| &l.lane);
+            if !person(lane) {
+                made.push(Created {
+                    card,
+                    follows: follows.as_deref(),
+                    parent: parent.as_ref().map(|p| p.card.as_str()),
+                });
             }
         }
     }

@@ -141,6 +141,34 @@ cards, give the old names from that list.
 cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
 ```
 
+## Replacing planned cards
+
+To join or redo planned cards, write the whole new card and register it in their place:
+
+```sh
+cm card create --lane build --new-line --file cards/both.md \
+  --replaces topic --replaces other --reason "one change does both"
+```
+
+```text
+both is registered on build, number 2 in line
+it replaced topic, whose file was at 1111111111111111111111111111111111111111
+it replaced other, whose file was at 2222222222222222222222222222222222222222
+now waiting on both: later
+```
+
+It is one write or none, so no worker can claim an old card in between. The new card starts again
+at preflight, even if `cm card check` accepted its draft, and takes the place in line of the
+earliest card it replaces. The old cards keep their files and history, and `cm card show` names
+the other side from either card. Each named card must be waiting, never claimed, with no bug card
+on it, and in the new card's repository. The command needs the plan and read tokens, and one of
+`--follows` and `--new-line` as any create does.
+
+cm reads the named cards before it pushes anything, and stops there if a worker has one. If the
+API refuses, no card changed, but the new file is on origin's main, and cm prints the commit. Run
+the same command again to register the file as it is, or after a lost reply: the new card is
+registered once.
+
 ## Changing an epoch's lanes
 
 Edit the epoch's lane table or a template, rule or skill it names, and look at what its workers
@@ -547,6 +575,15 @@ uses the ship token and the target repository's merge queue, writes to
 `<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
+
+When a lane's first stage is a check, the ship lane judges that too, before any review reads
+the change. It reads the required checks at the submitted head and gives `accept` once all
+have passed, or `fix` naming the ones that failed again after the one re-run. A pull request
+that conflicts with its base before its checks have passed is a `fix` as well, since its checks
+can't run. Checks that haven't all reported after two hours are a question. A check puts
+nothing in the merge queue and merges nothing. It holds one of the ship lane's slots while CI
+runs, so raise that lane's `capacity` when you add one. Name the gate `check` and its lane
+`ship`: the loop runs no other script lane, and reports one with waiting cards as a fault.
 
 For a queued repository, set `summary` to the required check that reports the results of
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
@@ -1047,6 +1084,8 @@ config_free = ["apps/example/policy/"]   # optional: config here merges without 
 row = "example-client"             # another [release.<name>] in these settings
 document = "openapi/api.json"      # the API document that client is built from, in its repository
 serves = "api/openapi.json"        # the API document this release serves, in its own
+line = "minClient: {client}"       # optional, with branch: raise the oldest accepted client
+branch = "pins/min-client-{client}"
 
 [[release.dekopon.deploy.after]]   # the live checks after Argo CD's, in order; there may be none
 kind = "http"
@@ -1091,7 +1130,8 @@ at the tag it would deploy, and compares them as `cm api check` does: every rout
 is served, and it can read every answer. Until then it logs why and looks again next pass, and a
 newer release of either row is judged in its turn. While there is no such release, or a document
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
-rollback waits for no client.
+rollback waits for no client. With `line` and `branch` too, the loop also
+[raises the oldest client the app accepts](#raising-the-oldest-accepted-client).
 
 After the merge, the live check, within 30 minutes of looking from the pull request's
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
@@ -1180,6 +1220,53 @@ A rollback that fails, before its merge or at its live check, is not tried again
 is deployed for that release. A release that was rolled back is never deployed again; the next
 release supersedes it. The one line posted names the failed release and step, the release put back,
 the rollback's live check result and both merge commits.
+
+##### Raising the oldest accepted client
+
+An app can refuse clients older than a version its pin file names. With `line` and `branch` in the
+`client` table, the loop raises that version in a deploy of its own, which changes that line alone.
+Both keys hold `{client}`, the version, and one without the other is refused at startup. A cm older
+than the two keys refuses settings that have them, so upgrade the loop's cm before adding them.
+
+A release's own deploy never touches the line, so leave it out of `lines`. The loop is a client of
+the app too: raised before the loop runs that client, the line would have the app refuse the loop
+itself. So this only means something when `row` releases the cm the loop runs.
+
+`{client}` is the oldest release of `row` that reads the deployed release's document, as does every
+release after it, compared as above. Every tag of the row that has a GitHub release counts, one cut
+by hand too. When the newest release cannot read the document there is no value, and nothing
+happens. The raise opens when all of these hold:
+
+- no deploy of this row is in flight, its newest ready release was deployed, and the newest deploy
+  passed its live check. `deploy.json` records that since cm has this raise: a release deployed by
+  an older cm counts as not passed, so the first raise comes after the next release;
+- `main`'s pin file still holds that release's pin lines, and exactly one line like `line`, with an
+  older version. The line never goes down;
+- the loop first ran `{client}` or newer at least six hours ago and nothing older since, so the
+  workers it started on an older version have finished. `deploy.json` keeps the time under `ran`
+  while the row has a `client` table. A restart or a handoff to a newer cm does not start it again,
+  and time on a newer cm counts for an older one the loop goes back to.
+
+Until then each pass logs why not, and that wait is never a stalled deploy. The raise goes through
+the same workflow, render check, merge and live check, with the deployed release's own values in
+their holes. The app's version and image do not change: what shows the new line is live is Argo CD
+comparing the app with it (step 2). The deploy repository's workflow must take the branch, and a
+lower version in the line when `rollback` is set.
+
+The six hours are asked again before each update and the merge. When the loop went back to a cm
+older than `{client}` while the pull request was open, it stays open until they are over again, and
+a release that became ready waits behind it. That wait is a stalled deploy after two hours. To let
+the release go first, close the pull request: the raise then counts as failed. When `main` moved and
+no longer holds the release's pin lines, or holds `{client}` or newer, the raise is dropped with a
+line to the webhook and its pull request left open for a person to close. It did not fail, so it
+opens again if all it waits for holds again.
+
+When its live check fails, the line its merge replaced goes back the same way, with `rollback =
+true`. When `main` no longer holds the raised line, nothing is put back. A raise that failed is not
+tried again until `{client}` changes. `deploy.json` keeps raises under `raised`, by client version,
+apart from the releases in `ended`, and the status file lists a failed one with the client's version,
+beside a failed deploy when there is one.
+A release that becomes ready during a raise is deployed once the raise ended.
 
 ##### Config a release needs
 
@@ -1280,7 +1367,7 @@ keeps acknowledgements. A failed send leaves the run for the next loop pass or
 1 MiB limit stays whole and counted locally. Later runs can still go through. A run
 whose epoch has no token folder here stays unsent, and only its count says so.
 A worker or standalone review sends with its lane's work token and an adjudicator
-with its session token.
+with its session token. A captured run goes with an admin token ([below](#runs-cm-does-not-start)).
 For retries cm looks for the same grant and falls back to the run token.
 A loop configured to adjudicate can sign a short-lived retry for its own epoch
 after session cleanup, without keeping another token file.
@@ -1310,6 +1397,61 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only. The loop starts no lane
 whose kit names a model without a row, but a Claude run's cost is still the one Claude reports.
+
+### Runs cm does not start
+
+`cm capture` records a harness run that no claim, review or loop started, under a stage and a
+card you name. The card need not exist. It has two forms:
+
+```sh
+cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md
+cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl
+```
+
+After `--`, cm runs the command in the current folder with cm's standard input and passes its
+standard output through unchanged. It adds nothing to the command but the options that send a
+trace, and needs no `.cm/` folder. It exits as the command did (128 plus the number for a signal),
+even if the run could not be sent or kept. On SIGINT or SIGTERM it stops the command, records the
+run and exits. Another signal ends only the wait for the API: the run is in the outbox by then.
+Processes the command leaves behind are ended with it.
+
+- Counts need JSON output: `--json` for `codex exec`, `--output-format json` or `stream-json` for
+  `claude -p`.
+- The model and effort are those the harness reported: Codex's from its journal, Claude's from its
+  output, which names no effort, and no single model when a second one ran beside it.
+- Claude prints its cost. Codex's comes from `[prices]` in the runner settings, chosen as `cm spend
+  push` chooses them.
+- A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
+
+What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
+row.
+
+With a file, cm imports a finished Claude Code session: the usage of its replies and its subagents'
+(`<session-id>/subagents` beside the file), each reply counted once, as one run for each model. Its
+harness is `claude` and its effort is empty. The run ends at that model's last reply. `record` is a
+summary with no text: `partial`, the model's `replies` and `usage`, and the session's `turns`
+(messages it was given, tool results aside), `first` and `last` in Unix seconds. `partial` is true
+because the file misses compaction and Claude Code's side calls. The cost comes from `[prices]`, or
+is unknown.
+
+Import a session once it has ended. The run IDs come from the session and the model, so importing
+it again adds nothing. One that has changed since, or is sent under another stage, card or cost,
+keeps its first import, and the import says `imported before`. When a waiting line is what meets the
+earlier import, the `cm capture` or `cm spend push` that sends it says so, and the push counts it as
+`imported_before`, not as stored. A subagent's own file is refused: its session's import counts it.
+
+A captured run goes only with its epoch's `admin` token. Without one, or with one that has ended,
+it waits in the outbox and cm says so. The loop and `cm spend` leave it there. The next `cm capture`
+or `cm spend push` with the token sends it:
+
+```sh
+cm token mint --key <file> --scope admin --for 10m
+```
+
+A captured run counts in `cm spend` and, with its cost, toward `spend_limit_usd`, which one long
+session can move noticeably. A cm older than `cm capture` cannot read an outbox line without a
+launch, and a loop with a spend limit then holds every start. So first use `cm capture` once every
+loop on the machine runs a release that has it.
 
 ### Reconciling harness attempts
 
@@ -1554,6 +1696,7 @@ once the API identifies the piece. Idle passes and starts without a known claim
 send nothing. The resource names the sender as `cm`, `cm-worker-codex` or
 `cm-worker-claude`. Its `service.version` identifies the cm build sending the spans.
 
+A command run by `cm capture` has a `cm.capture` span, whose `cm.launch_id` is its run's ID.
 Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set error
 status and `error.type` without including the worker's response. A worker can fail
 with `preparation_failed` and still release the claim successfully. A failed send
@@ -1845,7 +1988,7 @@ version, checks it and puts it on `PATH` with:
 ```yaml
 - name: Install cm-ci
   env:
-    CM_CI_VERSION: 0.1.0
+    CM_CI_VERSION: 0.2.0
   run: |
     archive="cm-ci-$CM_CI_VERSION-$(uname -m)-unknown-linux-musl"
     base="https://github.com/dekopon-agents/cm/releases/download/cm-ci-$CM_CI_VERSION"
@@ -1859,3 +2002,16 @@ version, checks it and puts it on `PATH` with:
 
 To check the provenance too, add `gh attestation verify "$archive.tar.gz" --repo
 dekopon-agents/cm` after the checksum, with `GH_TOKEN: ${{ github.token }}` in `env`.
+
+A release that publishes to crates.io runs this before it tags anything:
+
+```sh
+cm-ci crate-names .github/release-crates.txt
+```
+
+The file lists the crates, one name a line, with `#` comments. Trusted Publishing can't create a
+crate, so a new name has to be on crates.io first. The command asks crates.io for each name and
+exits 0 when all exist. It exits 1 when one is missing, and names it: its owner publishes it once
+by hand, then adds its trusted publisher. It also exits 1, and says so, when crates.io gives no
+answer after three tries, and exits 2 when the file can't be read or isn't a list of names. It
+needs no login, and can't see a crate that exists but has no trusted publisher.

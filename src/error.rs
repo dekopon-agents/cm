@@ -81,6 +81,11 @@ pub enum Error {
     /// A write that changes a card was given no usable reason: nothing was sent.
     Reason(crate::reason::Problem),
     Review(crate::review::Failure),
+    /// `cm capture` was given a file it does not import: nothing was recorded.
+    Transcript {
+        path: PathBuf,
+        why: crate::harness::transcript::Refusal,
+    },
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
     /// The API made the connector and handed its secret back, and the secret is not at
@@ -226,6 +231,8 @@ pub enum Error {
     ReplacementArgs,
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
+    /// `card create --replaces` replaced nothing, or can't tell.
+    NotReplaced(Box<crate::plan::NotReplaced>),
     /// `clobber scan` could not record these epochs' pairs, each with why.
     Unscanned(Vec<(Id, Error)>),
     /// `card repin --behind` went on past these cards, whose re-pins the API refused.
@@ -268,6 +275,7 @@ impl Error {
             | Self::Io { .. }
             | Self::Reason(_)
             | Self::Review(_)
+            | Self::Transcript { .. }
             | Self::Input(_)
             | Self::Address { .. }
             | Self::SecretExists(_)
@@ -313,6 +321,7 @@ impl Error {
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
+            | Self::NotReplaced(_)
             | Self::Unscanned(_)
             | Self::NotRepinned(_)
             | Self::Why(_)
@@ -335,6 +344,7 @@ impl fmt::Display for Error {
         match self {
             Self::Reason(problem) => problem.fmt(f),
             Self::Review(why) => write!(f, "review: {why}"),
+            Self::Transcript { path, why } => write!(f, "{}: {why}", path.display()),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
@@ -593,6 +603,7 @@ impl fmt::Display for Error {
                 "give --file, --at and --on together for replace, and omit all three for other moves",
             ),
             Self::InProgress(busy) => busy.fmt(f),
+            Self::NotReplaced(why) => why.fmt(f),
             Self::Unscanned(epochs) => {
                 f.write_str("not every pair was recorded, and scanning again records the rest: ")?;
                 let named: Vec<String> = epochs

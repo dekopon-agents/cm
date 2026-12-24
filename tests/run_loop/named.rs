@@ -860,6 +860,75 @@ fn no_queue_releases_without_pausing_ship() {
     );
 }
 
+/// The loop's ship worker judges a check in a repository with no merge queue: an accept that
+/// names no merge.
+#[test]
+fn a_check_card_is_judged_on_the_ship_lane() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    ship::checkout_origin(&rig, "o/r.git");
+    let state = rig.basic(vec![lane("ship", &["A~check~1"], 1, 0)]);
+    let pull = json!({"id":"PR","state":"OPEN","mergeable":"MERGEABLE","baseRefName":"main",
+        "headRefOid":state.base,"isMergeQueueEnabled":false,"mergeCommit":null,
+        "mergeQueueEntry":null,"timelineItems":{"nodes":[]}});
+    let pull = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+    let checks = json!([{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]);
+    let gh = format!(
+        "case \"$1 $2\" in\n'pr checks') echo '{checks}' ;;\n'api graphql') echo '{pull}' ;;\n*) echo '[[]]' ;;\nesac"
+    );
+    tool(&rig.path("bin"), "gh", &gh);
+    let api = StandIn::start(move |req, _| {
+        if req.path.contains("/cards/") {
+            return ship::gate("A~check~1");
+        }
+        if req.path.ends_with("/claims") {
+            let (status, reply) = ship::ship_claim("A~check~1", "check", "o/r", &state.base);
+            let mut reply: Value = serde_json::from_str(&reply).unwrap();
+            reply["card_kind"] = json!("check");
+            return (status, reply.to_string());
+        }
+        if req.path.ends_with("/result") {
+            let judged = json!({"kind":"judged","card":"A~check~1","verdict":"accept"});
+            let written = json!({"repeated":false,"receipt":judged,"opened":[]});
+            return (200, written.to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let results = calls(&api, "/result", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        results[0].json(),
+        json!({"kind":"verdict","verdict":"accept","findings":[]}),
+        "{log}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(requests(&api, "/faults").is_empty(), "{log}");
+}
+
+/// A named run says why a card on a script lane it doesn't run is blocked, and not that the
+/// lane's settings are missing, which would start nothing.
+#[test]
+fn a_named_card_on_a_second_script_lane_says_what_to_change() {
+    let rig = Rig::new();
+    script_lane(&rig, "gates");
+    let state = rig.basic(vec![lane("gates", &["A~check~1"], 1, 0)]);
+    let mut gate = card("A~check~1", "gates");
+    gate["subject"] = json!("A");
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([gate])),
+        DEMAND => (200, state.demand.to_string()),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(
+        log.contains("name ship as the lane of its gates") && !log.contains("missing [lanes"),
+        "{log}"
+    );
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+}
+
 #[test]
 fn killed_named_start_reserves_its_card_in_the_standing_loop() {
     let rig = Rig::new();
