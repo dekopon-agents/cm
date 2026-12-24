@@ -19,7 +19,7 @@ pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{
     AdjudicateWorker, CheckDraft, WorkerPlan, absolute_or_remote, clobbers, has_inline_credentials,
-    manual, read_lanes, review_plan, usage,
+    manual, prices, read_lanes, review_plan, usage,
 };
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;

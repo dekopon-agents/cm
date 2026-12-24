@@ -550,13 +550,13 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     worktree::lay_out_packet(dir, CardKind::Review, &packet)?;
 
     let id = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
-    let card = format!("review:{repo}@{}", &head.as_str()[..12]);
+    let card = spend::review(repo, head.as_str()).map_err(Error::Input)?;
     let launch = Launch {
         epoch: epoch.as_str(),
         lane: args.lane.as_str(),
         id: Some(id.as_str()),
         account: Some(&plan.account),
-        card: Some(&card),
+        card: Some(card.as_str()),
         card_kind: None,
     };
     let trace = Span::new("cm.worker", launch);
@@ -564,7 +564,7 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     trace.text("cm.effort", &plan.kit.effort);
     let claude = plan.profile.is_some();
     read_only(&mut plan.command, claude);
-    let run = harness::ran(
+    let mut run = harness::ran(
         dir,
         &plan.command,
         plan.profile.as_deref(),
@@ -576,19 +576,24 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
         },
         || uninterrupted(cancel),
     )?;
-    let spend = spend::record(
-        spend::Whose {
-            epoch,
-            card: &card,
-            lane: &args.lane,
-            launch: &id,
-        },
+    let packet_hash = run.packet_hash.clone();
+    let whose = spend::Whose {
+        epoch,
+        card,
+        lane: &args.lane,
+        launch: &id,
+        generation: None,
+        pins: None,
+        packet_hash: &packet_hash,
+    };
+    // This runs on a blocking thread, so waiting for the send holds up no other task.
+    let spend = tokio::runtime::Handle::current().block_on(spend::record(
+        whose,
         Some(plan.kit),
         &plan.command,
-        run.meter,
-        run.session_id,
+        &mut run,
         &trace,
-    );
+    ));
     // Neither the run's ending nor a spend error may discard an answer. Read it before
     // propagating any error that would remove the checkout.
     let ended = match run.status {

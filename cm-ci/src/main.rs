@@ -3,7 +3,6 @@
 mod dependabot;
 mod git;
 mod registry;
-mod trial;
 mod version;
 
 use std::process::ExitCode;
@@ -28,8 +27,6 @@ enum Command {
     /// Checks each package before a push that the version is unused, or after one that it is
     /// there, and that a stranger can read none of it. The login is GITHUB_ACTOR and GH_TOKEN.
     PrivatePackage(PrivatePackage),
-    /// Compare CI schedules from one Actions attempt's jobs JSON on stdin.
-    TrialReport { sha: String, attempt: u64 },
     /// Makes the commit a release of cm tags, in the checkout it is run from, and prints it as
     /// the release loop's preview. It is <SHA> when Cargo.toml there already says <VERSION>,
     /// else one commit on top that only says it: the same one each time. Pushes nothing.
@@ -111,7 +108,6 @@ fn dependabot_patch() -> ExitCode {
 fn main() -> ExitCode {
     let args = match Cli::parse().command {
         Command::PrivatePackage(args) => args,
-        Command::TrialReport { sha, attempt } => return trial::run(&sha, attempt),
         Command::VersionCommit {
             sha,
             version,

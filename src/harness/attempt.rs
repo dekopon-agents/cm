@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{Ends, Launch, Ran, evidence::Evidence};
 use crate::api::types::{CardKind, EngineRow, Pin};
 use crate::spend::Kit;
-use crate::{Ctx, Error, Id, git, setup, tokens};
+use crate::{Ctx, Error, Id, setup, tokens};
 
 #[derive(Serialize, Deserialize)]
 struct Start {
@@ -113,7 +113,7 @@ fn requested(kit: &Kit) -> EngineRow {
     }
 }
 
-pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option<Attempt> {
+pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> Option<Attempt> {
     let (stage, requested, pins) = match ends {
         Ends::WithResult {
             generation,
@@ -167,7 +167,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option
             stage,
             requested,
             pins: pins.to_vec(),
-            packet_sha256: git::sha256(packet),
+            packet_sha256: packet_sha256.to_owned(),
             added_bytes: Some(ends.added().len()),
         };
         start.publish(root()?)
@@ -341,7 +341,7 @@ mod tests {
             },
             requested: None,
             pins: vec![],
-            packet_sha256: git::sha256(b"packet"),
+            packet_sha256: crate::git::sha256(b"packet"),
             added_bytes: Some(0),
         }
         .publish(root.to_owned())

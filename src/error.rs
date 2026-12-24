@@ -126,6 +126,11 @@ pub enum Error {
     MergeNeedsLoop,
     WorkerWithoutKit(Id),
     AttemptConflict(Id),
+    /// A total over this epoch's runs would be short.
+    RunsUnread {
+        epoch: Id,
+        why: Box<Error>,
+    },
     SpendResetNeedsTerminal,
     SpendResetCancelled,
     SpendResetPastEnd {
@@ -276,6 +281,7 @@ impl Error {
             | Self::MergeNeedsLoop
             | Self::WorkerWithoutKit(_)
             | Self::AttemptConflict(_)
+            | Self::RunsUnread { .. }
             | Self::SpendResetNeedsTerminal
             | Self::SpendResetCancelled
             | Self::SpendResetPastEnd { .. }
@@ -394,6 +400,9 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
+            Self::RunsUnread { epoch, why } => {
+                write!(f, "epoch {epoch}'s runs can't be read: {why}")
+            }
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
