@@ -3,7 +3,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::api::types::{Problem, StateWord};
+use crate::api::types::{EngineRow, Problem, StateWord};
+use crate::api::{AddressProblem, AddressSource};
 use crate::id::Id;
 
 pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
@@ -25,6 +26,14 @@ pub enum Unmovable {
     Started(StateWord),
     /// Shipped or cancelled.
     Finished(StateWord),
+}
+
+/// The engine a claim is to be started on and the one its worker was.
+#[derive(Debug)]
+pub struct EngineMismatch {
+    /// None for the lane's first, which the API leaves unsaid.
+    pub claimed: Option<EngineRow>,
+    pub started: EngineRow,
 }
 
 #[derive(Debug)]
@@ -64,6 +73,11 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// The API's address would not keep a token private: nothing was sent.
+    Address {
+        source: AddressSource,
+        why: AddressProblem,
+    },
     /// A write that changes a card was given no usable reason: nothing was sent.
     Reason(crate::reason::Problem),
     Review(crate::review::Failure),
@@ -112,6 +126,11 @@ pub enum Error {
     MergeNeedsLoop,
     WorkerWithoutKit(Id),
     AttemptConflict(Id),
+    /// A total over this epoch's runs would be short.
+    RunsUnread {
+        epoch: Id,
+        why: Box<Error>,
+    },
     SpendResetNeedsTerminal,
     SpendResetCancelled,
     SpendResetPastEnd {
@@ -126,6 +145,13 @@ pub enum Error {
     WorkerStartHeld {
         lane: Id,
         reason: String,
+    },
+    /// The claimed card is to be started on another engine than the worker was.
+    OtherEngine {
+        card: String,
+        engines: Box<EngineMismatch>,
+        /// The caller did not name this card, so it chose the engine without reading it.
+        unnamed: bool,
     },
     /// Every account the start could use, and why each is held.
     UsageHeld(Vec<(String, String)>),
@@ -172,6 +198,10 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// What a command says of a card's line is refused: nothing was sent.
+    Line(crate::line::Refused),
+    /// A line's versions were printed, but not the count of its refusals.
+    LineUncounted(Box<Error>),
     /// The card line has been refused twice: nothing was registered.
     LineStopped(Box<crate::line::Stopped>),
     /// The new version's arguments are all required, and only for replace.
@@ -180,6 +210,8 @@ pub enum Error {
     InProgress(crate::plan::InProgress),
     /// `clobber scan` could not record these epochs' pairs, each with why.
     Unscanned(Vec<(Id, Error)>),
+    /// `card repin --behind` went on past these cards, whose re-pins the API refused.
+    NotRepinned(Vec<String>),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
     /// Problems in a writer's local promise declaration.
@@ -219,6 +251,7 @@ impl Error {
             | Self::Reason(_)
             | Self::Review(_)
             | Self::Input(_)
+            | Self::Address { .. }
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
@@ -234,11 +267,13 @@ impl Error {
             | Self::MergeNeedsLoop
             | Self::WorkerWithoutKit(_)
             | Self::AttemptConflict(_)
+            | Self::RunsUnread { .. }
             | Self::SpendResetNeedsTerminal
             | Self::SpendResetCancelled
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
+            | Self::OtherEngine { .. }
             | Self::UsageHeld(_)
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
@@ -252,10 +287,13 @@ impl Error {
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
             | Self::Auth(_)
+            | Self::Line(_)
+            | Self::LineUncounted(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
             | Self::Unscanned(_)
+            | Self::NotRepinned(_)
             | Self::Why(_)
             | Self::Promises(_)
             | Self::PacketCard { .. }
@@ -293,6 +331,23 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::Address { source, why } => {
+                let source = match source {
+                    AddressSource::Environment => "CM_API",
+                    AddressSource::Config => "api in the user's cm config",
+                };
+                write!(f, "the API's address, from {source}, ")?;
+                match why {
+                    AddressProblem::NoScheme => f.write_str("has no scheme")?,
+                    AddressProblem::Unreadable { scheme, why } => {
+                        write!(f, "has the scheme {scheme:?} and cannot be read ({why})")?;
+                    }
+                    AddressProblem::Scheme(scheme) => write!(f, "has the scheme {scheme:?}")?,
+                }
+                f.write_str(
+                    ": nothing was sent. Use https://<host>; http:// is only for a loopback IP address, such as http://127.0.0.1:<port>",
+                )
+            }
             Self::SecretExists(path) => write!(
                 f,
                 "{} already exists, and a connector's secret is never written over: nothing was sent. Revoke that connector, or move the file, first",
@@ -328,6 +383,9 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
+            Self::RunsUnread { epoch, why } => {
+                write!(f, "epoch {epoch}'s runs can't be read: {why}")
+            }
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
@@ -383,6 +441,26 @@ impl fmt::Display for Error {
             }
             Self::WorkerStartHeld { lane, reason } => {
                 write!(f, "cannot start lane {lane}: {reason}")
+            }
+            Self::OtherEngine {
+                card,
+                engines,
+                unnamed,
+            } => {
+                let engine = |e: &EngineRow| format!("{} {} at {}", e.harness, e.model, e.effort);
+                let claimed = engines
+                    .claimed
+                    .as_ref()
+                    .map_or_else(|| "the lane's first engine".to_owned(), engine);
+                write!(
+                    f,
+                    "{card} is to run on {claimed}, and this worker was started on {}. It ran nothing",
+                    engine(&engines.started)
+                )?;
+                match unnamed {
+                    true => write!(f, ". To start {card} on its own engine, give --card {card}"),
+                    false => Ok(()),
+                }
             }
             Self::UsageHeld(accounts) => {
                 let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
@@ -463,6 +541,8 @@ impl fmt::Display for Error {
                 }
             }
             Self::Auth(failure) => failure.fmt(f),
+            Self::Line(refused) => refused.fmt(f),
+            Self::LineUncounted(why) => write!(f, "refusals can't be counted here: {why}"),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",
@@ -476,6 +556,12 @@ impl fmt::Display for Error {
                     .collect();
                 f.write_str(&named.join("; "))
             }
+            Self::NotRepinned(cards) => write!(
+                f,
+                "the API refused {} of the re-pins, each printed with its refusal: {}",
+                cards.len(),
+                cards.join(" ")
+            ),
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();

@@ -1,9 +1,9 @@
 //! `cm-ci`: checks and reports for CI and release workflows.
 
 mod crates;
+mod dependabot;
 mod git;
 mod registry;
-mod trial;
 mod version;
 
 use std::fmt;
@@ -31,8 +31,6 @@ enum Command {
     /// Checks each package before a push that the version is unused, or after one that it is
     /// there, and that a stranger can read none of it. The login is GITHUB_ACTOR and GH_TOKEN.
     PrivatePackage(PrivatePackage),
-    /// Compare CI schedules from one Actions attempt's jobs JSON on stdin.
-    TrialReport { sha: String, attempt: u64 },
     /// Makes the commit a release of cm tags, in the checkout it is run from, and prints it as
     /// the release loop's preview. It is <SHA> when Cargo.toml there already says <VERSION>,
     /// else one commit on top that only says it: the same one each time. Pushes nothing.
@@ -58,6 +56,10 @@ enum Command {
     /// only to the crate's owner.
     #[command(after_help = "Example: cm-ci crate-names .github/release-crates.txt")]
     CrateNames(CrateNames),
+    /// Reads a Dependabot commit's message on stdin and prints `yes` when every dependency it
+    /// lists is a patch, else `no`, with why on stderr. Both exit 0. For example:
+    /// `git log -1 --format=%B <SHA> | cm-ci dependabot-patch`.
+    DependabotPatch,
 }
 
 #[derive(clap::Args)]
@@ -173,10 +175,30 @@ fn crate_names(args: &CrateNames) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// An update that waits for a person is an answer, not a failure.
+fn dependabot_patch() -> ExitCode {
+    let message = match std::io::read_to_string(std::io::stdin().lock()) {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("cm-ci: could not read the commit message: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match dependabot::patches(&message) {
+        Ok(()) => println!("yes"),
+        Err(waits) => {
+            println!("no");
+            for wait in waits {
+                eprintln!("cm-ci: {wait}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = match Cli::parse().command {
         Command::PrivatePackage(args) => args,
-        Command::TrialReport { sha, attempt } => return trial::run(&sha, attempt),
         Command::VersionCommit {
             sha,
             version,
@@ -195,6 +217,7 @@ fn main() -> ExitCode {
             return answered(checked.map(|version| version.to_string()));
         }
         Command::CrateNames(args) => return crate_names(&args),
+        Command::DependabotPatch => return dependabot_patch(),
     };
     let login = Login::from_env(|name| std::env::var(name));
     let check = Check::new(

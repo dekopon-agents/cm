@@ -35,6 +35,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
+use crate::lanes;
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
@@ -66,6 +67,15 @@ pub(super) struct Table {
     sessions: Option<PathBuf>,
     #[serde(default)]
     epochs: BTreeMap<String, EpochKit>,
+}
+
+impl Table {
+    /// The epoch's kit, under the name the settings give the epoch.
+    pub(super) fn kit(&self, epoch: &Id) -> Option<(&String, &EpochKit)> {
+        self.epochs
+            .iter()
+            .find(|(name, _)| same(name, epoch.as_str()))
+    }
 }
 
 /// `[adjudicate.epochs.<epoch>]`: as a model lane's kit, with the Claude profile a
@@ -118,10 +128,7 @@ impl<'a> Duty<'a> {
     /// when they start some but say too little to.
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
-        let kit = table
-            .epochs
-            .iter()
-            .find_map(|(name, kit)| same(name, epoch.as_str()).then_some(kit))?;
+        let (name, kit) = table.kit(epoch)?;
         let given = |path: &'a Option<PathBuf>, key: &str| {
             path.as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -140,29 +147,39 @@ impl<'a> Duty<'a> {
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
         let logins = logins(&kit.harness, kit.named());
+        // An alias is to be replaced, so its missing price is not worth a word.
+        let model = lanes::alias(&kit.harness, &kit.model)
+            .or_else(|| config.runner.unpriced(&kit.model))
+            .map_or(Ok(()), |why| {
+                Err(format!("[adjudicate.epochs.{name}]: {why}"))
+            });
         match (
             skill,
             given(&table.logs, "logs"),
             given(&table.sessions, "sessions"),
             command,
             logins,
+            model,
         ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins)) => Some(Ok(Self {
-                skill,
-                logs,
-                sessions,
-                kit,
-                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
-                command,
-                logins,
-                tries: config.runner.run.adjudicate_tries,
-                ceiling: config.runner.run.ceiling,
-            })),
-            (skill, logs, sessions, command, logins) => Some(Err([
+            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins), Ok(())) => {
+                Some(Ok(Self {
+                    skill,
+                    logs,
+                    sessions,
+                    kit,
+                    priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
+                    command,
+                    logins,
+                    tries: config.runner.run.adjudicate_tries,
+                    ceiling: config.runner.run.ceiling,
+                }))
+            }
+            (skill, logs, sessions, command, logins, model) => Some(Err([
                 skill.err(),
                 logs.err(),
                 sessions.err(),
                 command.err(),
+                model.err(),
             ]
             .into_iter()
             .flatten()
@@ -175,6 +192,12 @@ impl<'a> Duty<'a> {
     fn accounts(&self) -> Vec<Account<'a>> {
         self.logins.iter().map(|login| login.account()).collect()
     }
+}
+
+/// Why these settings start no adjudicator for `epoch`, if they mean to.
+pub(super) fn refused(config: &Config, epoch: &Id) -> Option<String> {
+    let problems = Duty::read(config, epoch)?.err()?;
+    Some(format!("adjudicate: {problems}"))
 }
 
 /// What a start's `<launch>.yield.json` keeps: the yield it was started for, by its epoch,
@@ -385,7 +408,7 @@ impl<'p> Pass<'p> {
         let starts: Vec<u64> = started.iter().map(|start| start.record.at).collect();
         let wanted = due.iter().any(|due| due.stalled.len() < duty.tries)
             && recent(&starts, tokens::now()).count() < duty.ceiling
-            && !self.spend_held();
+            && !self.spend_held().await;
         let picked = if wanted {
             match self.pick(&duty.logins, &config.accounts, gates).await {
                 Pick::Start(login) => Some(login),
@@ -448,8 +471,12 @@ impl<'p> Pass<'p> {
                 }
                 continue;
             }
-            if self.spend_held() {
+            if self.spend_held().await {
                 break;
+            }
+            // The spend read can wait on the network, so look for a stop again.
+            if self.interrupt.wait(Duration::ZERO).await {
+                return;
             }
             let now = tokens::now();
             if recent(&starts, now).count() >= duty.ceiling {
@@ -491,7 +518,14 @@ impl<'p> Pass<'p> {
                 }
                 break;
             };
-            match start(epoch, self.key, (&duty, login), line, now, self.refusals) {
+            match start(
+                (epoch, self.cm),
+                self.key,
+                (&duty, login),
+                line,
+                now,
+                self.refusals,
+            ) {
                 Ok(launch) => {
                     let account = login.account().to_string();
                     tracing::info!(
@@ -522,7 +556,7 @@ impl<'p> Pass<'p> {
 /// which holds the log until it exits. A start that fails after the record counts as a
 /// stall, so it is tried again and, past the limit, escalated.
 fn start(
-    epoch: &Id,
+    (epoch, cm): (&Id, &Path),
     key: &Path,
     (duty, login): (&Duty<'_>, &Login<&str>),
     line: &types::YieldLine,
@@ -551,8 +585,7 @@ fn start(
     let part = path.with_extension("part");
     fs::write(&part, text).map_err(|e| Error::io(&part, e))?;
     fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
-    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
-    let mut command = worker_command(epoch)?;
+    let mut command = worker_command(epoch, cm)?;
     // The session's `cm` is this one, reading the session's tokens alone.
     let mut path =
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
@@ -599,7 +632,7 @@ fn start(
         "cm adjudicate-worker",
         duty.logs,
         &launch,
-        Some(&account),
+        Some((&account, &duty.priced)),
     )?;
     Ok(launch)
 }
@@ -787,6 +820,7 @@ impl AdjudicateWorker {
         };
         let trace = Span::new("cm.adjudicator", launch);
         let ends = tokens::now() + SESSION + harness::LEFT;
+        let pins = built.pins();
         let mut run = harness::ran(
             &dir,
             &self.command,
@@ -796,7 +830,7 @@ impl AdjudicateWorker {
             Ends::WithWrite {
                 until: ends,
                 generation: built.seen.detail.generation,
-                pins: &built.pins(),
+                pins: &pins,
                 kit: &self.kit,
                 opened: self.opened,
             },
@@ -821,19 +855,15 @@ impl AdjudicateWorker {
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
             epoch,
-            card: self.card.as_str(),
+            card: self.card.clone(),
             lane: &lane,
             launch: &self.launch,
+            generation: Some(built.seen.detail.generation),
+            packet_hash: &built.hash,
+            pins: Some(&pins),
         };
         let kit = Some((*self.kit).clone());
-        if let Err(error) = spend::record(
-            whose,
-            kit,
-            &self.command,
-            run.meter.take(),
-            run.session_id.take(),
-            &trace,
-        ) {
+        if let Err(error) = spend::record(whose, kit, &self.command, &mut run, &trace).await {
             eprintln!("cm adjudicate-worker: could not record spend: {error}");
         }
         match run.status {

@@ -27,6 +27,8 @@ pub(crate) enum State {
     Failed,
     /// It has work to do and has not moved for [`STALL`].
     Stalled,
+    /// It goes on once a person did something, and says what.
+    Waiting,
 }
 
 /// One row's release or deploy that needs the operator.
@@ -52,9 +54,17 @@ pub(super) struct Failed {
     pub at: Option<u64>,
 }
 
+/// What a release or deploy waits for a person to do.
+pub(super) struct Waits {
+    pub what: String,
+    /// Seconds since 1970.
+    pub since: u64,
+}
+
 /// Where a pass left a release or a deploy.
 pub(super) enum Stood {
-    /// Nothing to do: it counts merges, waits for a newer commit after a failure, or is done.
+    /// Nothing to do: it counts merges, waits for a newer commit after a failure or for a
+    /// person ([`Report::waits`]), or is done.
     Idle,
     /// At a step. Two passes stood at the same one when `key` is the same.
     Step { key: String, what: String },
@@ -65,7 +75,10 @@ pub(super) enum Stood {
 
 /// What a pass says of one part of a row.
 pub(super) struct Report {
-    pub failed: Option<Failed>,
+    /// More than one when a deploy and a raise of the oldest accepted client both ended failed.
+    pub failed: Vec<Failed>,
+    /// Told at once, with no clock.
+    pub waits: Option<Waits>,
     pub stood: Stood,
     pub version: Option<String>,
 }
@@ -165,7 +178,8 @@ pub(crate) struct Releases {
     clocks: BTreeMap<String, [Clock; 2]>,
 }
 
-fn one_line(text: &str) -> String {
+/// `text` on one line, its runs of white space made one space.
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -198,7 +212,7 @@ impl Releases {
                 what: what.to_owned(),
                 since,
             };
-            if let Some(failed) = report.failed {
+            for failed in report.failed {
                 // An older journal gives no time: when it was first told stands in.
                 let since = failed.at.unwrap_or_else(|| {
                     was.iter()
@@ -213,6 +227,11 @@ impl Releases {
                     .push(stuck(State::Failed, &failed.version, &what, since));
             }
             let version = report.version.as_deref().unwrap_or(UNKNOWN);
+            if let Some(Waits { what, since }) = report.waits {
+                let what = one_line(&what);
+                self.stuck
+                    .push(stuck(State::Waiting, version, &what, since));
+            }
             for ripe in clock.observe(report.stood, version, now) {
                 self.stuck
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
@@ -257,7 +276,8 @@ mod tests {
     fn row(stood: Stood, version: Option<&str>) -> Row {
         Row {
             release: Report {
-                failed: None,
+                failed: Vec::new(),
+                waits: None,
                 stood,
                 version: version.map(str::to_owned),
             },
@@ -317,7 +337,8 @@ mod tests {
     fn an_outage_is_told_beside_a_deploys_overdue_step_too() {
         let deploy = |stood| Row {
             deploy: Some(Report {
-                failed: None,
+                failed: Vec::new(),
+                waits: None,
                 stood,
                 version: Some("0.2.0".to_owned()),
             }),
@@ -339,7 +360,7 @@ mod tests {
     fn a_pass_that_cannot_prepare_is_an_error_of_each_row_and_keeps_what_failed() {
         let mut releases = Releases::default();
         let mut failed = step("a");
-        failed.release.failed = Some(Failed {
+        failed.release.failed.push(Failed {
             version: "0.1.0".to_owned(),
             what: "refused".to_owned(),
             at: Some(5),
@@ -380,7 +401,7 @@ mod tests {
         let mut releases = Releases::default();
         for now in [10, 20] {
             let mut failed = row(Stood::Idle, None);
-            failed.release.failed = Some(Failed {
+            failed.release.failed.push(Failed {
                 version: "0.2.0".to_owned(),
                 what: "refused".to_owned(),
                 at: None,

@@ -3,6 +3,7 @@
 //! judgments. A correction is a separate admin write.
 
 mod diff;
+mod epochs;
 mod scan;
 
 use std::collections::BTreeMap;

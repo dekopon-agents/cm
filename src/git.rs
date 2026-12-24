@@ -2,13 +2,15 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
@@ -138,11 +140,43 @@ pub(crate) fn command(dir: &Path, class: Class) -> Result<Spec, Error> {
 
 /// Git reads the new destination's template configuration before opening the transport.
 /// Leave its SSH choice to Git, since a lookup in the parent cannot see that config.
-pub fn clone_command(parent: &Path) -> Spec {
+pub fn clone_command(parent: &Path, reference: Option<&Path>) -> Spec {
     let mut command = base_command(parent);
     // Use Git's transport for local paths too, so attempts share no objects on disk.
-    command.args(["clone", "--no-local", "--"]);
+    command.args(["clone", "--no-local"]);
+    borrow(&mut command, reference);
+    command.arg("--");
     command
+}
+
+/// Take the objects `reference` holds from there instead of the origin, then copy them in,
+/// so the clone does not need it afterwards. Git clones plainly if it cannot use that path.
+pub(crate) fn borrow(clone: &mut Spec, reference: Option<&Path>) {
+    if let Some(reference) = reference {
+        clone
+            .arg("--reference-if-able")
+            .arg(reference)
+            .arg("--dissociate");
+    }
+}
+
+/// The settings' `[references]`: by origin, a repository on this machine that a clone of
+/// that origin can borrow objects from.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct References(BTreeMap<String, PathBuf>);
+
+impl References {
+    pub(crate) fn insert(&mut self, origin: &str, path: &Path) {
+        self.0.insert(origin.to_owned(), path.to_owned());
+    }
+
+    pub(crate) fn of(&self, origin: &str) -> Option<&Path> {
+        self.0.get(origin).map(PathBuf::as_path)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 fn shown(dir: &Path, args: &[&str]) -> String {
@@ -204,16 +238,23 @@ fn redact_git_output(text: &str) -> String {
 
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
 /// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
-pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
+pub(crate) fn clone_into(dir: &Path, origin: &str, reference: Option<&Path>) -> Result<(), Error> {
     let parent = dir
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     let shown = format!("git clone into {}", dir.display());
-    let output = clone_command(parent)
+    let output = clone_command(parent, reference)
         .arg(origin)
         .arg(dir)
-        .start(&shown, Mode::run(Class::Network))?;
+        .start(
+            &shown,
+            Mode::Run {
+                class: Class::Network,
+                shorter: clone_limit(),
+                stdin: None,
+            },
+        )?;
     match output.status.success() {
         true => Ok(()),
         false => Err(Error::Tool {
@@ -221,6 +262,38 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
             why: format!("{}: {}", output.status, stderr(&output)),
         }),
     }
+}
+
+/// A clone for a claim already held: a failed first try costs the claim, so it gets a second,
+/// plain one at the same path. `clear` removes what the first left there, or says why it
+/// must not, which leaves the first failure standing.
+pub(crate) fn clone_twice(
+    dir: &Path,
+    origin: &str,
+    reference: Option<&Path>,
+    clear: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Err(first) = clone_into(dir, origin, reference) else {
+        return Ok(());
+    };
+    if let Err(error) = clear() {
+        eprintln!("cm: not cloning again: {error}");
+        return Err(first);
+    }
+    eprintln!("cm: {first}\ncm: cloning into {} once more", dir.display());
+    clone_into(dir, origin, None)
+}
+
+/// Tests cannot wait out the network limit.
+fn clone_limit() -> Option<Duration> {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_CLONE_LIMIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    None
 }
 
 /// The tip of `origin`'s default branch in a bare clone at `dir`, made on the first call and
@@ -589,23 +662,16 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
     commit(dir, "HEAD")
 }
 
-/// Fetch `what` from `origin`, without tags or submodules. History queries
-/// require a complete clone, even when origin itself is shallow.
+/// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
+/// clone made whole. A clone still shallow after it is refused: its origin's history is
+/// cut too, and every history answer must come from a complete clone.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
-    fetch_with(dir, what, History::Complete, &|args, class| {
-        run_class(dir, args, class)
-    })
-}
-
-enum History {
-    Complete,
-    Reload,
+    fetch_with(dir, what, &|args, class| run_class(dir, args, class))
 }
 
 fn fetch_with(
     dir: &Path,
     what: &str,
-    history: History,
     run: &impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<(), Error> {
     let shallow = || -> Result<bool, Error> {
@@ -617,18 +683,14 @@ fn fetch_with(
         args.push("--unshallow");
     }
     args.extend(["origin", what]);
-    if matches!(history, History::Reload) {
-        // The dedicated checkout should track main even in a single-branch clone.
-        args.push("+refs/heads/main:refs/remotes/origin/main");
-    }
     checked_bytes(dir, &args, run(&args, Class::Network)?)?;
-    if matches!(history, History::Complete) && shallow()? {
-        return Err(Error::Input(format!(
+    match shallow()? {
+        false => Ok(()),
+        true => Err(Error::Input(format!(
             "{} is still shallow after fetching from origin, whose own history is cut: cm reads history only from a complete clone",
             dir.display()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
@@ -642,20 +704,9 @@ fn remote_tip_with(
     branch: &str,
     run: impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<Oid, Error> {
-    fetch_tip(dir, branch, History::Complete, run)
-}
-
-fn fetch_tip(
-    dir: &Path,
-    branch: &str,
-    history: History,
-    run: impl Fn(&[&str], Class) -> Result<Output, Error>,
-) -> Result<Oid, Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let own = format!("refs/cm/tip/{name}");
-    let refspec = format!("+refs/heads/{branch}:{own}");
-    let reload = matches!(history, History::Reload);
-    let read = fetch_with(dir, &refspec, history, &run).and_then(|()| {
+    let read = fetch_with(dir, &format!("+refs/heads/{branch}:{own}"), &run).and_then(|()| {
         let args = ["show-ref", "--verify", "--hash", &own];
         let out = run(&args, Class::Local)?;
         let none = || {
@@ -669,10 +720,6 @@ fn fetch_tip(
     let args = ["update-ref", "-d", &own];
     let removed = run(&args, Class::Local).and_then(|out| checked_bytes(dir, &args, out));
     match (read, removed) {
-        // The loop reports both failures together once across retries.
-        (Err(first), Err(cleanup)) if reload => Err(Error::Input(format!(
-            "{first}. Could not remove private fetch ref: {cleanup}"
-        ))),
         (Err(first), Err(cleanup)) => {
             eprintln!("cm: could not remove private fetch ref: {cleanup}");
             Err(first)
@@ -682,27 +729,9 @@ fn fetch_tip(
     }
 }
 
-/// The remote main's tip, by object id, fetched now.
+/// The remote main's tip, by object id, fetched now. The only way cm learns it.
 pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
     remote_tip(dir, "main")
-}
-
-/// Use the private tip ref even in a dedicated checkout. A rejected
-/// shallow update can leave FETCH_HEAD empty and a local namesake visible.
-/// A shallow history suffices only if it proves the build is an ancestor.
-pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Error> {
-    fetch_tip(dir, "main", History::Reload, |args, class| {
-        // Keep local cleanup available after an interrupted fetch.
-        if class == Class::Network {
-            Ok(command(dir, class)?.args(args).start_until(
-                &shown(dir, args),
-                Mode::run(class),
-                cancelled,
-            )?)
-        } else {
-            run_class(dir, args, class)
-        }
-    })
 }
 
 /// Prove reachability from current origin tips, never stale tracking refs.
@@ -717,12 +746,16 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     ];
     let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
     let mut tips = String::new();
+    let mut branches = std::collections::BTreeSet::new();
     for line in listed.lines() {
-        let (id, _) = line
+        let (id, name) = line
             .split_once('\t')
             .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
         let tip = Oid::parse(id).map_err(|why| failed(dir, &args, why))?;
         tips.push_str(&format!("{tip}\n"));
+        if name.starts_with("refs/heads/") {
+            branches.insert(tip.to_string());
+        }
     }
 
     // rev-list --reflog includes tracking logs even with --exclude. Walk
@@ -740,22 +773,33 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     // try the advertised tips already here, to avoid downloading the whole
     // pull request history into every disposable clone.
     let probe = ["cat-file", "--batch-check=%(objectname)"];
-    let mut missing = String::new();
+    let mut missing = [String::new(), String::new()];
     for line in with_input(dir, &probe, Class::Local, tips.as_bytes())?.lines() {
         if let Some(id) = line.strip_suffix(" missing") {
             let id = Oid::parse(id).map_err(Error::Input)?;
-            missing.push_str(&format!("{id}\n"));
+            let branch = branches.contains(id.as_str());
+            missing[usize::from(!branch)].push_str(&format!("{id}\n"));
         } else {
             let id = Oid::parse(line).map_err(Error::Input)?;
             revisions.push_str(&format!("^{id}\n"));
         }
     }
     let mut commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
-    if !commit.is_empty() && !missing.is_empty() {
-        // Fetch without moving refs in a clone we may need to keep.
+    // Branches first: they settle most clones, and every pull request's history is a far
+    // bigger download.
+    for missing in missing {
+        if commit.is_empty() {
+            break;
+        }
+        if missing.is_empty() {
+            continue;
+        }
+        // Fetch without moving refs in a clone we may need to keep, and without the
+        // maintenance Git leaves running after a fetch: the clone may be deleted next.
         let fetch = [
             "fetch",
             "--quiet",
+            "--no-auto-maintenance",
             "--no-tags",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
@@ -796,6 +840,16 @@ pub fn ancestor(dir: &Path, older: &Oid, newer: &Oid) -> Result<bool, Error> {
             newer.as_str(),
         ],
     )
+}
+
+/// Whether `tip`'s history holds `commit`, which this clone may not have at all.
+pub(crate) fn reaches(dir: &Path, tip: &Oid, commit: &Oid) -> Result<bool, Error> {
+    let (tip_id, id) = (tip.as_str(), commit.as_str());
+    let known = git(
+        dir,
+        &["rev-list", "--no-walk", "--ignore-missing", tip_id, id],
+    )?;
+    Ok(known.lines().any(|line| line == id) && ancestor(dir, commit, tip)?)
 }
 
 /// The best common ancestor of two commits.
@@ -865,8 +919,7 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     let listed = literal(
         root,
         &["ls-tree", "-z", "--full-tree", commit.as_str(), "--", path],
-    )
-    .map_err(|_| missing())?;
+    )?;
     let entries: Vec<&[u8]> = listed
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
@@ -884,10 +937,28 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
         },
         _ => return Err(missing()),
     };
-    let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
+    let blob = bytes(root, &["cat-file", "blob", &id])?;
     let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
     Ok(file_body(path.to_owned(), commit, text))
+}
+
+/// The path of every regular file `commit` holds under `prefix`, a folder's path as
+/// [`folder`] gives it.
+pub(crate) fn files(root: &Path, commit: &Oid, prefix: &str) -> Result<BTreeSet<String>, Error> {
+    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit.as_str()];
+    if !prefix.is_empty() {
+        args.extend(["--", prefix]);
+    }
+    let listed = literal(root, &args)?;
+    // A path that is not UTF-8 holds no id cm could ask for.
+    let entries = listed
+        .split(|b| *b == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'));
+    Ok(entries
+        .filter(|(meta, _)| meta.starts_with("100644 ") || meta.starts_with("100755 "))
+        .map(|(_, path)| path.to_owned())
+        .collect())
 }
 
 pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
@@ -899,21 +970,94 @@ pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
     }
 }
 
-/// Read a registered file from its commit, accepting only the bytes the pin names.
-pub(crate) fn pinned(
-    root: &Path,
-    pin: &crate::api::types::Pin,
-    paths: Vec<String>,
-) -> Result<(String, FileBody), Error> {
+/// The commit a pin's reference (`…@<commit>`) names.
+fn pin_commit(pin: &crate::api::types::Pin) -> Result<Oid, Error> {
     let reference = &pin.reference;
-    let commit = reference
+    reference
         .rsplit_once('@')
         .ok_or_else(|| format!("its file reference {reference} pins no commit"))
         .and_then(|(_, commit)| {
             Oid::parse(commit)
                 .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
         })
-        .map_err(Error::Input)?;
+        .map_err(Error::Input)
+}
+
+/// Read a registered card's file from its commit, in whichever folder it is there: the one
+/// called `file`, else one that holds `name`, the name its header gives, since a card can be
+/// registered from a file called something else.
+pub(crate) fn pinned_card(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    file: &str,
+    name: &str,
+) -> Result<FileBody, Error> {
+    let commit = pin_commit(pin)?;
+    let tree = ["ls-tree", "-r", "-z", "--name-only", "--full-tree"];
+    let listed = literal(root, &[&tree[..], &[commit.as_str()]].concat())?;
+    let called: Vec<String> = paths(&listed)
+        .filter(|path| {
+            let last = path.rsplit_once('/').map_or(*path, |(_, last)| last);
+            last.eq_ignore_ascii_case(file)
+        })
+        .map(str::to_owned)
+        .collect();
+    let called = match called.is_empty() {
+        true => None,
+        false => Some(pinned(root, pin, called)),
+    };
+    if let Some(Ok((_, body))) = called {
+        return Ok(body);
+    }
+    let naming = naming(root, &commit, name)?;
+    match (naming.is_empty(), called) {
+        (false, _) => pinned(root, pin, naming).map(|(_, body)| body),
+        (true, Some(Err(why))) => Err(why),
+        (true, _) => Err(Error::Input(format!(
+            "{commit} holds no file {file}, and none that names {name}"
+        ))),
+    }
+}
+
+/// The NUL-ended paths Git listed. One that is not UTF-8 is none the API could have been given.
+fn paths(listed: &[u8]) -> impl Iterator<Item = &str> {
+    listed
+        .split(|b| *b == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+}
+
+/// The files of `commit` that hold the words `name`, in any case.
+fn naming(root: &Path, commit: &Oid, name: &str) -> Result<Vec<String>, Error> {
+    let args = [
+        "grep",
+        "--no-color",
+        "--no-recurse-submodules",
+        "-aFilz",
+        "-e",
+        name,
+        commit.as_str(),
+    ];
+    let out = run(root, &args)?;
+    match out.status.code() {
+        Some(0) => {
+            let at = format!("{commit}:");
+            Ok(paths(&out.stdout)
+                .filter_map(|line| line.strip_prefix(&at))
+                .map(str::to_owned)
+                .collect())
+        }
+        Some(1) => Ok(Vec::new()),
+        _ => Err(failed(root, &args, stderr(&out))),
+    }
+}
+
+/// Read a registered file from its commit, accepting only the bytes the pin names.
+pub(crate) fn pinned(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    paths: Vec<String>,
+) -> Result<(String, FileBody), Error> {
+    let commit = pin_commit(pin)?;
     let mut misses = Vec::new();
     for path in paths {
         match revision(root, &path, &commit) {
@@ -952,6 +1096,35 @@ pub(crate) fn draft_body(file: &Path, at: &Oid) -> Result<FileBody, Error> {
     let (_, path) = locate(file)?;
     let (_, text) = read_draft(file)?;
     Ok(file_body(path, at, text))
+}
+
+/// `path` in the checkout at `root` as the disk has it, committed or not. In a commit's place
+/// it carries the blob id of its bytes, which changes with them, so an edited file never goes
+/// under a commit that holds other bytes. Nothing is written to the checkout.
+pub(crate) fn on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
+    let (_, text) = read_draft(&root.join(path))?;
+    let args = ["hash-object", "--no-filters", "--stdin"];
+    let id = with_input(root, &args, Class::Local, text.as_bytes())?;
+    let id = Oid::parse(&id).map_err(|why| failed(root, &args, why))?;
+    Ok(file_body(path.to_owned(), &id, text))
+}
+
+/// `on_disk` for a path that a file's text names, not the caller. It is read only where a commit
+/// could hold it: inside the checkout at `root`, by its own path, through no symlink and not in
+/// Git's own folder. So a table can't have a file from elsewhere on the machine read and sent.
+pub(crate) fn named_on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
+    let file = root.join(path);
+    let real = file.canonicalize().map_err(|e| Error::io(&file, e))?;
+    let top = root.canonicalize().map_err(|e| Error::io(root, e))?;
+    let own = Path::new(path).is_relative() && real == top.join(path);
+    if !own || real.starts_with(top.join(".git")) {
+        return Err(Error::Input(format!(
+            "{path} is not a file's own path in the checkout at {}: name it from the root, with no \
+             `..`, symlink or .git",
+            root.display()
+        )));
+    }
+    on_disk(root, path)
 }
 
 fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
@@ -1375,27 +1548,6 @@ pub mod tests {
         sh(&work, &["commit", "-q", "-am", "two"]);
         let local = git(&work, &["rev-parse", "HEAD"]).unwrap();
         (work, pushed, local)
-    }
-
-    #[test]
-    fn reload_does_not_take_a_local_fetch_head_when_origin_cannot_supply_the_ref() {
-        let dir = tempfile::tempdir().unwrap();
-        let (work, _, _) = repository(dir.path());
-        git(&work, &["branch", "FETCH_HEAD"]).unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let (upstream, _, _) = repository(other.path());
-        git(&upstream, &["commit", "--allow-empty", "-qm", "unseen"]).unwrap();
-        let url = format!("file://{}", upstream.display());
-        git(
-            &work,
-            &["clone", "-q", "--bare", "--depth=1", &url, "../cut.git"],
-        )
-        .unwrap();
-        git(&work, &["remote", "set-url", "origin", "../cut.git"]).unwrap();
-
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        assert!(super::fetch_reload(&work, &cancel).is_err());
-        assert_eq!(git(&work, &["for-each-ref", "refs/cm/tip/"]).unwrap(), "");
     }
 
     #[test]

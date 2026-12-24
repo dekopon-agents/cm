@@ -72,9 +72,11 @@ pub fn hex(bytes: &[u8]) -> String {
 )]
 #[command(
     after_help = "The API's address is CM_API, else api in the user's cm config \
-(~/.config/cm/config.toml). A token is read, on every call, from \
+(~/.config/cm/config.toml): https://, or http:// to a loopback IP address such as 127.0.0.1. \
+A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command, --as for `cm card note` (default plan), and otherwise the scope \
+the lane for a work command, --as for `cm card note` (default plan, admin with --answer), and otherwise \
+the scope \
 (plan, run, read, admin, adjudicate, label).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
@@ -186,9 +188,13 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
-    /// Show local list-price USD totals across all epochs since the last reset.
+    /// Show list-price USD totals across all epochs since the last reset.
     #[command(
-        after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+        after_help = r#"Retries pending sends, then reads every page of runs for each epoch with a token folder,
+all with the read token of --epoch. Without any token folder it reads the outbox alone.
+Includes unsent lines from the local outbox. Use cm spend push to import old lines.
+
+Example: cm spend --json
 
 Example settings.toml prices in USD per million tokens
 [prices]
@@ -198,9 +204,12 @@ Example settings.toml prices in USD per million tokens
         #[command(subcommand)]
         command: Option<SpendCommand>,
     },
-    /// Write a child card under a bug or carding card's claim (work and read tokens; plan to
-    /// file a stopped line's stop card). A child joins its line, and a line refused twice
-    /// registers nothing, as `card create`.
+    /// Write a child card under a bug or carding card's claim (work token; with --follows,
+    /// read too, and plan to file a stopped line's stop card).
+    ///
+    /// On a work lane, add --follows <card> if this is another try at that card's work, so its
+    /// refusals count; or --new-line if it isn't. A child on owner or mac takes neither. A line
+    /// refused twice registers nothing, as `card create`.
     ///
     /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
     /// commit on main's tip holding that file alone, whatever else the checkout changed. The
@@ -208,8 +217,13 @@ Example settings.toml prices in USD per million tokens
     /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
     /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
     /// is refused before anything is pushed.
+    ///
+    /// With or without `--at`, a body line starting `Importance:` must give `must hold` (only
+    /// the owner gives it), `should work`, `cheap guard` or `curiosity`. No line means
+    /// `should work`.
     #[command(
-        after_help = "For example, under a bug card's claim:\n  cm child --worktree . --launch <launch id> --on build --file cards/rain/topic-2.md --front"
+        after_help = "For example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
+--follows topic --file cards/rain/topic-2.md"
     )]
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -346,7 +360,8 @@ Example settings.toml prices in USD per million tokens
     /// Template, rule and skill revisions.
     #[command(subcommand)]
     Revision(RevisionCommand),
-    /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
+    /// Release, ship, cancel, reset a counter of, resume or continue a card, with a reason
+    /// (admin and read tokens).
     Force(plan::ForceArgs),
     /// Put a daily copy back (admin token).
     #[command(
@@ -385,6 +400,15 @@ enum ApiCommand {
 
 #[derive(Subcommand)]
 enum SpendCommand {
+    /// Import old spend lines and retry outstanding sends.
+    #[command(
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+    )]
+    Push {
+        /// Runner settings for pricing old runs with unknown cost.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
     /// Reconcile all local harness starts and endings, including draft checks.
     Attempts,
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
@@ -437,8 +461,38 @@ enum EpochCommand {
     /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
     /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
     /// no live card, and its name can't be used again in that epoch.
+    ///
+    /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
+    /// an alias such as opus is refused before anything is sent.
+    ///
+    /// To look first, `cm epoch preview` shows the packets the table would hand out, from the
+    /// files on disk.
     #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
+    /// Show the packets a lane table would hand out as one card goes down one lane (read).
+    ///
+    /// Writes nothing, here or in the API. The table, every file it names and the card are read
+    /// from the disk, committed or not, so an edit is seen before it is published. The table and
+    /// the card must each be in a Git checkout, and the files the table names in the table's own.
+    /// The epoch need not have the table or the card.
+    ///
+    /// Prints one line a claim, in the order the claims are made: the lane, the card, its kind,
+    /// and the packet's size in bytes or `no packet`. --json has the packet texts. It follows
+    /// one card down one lane: run it again for another.
+    #[command(
+        after_help = "For example:\n  cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/card-9.md"
+    )]
+    Preview {
+        /// The lane table.
+        table: PathBuf,
+        /// The lane the card goes down.
+        #[arg(long)]
+        lane: Id,
+        /// The card's file, named `<card>.md`: its name is the card's id. The lane must fit it, and its relies_on must be
+        /// empty: the preview holds no other card.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,
     /// Prune a closed epoch's events (admin).
@@ -491,25 +545,31 @@ enum CardCommand {
     /// invalid result, check_limit or another failure. At check_limit, stop and leave the
     /// draft unregistered for batch review. The judge does not run.
     Check(run::CheckDraft),
-    /// Create a card from its file at a commit on origin/main, on a lane (plan, read).
+    /// Create a card from its file at a commit on origin/main, on a lane (plan; with
+    /// --follows, read too).
     ///
-    /// First, before anything is pushed or registered, it counts the refusals of the card's
-    /// line: every work card, in each epoch read, whose id less one trailing `-<digits>` is
-    /// its own, and the children of their bug cards. Once the line was refused twice (a
-    /// preflight's fix, or a review's round cap) since it last shipped or the owner answered
-    /// its stop card, nothing is registered: the line's history is printed, and its stop card
-    /// `<line>-stopped` is filed on owner unless one is waiting. Its own epoch, each with a
-    /// read token, and the file's folder and each folder beside it that the API knows as an
-    /// epoch are read.
+    /// On a work lane, add --follows <card> if this is another try at that card's work, so its
+    /// refusals count; or --new-line if it isn't. A card on owner or mac takes neither.
+    ///
+    /// With --follows, before anything is pushed or registered, it counts the refusals of that
+    /// card's line. Once the line was refused twice (a preflight's fix, or a review's round
+    /// cap) since it last shipped or the owner last answered for it, nothing is registered: the
+    /// line is printed as `cm card show --line` prints it, and its stop card `<line>-stopped`
+    /// is filed on owner unless one is waiting.
     ///
     /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
-    /// card is refused, changing nothing.
+    /// card is refused, changing nothing. So is a body line starting `Importance:` that gives
+    /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
+    /// `curiosity`. No line means `should work`.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
     /// registered at the commit that last changed it, so running it again is safe; one main
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
+    #[command(
+        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md"
+    )]
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
@@ -520,21 +580,29 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
+        #[command(flatten)]
+        said: line::Said,
     },
-    /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    /// Move a planned card to another lane, swap it with a card on its belt (plan, read), or
+    /// change which of its lane's models it names (admin, read).
     #[command(
-        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\""
+        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\"\n  cm card edit --card card-9 --model claude-opus-5-6",
+        group = clap::ArgGroup::new("change").required(true).args(["lane", "swap", "model"])
     )]
     Edit {
         #[arg(long)]
         card: Id,
-        #[arg(long, conflicts_with = "swap", required_unless_present = "swap")]
+        #[arg(long)]
         lane: Option<Id>,
         #[arg(long)]
         swap: Option<Id>,
+        /// The model a waiting work card names, one its lane lists, or `default` to name none.
+        /// Needs the admin token. A re-pin puts back the model the card's file names.
+        #[arg(long, value_name = "NAME")]
+        model: Option<String>,
         /// Why the card moves, in one line. Required with --lane, and kept in the card's
-        /// history. A swap takes none.
-        #[arg(long, conflicts_with = "swap")]
+        /// history. A swap and a model take none.
+        #[arg(long, conflicts_with_all = ["swap", "model"])]
         reason: Option<String>,
     },
     /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
@@ -547,25 +615,45 @@ enum CardCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Move a card to a newer revision of its file (plan, read).
+    /// Move a card to a newer revision of its file, or with --behind every planned card whose
+    /// file changed on main (plan, read).
+    ///
+    /// After pushing corrected card files, run it once with --behind. It fetches the cards
+    /// checkout's origin/main and, in every epoch folder main holds, re-pins each planned work
+    /// card whose file there differs from its pin, printing a line for each. The tokens are
+    /// --epoch's. It only prints a working or submitted card whose file moved, a card whose
+    /// file is gone from main and a folder the API knows no epoch by. A refused re-pin is
+    /// printed and the rest go on, and then it exits non-zero. Cards already at main's text are
+    /// left alone, so nothing printed means nothing was behind. A re-pin cancels the card's
+    /// preflight, starts a new one, and drops the accepts it had.
     ///
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
     #[command(
-        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\""
+        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\"\n  cm card repin --behind --cards cards --dry-run"
     )]
     Repin {
-        #[arg(long)]
-        card: Id,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
-        /// Why the card moves to this revision, in one line. Required, and kept in the
-        /// card's history.
+        #[arg(long, required_unless_present = "behind")]
+        card: Option<Id>,
+        #[arg(long, required_unless_present = "behind")]
+        file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "behind")]
+        at: Option<String>,
+        /// Why the card moves to this revision, in one line, kept in the card's history.
+        /// Required, except with --behind, which by default names the commit that changed
+        /// the file.
         #[arg(long)]
         reason: Option<String>,
+        /// Re-pin every planned work card whose file on origin/main differs from its pin.
+        #[arg(long, conflicts_with_all = ["card", "file", "at"])]
+        behind: bool,
+        /// Cards folder containing <epoch>/<card>.md. Defaults to CM_CARDS_DIR.
+        #[arg(long, value_name = "FOLDER", requires = "behind")]
+        cards: Option<PathBuf>,
+        /// Print the same lines and send nothing (read).
+        #[arg(long, requires = "behind")]
+        dry_run: bool,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
@@ -589,15 +677,26 @@ enum CardCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Leave a note on any card without a claim.
+    /// Leave a note on any card without a claim, or record the owner's answer on one.
+    #[command(
+        after_help = "For example, the owner's answer on the version that failed:\n  cm card note --card topic-2 --answer \"$commit\" \
+--note \"keep the first half and try once more\""
+    )]
     Note {
         #[arg(long)]
         card: Id,
+        /// The words. With --answer, the owner's.
         #[arg(long)]
         note: String,
         /// Token name: plan, admin, adjudicate, run or a lane for its work token.
         #[arg(long = "as", value_name = "NAME", default_value = "plan")]
         name: Id,
+        /// The full id of the commit that holds the owner's answer (admin, read). It carries
+        /// the owner's own answer only, and restarts that card's line: the refusals before it
+        /// no longer count. Put it on the version that failed; a card on owner or mac is
+        /// refused.
+        #[arg(long, value_name = "COMMIT", conflicts_with = "name")]
+        answer: Option<String>,
     },
     /// One card with its transitions, lanes and notes in write order (read).
     ///
@@ -608,8 +707,15 @@ enum CardCommand {
     Show {
         #[arg(long)]
         card: Id,
+        /// Print the card's line instead: a row per version, oldest first, with its refusals;
+        /// each answer of the owner's where it falls; and last the refusals since the line
+        /// last shipped or was answered, which stop it at two. Run it in the checkout that
+        /// holds the card files: a stop card is known by the class in its file. With --json,
+        /// the API's read.
+        #[arg(long)]
+        line: bool,
     },
-    /// Local agent work by kind for one card, or by shipped card with medians (read, gh).
+    /// Agent work by kind for one card, or by shipped card with medians (read, gh).
     Work {
         #[arg(long)]
         card: Option<Id>,
@@ -676,6 +782,15 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    fn new(epoch: Option<Id>, json: bool) -> Self {
+        Self {
+            epoch,
+            default_epoch: OnceCell::new(),
+            config: OnceCell::new(),
+            json,
+        }
+    }
+
     fn config(&self) -> Result<&config::Config, Error> {
         if let Some(config) = self.config.get() {
             return Ok(config);
@@ -781,12 +896,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             "only watch accepts more than one --epoch".into(),
         ));
     }
-    let ctx = Ctx {
-        epoch: cli.epoch.first().cloned(),
-        default_epoch: OnceCell::new(),
-        config: OnceCell::new(),
-        json: cli.json,
-    };
+    let ctx = Ctx::new(cli.epoch.first().cloned(), cli.json);
     match cli.command {
         Command::Key(KeyCommand::New { out }) => {
             let public = tokens::new_key(&out)?;
@@ -819,6 +929,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
+        Command::Epoch(EpochCommand::Preview { table, lane, file }) => {
+            plan::preview(&ctx, &table, &lane, &file).await
+        }
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
@@ -833,16 +946,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             lane,
             file,
             at,
+            said,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref()).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said).await
         }
         Command::Card(CardCommand::Edit {
             card,
             lane,
             swap,
+            model,
             reason,
-        }) => plan::edit(&ctx, &card, lane, swap, reason).await,
+        }) => plan::edit(&ctx, &card, lane, swap, model, reason).await,
         Command::Card(CardCommand::First { card, dry_run }) => {
             plan::first(&ctx, &card, dry_run).await
         }
@@ -851,21 +966,47 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             file,
             at,
             reason,
-        }) => plan::repin(&ctx, &card, &file, &at, reason).await,
+            behind,
+            cards,
+            dry_run,
+        }) => match (behind, card, file, at) {
+            (true, ..) => plan::repin_behind(&ctx, cards, reason, dry_run).await,
+            (false, Some(card), Some(file), Some(at)) => {
+                plan::repin(&ctx, &card, &file, &at, reason).await
+            }
+            (false, ..) => Err(Error::Input(
+                "give --card, --file and --at, or --behind".to_owned(),
+            )),
+        },
         Command::Card(CardCommand::Cancel {
             card,
             reason,
             dependents,
         }) => plan::cancel(&ctx, &card, reason, dependents).await,
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
-        Command::Card(CardCommand::Note { card, note, name }) => {
-            plan::note(&ctx, &card, note, &name).await
+        Command::Card(CardCommand::Note {
+            card,
+            note,
+            name,
+            answer: None,
+        }) => plan::note(&ctx, &card, note, &name).await,
+        Command::Card(CardCommand::Note {
+            card,
+            note,
+            answer: Some(commit),
+            ..
+        }) => plan::note_answer(&ctx, &card, commit, note).await,
+        Command::Card(CardCommand::Show { card, line: false }) => {
+            plan::show_card(&ctx, &card).await
         }
-        Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
+        Command::Card(CardCommand::Show { card, line: true }) => line::show(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
-        Command::Spend { command: None } => spend::show(&ctx),
+        Command::Spend { command: None } => spend::show(&ctx).await,
+        Command::Spend {
+            command: Some(SpendCommand::Push { settings }),
+        } => spend::push(&ctx, settings.as_deref()).await,
         Command::Spend {
             command: Some(SpendCommand::Attempts),
         } => harness::attempt::show(&ctx),
@@ -972,8 +1113,18 @@ fn main() -> ExitCode {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
-    let cli = Cli::parse();
-    if matches!(&cli.command, Command::Run(args) if args.loop_mode) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(refused) => {
+            // A loop restarted on a release that refuses its arguments can go back.
+            let gone = run::go_back(&refused, |given| Ctx::new(given, false).epoch().cloned());
+            if let Err(error) = gone {
+                eprintln!("cm: {error}");
+            }
+            refused.exit()
+        }
+    };
+    if matches!(&cli.command, Command::Run(args) if args.loop_mode && !args.check) {
         run::logging::run(execute(cli)).await
     } else {
         execute(cli).await
@@ -982,21 +1133,23 @@ async fn run_main() -> ExitCode {
 
 async fn execute(cli: Cli) -> ExitCode {
     let checking = matches!(cli.command, Command::Card(CardCommand::Check(_)));
-    let result = if matches!(
-        cli.command,
-        Command::Run(_)
-            | Command::ShipWorker(_)
-            | Command::AdjudicateWorker(_)
-            | Command::Work(_)
-            | Command::Review(_)
-            | Command::Claim(_)
-            | Command::Answer(_)
-            | Command::Submit(_)
-            | Command::BugResult(_)
-            | Command::Ask(_)
-            | Command::Release(_)
-            | Command::Verdict(_)
-    ) {
+    let traced = match &cli.command {
+        // A check of a start is not one.
+        Command::Run(args) => !args.check,
+        Command::ShipWorker(_)
+        | Command::AdjudicateWorker(_)
+        | Command::Work(_)
+        | Command::Review(_)
+        | Command::Claim(_)
+        | Command::Answer(_)
+        | Command::Submit(_)
+        | Command::BugResult(_)
+        | Command::Ask(_)
+        | Command::Release(_)
+        | Command::Verdict(_) => true,
+        _ => false,
+    };
+    let result = if traced {
         let configured = match &cli.command {
             Command::Run(args) => run::traces(args),
             _ => Ok(None),

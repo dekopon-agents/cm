@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
@@ -47,7 +48,9 @@ pub struct Run {
     pub attempt_id: Option<crate::Id>,
     pub status: Ran,
     pub meter: Option<Meter>,
-    /// Claude's `session_id` or the thread id from Codex's `thread.started`.
+    pub packet_hash: String,
+    pub record: Value,
+    /// Codex's thread or the last session Claude printed.
     pub session_id: Option<String>,
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
@@ -128,6 +131,8 @@ pub(crate) enum Ends<'a> {
         pins: &'a [Pin],
         kit: Option<&'a Kit>,
         retry_of: Option<&'a crate::Id>,
+        /// Text for the worker's standard input after the packet, which stays as handed out.
+        added: Option<&'a str>,
     },
     /// A standalone review has no lease. Reserve stdout for its receipt.
     Review { kit: &'a Kit, cancel: &'a Path },
@@ -150,12 +155,22 @@ pub(crate) enum Ends<'a> {
     },
 }
 
-/// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
-/// input and its standard output passed through. With ten minutes of the lease left (none on
-/// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
-/// On normal exit, remaining group members are killed. Returns how it ended and step 6's
-/// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. The session is read
+impl<'a> Ends<'a> {
+    /// What the worker's standard input holds after the packet.
+    fn added(self) -> &'a str {
+        match self {
+            Self::WithResult { added, .. } => added.unwrap_or_default(),
+            Self::Review { .. } | Self::Draft { .. } | Self::WithWrite { .. } => "",
+        }
+    }
+}
+
+/// Step 5: the command in a process group of its own in `dir`, with the packet and any added
+/// text on its standard input and its standard output passed through. With ten minutes of the
+/// lease left (none on a person's lane) or on cancellation the group gets TERM and a grace
+/// period before KILL. On normal exit, remaining group members are killed. Returns how it
+/// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
+/// output before the cutoff, or before normal completion on an uncut run. The session is read
 /// from the same lines.
 pub fn ran(
     dir: &Path,
@@ -216,7 +231,8 @@ pub fn ran(
     };
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
-    let attempt = attempt::begin(launch, ends, &packet);
+    let packet_hash = crate::git::sha256(&packet);
+    let attempt = attempt::begin(launch, ends, &packet_hash);
     let mut child = command
         .current_dir(dir)
         .supervised(program, authorize)
@@ -227,8 +243,20 @@ pub fn ran(
         })?;
     let mut evidence = evidence::Events::default();
     if let Some(mut stdin) = child.take_stdin() {
+        let added = ends.added().to_owned();
         std::thread::spawn(move || {
-            let _ = stdin.write_all(&packet);
+            let sent = stdin
+                .write_all(&packet)
+                .and_then(|()| stdin.write_all(added.as_bytes()));
+            // The start record counts the added bytes before they are sent.
+            if let Err(cause) = sent
+                && !added.is_empty()
+            {
+                eprintln!(
+                    "cm work: the worker closed its standard input before all {} added bytes: {cause}",
+                    added.len()
+                );
+            }
         });
     }
     // A slow reader of cm's stdout holds up the writer alone.
@@ -258,15 +286,24 @@ pub fn ran(
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
+    let mut thread = None;
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
         evidence.read(line);
-        if let Some(id) = session(line, ends) {
-            session_id = Some(id);
+        if let Ok(text) = std::str::from_utf8(line)
+            && let Ok(event) = whole::<Session>(text)
+        {
+            if event.kind.as_deref() == Some("thread.started")
+                && let Some(id) = event.thread_id
+            {
+                thread = Some((id, json_line(line)));
+            } else if let Some(id) = event.session_id {
+                session_id = Some(id);
+            }
         }
-        usage(line)
+        usage(line).map(|meter| (meter, json_line(line)))
     };
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
@@ -316,10 +353,19 @@ pub fn ran(
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
+    let (meter, mut record) = last.unzip();
+    if let Some((id, started)) = thread {
+        session_id = Some(id);
+        record = Some(Value::Array(
+            std::iter::once(started).chain(record).collect(),
+        ));
+    }
     Ok(Run {
         attempt_id,
         status: ran,
-        meter: last,
+        packet_hash,
+        record: record.unwrap_or_default(),
+        meter,
         session_id,
         last_line: line,
         used_tokens,
@@ -371,23 +417,20 @@ fn usage(line: &[u8]) -> Option<Meter> {
     Some(meter)
 }
 
-/// Read apart from [`usage`], since Claude names the session from its first streamed message
-/// and a stopped run may never print its counts.
-fn session(line: &[u8], ends: Ends<'_>) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Line {
-        session_id: Option<String>,
-        r#type: Option<String>,
-        thread_id: Option<String>,
-    }
+/// A stopped run may have named its session without printing any counts.
+#[derive(Deserialize)]
+struct Session {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+}
 
-    let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
-    match line.r#type.as_deref() {
-        Some("thread.started") if matches!(ends, Ends::Draft { .. } | Ends::Review { .. }) => {
-            line.thread_id
-        }
-        _ => line.session_id,
-    }
+fn json_line(line: &[u8]) -> Value {
+    serde_json::from_slice(line).unwrap_or_else(|error| {
+        diagnose(format_args!("could not keep harness JSON: {error}"));
+        Value::Null
+    })
 }
 
 /// A line that is one JSON object and nothing else.
@@ -434,6 +477,8 @@ mod tests {
         let mut run = Run {
             attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(0)),
+            packet_hash: String::new(),
+            record: serde_json::Value::Null,
             meter: None,
             session_id: None,
             used_tokens: false,
@@ -467,6 +512,8 @@ mod tests {
         let mut run = Run {
             attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(256)),
+            packet_hash: String::new(),
+            record: serde_json::Value::Null,
             meter: None,
             session_id: None,
             used_tokens: false,
@@ -586,7 +633,7 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
             }),
             &["result", "reason", "ask"],
         ),
-        // No worker of this cm takes a check card: the claim's intake gives it back before a
+        // The ship script judges a check card, and a worker's claim of one is given back before a
         // schema is written. The arm is here only to keep the match total.
         CardKind::Check => (serde_json::json!({}), &[]),
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
@@ -726,10 +773,9 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         // Unreachable in practice: the claim's intake gives a check claim back.
-        CardKind::Check => Outcome::Invalid(format!(
-            "cm {} has no worker for a check card",
-            env!("CARGO_PKG_VERSION")
-        )),
+        CardKind::Check => {
+            Outcome::Invalid("the ship script judges a check card, not a worker".to_owned())
+        }
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
             match crate::strict::from_slice(&text) {
                 Ok(Judged {

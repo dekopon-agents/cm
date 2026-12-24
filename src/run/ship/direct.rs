@@ -1,16 +1,17 @@
 //! A direct landing, for a repository the settings name direct: the reviewed head's changes put
 //! on main as one commit and pushed without force, then the named workflows' runs on that
-//! commit waited for. A red run lands a revert as a new commit and sends the card back to
-//! its builder. Before each push a note names the commit, so a pass after a crash finds what
-//! landed and never lands it twice. The pull request only carried the review: it is closed once
-//! the runs pass, and stays open after a revert for the builder's next submission.
+//! commit waited for. A red run lands a revert as a new commit and ends in a conflict, as a
+//! queue's failed checks do: the card goes to its merge worker, and no review round is spent.
+//! Before each push a note names the commit, so a pass after a crash finds what landed and
+//! never lands it twice. The pull request only carried the review: it is closed once the runs
+//! pass, and stays open after a revert for the merge that follows.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::forge::{Forge, Pull, State};
-use super::{CLOSED, CONFLICT, End, Halt, MOVED, Pass};
+use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Pass};
 use crate::error::Error;
 use crate::git::{self, Oid, Pushed};
 
@@ -78,23 +79,43 @@ fn reverting(text: &str) -> Option<(&str, Oid, &str)> {
     Some((landed, Oid::parse(revert).ok()?, why))
 }
 
-/// `git merge-tree --write-tree` with `args`: the tree, or `None` for a conflict.
-fn merge_tree(dir: &std::path::Path, args: &[&str]) -> Result<Option<String>, Error> {
-    let mut all = vec!["merge-tree", "--write-tree"];
+/// How a landing main no longer holds ends: the run that failed and the revert.
+fn broken(why: &str, revert: &Oid) -> End {
+    End::Conflict(format!("{BROKEN}{why}; reverted as {revert}"))
+}
+
+/// A merge made in memory.
+pub(in crate::run) struct Merged {
+    /// On a conflict, the files in it hold their conflict markers.
+    pub tree: String,
+    /// The files in conflict, or `None` for a clean merge. Git can report a conflict that is
+    /// in no one file, so an empty list is still a conflict.
+    pub conflict: Option<Vec<String>>,
+}
+
+/// `git merge-tree --write-tree` with `args`.
+pub(in crate::run) fn merged(dir: &std::path::Path, args: &[&str]) -> Result<Merged, Error> {
+    let mut all = vec!["merge-tree", "--write-tree", "--name-only", "--no-messages"];
     all.extend_from_slice(args);
     let out = git::run(dir, &all)?;
-    let first = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .map(str::to_owned);
-    match (out.status.code(), first) {
-        (Some(0), Some(tree)) => Ok(Some(tree)),
-        (Some(1), _) => Ok(None),
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::to_owned);
+    match (out.status.code(), lines.next()) {
+        (Some(code @ (0 | 1)), Some(tree)) => Ok(Merged {
+            tree,
+            conflict: (code == 1).then(|| lines.collect()),
+        }),
         _ => Err(Error::Tool {
             command: format!("git merge-tree --write-tree {}", args.join(" ")),
             why: git::stderr(&out),
         }),
     }
+}
+
+/// The merged tree, or `None` for a conflict.
+fn merge_tree(dir: &std::path::Path, args: &[&str]) -> Result<Option<String>, Error> {
+    let Merged { tree, conflict } = merged(dir, args)?;
+    Ok(conflict.is_none().then_some(tree))
 }
 
 fn tree_of(dir: &std::path::Path, commit: &Oid) -> Result<String, Error> {
@@ -111,17 +132,18 @@ fn holds(dir: &std::path::Path, commit: &Oid, tip: &Oid) -> Result<bool, Error> 
     )
 }
 
-/// One commit of `tree` on `parent`.
-fn commit_tree(
+/// One commit of `tree` on `parents`.
+pub(in crate::run) fn commit_tree(
     dir: &std::path::Path,
     tree: &str,
-    parent: &Oid,
+    parents: &[&Oid],
     message: &str,
 ) -> Result<Oid, Error> {
-    let made = git::git(
-        dir,
-        &["commit-tree", tree, "-p", parent.as_str(), "-m", message],
-    )?;
+    let mut args = vec!["commit-tree", tree, "-m", message];
+    for parent in parents {
+        args.extend(["-p", parent.as_str()]);
+    }
+    let made = git::git(dir, &args)?;
     Oid::parse(&made).map_err(|why| Error::Tool {
         command: "git commit-tree".to_owned(),
         why,
@@ -212,7 +234,7 @@ impl Pass<'_> {
         if let Some((revert, why)) = self.reverted(&landing.landed) {
             let tip = git::remote_tip(self.forge.dir, MAIN)?;
             if holds(self.forge.dir, &revert, &tip)? {
-                return Ok(End::Fix(format!("{why}; reverted as {revert}")));
+                return Ok(broken(&why, &revert));
             }
             return self.revert(&landing, why).await;
         }
@@ -283,7 +305,7 @@ impl Pass<'_> {
                     self.reviewed
                 )));
             }
-            let landed = commit_tree(dir, &tree, &tip, &message)?;
+            let landed = commit_tree(dir, &tree, &[&tip], &message)?;
             self.note(format!(
                 "{LANDING}{} on {MAIN} as {landed} after {tip}",
                 self.reviewed
@@ -388,7 +410,7 @@ impl Pass<'_> {
     }
 
     /// The landing's revert, as a new commit on main's tip, noted, then pushed without force;
-    /// once more if main moved. The card goes back to its builder with `why`.
+    /// once more if main moved. The gate ends in a conflict with `why`.
     async fn revert(&mut self, landing: &Landing, why: String) -> Result<End, Halt> {
         let (dir, landed) = (self.forge.dir, &landing.landed);
         let message = format!("Revert {landed}\n\nThis reverts commit {landed}: {why}.");
@@ -405,11 +427,11 @@ impl Pass<'_> {
                     "{why}, and its revert conflicts with {MAIN} at {tip}: nothing was reverted"
                 )));
             };
-            let revert = commit_tree(dir, &tree, &tip, &message)?;
+            let revert = commit_tree(dir, &tree, &[&tip], &message)?;
             self.note(format!("{REVERTING}{landed} as {revert}: {why}"))
                 .await?;
             if self.push(&revert, &tip)? {
-                return Ok(End::Fix(format!("{why}; reverted as {revert}")));
+                return Ok(broken(&why, &revert));
             }
         }
         Ok(End::Release(format!(

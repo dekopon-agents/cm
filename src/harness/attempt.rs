@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{Ends, Launch, Ran, evidence::Evidence};
 use crate::api::types::{CardKind, EngineRow, Pin};
 use crate::spend::Kit;
-use crate::{Ctx, Error, Id, git, setup, tokens};
+use crate::{Ctx, Error, Id, setup, tokens};
 
 #[derive(Serialize, Deserialize)]
 struct Start {
@@ -28,6 +28,9 @@ struct Start {
     requested: Option<EngineRow>,
     pins: Vec<Pin>,
     packet_sha256: String,
+    /// The bytes sent after the packet. Absent from a record an older cm wrote.
+    #[serde(default)]
+    added_bytes: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,7 +113,7 @@ fn requested(kit: &Kit) -> EngineRow {
     }
 }
 
-pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option<Attempt> {
+pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> Option<Attempt> {
     let (stage, requested, pins) = match ends {
         Ends::WithResult {
             generation,
@@ -164,7 +167,8 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option
             stage,
             requested,
             pins: pins.to_vec(),
-            packet_sha256: git::sha256(packet),
+            packet_sha256: packet_sha256.to_owned(),
+            added_bytes: Some(ends.added().len()),
         };
         start.publish(root()?)
     };
@@ -337,7 +341,8 @@ mod tests {
             },
             requested: None,
             pins: vec![],
-            packet_sha256: git::sha256(b"packet"),
+            packet_sha256: crate::git::sha256(b"packet"),
+            added_bytes: Some(0),
         }
         .publish(root.to_owned())
         .unwrap()
@@ -356,6 +361,18 @@ mod tests {
         assert_eq!(read[0].start.attempt, attempt.id);
         assert!(read[0].ended_at.is_some());
         assert!(matches!(read[0].status, Status::Held));
+    }
+
+    #[test]
+    fn a_start_from_before_the_added_count_still_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("{}.start", draft(root.path()).id));
+        let mut start: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let count = start.as_object_mut().unwrap().remove("added_bytes");
+        assert_eq!(count, Some(0.into()));
+        fs::write(&path, start.to_string()).unwrap();
+        assert_eq!(rows(root.path()).unwrap()[0].start.added_bytes, None);
     }
 
     #[test]

@@ -1,0 +1,105 @@
+name: Queue Dependabot patches
+
+# Puts a Cargo pull request from Dependabot in the merge queue once CI passed on it, when every
+# crate it updates moves a patch. The queue's own checks decide whether it merges. A minor or major
+# update waits for a person. So does every GitHub Actions update: it changes a file under
+# .github/workflows/, which the release App has no permission to change.
+#
+# workflow_run, because a run Dependabot starts gets no Actions secrets and this one does. It runs
+# from main, and never checks out the pull request's code. The built-in GITHUB_TOKEN cannot add to a
+# merge queue, so the release App does.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  queue:
+    name: queue a patch
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    env:
+      HEAD: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # An answer of "not this one" leaves `id` empty, and the run passes.
+      - name: Find Dependabot's pull request and its signed commit
+        id: pull
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD/pulls" > "$RUNNER_TEMP/pulls.json"
+          id=$(jq -r '[.[] | select(.state == "open" and .base.ref == "main" and .head.sha == env.HEAD
+            and .user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/cargo/")))
+            | .node_id] | first // empty' "$RUNNER_TEMP/pulls.json")
+          if [[ -z $id ]]; then
+            echo "::notice::$HEAD is not the head of an open Cargo pull request from Dependabot into main"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD" > "$RUNNER_TEMP/commit.json"
+          signed=$(jq '.author.login == "dependabot[bot]" and .commit.verification.verified == true' \
+            "$RUNNER_TEMP/commit.json")
+          if [[ $signed != true ]]; then
+            echo "::notice::$HEAD is not a commit by Dependabot with a verified signature, so it waits for a person"
+            exit 0
+          fi
+          jq -r .commit.message "$RUNNER_TEMP/commit.json" > "$RUNNER_TEMP/message"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - if: steps.pull.outputs.id != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - if: steps.pull.outputs.id != ''
+        run: rustup toolchain install
+      - if: steps.pull.outputs.id != ''
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}
+          save-if: false
+      - name: Ask whether it is only patches
+        id: only
+        if: steps.pull.outputs.id != ''
+        shell: bash
+        run: |
+          patches=$(cargo run --locked --quiet -p cm-ci -- dependabot-patch < "$RUNNER_TEMP/message")
+          echo "$HEAD is only patches: $patches"
+          echo "patches=$patches" >> "$GITHUB_OUTPUT"
+      # The token is minted once nothing more is built.
+      - id: queue-token
+        if: steps.only.outputs.patches == 'yes'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          owner: dekopon-agents
+          repositories: cm
+          permission-contents: write
+          permission-pull-requests: write
+      # GitHub refuses when the pull request's head is no longer the commit that was checked.
+      - name: Put it in the merge queue
+        if: steps.only.outputs.patches == 'yes'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.queue-token.outputs.token }}
+          PULL: ${{ steps.pull.outputs.id }}
+        run: |
+          # shellcheck disable=SC2016 # the query's own variables
+          gh api graphql -f pull="$PULL" -f head="$HEAD" -f query='
+            mutation($pull: ID!, $head: GitObjectID!) {
+              enqueuePullRequest(input: {pullRequestId: $pull, expectedHeadOid: $head}) {
+                mergeQueueEntry { position state }
+              }
+            }'

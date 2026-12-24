@@ -34,6 +34,7 @@ use crate::plan::{call, with};
 use crate::spawn::Class;
 
 mod above;
+mod condition;
 mod deploy;
 mod paths;
 mod state;
@@ -98,8 +99,11 @@ pub(super) struct Release {
     chart_tag_prefix: Option<String>,
     /// Names of jobs in the runs for the new tags that must all succeed.
     jobs: Vec<String>,
-    /// The head branch of a pull request that counts starts with this.
+    /// The head branch of a card's pull request starts with this.
     card_prefix: String,
+    /// A pull request counts as a card's does when its head branch starts with one of these.
+    #[serde(default)]
+    also_counts: Vec<String>,
     /// The paths a card must change to count here. Left out, every card counts.
     paths: Option<Paths>,
     /// A file holding a Slack incoming webhook's address.
@@ -111,6 +115,14 @@ pub(super) struct Release {
     deploy: Option<deploy::Settings>,
 }
 
+impl Release {
+    /// Whether a pull request merged from `branch` counts toward a release.
+    fn counts(&self, branch: &str) -> bool {
+        branch.starts_with(&self.card_prefix)
+            || (self.also_counts.iter()).any(|prefix| branch.starts_with(prefix))
+    }
+}
+
 fn default_floor() -> String {
     FLOOR.to_owned()
 }
@@ -120,8 +132,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
         problems.push("Move the bare [release] table under [release.<name>].".to_owned());
         return Vec::new();
     }
+    let rows: BTreeSet<String> = table.keys().cloned().collect();
     let mut entries: Vec<Release> = Vec::new();
-    for (name, value) in table {
+    for (name, mut value) in table {
         if name.is_empty()
             || !name
                 .bytes()
@@ -130,6 +143,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
             problems.push(format!(
                 "invalid release name {name:?}: use lowercase letters, digits and '-'"
             ));
+        }
+        if let Some(deploy) = value.get_mut("deploy").and_then(toml::Value::as_table_mut) {
+            problems.extend(deploy::retired(&name, deploy));
         }
         let mut s = match value.try_into::<Release>() {
             Ok(s) => s,
@@ -141,6 +157,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
                 continue;
             }
         };
+        if let Some(deploy) = &s.deploy {
+            problems.extend(deploy.problems(&name, &rows));
+        }
         for other in entries
             .iter()
             .filter(|o| o.repository.eq_ignore_ascii_case(&s.repository))
@@ -802,6 +821,12 @@ enum Tags {
 }
 
 impl Tags {
+    fn core(&self) -> &str {
+        match self {
+            Self::Core([core]) | Self::WithChart([core, _]) => core,
+        }
+    }
+
     fn names(&self) -> &[String] {
         match self {
             Self::Core(tags) => tags,
@@ -1129,7 +1154,7 @@ impl fmt::Display for Problem {
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
             Self::Unreached(commit) => write!(
                 f,
-                "neither the newest release's commit {commit} nor its parent is on main's \
+                "neither the release's commit {commit} nor its parent is on main's \
                  first-parent line within {} commits",
                 PAGES * 100
             ),
@@ -1152,7 +1177,7 @@ struct Line {
 
 struct Commit {
     oid: String,
-    /// It landed a card, and no later commit reverted that landing.
+    /// It landed a card, or a pull request that counts as one, and no later commit reverted it.
     card: bool,
 }
 
@@ -1217,15 +1242,35 @@ struct Node {
 }
 
 impl Node {
-    /// Whether it merged a pull request into `main` from a branch that starts with `prefix`.
-    fn merged(&self, prefix: &str) -> bool {
-        self.associated_pull_requests.nodes.iter().any(|pull| {
-            pull.merge_commit
-                .as_ref()
-                .is_some_and(|m| m.oid == self.oid)
-                && pull.base_ref_name == MAIN
-                && pull.head_ref_name.starts_with(prefix)
-        })
+    /// The branches it merged a pull request into `main` from.
+    fn merged(&self) -> impl Iterator<Item = &str> {
+        self.associated_pull_requests
+            .nodes
+            .iter()
+            .filter(|pull| {
+                pull.merge_commit
+                    .as_ref()
+                    .is_some_and(|m| m.oid == self.oid)
+                    && pull.base_ref_name == MAIN
+            })
+            .map(|pull| pull.head_ref_name.as_str())
+    }
+}
+
+/// The commits reverted by those seen so far, on a line walked newest first.
+#[derive(Default)]
+struct Reverted(BTreeSet<String>);
+
+impl Reverted {
+    /// Whether `node` still stands. One that does reverts what its message says; one that was
+    /// itself reverted is known by now, and reverts nothing.
+    fn stands(&mut self, node: &Node) -> bool {
+        let stands = !self.0.contains(&node.oid);
+        if stands {
+            self.0
+                .extend(paths::reverts(&node.message).map(str::to_owned));
+        }
+        stands
     }
 }
 
@@ -1529,12 +1574,12 @@ impl Gh<'_> {
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
     /// the line has it and otherwise its parent. A commit counts as a card when it merged a pull
-    /// request whose head branch starts with `prefix`, or ship landed it directly, and no later
-    /// commit on the way reverted it. `known` keeps the commits read, for the next pass.
+    /// request whose head branch counts for `s`, or ship landed it directly, and no later commit
+    /// on the way reverted it. `known` keeps the commits read, for the next pass.
     fn line(
         &self,
         tag: &str,
-        prefix: &str,
+        s: &Release,
         known: &mut BTreeMap<String, Node>,
     ) -> Result<Line, Problem> {
         let (owner, name) = self
@@ -1572,19 +1617,16 @@ impl Gh<'_> {
         let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
         let mut pages = 1;
         let mut commits = Vec::new();
-        let mut reverted = BTreeSet::new();
+        let mut reverted = Reverted::default();
         loop {
             known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
             while at != tag && parent.as_deref() != Some(at.as_str()) {
                 let Some(node) = known.get(&at) else {
                     break;
                 };
-                // Newest first, so a revert that was itself reverted is known by now.
-                if !reverted.contains(&at) {
-                    reverted.extend(paths::reverts(&node.message).map(str::to_owned));
-                }
-                let card = (node.merged(prefix) || paths::landed(&node.message))
-                    && !reverted.contains(&at);
+                let card = reverted.stands(node)
+                    && (node.merged().any(|branch| s.counts(branch))
+                        || paths::landed(&node.message).is_some());
                 let next = node.parents.nodes.first().ok_or_else(unreached)?;
                 commits.push(Commit {
                     oid: std::mem::replace(&mut at, next.oid.clone()),
@@ -1731,6 +1773,13 @@ struct Store<'a> {
     kept: Kept,
 }
 
+impl Kept {
+    /// The tags of the newest release that was ready: only a release ends with its tags.
+    fn ready(&self) -> Option<&Tags> {
+        self.ended.iter().rev().find_map(|e| e.tags.as_ref())
+    }
+}
+
 impl Store<'_> {
     fn save(&mut self) -> Result<(), Problem> {
         self.file
@@ -1875,11 +1924,30 @@ struct Found<'a> {
     charted: Option<Version>,
 }
 
-/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+/// Keeps that the loop runs cm `running`, for every row whose deploy names its client. Called
+/// before a pass starts a worker, so no version that started one is missed.
+pub(super) fn ran(rows: &[Release], files: &mut state::Files, running: Version) {
+    let Some(deploys) = &mut files.deploys else {
+        return;
+    };
+    let names_client = |row: &&Release| {
+        let deploy = row.deploy.as_ref();
+        deploy.and_then(deploy::Settings::client_row).is_some()
+    };
+    for row in rows.iter().filter(names_client) {
+        if let Err(error) = deploy::ran(deploys, &row.name, running) {
+            tracing::info!("cm run: deploy: {}: {error}", row.repository);
+        }
+    }
+}
+
+/// One pass of the loop: which it is, counted from its start, how long it waits between them, and
+/// the cm that makes it.
 #[derive(Clone, Copy)]
 pub(super) struct Tick {
     pub(super) pass: u64,
     pub(super) every: Duration,
+    pub(super) running: Version,
 }
 
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
@@ -1898,12 +1966,13 @@ impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
-    /// Returns where both stand.
+    /// `rows` are every release in the settings. Returns where both stand.
     pub(super) async fn pass(
         &mut self,
         tick: Tick,
         epoch: &Id,
         settings: &Release,
+        rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
     ) -> Row {
@@ -1939,21 +2008,32 @@ impl Releaser {
         };
         tell(settings, &mut store).await;
         let release = Report {
-            failed: store.failed().map(|e| stuck::Failed {
+            failed: Vec::from_iter(store.failed().map(|e| stuck::Failed {
                 version: e.version.to_string(),
                 what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
                 at: e.at,
-            }),
+            })),
+            waits: None,
             stood,
             version: version.map(|v| v.to_string()),
         };
         let mut deploy_report = None;
         if let Some(file) = &mut files.deploys {
-            // The newest release that was ready: only a release ends with its tags.
-            let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
-            let pass = self
-                .deployer
-                .pass(tick, epoch, settings, dir, released, file);
+            let kept = store.kept;
+            let client = (settings.deploy.as_ref()).and_then(deploy::Settings::client_row);
+            let newest = deploy::Newest {
+                released: kept.ready(),
+                row: client.and_then(|name| rows.iter().find(|row| row.name == name)),
+                client: client
+                    .and_then(|row| files.releases.get(row))
+                    .and_then(|row| {
+                        Some(deploy::Tagged {
+                            repository: &row.repository,
+                            tag: row.ready()?.core(),
+                        })
+                    }),
+            };
+            let pass = self.deployer.pass(tick, epoch, settings, dir, newest, file);
             deploy_report = pass.await;
         }
         Row {
@@ -2050,7 +2130,7 @@ impl Releaser {
             store.save()?;
         }
         let tag = gh.peel(&newest_tag.object)?;
-        let line = gh.line(&tag, &s.card_prefix, &mut self.known)?;
+        let line = gh.line(&tag, s, &mut self.known)?;
         // The commit to release, then with `paths` those above it, where its floor may be.
         let (cards, from) = match &s.paths {
             Some(paths) => {

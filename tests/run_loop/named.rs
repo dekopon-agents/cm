@@ -63,7 +63,8 @@ logs = 'logs/ship'
         &format!(
             r#"
 case "$(cat)" in
-    review|preflight) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
+    # The review judges a pull request, so its change follows the packet.
+    preflight|review*"diff --git a/source b/source"*) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
     build) echo '{{"ask":"test worker finished"}}' > .cm/result.json ;;
     bug) echo '{{"result":"none"}}' > .cm/result.json ;;
     work) {} ;;
@@ -203,10 +204,14 @@ esac
         .env("ACCEPTED", &scene.accepted)
         .env("CM_SHIP_MINUTE_MS", "200");
     let runner = rig.run_with_args(command, "1", &["--card", "A", "--card", "B"]);
-    until(|| {
-        (requests(&api, "/result").len() == 5 || !requests(&api, "/release").is_empty())
-            .then_some(())
-    });
+    // Each worker now delivers its run before reporting. Bound the wait for
+    // each step, including the build's ask, across the six sequential starts.
+    for completed in 1..=steps.len() {
+        until(|| {
+            let reports = requests(&api, "/result").len() + requests(&api, "/asks").len();
+            (reports >= completed || !requests(&api, "/release").is_empty()).then_some(())
+        });
+    }
     let releases = requests(&api, "/release");
     assert!(
         releases.is_empty(),
@@ -523,6 +528,11 @@ sessions = "sessions"
 harness = "codex-exec"
 model = "model-j"
 effort = "medium"
+[prices.model-j]
+input = 2
+cached_input = 0
+cache_write = 0
+output = 0
 [release]
 repository = "o/r"
 every = 1
@@ -547,7 +557,11 @@ card_prefix = "card/"
     assert_eq!(requests(&api, "/asks").len(), 1, "{:?}", text(&out));
     assert_ne!(fs::read(token).unwrap(), before);
     assert!(!rig.path("home/gh-called").exists());
-    for req in api.requests() {
+    let sent = requests(&api, "/runs");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].json()["card"], "A");
+    for req in api.workflow() {
         assert!(
             matches!(
                 req.path.as_str(),
@@ -625,17 +639,14 @@ fn a_person_only_epoch_still_reads_the_board() {
 }
 
 #[test]
-fn reloading_cannot_drop_the_epoch_lock_between_named_passes() {
+fn a_refresh_cannot_drop_the_epoch_lock_between_named_passes() {
     let rig = Rig::new();
     let api = rig.basic(vec![]).serve();
     let out = rig
-        .run_with_args(
-            rig.cmd(&api),
-            "1",
-            &["--card", "A", "--reload-from", "work"],
-        )
+        .run_with_args(rig.cmd(&api), "1", &["--card", "A", "--refresh-from-brew"])
         .output();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(text(&out).1.contains("cannot be used with"), "{out:?}");
     assert!(api.requests().is_empty());
 }
 
@@ -847,6 +858,75 @@ fn no_queue_releases_without_pausing_ship() {
             .unwrap()
             .contains("has no merge queue")
     );
+}
+
+/// The loop's ship worker judges a check in a repository with no merge queue: an accept that
+/// names no merge.
+#[test]
+fn a_check_card_is_judged_on_the_ship_lane() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    ship::checkout_origin(&rig, "o/r.git");
+    let state = rig.basic(vec![lane("ship", &["A~check~1"], 1, 0)]);
+    let pull = json!({"id":"PR","state":"OPEN","mergeable":"MERGEABLE","baseRefName":"main",
+        "headRefOid":state.base,"isMergeQueueEnabled":false,"mergeCommit":null,
+        "mergeQueueEntry":null,"timelineItems":{"nodes":[]}});
+    let pull = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+    let checks = json!([{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]);
+    let gh = format!(
+        "case \"$1 $2\" in\n'pr checks') echo '{checks}' ;;\n'api graphql') echo '{pull}' ;;\n*) echo '[[]]' ;;\nesac"
+    );
+    tool(&rig.path("bin"), "gh", &gh);
+    let api = StandIn::start(move |req, _| {
+        if req.path.contains("/cards/") {
+            return ship::gate("A~check~1");
+        }
+        if req.path.ends_with("/claims") {
+            let (status, reply) = ship::ship_claim("A~check~1", "check", "o/r", &state.base);
+            let mut reply: Value = serde_json::from_str(&reply).unwrap();
+            reply["card_kind"] = json!("check");
+            return (status, reply.to_string());
+        }
+        if req.path.ends_with("/result") {
+            let judged = json!({"kind":"judged","card":"A~check~1","verdict":"accept"});
+            let written = json!({"repeated":false,"receipt":judged,"opened":[]});
+            return (200, written.to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let results = calls(&api, "/result", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        results[0].json(),
+        json!({"kind":"verdict","verdict":"accept","findings":[]}),
+        "{log}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(requests(&api, "/faults").is_empty(), "{log}");
+}
+
+/// A named run says why a card on a script lane it doesn't run is blocked, and not that the
+/// lane's settings are missing, which would start nothing.
+#[test]
+fn a_named_card_on_a_second_script_lane_says_what_to_change() {
+    let rig = Rig::new();
+    script_lane(&rig, "gates");
+    let state = rig.basic(vec![lane("gates", &["A~check~1"], 1, 0)]);
+    let mut gate = card("A~check~1", "gates");
+    gate["subject"] = json!("A");
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([gate])),
+        DEMAND => (200, state.demand.to_string()),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(
+        log.contains("name ship as the lane of its gates") && !log.contains("missing [lanes"),
+        "{log}"
+    );
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
 }
 
 #[test]

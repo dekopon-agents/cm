@@ -145,7 +145,7 @@ fn serve_with_workers(state: Api, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec
 impl Rig {
     /// Settings that start adjudicators for `demo` and no lane workers.
     fn adjudicating(&self, run: &str) {
-        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, "");
+        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, PRICE);
     }
 
     /// As [`Rig::adjudicating`], with the `codex-exec` command and more settings.
@@ -403,6 +403,61 @@ fn spent(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
+/// The epoch's kit is a root kit like a lane's: an alias or a model with no price starts no
+/// adjudicator, and the lanes go on.
+#[test]
+fn an_epoch_kit_needs_a_full_claude_id_and_a_price() {
+    let row =
+        "[prices.claude-opus-5-5]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
+    let alias = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: model opus is not \
+                 a full Claude model ID: write it in full, such as claude-opus-5-6)";
+    let unpriced = "cm run: adjudicate held (settings: [adjudicate.epochs.demo]: \
+                    model claude-opus-5-5 has no [prices] row)";
+    for (model, price, held) in [
+        ("opus", row, Some(alias)),
+        ("claude-opus-5-5", "", Some(unpriced)),
+        ("claude-opus-5-5", row, None),
+    ] {
+        let rig = Rig::new();
+        create(&rig.path("home/.claude-example"));
+        let more = [
+            r#"claude-print = ["adjudicator", "{model}", "{effort}"]"#,
+            PRICES,
+            price,
+            &rig.lane_settings("build", ""),
+        ]
+        .join("\n");
+        rig.adjudicating_with("", r#"["harness", "{model}", "{effort}"]"#, &more);
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        let kit = "harness = \"codex-exec\"\nmodel = \"model-j\"";
+        assert!(settings.contains(kit), "{settings}");
+        rig.settings(&settings.replace(
+            kit,
+            &format!("harness = \"claude-print\"\nprofile = \"example\"\nmodel = {model:?}"),
+        ));
+        let lanes = vec![lane("build", &["card-1"], 1, 0)];
+        let (api, _) = serve_with_workers(rig.basic(lanes), vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 1);
+        match held {
+            Some(_) => {
+                calls(&api, "/health", 3);
+            }
+            None => {
+                until(|| (!rig.sessions().is_empty()).then_some(()));
+            }
+        }
+        let log = text(&runner.stop()).1;
+        match held {
+            Some(held) => {
+                assert!(rig.sessions().is_empty(), "{log}");
+                assert_eq!(log.matches(held).count(), 1, "{held}: {log}");
+            }
+            None => assert!(!log.contains("adjudicate held (settings"), "{log}"),
+        }
+    }
+}
+
 #[test]
 fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     let rig = Rig::new();
@@ -431,9 +486,23 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     assert!(!args.contains("--output"), "{args}");
     assert!(read(&folder, "prompt-seen").contains(SKILL));
 
+    let run = requests(&api, "/runs")
+        .into_iter()
+        .find(|req| req.method == "POST")
+        .unwrap();
+    assert_eq!(bearer(&run), token.trim());
+    let why: toml::Table = toml::from_str(posted.json()["why"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        run.json()["packet_hash"],
+        why["provenance"]["packet_sha256"].as_str().unwrap()
+    );
+    assert_eq!(run.json()["generation"], 3);
+    assert_eq!(run.json()["record"], record["record"]);
     let rows = attempts(&rig.path("state"));
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
+    assert_eq!(run.json()["id"], row["attempt"]);
+    assert_eq!(run.json()["pins"], row["pins"]);
     assert_eq!(row["stage"], "adjudication");
     assert_eq!(row["launch"], launch.as_str());
     assert_eq!(row["generation"], 3);
@@ -558,6 +627,17 @@ fn spend_recorded_during_the_gauge_read_holds_the_start() {
 }
 
 #[test]
+fn an_interrupt_during_the_last_spend_read_starts_no_session() {
+    let rig = Rig::new();
+    rig.adjudicating("spend_limit_usd = 5000");
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    // The pass, the yield before its gauge read, then the yield after it.
+    let log = spend::interrupt_during_read(&rig, &api, 3);
+    assert!(rig.path("home/gauge-calls").exists(), "{log}");
+    assert!(rig.sessions().is_empty(), "{log}");
+}
+
+#[test]
 fn another_epoch_s_stalled_starts_on_the_same_card_count_for_nothing_here() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 2");
@@ -631,6 +711,32 @@ fn sha256(text: &str) -> String {
 }
 
 #[test]
+fn a_retry_after_session_cleanup_still_uses_the_adjudication_grant() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    let state = rig.basic(vec![]);
+    let file = rig.path("state/cm/spend.jsonl");
+    create(file.parent().unwrap());
+    let line = json!({"epoch":"demo","card":YIELD,"lane":"adjudicate","launch":"previous","ended_at":42,
+        "delivery":{"id":"1234567890abcdef1234567890abcdef","generation":1,"client_version":"previous","packet_hash":"hash"}});
+    fs::write(file, format!("{line}\n")).unwrap();
+    let api = StandIn::start(move |req, _| {
+        if req.path == YIELDS {
+            return (200, json!({"yields":[]}).to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let sent = calls(&api, "/runs", 1);
+    calls(&api, "/health", 1);
+    runner.stop();
+    let grant = claims(&bearer(&sent[0]));
+    assert_eq!(grant["scope"], "adjudicate");
+    assert_eq!(grant["epoch"], "demo");
+    assert!(!rig.path("tokens/demo/adjudicate.jwt").exists());
+}
+
+#[test]
 fn two_empty_usage_refusals_hold_the_account_without_escalating() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 2");
@@ -683,7 +789,8 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
 #[test]
 fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
     let rig = Rig::new();
-    rig.adjudicating_with("", r#"["harness"]"#, &rig.lane_settings("build", ""));
+    let more = [PRICES, PRICE, &rig.lane_settings("build", "")].concat();
+    rig.adjudicating_with("", r#"["harness"]"#, &more);
     fs::write(rig.path("home/event"), refusals::CODEX).unwrap();
     tool(
         &rig.path("bin"),
@@ -718,7 +825,9 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 1");
     create(&rig.path("home/.claude-blue"));
-    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("codex-exec", "claude-print")
+        .replace("model-j", "claude-model-j");
     rig.settings(&(settings + "\nprofile = 'blue'\n"));
     fs::write(rig.path("home/event"), refusals::paid_claude()).unwrap();
     tool(
@@ -741,7 +850,9 @@ fn a_claude_adjudicator_runs_without_the_file_diff_watcher() {
     let rig = Rig::new();
     rig.adjudicating("");
     create(&rig.path("home/.claude-blue"));
-    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("codex-exec", "claude-print")
+        .replace("model-j", "claude-model-j");
     rig.settings(&(settings + "\nprofile = 'blue'\n"));
     tool(
         &rig.path("bin"),
@@ -794,7 +905,7 @@ fn five_hour_ceiling_holds_adjudication() {
 
 /// Sessions that say which profile they got, for a kit listing `one` and then `two`.
 fn listing(rig: &Rig, more: &str) {
-    rig.adjudicating_with("", r#"["unused"]"#, more);
+    rig.adjudicating_with("", r#"["unused"]"#, &format!("{PRICES}{more}"));
     tool(
         &rig.path("bin"),
         "adjudicator",
@@ -808,7 +919,8 @@ fn listing(rig: &Rig, more: &str) {
             "[harnesses]",
             "[harnesses]\nclaude-print = [\"adjudicator\"]",
         )
-        .replace("harness = \"codex-exec\"", "harness = \"claude-print\"");
+        .replace("harness = \"codex-exec\"", "harness = \"claude-print\"")
+        .replace("model = \"model-j\"", "model = \"claude-model-a\"");
     rig.settings(&(settings + "profiles = ['one', 'two']\n"));
 }
 
@@ -845,7 +957,7 @@ fn a_pass_with_a_card_and_a_yield_reads_each_account_once_before_any_start() {
         ("['two']", "['one', 'three']", ["one", "two"]),
     ] {
         let rig = Rig::new();
-        rig.configure(&[("build", "claude-print", "model-b", "low")]);
+        rig.configure(&[("build", "claude-print", "claude-model-b", "low")]);
         let build = rig.lane_settings("build", &format!("profiles = {lane_lists}"));
         listing(&rig, &build);
         create(&rig.path("home/.claude-three"));

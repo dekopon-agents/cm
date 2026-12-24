@@ -40,8 +40,8 @@ headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
 [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
 actor { login } beforeCommit { statusCheckRollup { contexts(first: 100, after: $cursor) { \
 pageInfo { hasNextPage endCursor } nodes { __typename \
-... on CheckRun { name conclusion isRequired(pullRequestNumber: $number) } \
-... on StatusContext { context state isRequired(pullRequestNumber: $number) } \
+... on CheckRun { name conclusion detailsUrl isRequired(pullRequestNumber: $number) } \
+... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $number) } \
 } } } } } } } } } }";
 
 const ENQUEUE: &str = "mutation Enqueue($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: \
@@ -97,9 +97,42 @@ pub struct Removal {
     pub reason: Option<String>,
     pub actor: Option<Login>,
     before_commit: Option<Group>,
-    /// Required failures across all pages of the queue's merge commit.
+    /// Each required check that ended without passing, across all pages of the queue's merge
+    /// commit.
     #[serde(skip)]
-    pub failures: Vec<String>,
+    unpassed: Vec<Ended>,
+}
+
+/// A required check that ended without passing on the queue's merge.
+#[derive(Clone)]
+pub struct Ended {
+    pub name: String,
+    /// In the forge's words: `FAILURE`, `TIMED_OUT`, `CANCELLED`.
+    state: String,
+    /// Where it ran, when the forge says: an Actions check's is its job's, under its run's.
+    address: Option<String>,
+}
+
+impl Ended {
+    /// What the note of a head's one more entry says of it, so a reader of the notes counts
+    /// which checks fail by chance and can open the run.
+    pub fn told(&self) -> String {
+        let Self { name, state, .. } = self;
+        match &self.address {
+            Some(address) => format!("{name} {state} at {address}"),
+            None => format!("{name} {state}"),
+        }
+    }
+}
+
+/// What the required checks on the queue's merge say of a removal.
+pub enum Cause {
+    /// Those that failed.
+    Failed(Vec<Ended>),
+    /// None failed, and at least one timed out or was cancelled.
+    Late(Vec<Ended>),
+    /// They don't say.
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,11 +166,13 @@ enum Context {
     CheckRun {
         name: String,
         conclusion: Option<String>,
+        details_url: Option<String>,
         is_required: bool,
     },
     StatusContext {
         context: String,
         state: String,
+        target_url: Option<String>,
         is_required: bool,
     },
 }
@@ -154,21 +189,44 @@ impl Removal {
         let group = self.before_commit.as_ref()?;
         Some(&group.status_check_rollup.as_ref()?.contexts)
     }
+
+    pub fn cause(&self) -> Cause {
+        let named = || (self.unpassed.iter()).filter(|c| !c.name.trim().is_empty());
+        let failed: Vec<_> = named().filter(|c| c.state == "FAILURE").cloned().collect();
+        if !failed.is_empty() {
+            return Cause::Failed(failed);
+        }
+        let late = |c: &Ended| c.state == "TIMED_OUT" || c.state == "CANCELLED";
+        if named().next().is_none() || !self.unpassed.iter().all(late) {
+            return Cause::Unknown;
+        }
+        Cause::Late(named().cloned().collect())
+    }
 }
 
 impl Context {
-    fn failure(&self) -> Option<String> {
+    /// A required check that ended without passing.
+    fn unpassed(&self) -> Option<Ended> {
         match self {
             Self::CheckRun {
                 name,
                 conclusion: Some(state),
+                details_url: address,
                 is_required: true,
             }
             | Self::StatusContext {
                 context: name,
                 state,
+                target_url: address,
                 is_required: true,
-            } if state == "FAILURE" && !name.trim().is_empty() => Some(name.clone()),
+            } => match state.as_str() {
+                "SUCCESS" | "NEUTRAL" | "SKIPPED" | "PENDING" | "EXPECTED" => None,
+                _ => Some(Ended {
+                    name: name.clone(),
+                    state: state.clone(),
+                    address: address.clone().filter(|a| !a.is_empty()),
+                }),
+            },
             _ => None,
         }
     }
@@ -564,14 +622,14 @@ impl Forge<'_> {
     /// Keep the latest pull state, but never combine checks from different removals.
     pub fn pull(&self) -> Result<Pull, Failed> {
         let mut pull = self.read_pull(None)?;
-        let mut failures = Vec::new();
+        let mut unpassed = Vec::new();
         let mut cursors = std::collections::HashSet::new();
         while let Some(removal) = pull.timeline_items.nodes.last_mut()
             && let Some(checks) = removal.queue_checks()
         {
-            failures.extend(checks.nodes.iter().flatten().filter_map(Context::failure));
+            unpassed.extend(checks.nodes.iter().flatten().filter_map(Context::unpassed));
             if !checks.page_info.has_next_page {
-                removal.failures = failures;
+                removal.unpassed = unpassed;
                 break;
             }
             let cursor = checks.page_info.end_cursor.as_deref().ok_or_else(|| {
@@ -619,7 +677,8 @@ impl Forge<'_> {
     }
 
     /// The required checks reported so far on the pull request's head. `gh pr checks` exits
-    /// 8 while one is pending and 1 when one failed, printing the list either way.
+    /// 8 while one is pending and 1 when one failed, printing the list either way. A head just
+    /// pushed, or one that conflicts with its base, can have no check of any kind yet.
     pub fn checks(&self) -> Result<Vec<Check>, Failed> {
         let number = self.number.to_string();
         let args = [
@@ -638,7 +697,9 @@ impl Forge<'_> {
         match out.status.code() {
             Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
             _ if said.contains("HTTP 401") => Err(Failed::Auth(format!("{command}: {said}"))),
-            _ if said.contains("no required checks") => Ok(Vec::new()),
+            _ if said.contains("no required checks") || said.contains("no checks reported") => {
+                Ok(Vec::new())
+            }
             Some(0 | 1 | 8) => read(&String::from_utf8_lossy(&out.stdout), "gh pr checks"),
             _ => Err(Failed::Other(format!("{command}: {said}"))),
         }

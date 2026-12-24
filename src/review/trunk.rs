@@ -9,7 +9,10 @@ use super::Failure;
 use crate::Error;
 use crate::git::{self, Oid};
 
-pub(super) const CAP: usize = 120_000;
+pub(crate) const CAP: usize = 120_000;
+
+/// What the reader does with the text, ahead of it.
+const USE: &str = "This is the change's diff and every touched file that fit, whole and line-numbered at the head. Read it first, cite it directly, and don't fetch the diff again. For anything else, read in batches: several files or ranges in one tool call. The files that didn't fit are listed at the end.";
 
 #[derive(Debug)]
 pub enum Refusal {
@@ -114,7 +117,7 @@ fn block(title: &str, language: &str, body: &str) -> String {
     format!("### {title}\n\n{fence}{language}\n{body}{fence}\n\n")
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     dir: &Path,
     base: &Oid,
     head: &Oid,
@@ -139,7 +142,7 @@ pub(super) fn build(
     }
     let patch = std::str::from_utf8(&bytes).map_err(|e| Refusal::Encoding("diff", e))?;
     let mut out = format!(
-        "## Trunk\n\nRaw source at `{head}`. The round's diff, then whole files touched by `{whole}`, line-numbered at the head.\n\n"
+        "{USE}\n\n## Trunk\n\nRaw source at `{head}`. The round's diff, then whole files touched by `{whole}`, line-numbered at the head.\n\n"
     );
     out.push_str(&block(
         &format!("Diff: `git diff {spec}` ({} B)", bytes.len()),
@@ -283,6 +286,7 @@ mod tests {
         let head = change(&dir, "big", "æ\n".repeat(100).as_bytes());
         let trunk = |cap| build(&dir, &base, &head, None, cap).unwrap();
         let all = trunk(CAP);
+        assert!(all.starts_with(USE));
         assert_eq!(trunk(all.len()), all);
         assert!(all.contains("   100\tæ\n"));
         let limited = trunk(all.len() - 1);

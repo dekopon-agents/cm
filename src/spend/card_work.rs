@@ -1,4 +1,4 @@
-//! Compare the local runs for a work card with what shipped.
+//! Compare the runs for a work card with what shipped.
 
 mod history;
 
@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use self::history::{History, Kind};
-use super::Record;
+use super::{Reader, Run, Sources, runs};
 use crate::api::{
     self,
-    types::{CardLine, Logged, StateWord, VerbWord},
+    types::{CardLine, StateWord, VerbWord},
 };
 use crate::id::same;
 use crate::plan::{self, call, with};
@@ -30,11 +30,9 @@ struct Totals<N = u64> {
 }
 
 impl Totals {
-    fn add(&mut self, record: &Record) {
+    fn add(&mut self, record: &Run) {
         self.runs += 1;
-        if let Some(usage) = &record.usage {
-            self.output_tokens += usage.output_tokens;
-        }
+        self.output_tokens += record.output_tokens.unwrap_or_default();
         match record.cost_usd {
             Some(price) => *self.cost_usd.get_or_insert(0.) += price,
             None => self.unknown += 1,
@@ -251,48 +249,6 @@ async fn select(
     Ok(cards)
 }
 
-/// What `cm card work` charges a card: its runs and their list-price dollars, `None` when
-/// no run of it was priced.
-pub(crate) struct Charged {
-    pub runs: u64,
-    pub cost_usd: Option<f64>,
-}
-
-/// What `cm card work` charges each of `cards` in `epoch`, from this machine's run records,
-/// each run attributed as it attributes them. Keyed by the card's lowercase id.
-pub(crate) fn charged(
-    epoch: &Id,
-    board: &[CardLine],
-    events: &[Logged],
-    cards: &[&str],
-) -> Result<BTreeMap<String, Charged>, Error> {
-    let history = History::read(board, events);
-    let mut totals: BTreeMap<String, Totals> = cards
-        .iter()
-        .map(|card| (card.to_ascii_lowercase(), Totals::default()))
-        .collect();
-    super::records_from(&super::path()?, 0, |run| {
-        if run.epoch != *epoch {
-            return;
-        }
-        let card = run.card.to_ascii_lowercase();
-        let (root, _) = history.attribute(&card, run.lane.as_str());
-        if let Some(total) = totals.get_mut(root) {
-            total.add(&run);
-        }
-    })?;
-    Ok(totals
-        .into_iter()
-        .map(|(card, total)| {
-            let charged = Charged {
-                runs: total.runs,
-                cost_usd: total.cost_usd,
-            };
-            (card, charged)
-        })
-        .collect())
-}
-
 pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let events = call!(
@@ -321,25 +277,34 @@ pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error>
 
     // Charge each run separately. Only the last finish is needed to time a
     // claim without a closing event, even if its harness ran several times.
-    super::records_from(&super::path()?, 0, |run| {
-        if run.epoch != *epoch {
-            return;
-        }
-        let card = run.card.to_ascii_lowercase();
-        let (root, kind) = history.attribute(&card, run.lane.as_str());
-        let Some(row) = cards.get_mut(root) else {
-            return;
-        };
-        row.numbers.total.add(&run);
-        if requested.is_some() {
-            row.by_kind.entry(kind).or_default().add(&run);
-        }
-        let key = (card, run.launch.as_str().to_ascii_lowercase());
-        if let Some(claim) = history.claims.get_mut(&key) {
-            let (_, end) = claim.last_run.get_or_insert((kind, run.ended_at));
-            *end = (*end).max(run.ended_at);
-        }
-    })?;
+    let mut sources = Sources::default();
+    runs(
+        &super::path()?,
+        Some(&Reader::new(epoch, vec![epoch.clone()])?),
+        false,
+        |run, source| {
+            if !same(&run.epoch, epoch.as_str()) {
+                return;
+            }
+            let card = run.card.to_ascii_lowercase();
+            let (root, kind) = history.attribute(&card, &run.stage);
+            let Some(row) = cards.get_mut(root) else {
+                return;
+            };
+            sources.add(source);
+            row.numbers.total.add(&run);
+            if requested.is_some() {
+                row.by_kind.entry(kind).or_default().add(&run);
+            }
+            let Some(launch) = run.launch else { return };
+            let key = (card, launch.to_ascii_lowercase());
+            if let Some(claim) = history.claims.get_mut(&key) {
+                let (_, end) = claim.last_run.get_or_insert((kind, run.ended));
+                *end = (*end).max(run.ended);
+            }
+        },
+    )
+    .await?;
     for ((card, _), claim) in &history.claims {
         let (root, _) = history.attribute(card, "");
         let Some(row) = cards.get_mut(root) else {
@@ -365,14 +330,32 @@ pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error>
             }
         }
     }
+    #[derive(Serialize)]
+    struct WithSources<'a, T> {
+        #[serde(flatten)]
+        report: T,
+        sources: &'a Sources,
+    }
     if let Some(id) = requested {
         let row = cards
             .into_values()
             .next()
             .ok_or_else(|| Error::Input(format!("{id} is not a work card")))?;
-        ctx.show(&row, || row.plain())
+        ctx.show(
+            &WithSources {
+                report: &row,
+                sources: &sources,
+            },
+            || format!("{}\n{sources}", row.plain()),
+        )
     } else {
         let report = Report::new(cards.into_values().collect());
-        ctx.show(&report, || report.plain())
+        ctx.show(
+            &WithSources {
+                report: &report,
+                sources: &sources,
+            },
+            || format!("{}\n{sources}", report.plain()),
+        )
     }
 }

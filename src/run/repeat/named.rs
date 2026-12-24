@@ -18,7 +18,7 @@ use crate::plan::call;
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
-fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
+pub(super) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     let path = dir.join(name);
     OpenOptions::new()
@@ -338,6 +338,9 @@ impl Family {
 
 // Use the same prerequisites as a start.
 fn unavailable(config: &Config, lane: &str) -> Option<String> {
+    if let Some(unrun) = super::unrun_script(&config.table, lane) {
+        return Some(unrun.to_string());
+    }
     if config.runner.lane(lane).is_none() {
         return Some(format!("missing [lanes.{lane}]"));
     }

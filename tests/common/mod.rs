@@ -12,7 +12,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -38,6 +39,15 @@ impl Request {
 pub struct StandIn {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+/// The one answer `StandIn::hold` keeps back.
+struct Held {
+    which: Box<dyn Fn(&Request) -> bool + Send>,
+    /// How many requests `which` picks are answered first.
+    before: usize,
+    release: mpsc::Receiver<()>,
 }
 
 pub enum Reply<B> {
@@ -64,10 +74,20 @@ impl StandIn {
     pub fn start_with<B: Into<Vec<u8>>>(
         answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at("127.0.0.1:0", answer)
+    }
+
+    /// As `start_with`, on `address`.
+    pub fn start_at<B: Into<Vec<u8>>>(
+        address: &str,
+        answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(address).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
+        let held = Arc::new(Mutex::new(None::<Held>));
+        let holding = held.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -120,15 +140,56 @@ impl StandIn {
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
+                let mut send = move || {
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                };
+                let mut holding = holding.lock().unwrap();
+                match holding.as_mut().filter(|held| (held.which)(&request)) {
+                    Some(held) if held.before > 0 => held.before -= 1,
+                    Some(_) => {
+                        // From a thread of its own, so the other requests are still answered.
+                        let release = holding.take().unwrap().release;
+                        std::thread::spawn(move || {
+                            let _ = release.recv_timeout(Duration::from_secs(50));
+                            send();
+                        });
+                        continue;
+                    }
+                    None => {}
+                }
+                send();
             }
         });
-        Self { url, seen }
+        Self { url, seen, held }
+    }
+
+    /// Keeps back the answer to the `nth` request, from 1, that `which` picks, until the
+    /// sender is used or dropped. Every other request is answered meanwhile.
+    pub fn hold(
+        &self,
+        nth: usize,
+        which: impl Fn(&Request) -> bool + Send + 'static,
+    ) -> mpsc::Sender<()> {
+        let (sender, release) = mpsc::channel();
+        *self.held.lock().unwrap() = Some(Held {
+            which: Box::new(which),
+            before: nth - 1,
+            release,
+        });
+        sender
     }
 
     pub fn requests(&self) -> Vec<Request> {
         self.seen.lock().unwrap().clone()
+    }
+
+    /// The start, claim and report sequence apart from independent spend delivery.
+    pub fn workflow(&self) -> Vec<Request> {
+        self.requests()
+            .into_iter()
+            .filter(|r| !r.path.ends_with("/runs"))
+            .collect()
     }
 
     /// Every request but a read.
@@ -136,6 +197,86 @@ impl StandIn {
         let seen = self.seen.lock().unwrap();
         seen.iter().filter(|r| r.method != "GET").cloned().collect()
     }
+}
+
+/// Whether `text` is an id as the API takes one.
+fn is_id(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c))
+}
+
+/// One epoch's run store. Totals cover the selection before pagination. A run whose card or
+/// stage is no id is refused.
+#[derive(Default)]
+pub struct RunStore(std::cell::RefCell<std::collections::BTreeMap<String, serde_json::Value>>);
+
+impl RunStore {
+    pub fn answer(&self, req: &Request) -> (u16, String) {
+        use serde_json::json;
+        if req.method == "POST" {
+            let run = req.json();
+            for field in ["card", "stage"] {
+                let name = run[field].as_str().unwrap();
+                if !is_id(name) {
+                    let why = format!("{field} {name:?} is not an id");
+                    return (400, problem("invalid", &why));
+                }
+            }
+            let id = run["id"].as_str().unwrap().to_owned();
+            if let Some(previous) = self.0.borrow_mut().insert(id.clone(), run.clone()) {
+                assert_eq!(previous, run);
+            }
+            return (200, json!({"id":id}).to_string());
+        }
+        assert_eq!(req.method, "GET");
+        let mut since = 0;
+        let mut after = 0;
+        if let Some((_, query)) = req.path.split_once('?') {
+            for pair in query.split('&') {
+                let (key, value) = pair.split_once('=').unwrap();
+                match key {
+                    "since" => since = value.parse().unwrap(),
+                    "after" => after = value.parse().unwrap(),
+                    _ => panic!("unexpected runs query: {pair}"),
+                }
+            }
+        }
+        let rows = self.0.borrow();
+        let mut runs: Vec<_> = rows
+            .values()
+            .filter(|r| r["ended"].as_u64().unwrap() >= since)
+            .collect();
+        runs.sort_by_key(|r| r["ended"].as_u64().unwrap());
+        let mut stages = json!({});
+        for run in &runs {
+            let stage = &mut stages[run["stage"].as_str().unwrap()];
+            stage["runs"] = json!(stage["runs"].as_u64().unwrap_or_default() + 1);
+            if let Some(cost) = run["cost_usd"].as_f64() {
+                stage["cost_usd"] = json!(stage["cost_usd"].as_f64().unwrap_or_default() + cost);
+            }
+        }
+        let end = runs.len().min(after + 32);
+        let mut page = json!({"runs":runs[after..end],"by_stage":stages,"by_model":{}});
+        if end < runs.len() {
+            page["next"] = json!(end.to_string());
+        }
+        (200, page.to_string())
+    }
+}
+
+/// What the API answers a call whose token has run out.
+pub fn run_out(req: &Request) -> Option<(u16, String)> {
+    use base64::Engine;
+    let token = req.header("authorization")?.strip_prefix("Bearer ")?;
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    (claims["exp"].as_u64().unwrap() <= now)
+        .then(|| (401, problem("token_expired", "the token has expired")))
 }
 
 pub fn problem(code: &str, sentence: &str) -> String {
@@ -170,8 +311,8 @@ pub fn events_read(req: &Request) -> bool {
             .is_some_and(|p| p.ends_with("/events"))
 }
 
-/// The answer to a read of an epoch's events or board, the reads `card create` makes before
-/// it registers, for an epoch with no history and no cards; `None` for any other call.
+/// The answer to a read of an epoch's events or board, for an epoch with no history and no
+/// cards; `None` for any other call.
 pub fn no_history(req: &Request) -> Option<(u16, String)> {
     if events_read(req) {
         let page = serde_json::json!({"lineage": "l-1", "page": "all", "entries": []});
@@ -346,7 +487,9 @@ pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
         .collect();
     let made = MADE
         .lock()
-        .unwrap()
+        // A panic while one was made put nothing in the map: that test failed, and this one
+        // makes its own.
+        .unwrap_or_else(PoisonError::into_inner)
         .entry(key)
         .or_insert_with(|| Arc::new(Snapshot::of(|dir| make_repository(dir, files))))
         .clone();
@@ -360,6 +503,11 @@ fn make_repository(dir: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(&work).unwrap();
     sh(dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
     sh(&work, &["init", "-q", "-b", "main"]);
+    // Git's upkeep goes on after the commit or push that starts it, and its short-lived files
+    // could go away while `keep` reads the folder.
+    for repository in [&dir.join("origin.git"), &work] {
+        sh(repository, &["config", "maintenance.auto", "false"]);
+    }
     sh(&work, &["config", "user.email", "t@example.invalid"]);
     sh(&work, &["config", "user.name", "t"]);
     sh(
@@ -390,6 +538,11 @@ pub fn commit(work: &Path, files: &[(&str, &str)], message: &str) -> String {
 
 /// Mints a token with a fresh key into `tokens`.
 pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
+    token_for(tokens, epoch, scope, lane, "1h");
+}
+
+/// `token`, good for `time`: one in the past makes a token that has run out.
+pub fn token_for(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>, time: &str) {
     let key = tokens.join("signing.pem");
     if !key.exists() {
         let out = cm(
@@ -409,7 +562,7 @@ pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
         "--scope",
         scope,
         "--for",
-        "1h",
+        time,
     ];
     if let Some(lane) = lane {
         args.extend(["--lane", lane]);

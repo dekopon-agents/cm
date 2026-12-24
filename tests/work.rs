@@ -3,6 +3,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "work/change.rs"]
+mod change;
 mod common;
 #[path = "work/operator.rs"]
 mod operator;
@@ -53,12 +55,16 @@ fn api(
     report: impl Fn(&Request, usize) -> Option<(u16, String)> + Send + 'static,
 ) -> StandIn {
     let store = std::sync::Mutex::new(Store::default());
+    let runs = RunStore::default();
     StandIn::start(move |req, n| {
         if req.path.ends_with("/claims") {
             return (200, claimed.to_string());
         }
         if let Some(answer) = report(req, n) {
             return answer;
+        }
+        if req.path.starts_with("/v1/epochs/demo/runs") {
+            return runs.answer(req);
         }
         if let Some(answer) = store.lock().unwrap().answer(req) {
             return answer;
@@ -511,7 +517,7 @@ fn log_grant_reads(dir: &Path, bin: &Path) {
 }
 
 fn results(api: &StandIn) -> Vec<Request> {
-    api.requests()
+    api.workflow()
         .into_iter()
         .filter(|r| !r.path.ends_with("/claims"))
         .collect()
@@ -660,6 +666,17 @@ printf '{"summary":"Change src"}' > .cm/result.json"#;
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stored = api
+        .requests()
+        .into_iter()
+        .find(|r| r.path.ends_with("/runs"))
+        .unwrap()
+        .json();
+    assert_eq!(stored["pins"], reply("work", "claim-1", &base, FAR)["pins"]);
+    assert_eq!(stored["record"], line);
+    assert_eq!(stored["input_tokens"], 19780);
+    assert_eq!(stored["cached_input_tokens"], 12003);
+    assert_eq!(stored["cache_write_input_tokens"], 7775);
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
     let body = sent[0].json();
@@ -984,6 +1001,7 @@ fn a_blocked_reader_spends_neither_an_attempt_nor_a_round() {
             let attempts = attempts.clone();
             let rounds = rounds.clone();
             StandIn::start(move |req, _| match req.path.rsplit('/').next() {
+                Some("runs") => (200, json!({"id":req.json()["id"]}).to_string()),
                 Some("claims") if attempts.load(Relaxed) >= 3 => (
                     200,
                     json!({"kind":"capped","repeated":false,"bugs":[]}).to_string(),
@@ -1180,9 +1198,11 @@ fn a_replace_without_a_front_child_gives_the_claim_back() {
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let writes = api.writes();
-    assert_eq!(writes.len(), 2);
-    assert_eq!(writes[1].path, "/v1/epochs/demo/claims/claim-1/release");
-    let release = writes[1].json();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[1].path, "/v1/epochs/demo/runs");
+    assert_eq!(writes[1].json()["stage"], "triage");
+    assert_eq!(writes[2].path, "/v1/epochs/demo/claims/claim-1/release");
+    let release = writes[2].json();
     assert_ne!(release["setup"], true);
     let reason = release["reason"].as_str().unwrap();
     assert!(reason.contains("cm child --front"), "{reason}");
@@ -3409,6 +3429,7 @@ fn spend_empty_and_malformed_local_history() {
         Command::new(env!("CARGO_BIN_EXE_cm"))
             .env("HOME", home.path())
             .env_remove("XDG_STATE_HOME")
+            .env_remove("CM_TOKEN_DIR")
             .env_remove("CM_API")
             .args(["spend", "--json"])
             .output()
@@ -3433,7 +3454,7 @@ fn spend_empty_and_malformed_local_history() {
     );
 }
 
-/// This cm has no worker for a check card: a bare claim of one gives the claim back at once,
+/// This cm has the ship script does: a bare claim of one gives the claim back at once,
 /// saying why, and fails.
 #[test]
 fn a_bare_claim_of_a_check_card_is_given_back() {
@@ -3449,7 +3470,7 @@ fn a_bare_claim_of_a_check_card_is_given_back() {
     );
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(
-        text(&out).1.contains("no worker for a check card"),
+        text(&out).1.contains("the ship script does"),
         "{:?}",
         text(&out)
     );
@@ -3464,7 +3485,7 @@ fn a_bare_claim_of_a_check_card_is_given_back() {
         release.path
     );
     let reason = release.json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("no worker for a check card"), "{reason}");
+    assert!(reason.contains("the ship script does"), "{reason}");
 }
 
 /// A worktree already laid out for the claim the API hands back again is reused without
@@ -3520,12 +3541,14 @@ fn a_cached_check_claim_never_starts_the_worker() {
     };
     assert!(claim.path.ends_with("/claims"));
     let reason = release.json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("no worker for a check card"), "{reason}");
+    assert!(reason.contains("the ship script does"), "{reason}");
 }
 
 #[test]
 fn unavailable_attempt_storage_cannot_stop_reporting_or_spend() {
-    for at_start in [true, false] {
+    let mut ids = std::collections::BTreeSet::new();
+    // Two failed starts with otherwise identical launch metadata need distinct IDs.
+    for at_start in [true, true, false] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
         let state = tokens.join("state/cm");
@@ -3552,7 +3575,19 @@ echo '{"ask":"decision"}' > .cm/result.json"#;
         );
         assert!(results(&api)[0].path.ends_with("/asks"));
         assert_eq!(results(&api)[0].json()["usage"]["input_tokens"], 7);
-        assert_eq!(records(&tokens)[0]["usage"]["input_tokens"], 7);
+        let row = &records(&tokens)[0];
+        assert_eq!(row["usage"]["input_tokens"], 7);
+        let stored = api
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/runs"))
+            .unwrap()
+            .json();
+        assert_eq!(stored["id"], row["delivery"]["id"]);
+        assert_eq!(stored["input_tokens"], 7);
+        let id = stored["id"].as_str().unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(ids.insert(id.to_owned()));
     }
 }
 
