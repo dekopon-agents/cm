@@ -64,11 +64,22 @@ struct Changed {
     files: Option<Vec<File>>,
 }
 
+/// A file a commit or a pull request changes.
 #[derive(Deserialize, Serialize)]
-struct File {
+pub(super) struct File {
     filename: String,
     /// Where a renamed file was.
     previous_filename: Option<String>,
+}
+
+impl File {
+    /// Its name, and the one it had before when it was renamed.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        [Some(&self.filename), self.previous_filename.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
 }
 
 impl Touched {
@@ -100,12 +111,7 @@ impl Touched {
             .iter()
             .flat_map(|page| &page.files)
             .flatten()
-            .any(|f| {
-                self.paths.select(&f.filename)
-                    || f.previous_filename
-                        .as_deref()
-                        .is_some_and(|was| self.paths.select(was))
-            });
+            .any(|f| f.names().any(|name| self.paths.select(name)));
         self.commits.insert(oid.to_owned(), touches);
         Ok(touches)
     }
@@ -148,16 +154,16 @@ fn id(text: &str) -> Option<&str> {
         .then_some(id)
 }
 
-/// Whether ship landed this commit directly: it names the card and the reviewed head on lines
-/// of its body.
-pub(super) fn landed(message: &str) -> bool {
-    body(message).any(|line| {
-        line.strip_prefix("Card: ")
-            .is_some_and(|card| !card.is_empty())
-    }) && body(message).any(|line| {
+/// The card ship landed with this commit directly: it names the card and the reviewed head on
+/// lines of its body. None for any other commit.
+pub(super) fn landed(message: &str) -> Option<&str> {
+    let reviewed = body(message).any(|line| {
         line.strip_prefix("Reviewed head: ")
             .is_some_and(|head| head.len() == 40 && id(head).is_some())
-    })
+    });
+    body(message)
+        .filter_map(|line| line.strip_prefix("Card: "))
+        .find(|card| reviewed && !card.is_empty())
 }
 
 /// The commits this one reverts, as ship and Git both write it.
@@ -202,7 +208,7 @@ mod tests {
         let (head, other) = ("a".repeat(40), "b".repeat(40));
         let ship =
             format!("Title\n\nCard: one\nPull request: example-org/app#7\nReviewed head: {head}");
-        assert!(landed(&ship));
+        assert_eq!(landed(&ship), Some("one"));
         for ordinary in [
             format!("Card: one\n\nReviewed head: {head}"),
             "Title\n\nCard: one".to_owned(),
@@ -210,7 +216,7 @@ mod tests {
             "Title\n\nCard: one\nReviewed head: abc".to_owned(),
             format!("Title\n\nCard: one\nReviewed head: {head}0"),
         ] {
-            assert!(!landed(&ordinary), "{ordinary}");
+            assert_eq!(landed(&ordinary), None, "{ordinary}");
         }
         let revert = format!("Revert {head}\n\nThis reverts commit {head}: run 9 ended failure.");
         assert_eq!(reverts(&revert).collect::<Vec<_>>(), [&head]);

@@ -1143,7 +1143,7 @@ impl fmt::Display for Problem {
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
             Self::Unreached(commit) => write!(
                 f,
-                "neither the newest release's commit {commit} nor its parent is on main's \
+                "neither the release's commit {commit} nor its parent is on main's \
                  first-parent line within {} commits",
                 PAGES * 100
             ),
@@ -1231,15 +1231,36 @@ struct Node {
 }
 
 impl Node {
-    /// Whether it merged a pull request into `main` from a branch that starts with `prefix`.
-    fn merged(&self, prefix: &str) -> bool {
-        self.associated_pull_requests.nodes.iter().any(|pull| {
-            pull.merge_commit
-                .as_ref()
-                .is_some_and(|m| m.oid == self.oid)
-                && pull.base_ref_name == MAIN
-                && pull.head_ref_name.starts_with(prefix)
-        })
+    /// The branch it merged a pull request into `main` from, less `prefix`; none when it merged
+    /// no branch that starts with it.
+    fn merged(&self, prefix: &str) -> Option<&str> {
+        self.associated_pull_requests
+            .nodes
+            .iter()
+            .filter(|pull| {
+                pull.merge_commit
+                    .as_ref()
+                    .is_some_and(|m| m.oid == self.oid)
+                    && pull.base_ref_name == MAIN
+            })
+            .find_map(|pull| pull.head_ref_name.strip_prefix(prefix))
+    }
+}
+
+/// The commits reverted by those seen so far, on a line walked newest first.
+#[derive(Default)]
+struct Reverted(BTreeSet<String>);
+
+impl Reverted {
+    /// Whether `node` still stands. One that does reverts what its message says; one that was
+    /// itself reverted is known by now, and reverts nothing.
+    fn stands(&mut self, node: &Node) -> bool {
+        let stands = !self.0.contains(&node.oid);
+        if stands {
+            self.0
+                .extend(paths::reverts(&node.message).map(str::to_owned));
+        }
+        stands
     }
 }
 
@@ -1586,19 +1607,15 @@ impl Gh<'_> {
         let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
         let mut pages = 1;
         let mut commits = Vec::new();
-        let mut reverted = BTreeSet::new();
+        let mut reverted = Reverted::default();
         loop {
             known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
             while at != tag && parent.as_deref() != Some(at.as_str()) {
                 let Some(node) = known.get(&at) else {
                     break;
                 };
-                // Newest first, so a revert that was itself reverted is known by now.
-                if !reverted.contains(&at) {
-                    reverted.extend(paths::reverts(&node.message).map(str::to_owned));
-                }
-                let card = (node.merged(prefix) || paths::landed(&node.message))
-                    && !reverted.contains(&at);
+                let card = reverted.stands(node)
+                    && (node.merged(prefix).is_some() || paths::landed(&node.message).is_some());
                 let next = node.parents.nodes.first().ok_or_else(unreached)?;
                 commits.push(Commit {
                     oid: std::mem::replace(&mut at, next.oid.clone()),
@@ -1965,6 +1982,7 @@ impl Releaser {
                 what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
                 at: e.at,
             }),
+            waits: None,
             stood,
             version: version.map(|v| v.to_string()),
         };
