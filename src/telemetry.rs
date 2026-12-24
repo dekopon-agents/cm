@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::env;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use http::{HeaderMap, HeaderValue, Uri};
@@ -420,13 +420,25 @@ struct Tracing {
     // Samples like `tracer` but exports nothing, so a span's context can be
     // read before it is known whether the span will be sent.
     reserver: SdkTracer,
-    // Each claim command (including a detached worker) handles one launch.
+    // Each claim command (including a detached worker) handles one launch, but for one that
+    // runs each of its launches in `next_launch`.
     root: OnceLock<SpanContext>,
     runtime: tokio::runtime::Handle,
-    target: Target,
+    target: Arc<Target>,
 }
 
 impl Tracing {
+    /// The same export, for a launch that has no span yet.
+    fn rootless(&self) -> Self {
+        Self {
+            tracer: self.tracer.clone(),
+            reserver: self.reserver.clone(),
+            root: OnceLock::new(),
+            runtime: self.runtime.clone(),
+            target: Arc::clone(&self.target),
+        }
+    }
+
     /// What a span or request made in `current` belongs to: cm's own active
     /// span, else the launch this process claims for, else the inherited trace.
     fn parent(&self, current: &Context) -> Context {
@@ -538,7 +550,7 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
             reserver: SdkTracerProvider::builder().build().tracer("cm"),
             root: OnceLock::new(),
             runtime: runtime.handle().clone(),
-            target,
+            target: Arc::new(target),
         },
         Export { runtime, provider },
     )))
@@ -594,6 +606,17 @@ pub async fn unattributed<T>(future: impl Future<Output = T>) -> T {
         None => current,
     };
     future.with_context(context).await
+}
+
+/// Runs one of the launches a single command works in turn, whose spans and requests belong to
+/// it and not to the launch before.
+pub async fn next_launch<T>(future: impl Future<Output = T>) -> T {
+    let current = Context::current();
+    let context = match current.get::<Tracing>().map(Tracing::rootless) {
+        Some(tracing) => current.with_value(tracing),
+        None => current,
+    };
+    unattributed(future).with_context(context).await
 }
 
 /// Adds the headers for the span an API request is made in, if tracing is on.

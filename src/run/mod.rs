@@ -57,6 +57,9 @@ pub(crate) const RUN_WORKER_LAUNCH: &str = "CM_RUN_WORKER_LAUNCH";
 /// A run of starts that made no claim and pauses a lane: three in a row.
 const DEAD: usize = 3;
 
+/// The `actor` of a start the loop recorded: the name of the token it signs with.
+const RUN: &str = "run";
+
 /// How long a start has to claim before it counts as one that made none: ten minutes, as the
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
@@ -778,7 +781,10 @@ fn newly_filed_bug(written: &types::Written) -> Option<&str> {
     }
 }
 
-/// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
+/// Duty 3, from the events alone: after the lane's newest fault, the starts the loop recorded
+/// on it, newest first. The loop starts a worker only for a card it saw, so one that claims
+/// nothing has died. A worker that records its own start with a work token may just have found
+/// the lane empty or full, so that start neither counts nor ends the walk, claimed or not. A
 /// start whose launch made a claim ends the walk; one under ten minutes old neither counts
 /// nor ends it. Three counted pause the lane with a fault, so the three the last fault
 /// answered, and starts still inside their ten minutes, never file another. A start since
@@ -805,7 +811,8 @@ fn detect_faults(
             continue;
         }
         let after = &events[last_fault(events, lane).map_or(0, |(index, _)| index + 1)..];
-        let absent = started_on(after, lane)
+        let started = || started_on(after, lane).filter(|e| e.actor == RUN);
+        let absent = started()
             .rev()
             .find_map(|e| setups?.not_in_origin(e.launch.as_deref()?));
         if let Some((commit, origin)) = absent {
@@ -818,7 +825,7 @@ fn detect_faults(
             });
             continue;
         }
-        let unclaimed = started_on(after, lane)
+        let unclaimed = started()
             .rev()
             .take_while(|e| {
                 let launch = e.launch.as_deref().unwrap_or_default();

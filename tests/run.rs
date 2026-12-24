@@ -3540,6 +3540,43 @@ fn a_repaired_lane_is_faulted_only_by_three_new_starts_that_had_their_ten_minute
     }
 }
 
+/// A worker that records its own start, with a work token, may find the lane empty: only the
+/// loop's starts count, and the others do not end the walk, claimed or not.
+#[test]
+fn only_the_starts_the_loop_recorded_fault_a_lane() {
+    let (looped, own, own_claimed) = (("run", false), ("builder", false), ("builder", true));
+    let cases: [(&[(&str, bool)], bool); 6] = [
+        (&[looped, looped, looped], true),
+        (&[own, own, own, own], false),
+        (&[own, looped, own, looped, own], false),
+        (&[looped, own, looped, own, looped], true),
+        (&[looped, looped, own_claimed, looped, own_claimed], true),
+        (&[looped, looped, ("run", true), looped], false),
+    ];
+    for (starts, faulted) in cases {
+        let w = world();
+        let mut api = dead_lane();
+        api.events.clear();
+        for (n, (actor, claimed)) in starts.iter().enumerate() {
+            let (seq, launch) = (1 + n as u64, format!("n{n}"));
+            let mut event = start(seq, "build", 1200, &launch);
+            event["actor"] = json!(actor);
+            api.events.push(event);
+            if *claimed {
+                api.events.push(claim(20 + seq, 1195, &launch, "c9"));
+            }
+        }
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            posted(&standin, "/faults").len(),
+            usize::from(faulted),
+            "{starts:?}"
+        );
+    }
+}
+
 #[test]
 fn with_no_ship_every_other_duty_runs_and_no_script_card_is_claimed() {
     let w = world();
