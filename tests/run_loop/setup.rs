@@ -1056,6 +1056,9 @@ fn concurrent_starts_claim_in_order_through_no_base_and_refill_one_slot() {
         if req.path.ends_with("/starts") {
             record_start(&events, req, seconds());
         }
+        if req.path.ends_with("/queue") {
+            return (200, queue("build", &cards[next.get()..]));
+        }
         if req.path == "/v1/epochs/demo/cards/one" {
             return (200, one.clone());
         }

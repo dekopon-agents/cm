@@ -283,6 +283,16 @@ pub fn problem(code: &str, sentence: &str) -> String {
     serde_json::json!({"code": code, "sentence": sentence}).to_string()
 }
 
+/// A lane's queue, as `get_queue` answers it, whose `cards` can all be claimed.
+pub fn queue(lane: &str, cards: &[&str]) -> String {
+    let rows = cards.iter().zip(1..).map(|(card, position)| {
+        serde_json::json!({"position": position, "card": card, "claimable": true,
+            "seat": {"band": "work", "position": position}})
+    });
+    let rows: Vec<_> = rows.collect();
+    serde_json::json!({"lane": lane, "cards": rows}).to_string()
+}
+
 /// An epoch's board with no cards, as `get_board` answers it.
 pub fn empty_board() -> String {
     let line = serde_json::json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});

@@ -508,6 +508,13 @@ impl Api {
                 json!({"lane": lane, "launch": launch})
             }
             p if p.ends_with("/claims") => claimed(req, &self.base),
+            p if p.ends_with("/queue") => {
+                let lanes = self.demand["lanes"].as_array().unwrap();
+                let demand = lanes.iter().find(|row| row["lane"] == lane).unwrap();
+                let cards = demand["claimable"].as_array().unwrap();
+                let cards: Vec<_> = cards.iter().map(|card| card.as_str().unwrap()).collect();
+                return (200, queue(lane, &cards));
+            }
             p if p.ends_with("/asks") => {
                 let claim = p.split('/').nth(5).unwrap();
                 let card = claim.strip_prefix("claim-").unwrap();

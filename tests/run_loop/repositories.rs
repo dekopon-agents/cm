@@ -766,7 +766,7 @@ fn a_pinned_commit_the_checkout_lacks_is_fetched_and_nothing_else_there_changes(
 
 #[test]
 fn no_claim_is_held_when_the_cards_file_does_not_name_its_repository() {
-    for case in ["hash", "commit", "header", "no subject"] {
+    for case in ["hash", "commit", "header", "no origin", "no subject"] {
         let rig = Rig::new();
         preflight_settings(&rig, "");
         let mut view: Value = serde_json::from_str(&filed(&rig, "y", "a/tools")).unwrap();
@@ -789,13 +789,22 @@ fn no_claim_is_held_when_the_cards_file_does_not_name_its_repository() {
                     json!({"reference": format!("cmrn:demo:card/y@{pin}"), "hash": sha256(text)});
                 "names no repo"
             }
+            "no origin" => "no remote is named origin",
             _ => "y~pre~1 is about no card",
         };
         let view = view.to_string();
         let state = rig.basic(vec![lane("preflight", &["y~pre~1"], 1, 0)]);
         let next = Cell::new(0);
+        let config = rig.path("cards/work/.git/config");
         let api = StandIn::start(move |req, _| match req.path.as_str() {
-            "/v1/epochs/demo/cards/y" => (200, view.clone()),
+            "/v1/epochs/demo/cards/y" => {
+                // Only after the loop started, which needs the origin.
+                if case == "no origin" {
+                    let text = fs::read_to_string(&config).unwrap();
+                    fs::write(&config, text.replace("\"origin\"", "\"gone\"")).unwrap();
+                }
+                (200, view.clone())
+            }
             // The API leaves a start with no claim to be made again.
             DEMAND => {
                 next.set(next.get() + 1);
@@ -947,6 +956,11 @@ fn a_lane_table_outside_a_checkout_with_an_origin_is_refused_at_start() {
         sh(&checkout, &["remote", "set-url", "origin", url]);
         refused(LANES, why);
     }
+    // Of several URLs, a fetch uses the first.
+    let second = rig.path("cards/origin.git");
+    let second = second.to_str().unwrap();
+    sh(&checkout, &["remote", "set-url", "--add", "origin", second]);
+    refused(LANES, "inline credentials");
     sh(&checkout, &["remote", "remove", "origin"]);
     refused(LANES, "no remote is named origin");
     assert!(api.requests().is_empty());
@@ -1083,6 +1097,7 @@ done
 fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
     for case in [
         "wrong-origin",
+        "unread-review",
         "no-main",
         "failed-checkout",
         "prior-report",
@@ -1129,8 +1144,12 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let trees = rig.path("trees/build");
         let protected = outside.clone();
+        let claimed = Cell::new(false);
         let api = StandIn::start(move |req, _| {
             if req.path == "/v1/epochs/demo/cards/work" {
+                if case == "unread-review" && claimed.get() {
+                    return (404, problem("no_card", "no such card"));
+                }
                 return (200, work.clone());
             }
             if req.path.ends_with("/claims") {
@@ -1150,17 +1169,20 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                     _ => {}
                 }
                 let mut target = target("work", "a/x");
-                if case == "wrong-origin" {
+                if matches!(case, "wrong-origin" | "unread-review") {
                     if body.get("base").is_none() {
                         return (409, problem("no_base", "a work card needs a base"));
                     }
                     assert_eq!(body["base"], state.base);
                     target["base"] = json!({"from": "client", "commit": state.base});
                 }
-                return (200, reply("work", "work", Some(target), None).to_string());
+                claimed.set(true);
+                let review = (case == "unread-review").then_some(state.base.as_str());
+                let kind = if review.is_some() { "review" } else { "work" };
+                return (200, reply("work", kind, Some(target), review).to_string());
             }
             if req.path.ends_with("/release") {
-                return if matches!(case, "wrong-origin" | "failed-checkout") {
+                return if matches!(case, "wrong-origin" | "unread-review" | "failed-checkout") {
                     (503, problem("store", "release is down"))
                 } else {
                     (401, problem("token_expired", "the token has expired"))

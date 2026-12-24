@@ -693,14 +693,16 @@ fn fetch_with(
     }
 }
 
-/// The URL the checkout at `root` gives its origin, as written there, if it has one.
+/// The URL the checkout at `root` gives its origin, as written there, if it has one. Of
+/// several, a fetch uses the first.
 pub(crate) fn origin(root: &Path) -> Result<Option<String>, Error> {
-    let args = ["config", "--get", "remote.origin.url"];
+    let args = ["config", "--get-all", "remote.origin.url"];
     let out = run(root, &args)?;
-    match out.status.code() {
-        Some(1) => Ok(None),
-        _ => checked_text(root, &args, out).map(Some),
+    if out.status.code() == Some(1) {
+        return Ok(None);
     }
+    let urls = checked_text(root, &args, out)?;
+    Ok(urls.lines().next().map(str::to_owned))
 }
 
 /// Fetch the commit `pin` names from origin if the checkout at `root` lacks it. People and other

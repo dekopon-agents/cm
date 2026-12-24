@@ -760,14 +760,15 @@ those starts, with Git's error in the setup record, until you remove its `[refer
 
 The lane table must be in a Git checkout of the card files' repository, with an `origin` that
 follows the same rules as the others. The loop refuses to start on any other table, as does
-`--check`. If the API refuses a claim with `no_base`, the worker reads the card's `repo` from
-its file in that checkout, at the commit the card is registered at, and accepts only the bytes
-that match the registered hash. A gate or bug card's file is the one of the card it is about.
-The worker then clones that repository and claims again under the same launch with its `main`
-tip. If the checkout lacks the commit, the worker fetches that commit from `origin`, and no
-branch or file there changes. If the file can't be read, nothing is claimed: the start is a setup
-failure that names the card, the commit and the checkout, and is retried with backoff.
-A manual `cm work` does the same with its own lane table, and needs `--card` for it.
+`--check`. If the API refuses a claim with `no_base`, the worker takes the first claimable card in
+the lane's queue, or with `--card` the first that is that card or under it. It reads the card's
+`repo` from its file in that checkout, at the commit the card is registered at, and accepts only
+the bytes that match the registered hash. A gate or bug card's file is the one of the card it is
+about. The worker then clones that repository and claims again under the same launch with its
+`main` tip. If the checkout lacks the commit, the worker fetches that commit from `origin`, and
+no branch or file there changes. If the file can't be read, nothing is claimed: the start is a
+setup failure that names the card, the commit and the checkout, and is retried with backoff.
+A manual `cm work` does the same with its own lane table.
 
 If the claim's target maps to another origin than the one cloned, because the card was edited in
 between, the worker gives the claim back before starting the harness. This release and releases

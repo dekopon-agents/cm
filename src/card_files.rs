@@ -43,21 +43,28 @@ impl CardFiles {
         })
     }
 
-    /// The `repo` that the file of `card` names, at the commit it is registered at.
-    pub(crate) fn repository(&self, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
-        let named = || {
-            git::fetch_pinned(&self.root, pin)?;
-            let name = card_name(epoch, card.as_str());
-            let file = git::pinned_card(&self.root, pin, &format!("{card}.md"), &name)?;
-            Header::read(&file.text)
-                .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
-                .repo
-                .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))
-        };
-        named().map_err(|why| Error::CardFile {
-            reference: pin.reference.clone(),
-            checkout: self.root.clone(),
-            why: Box::new(why),
-        })
+    fn repository(&self, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
+        git::fetch_pinned(&self.root, pin)?;
+        let name = card_name(epoch, card.as_str());
+        let file = git::pinned_card(&self.root, pin, &format!("{card}.md"), &name)?;
+        Header::read(&file.text)
+            .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
+            .repo
+            .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))
     }
+}
+
+/// The `repo` that the file of `card` names, at the commit it is registered at, read from the
+/// checkout the lane table `lanes` is in.
+pub(crate) fn repository(lanes: &Path, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
+    let unread = |checkout: &Path, why| Error::CardFile {
+        reference: pin.reference.clone(),
+        checkout: checkout.to_owned(),
+        why: Box::new(why),
+    };
+    let files = CardFiles::beside(lanes)
+        .map_err(|why| unread(lanes.parent().unwrap_or(Path::new("")), why))?;
+    files
+        .repository(epoch, card, pin)
+        .map_err(|why| unread(&files.root, why))
 }

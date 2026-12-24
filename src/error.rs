@@ -184,8 +184,12 @@ pub enum Error {
         checkout: PathBuf,
         why: Box<Error>,
     },
-    /// The API needs a base for a claim that named no card, so no file names its repository.
-    BaseNeedsCard,
+    /// The API needs a base for a claim, but the lane's queue shows no card it could take, so no
+    /// file names the repository.
+    NoCardForBase {
+        lane: Id,
+        under: Option<Id>,
+    },
     /// A claim sent with a base names a target of a different origin.
     BaseOriginMismatch {
         repository: String,
@@ -296,7 +300,7 @@ impl Error {
             | Self::CloneSetup { .. }
             | Self::LanesOutsideCheckout { .. }
             | Self::CardFile { .. }
-            | Self::BaseNeedsCard
+            | Self::NoCardForBase { .. }
             | Self::BaseOriginMismatch { .. }
             | Self::NotInOrigin { .. }
             | Self::Stale(_)
@@ -540,9 +544,16 @@ impl fmt::Display for Error {
                 "cannot read the repository of {reference} from the lane table's checkout {}: {why}",
                 checkout.display()
             ),
-            Self::BaseNeedsCard => f.write_str(
-                "the API needs a base commit, and which repository's depends on the card: give --card",
-            ),
+            Self::NoCardForBase { lane, under } => {
+                write!(
+                    f,
+                    "the API needs a base commit, but the queue of lane {lane} shows no claimable card"
+                )?;
+                match under {
+                    Some(card) => write!(f, " under {card}, so nothing was claimed"),
+                    None => f.write_str(", so nothing was claimed"),
+                }
+            }
             Self::BaseOriginMismatch {
                 repository,
                 base_origin,
