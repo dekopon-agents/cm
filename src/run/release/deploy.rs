@@ -847,11 +847,6 @@ enum Failure {
     Unmerged {
         branch: String,
     },
-    /// While a raise's pull request was open, `main` moved to a client line it does not raise.
-    Overtaken {
-        pull: u64,
-        main: String,
-    },
     Live(Unmet),
 }
 
@@ -894,11 +889,6 @@ impl fmt::Display for Failure {
                     "the merge run succeeded and no pull request from {branch} is merged"
                 )
             }
-            Self::Overtaken { pull, main } => write!(
-                f,
-                "main at {main} no longer holds an older client in that line; pull request {pull} \
-                 is left as it is"
-            ),
             Self::Live(unmet) => write!(f, "at {unmet}"),
         }
     }
@@ -920,6 +910,10 @@ enum Step {
     },
     /// Every release is deployed, and the oldest accepted client stays as it is.
     Unraised(String),
+    /// The raise to `client` is open, and the loop has not run that long enough to go on with it.
+    Unsettled {
+        client: Version,
+    },
     InFlight {
         run: u64,
         branch: String,
@@ -992,6 +986,13 @@ impl fmt::Display for Step {
                 }
             }
             Self::Unraised(why) => write!(f, "not raising the oldest accepted client: {why}"),
+            Self::Unsettled { client } => write!(
+                f,
+                "the raise to {client} waits unmerged: this loop has not run cm {client} or newer \
+                 for {} hours since it last ran an older one; close its pull request to let the \
+                 next release go first",
+                raise::SETTLED_HOURS
+            ),
             Self::InFlight { run, branch } => write!(
                 f,
                 "deploy run {run} for {branch} is queued or running; waiting for it"
@@ -1201,15 +1202,24 @@ struct Fallen {
 enum Ending {
     Deployed(Passed),
     Failed,
+    /// A raise `main` moved past: nothing was written, and it may be opened again.
+    Dropped,
 }
 
 struct Store<'a> {
     file: &'a mut super::state::File<Kept>,
     name: &'a str,
     kept: Kept,
+    /// The cm that makes the pass.
+    running: Version,
 }
 
 impl Store<'_> {
+    /// The newest client the loop has run long enough for the app to refuse older ones.
+    fn settled(&self) -> Option<Version> {
+        raise::settled(&self.kept.ran, self.running, now())
+    }
+
     fn save(&mut self) -> Result<(), Problem> {
         self.file
             .put(self.name, self.kept.clone())
@@ -1242,6 +1252,7 @@ impl Store<'_> {
                 let line = line.clone();
                 (None, Some(Fallen { line, at: now() }))
             }
+            Ending::Dropped => (None, None),
         };
         ended.push(Ended {
             tag,
@@ -1951,18 +1962,12 @@ pub(super) struct Deployer {
     /// Why each client's document cannot read a release's, none when it can. A tag's file does
     /// not change, so each pair is read and judged once.
     judged: BTreeMap<Pair, Vec<String>>,
+    /// The repository and tag of each client's release seen on the forge.
+    published: BTreeSet<[String; 2]>,
 }
 
 /// The repository, tag and path of a client's document, then of a release's.
 type Pair = [[String; 3]; 2];
-
-fn pair(settings: &Client, source: &Gh<'_>, core: &str, client: &Tagged<'_>) -> Pair {
-    [
-        [client.repository, client.tag, &settings.document],
-        [source.repo, core, &settings.serves],
-    ]
-    .map(|file| file.map(str::to_owned))
-}
 
 impl Deployer {
     /// One pass of the deploy of the newest release: reads, at most one write, and a line in the
@@ -1982,7 +1987,12 @@ impl Deployer {
         let repo = &release.repository;
         let name = &release.name;
         let kept = file.get(name).cloned().unwrap_or_default();
-        let mut store = Store { file, name, kept };
+        let mut store = Store {
+            file,
+            name,
+            kept,
+            running: tick.running,
+        };
         let bare = |tag: &str| {
             let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
             version.to_owned()
@@ -2028,7 +2038,8 @@ impl Deployer {
         tell(release, &mut store).await;
         file_cards(epoch, release, &mut store).await;
         let last = [store.kept.ended.last(), store.kept.raised.last()];
-        let failed = last.into_iter().flatten().find_map(|e| {
+        // Both, so the one ended first is not forgotten and then told again as new.
+        let failed = last.into_iter().flatten().filter_map(|e| {
             let failed = e.failed.as_ref()?;
             Some(stuck::Failed {
                 version: bare(&e.tag),
@@ -2036,6 +2047,7 @@ impl Deployer {
                 at: Some(failed.at),
             })
         });
+        let failed = failed.collect();
         let waits = store.kept.flight.as_ref().and_then(|flight| {
             let waits = flight.waits.as_ref()?;
             Some(stuck::Waits {
@@ -2211,12 +2223,15 @@ impl Deployer {
                                     .map(Some);
                             }
                         } else if let Some(client) = flight.raise {
-                            // The line never goes down: a newer one on `main` stays.
+                            // The line never goes down: a newer one on `main` stays. And the
+                            // value is of the release it was opened for alone.
                             let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
-                            if !raise::raises(s, &pinned, client) {
+                            if !raise::raises(s, &pinned, &flight.pins(release), client) {
                                 let pull = pull.number;
-                                let failure = Failure::Overtaken { pull, main };
-                                return store.fail(release, &tag, failure).map(Some);
+                                return raise::overtaken(
+                                    release, store, &flight, client, pull, &main,
+                                )
+                                .map(Some);
                             }
                         }
                         return dispatch(
@@ -2392,7 +2407,11 @@ impl Deployer {
             dir: source.dir,
             repo: client.repository,
         };
-        let pair = pair(settings, source, core, client);
+        let pair: Pair = [
+            [client.repository, client.tag, &settings.document],
+            [source.repo, core, &settings.serves],
+        ]
+        .map(|file| file.map(str::to_owned));
         // Only the newest release looked at is asked for again.
         self.judged.retain(|[_, serves], _| *serves == pair[1]);
         match self.judged.entry(pair) {
@@ -3123,7 +3142,9 @@ async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>)
 }
 
 /// Dispatches `action` with `head` as `expected_head`, unless a run for the branch is queued or
-/// running. The write is kept before it is made; one not made is taken back.
+/// running. The write is kept before it is made; one not made is taken back. A raise not put back
+/// yet waits here while the loop has not run its client long enough: a restart on an older cm can
+/// find one open.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     release: &super::Release,
@@ -3135,6 +3156,11 @@ fn dispatch(
     head: String,
     base: String,
 ) -> Result<Step, Problem> {
+    if let (Some(client), None) = (flight.raise, &flight.back)
+        && store.settled().is_none_or(|settled| settled < client)
+    {
+        return Ok(Step::Unsettled { client });
+    }
     let runs = gh.runs(&s.workflow)?;
     // A run queued or running for the branch, else one already made for this dispatch, is
     // followed instead: its stage is kept, and the next pass reads it. A running run comes
@@ -3309,7 +3335,11 @@ mod tests {
     const EVERY: Duration = Duration::from_secs(30);
 
     fn tick(pass: u64) -> Tick {
-        Tick { pass, every: EVERY }
+        Tick {
+            pass,
+            every: EVERY,
+            running: Version::new(0, 1, 0),
+        }
     }
 
     /// A watch whose look at pass 1, `ago` before now, was answered or not.

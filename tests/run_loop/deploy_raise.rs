@@ -170,9 +170,12 @@ fn failing(rig: &Rig) -> (Forge, StandIn, Scene) {
 fn six_hours_after_the_loop_first_ran_a_client_its_line_alone_is_raised() {
     let rig = Rig::new();
     let (_, api, scene) = deployed(&rig);
-    // An app of one chart, compared with the values before the raise.
-    let stale = chart_app("1.4.1", "1.4.1", "replicas: 1");
-    scene.argo.lock().unwrap().app = stale;
+    // An app of one chart, still as it was: its parent has not synced the raise.
+    {
+        let mut argo = scene.argo.lock().unwrap();
+        argo.parent = parent(&before());
+        argo.app = chart_app("1.4.1", "1.4.1", "replicas: 2");
+    }
     let waits = "this loop has not run a newer cm for 6 hours";
     let since = |ago: u64| {
         change(&rig, |kept| {
@@ -191,6 +194,14 @@ fn six_hours_after_the_loop_first_ran_a_client_its_line_alone_is_raised() {
 
     since(6 * HOUR);
     let log = passes_as(&rig, &api, 5, "0.32.0");
+    has(&log, "waiting at step 1 (the parent app)");
+    // Its spec has the raise, and it was last compared with the values before it.
+    {
+        let mut argo = scene.argo.lock().unwrap();
+        argo.parent = parent(&merge());
+        argo.app = chart_app("1.4.1", "1.4.1", "replicas: 1");
+    }
+    let log = passes_as(&rig, &api, 2, "0.32.0");
     has(
         &log,
         "Argo CD has not compared it with the sources the spec names now",
@@ -221,6 +232,113 @@ fn six_hours_after_the_loop_first_ran_a_client_its_line_alone_is_raised() {
     assert_eq!(kept["ended"].as_array().unwrap().len(), 1);
     assert_eq!(kept["raised"][0]["tag"], "0.31.0");
     assert!(stuck_deploys(&rig).is_empty());
+}
+
+#[test]
+fn the_time_on_a_newer_client_counts_after_a_step_back_to_the_value() {
+    let rig = Rig::new();
+    let (_, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 5 * HOUR)]);
+    let log = passes_as(&rig, &api, 2, "0.31.0");
+    has(&log, "this loop has not run a newer cm for 6 hours");
+    assert!(deploy_writes(&rig).is_empty());
+    // An hour later, 0.31.0 or newer has run for six.
+    change(&rig, |kept| {
+        let since = &mut kept["ran"][0]["since"];
+        *since = json!(since.as_u64().unwrap() - HOUR);
+    });
+    passes_as(&rig, &api, 1, "0.31.0");
+    assert_eq!(
+        deploy_writes(&rig)[0],
+        raise("open", "0.31.0", &before(), false)
+    );
+}
+
+#[test]
+fn an_open_raise_is_not_merged_by_a_loop_that_went_back_to_an_older_client() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    Forge(forge.0.join("after")).answer(
+        &format!(
+            "repos/{DEPLOY}/commits/{}/check-runs?check_name=render&per_page=100",
+            head()
+        ),
+        json!({"total_count": 1, "check_runs": [{"id": 70, "name": "render",
+            "status": "in_progress", "conclusion": null}]}),
+    );
+    passes_as(&rig, &api, 3, "0.32.0");
+    let mut writes = vec![raise("open", "0.31.0", &before(), false)];
+    assert_eq!(deploy_writes(&rig), writes);
+
+    // The render passes, and later `main` moves too: neither is acted on by the older loop, nor
+    // by a newer one until its six hours are over again.
+    let moved = sha(57);
+    forge.pins_at(&moved, &pinned(false, "0.29.0"));
+    forge.render(&head(), "success");
+    for main in [before(), moved] {
+        forge.main_at(&main);
+        for version in ["0.30.0", "0.32.0"] {
+            let log = passes_as(&rig, &api, 2, version);
+            has(
+                &log,
+                "the raise to 0.31.0 waits unmerged: this loop has not run cm 0.31.0 or newer \
+                 for 6 hours since it last ran an older one; close its pull request to let the \
+                 next release go first",
+            );
+            assert_eq!(deploy_writes(&rig), writes, "{main} {version}");
+        }
+    }
+    // A release may wait behind it, so it is told once it stands for two hours.
+    let clock = &stuck::status(&rig)["release_clocks"]["dekopon"][1];
+    assert_eq!(clock["step"]["version"], "0.31.0");
+
+    forge.main_at(&before());
+    ran(&rig, &[("0.32.0", 6 * HOUR)]);
+    passes_as(&rig, &api, 1, "0.32.0");
+    writes.push(raise("merge", "0.31.0", &head(), false));
+    assert_eq!(deploy_writes(&rig), writes);
+}
+
+#[test]
+fn a_loop_on_an_older_client_still_checks_a_merged_raise_and_puts_it_back() {
+    let rig = Rig::new();
+    let (forge, api, scene) = failing(&rig);
+    stage(&forge, "0.29.0", 10, [&merge(), &back_head(), &back()]);
+    passes_as(&rig, &api, 4, "0.30.0");
+    let writes = deploy_writes(&rig);
+    assert_eq!(writes.len(), 4, "{writes:?}");
+    assert_eq!(writes[3], raise("merge", "0.29.0", &back_head(), true));
+    *scene.argo.lock().unwrap() = live(&back());
+    let log = passes_as(&rig, &api, 4, "0.30.0");
+    has(&log, "Rolled back to `minClient: 0.29.0`, merged as");
+}
+
+#[test]
+fn a_tag_the_releases_own_deploy_judged_counts_only_with_a_github_release() {
+    let rig = Rig::new();
+    let (forge, _, released) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&released));
+    declare_raise(&rig, &forge);
+    // The deploy goes once 0.32.0 reads its document, and its jobs passed: no more is asked.
+    clients(&rig, &forge, &[("0.30.0", GONE), ("0.32.0", &[])]);
+    forge.contents(OTHER, DOCUMENT, "client-0.32.0", &api_document(READS));
+    forge.pins_at(&sha(40), &pinned(true, "0.29.0"));
+    forge.pins_at(&released, &pinned(false, "0.29.0"));
+    write_journal(
+        &rig,
+        "deploy",
+        &json!({"releases": {"dekopon": {"flight": null}}}),
+    );
+    ran(&rig, &[("0.32.0", 9 * HOUR)]);
+    // One loop does both, so what the deploy judged is at hand for the raise.
+    let log = passes_as(&rig, &api, 9, "0.32.0");
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    has(
+        &log,
+        "client-0.30.0, the newest release of client, cannot read v0.123.0",
+    );
+    assert_eq!(deploy_writes(&rig).len(), 2);
 }
 
 #[test]
@@ -321,7 +439,9 @@ fn nothing_is_raised_until_all_it_waits_for_holds() {
         json!({"encoding": "none", "content": ""}),
     );
     let log = passes_as(&rig, &api, 2, "0.32.0");
-    has(&log, "encoded none");
+    let unread = has(&log, "encoded none");
+    let named = format!("reading {DOCUMENT} at client-0.31.0 in {OTHER}: ");
+    assert!(unread.contains(&named), "{unread}");
     assert!(deploy_writes(&rig).is_empty());
 
     forge.contents(OTHER, DOCUMENT, "client-0.31.0", &api_document(READS));
@@ -406,6 +526,19 @@ fn a_raise_whose_live_check_fails_puts_the_old_line_back_and_is_not_tried_again(
         "the raise to 0.31.0 failed, and is not tried again for that version",
     );
     assert_eq!(deploy_writes(&rig), writes);
+    // A release that fails after it is told beside it, not in its place: the raise would be told
+    // again as new once another release deploys.
+    let kept = journal(&rig, "deploy");
+    change(&rig, |kept| {
+        kept["ended"][0]["failed"] = json!({"line": "it failed", "at": 1});
+        kept["ended"][0]["passed"] = Value::Null;
+    });
+    passes_as(&rig, &api, 1, "0.32.0");
+    let both = stuck_deploys(&rig);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!(both[0]["version"], "0.123.0");
+    assert_eq!(both[1], stuck[0]);
+    write_journal(&rig, "deploy", &json!({"releases": kept}));
     // Another value is another raise.
     forge.contents(OTHER, DOCUMENT, "client-0.31.0", &api_document(GONE));
     passes_as(&rig, &api, 1, "0.32.0");
@@ -453,7 +586,7 @@ fn a_line_a_person_moved_during_a_raise_is_never_lowered() {
     };
     by_hand(&Forge(forge.0.join("after")));
     let log = passes_as(&rig, &api, 4, "0.32.0");
-    let kept = format!("main at {moved} no longer holds an older client in that line");
+    let kept = format!("main at {moved} no longer pins v0.123.0 with an older client in that line");
     has(&log, &format!("{kept}; pull request 9 is left as it is"));
     let open = raise("open", "0.31.0", &before(), false);
     assert_eq!(deploy_writes(&rig), vec![open]);
@@ -481,6 +614,34 @@ fn a_line_a_person_moved_during_a_raise_is_never_lowered() {
 }
 
 #[test]
+fn a_release_put_back_by_hand_drops_the_raise_open_for_the_one_it_replaced() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    let (older, again) = (sha(57), sha(58));
+    let opened = Forge(forge.0.join("after"));
+    opened.main_at(&older);
+    opened.pins_at(&older, &pinned(true, "0.29.0"));
+    let log = passes_as(&rig, &api, 4, "0.32.0");
+    let line = format!(
+        "{REPO}: the raise of its oldest accepted client to 0.31.0 is dropped: main at {older} no \
+         longer pins v0.123.0 with an older client in that line; pull request 9 is left as it is"
+    );
+    has(&log, &line);
+    assert_eq!(told(&api).iter().filter(|told| **told == line).count(), 1);
+    has(&log, &format!("main at {older} no longer pins v0.123.0"));
+    let mut writes = vec![raise("open", "0.31.0", &before(), false)];
+    assert_eq!(deploy_writes(&rig), writes);
+    // It did not fail: nobody is woken, and it opens again once the release is back.
+    assert!(stuck_deploys(&rig).is_empty());
+    forge.main_at(&again);
+    forge.pins_at(&again, &pinned(false, "0.29.0"));
+    passes_as(&rig, &api, 1, "0.32.0");
+    writes.push(raise("open", "0.31.0", &again, false));
+    assert_eq!(deploy_writes(&rig)[..2], writes);
+}
+
+#[test]
 fn boot_refuses_a_line_or_a_branch_alone_or_without_its_hole() {
     let rig = Rig::new();
     let forge = Forge::new(&rig);
@@ -500,6 +661,8 @@ fn boot_refuses_a_line_or_a_branch_alone_or_without_its_hole() {
     assert!(why.contains("branch needs line beside it"), "{why}");
     let why = refused(branch, "");
     assert!(why.contains("line needs branch beside it"), "{why}");
+    let why = refused(line, "line = \"minClient: 0.31.0\"\n");
+    assert!(why.contains("line must hold {client}"), "{why}");
     let why = refused(branch, "branch = \"pins/min-client\"\n");
     assert!(why.contains("branch must hold {client}"), "{why}");
 }

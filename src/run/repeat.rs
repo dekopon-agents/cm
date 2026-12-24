@@ -134,7 +134,11 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     while !interrupt.wait(Duration::ZERO).await {
         // Counts a held pass too: a release watches only from one pass to the next.
         pass += 1;
-        let tick = release::Tick { pass, every };
+        let tick = release::Tick {
+            pass,
+            every,
+            running,
+        };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
                 if !held {

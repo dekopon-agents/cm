@@ -1197,8 +1197,8 @@ happens. The raise opens when all of these hold:
   older version. The line never goes down;
 - the loop first ran `{client}` or newer at least six hours ago and nothing older since, so the
   workers it started on an older version have finished. `deploy.json` keeps the time under `ran`
-  while the row has a `client` table, and a restart or a handoff to a newer cm does not start it
-  again.
+  while the row has a `client` table. A restart or a handoff to a newer cm does not start it again,
+  and time on a newer cm counts for an older one the loop goes back to.
 
 Until then each pass logs why not, and that wait is never a stalled deploy. The raise goes through
 the same workflow, render check, merge and live check, with the deployed release's own values in
@@ -1206,10 +1206,19 @@ their holes. The app's version and image do not change: what shows the new line 
 comparing the app with it (step 2). The deploy repository's workflow must take the branch, and a
 lower version in the line when `rollback` is set.
 
+The six hours are asked again before each update and the merge. When the loop went back to a cm
+older than `{client}` while the pull request was open, it stays open until they are over again, and
+a release that became ready waits behind it. That wait is a stalled deploy after two hours. To let
+the release go first, close the pull request: the raise then counts as failed. When `main` moved and
+no longer holds the release's pin lines, or holds `{client}` or newer, the raise is dropped with a
+line to the webhook and its pull request left open for a person to close. It did not fail, so it
+opens again if all it waits for holds again.
+
 When its live check fails, the line its merge replaced goes back the same way, with `rollback =
 true`. When `main` no longer holds the raised line, nothing is put back. A raise that failed is not
 tried again until `{client}` changes. `deploy.json` keeps raises under `raised`, by client version,
-apart from the releases in `ended`, and the status file lists a failed one with the client's version.
+apart from the releases in `ended`, and the status file lists a failed one with the client's version,
+beside a failed deploy when there is one.
 A release that becomes ready during a raise is deployed once the raise ended.
 
 ##### Config a release needs

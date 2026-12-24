@@ -1941,11 +1941,13 @@ pub(super) fn ran(rows: &[Release], files: &mut state::Files, running: Version) 
     }
 }
 
-/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+/// One pass of the loop: which it is, counted from its start, how long it waits between them, and
+/// the cm that makes it.
 #[derive(Clone, Copy)]
 pub(super) struct Tick {
     pub(super) pass: u64,
     pub(super) every: Duration,
+    pub(super) running: Version,
 }
 
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
@@ -2006,11 +2008,11 @@ impl Releaser {
         };
         tell(settings, &mut store).await;
         let release = Report {
-            failed: store.failed().map(|e| stuck::Failed {
+            failed: Vec::from_iter(store.failed().map(|e| stuck::Failed {
                 version: e.version.to_string(),
                 what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
                 at: e.at,
-            }),
+            })),
             waits: None,
             stood,
             version: version.map(|v| v.to_string()),

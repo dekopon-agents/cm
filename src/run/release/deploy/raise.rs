@@ -5,27 +5,28 @@
 //! The value is the oldest release of the client's row that reads the deployed release's
 //! document, as does every release after it. It goes out once the loop has run it, or a newer
 //! one, for [`SETTLED`] and nothing older since: the workers it started on an older version have
-//! finished by then. From there it is a deploy like any other, whose release is the one already
-//! running.
+//! finished by then. That is asked again before each write until the line is merged. From there it
+//! is a deploy like any other, whose release is the one already running.
 
 use serde::{Deserialize, Serialize};
 
-use super::super::{Gh, Release, Version, now, state};
+use super::super::{Failed, Gh, Release, Version, now, state};
 use super::config::Carried;
 use super::{
     Action, Back, Client, Deployer, ENDED, Ending, Flight, Kept, Pins, Problem, Settings, Stage,
-    Step, Store, Tagged, Unusable, dispatch, holds, pair,
+    Step, Store, Tagged, Unusable, dispatch, holds, subject,
 };
 use crate::error::Error;
 
 /// What the raise fills its templates with.
 const HOLE: &str = "{client}";
 /// How long the loop must have run a client before the app refuses older ones.
-const SETTLED_HOURS: u64 = 6;
+pub(super) const SETTLED_HOURS: u64 = 6;
 const SETTLED: u64 = SETTLED_HOURS * 60 * 60;
 
-/// A version of cm the loop ran, and when it first did, in Unix seconds. A list of them goes up
-/// in both: a start on an older version drops every newer one.
+/// A version of cm the loop ran, and since when it has run that one or a newer one, in Unix
+/// seconds. A list of them goes up in both: a start on an older version drops every newer one,
+/// and has run since the first of those did.
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Ran {
     version: Version,
@@ -50,22 +51,30 @@ fn note(ran: &mut Vec<Ran>, running: Version, now: u64) -> bool {
     if ran.last().is_some_and(|last| last.version == running) {
         return false;
     }
-    ran.retain(|had| had.version <= running);
+    let kept = ran.partition_point(|had| had.version <= running);
+    let since = ran.drain(kept..).next().map_or(now, |newer| newer.since);
     if ran.last().is_none_or(|last| last.version < running) {
         ran.push(Ran {
             version: running,
-            since: now,
+            since,
         });
     }
     // The oldest goes once the one after it says as much: that it settled too.
-    while ran.len() > ENDED && settled(&ran[1..2], now).is_some() {
+    while ran.len() > ENDED && longest(&ran[1..2], now).is_some() {
         ran.remove(0);
     }
     true
 }
 
-/// The newest version the loop has run, or a newer one, for [`SETTLED`].
-fn settled(ran: &[Ran], now: u64) -> Option<Version> {
+/// The newest version the loop, now cm `running`, has run, or a newer one, for [`SETTLED`]. None
+/// when `ran` does not end with `running`: its start was not kept, so the times say nothing.
+pub(super) fn settled(ran: &[Ran], running: Version, now: u64) -> Option<Version> {
+    ran.last().filter(|last| last.version == running)?;
+    longest(ran, now)
+}
+
+/// The newest version of `ran` that settled by `now`.
+fn longest(ran: &[Ran], now: u64) -> Option<Version> {
     ran.iter()
         .rev()
         .find(|had| now.saturating_sub(had.since) >= SETTLED)
@@ -116,11 +125,40 @@ fn templates(s: &Settings) -> Option<(&Client, &str, &str)> {
     Some((client, client.line.as_deref()?, client.branch.as_deref()?))
 }
 
-/// Whether the pin file `text` holds an older client than `client` in the line.
-pub(super) fn raises(s: &Settings, text: &str, client: Version) -> bool {
-    templates(s)
-        .and_then(|(_, line, _)| read(line, text))
-        .is_some_and(|was| was < client)
+/// Whether the pin file `text` still pins `pins` and holds an older client than `client` in the
+/// line.
+pub(super) fn raises(s: &Settings, text: &str, pins: &Pins<'_>, client: Version) -> bool {
+    pinned(s, text, pins)
+        && templates(s)
+            .and_then(|(_, line, _)| read(line, text))
+            .is_some_and(|was| was < client)
+}
+
+/// Whether the pin file `text` holds the release's own lines, filled with `pins`.
+fn pinned(s: &Settings, text: &str, pins: &Pins<'_>) -> bool {
+    let lines: Vec<String> = s.lines.iter().map(|line| pins.fill(line)).collect();
+    holds(text, &lines)
+}
+
+/// Ends the raise `flight` to `client` with nothing written: `main`, now at `main`, has a line it
+/// does not raise, or pins another release. It did not fail, so it opens again if what it waits
+/// for holds again.
+pub(super) fn overtaken(
+    release: &Release,
+    store: &mut Store<'_>,
+    flight: &Flight,
+    client: Version,
+    pull: u64,
+    main: &str,
+) -> Result<Step, Problem> {
+    let line = format!(
+        "{}: {} is dropped: main at {main} no longer pins {} with an older client in that line; \
+         pull request {pull} is left as it is",
+        release.repository,
+        subject(&flight.core, Some(client)),
+        flight.core
+    );
+    store.end(release, &flight.core, Ending::Dropped, line)
 }
 
 impl Deployer {
@@ -157,7 +195,7 @@ impl Deployer {
                 s.file, s.repository
             ));
         };
-        let Some(settled) = settled(&store.kept.ran, now()).filter(|settled| *settled > was) else {
+        let Some(settled) = store.settled().filter(|settled| *settled > was) else {
             return unraised(format!(
                 "it is {was}, and this loop has not run a newer cm for {SETTLED_HOURS} hours"
             ));
@@ -167,8 +205,7 @@ impl Deployer {
             chart: runs.chart_version.as_deref(),
             digest: &runs.digest,
         };
-        let lines: Vec<String> = s.lines.iter().map(|line| pins.fill(line)).collect();
-        if !holds(&text, &lines) {
+        if !pinned(s, &text, &pins) {
             return unraised(format!(
                 "main at {main} no longer pins {tag}, the newest release deployed"
             ));
@@ -231,10 +268,12 @@ impl Deployer {
                 repository: &row.repository,
                 tag: &tag.name,
             };
-            // One judged before had its release then.
-            let judged = pair(settings, source, core, &client);
-            if !self.judged.contains_key(&judged) && !theirs.has_release(&tag.name)? {
-                continue;
+            let named = [row.repository.clone(), tag.name.clone()];
+            if !self.published.contains(&named) {
+                if !theirs.has_release(&tag.name)? {
+                    continue;
+                }
+                self.published.insert(named);
             }
             let why = match self.judge(settings, source, core, &client) {
                 Ok([]) => {
@@ -245,8 +284,10 @@ impl Deployer {
                     continue;
                 }
                 Ok([why, ..]) => why.clone(),
-                Err([Some(Unusable::Unread { failed, .. }), _])
-                | Err([_, Some(Unusable::Unread { failed, .. })]) => return Err(failed.into()),
+                Err([Some(unread @ Unusable::Unread { .. }), _])
+                | Err([_, Some(unread @ Unusable::Unread { .. })]) => {
+                    return Err(Failed::Other(unread.to_string()).into());
+                }
                 Err([_, Some(Unusable::None(why))]) => return Ok(Err(why)),
                 Err([ours, None]) => ours.map(|none| none.to_string()).unwrap_or_default(),
             };
@@ -345,25 +386,36 @@ mod tests {
     }
 
     #[test]
-    fn the_time_of_a_version_outlives_newer_ones_and_starts_again_below_it() {
+    fn the_time_of_a_version_counts_for_older_ones_and_starts_again_below_it() {
         let mut ran = Vec::new();
         assert!(note(&mut ran, v(4), 0));
         assert!(!note(&mut ran, v(4), 10));
         assert!(note(&mut ran, v(6), SETTLED - 1));
-        assert_eq!(settled(&ran, SETTLED - 1), None);
+        assert_eq!(settled(&ran, v(6), SETTLED - 1), None);
         // 0.4.0 or newer ran the whole time, 0.6.0 a second of it.
-        assert_eq!(settled(&ran, SETTLED), Some(v(4)));
-        assert_eq!(settled(&ran, 2 * SETTLED), Some(v(6)));
-        // Back to one between them: 0.4.0's time goes on.
-        assert!(note(&mut ran, v(5), 2 * SETTLED));
-        assert_eq!(settled(&ran, 2 * SETTLED), Some(v(4)));
-        // Below it, everything starts again, and a clock set back only waits.
+        assert_eq!(settled(&ran, v(6), SETTLED), Some(v(4)));
+        // A clock set back only waits.
+        assert_eq!(settled(&ran, v(6), 0), None);
+        // Back to one between them, never run before: 0.6.0's time counts for it.
+        assert!(note(&mut ran, v(5), SETTLED + 7));
+        assert_eq!(settled(&ran, v(5), 2 * SETTLED - 2), Some(v(4)));
+        assert_eq!(settled(&ran, v(5), 2 * SETTLED - 1), Some(v(5)));
+        // Below them all, theirs counts for it alone: the newer ones start again.
         assert!(note(&mut ran, v(3), 2 * SETTLED));
-        assert_eq!(settled(&ran, 2 * SETTLED), None);
-        assert_eq!(settled(&ran, 0), None);
+        assert_eq!(settled(&ran, v(3), 2 * SETTLED), Some(v(3)));
         assert!(note(&mut ran, v(4), 2 * SETTLED + 5));
-        assert_eq!(settled(&ran, 3 * SETTLED + 4), Some(v(3)));
-        assert_eq!(settled(&ran, 3 * SETTLED + 5), Some(v(4)));
+        assert_eq!(settled(&ran, v(4), 3 * SETTLED + 4), Some(v(3)));
+        assert_eq!(settled(&ran, v(4), 3 * SETTLED + 5), Some(v(4)));
+    }
+
+    #[test]
+    fn nothing_settled_while_the_start_of_the_running_version_is_not_kept() {
+        let mut ran = Vec::new();
+        note(&mut ran, v(6), 0);
+        assert_eq!(settled(&ran, v(6), SETTLED), Some(v(6)));
+        // The write that says 0.4.0 runs failed.
+        assert_eq!(settled(&ran, v(4), SETTLED), None);
+        assert_eq!(settled(&[], v(4), SETTLED), None);
     }
 
     #[test]
@@ -374,10 +426,10 @@ mod tests {
             note(&mut ran, v(minor), minor);
         }
         assert_eq!(ran.len(), 40);
-        assert_eq!(settled(&ran, SETTLED), Some(v(0)));
+        assert_eq!(settled(&ran, v(39), SETTLED), Some(v(0)));
         note(&mut ran, v(40), 2 * SETTLED);
         assert_eq!(ran.len(), ENDED);
-        assert_eq!(settled(&ran, 2 * SETTLED), Some(v(39)));
+        assert_eq!(settled(&ran, v(40), 2 * SETTLED), Some(v(39)));
     }
 
     #[test]
