@@ -120,6 +120,9 @@ fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["packet_sha256"], sha256(PACKET));
     assert_eq!(rows[0]["added_bytes"], added.len());
+    let shape = &records(&pull.tokens)[0]["shape"];
+    assert_eq!(shape["packet_bytes"], PACKET.len());
+    assert_eq!(shape["added_bytes"], added.len());
 }
 
 #[test]

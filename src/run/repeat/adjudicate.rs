@@ -408,6 +408,7 @@ impl<'p> Pass<'p> {
         let starts: Vec<u64> = started.iter().map(|start| start.record.at).collect();
         let wanted = due.iter().any(|due| due.stalled.len() < duty.tries)
             && recent(&starts, tokens::now()).count() < duty.ceiling
+            && !self.interrupt.draining()
             && !self.spend_held().await;
         let picked = if wanted {
             match self.pick(&duty.logins, &config.accounts, gates).await {
@@ -475,7 +476,7 @@ impl<'p> Pass<'p> {
                 break;
             }
             // The spend read can wait on the network, so look for a stop again.
-            if self.interrupt.wait(Duration::ZERO).await {
+            if self.halted().await {
                 return;
             }
             let now = tokens::now();

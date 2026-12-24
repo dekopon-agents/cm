@@ -442,6 +442,8 @@ fn line(
         usage: Some(usage),
         cost_usd,
         record,
+        // It covers what a person did over a whole session, not one run.
+        shape: None,
         delivery: Some(Delivery {
             id: run_id(&git::sha256(key.as_bytes())[..32])?,
             client_version: api::VERSION.into(),

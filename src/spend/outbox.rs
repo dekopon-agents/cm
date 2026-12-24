@@ -168,7 +168,7 @@ impl Record {
             output_tokens: counts.map(|c| c.output_tokens),
             cost_usd: self.cost_usd,
             record: self.record,
-            shape: None,
+            shape: self.shape,
         })
     }
 }

@@ -480,6 +480,24 @@ fn a_loop_that_never_read_demand_is_timed_from_its_first_pass() {
     );
 }
 
+/// Behind a motorcade a loop reads no demand. Its own word stands in, and goes stale too.
+#[test]
+fn a_loop_waiting_for_a_motorcade_is_alive_while_it_says_so() {
+    let dir = rig();
+    let mut held = status(now() - 901);
+    held["waiting_at"] = json!(now() - 60);
+    save(dir.path(), "held", &held);
+    save(dir.path(), "quiet", &status(now() - 901));
+    let api = StandIn::start(|req, _| quiet(req));
+    let args = ["--loop", "held", "--loop", "quiet"];
+    let out = wake(dir.path(), &api, &args);
+    assert!(out.contains("kind=stale") && out.contains("quiet"), "{out}");
+    held["waiting_at"] = json!(now() - 901);
+    save(dir.path(), "held", &held);
+    let out = wake(dir.path(), &api, &args);
+    assert!(out.contains("kind=stale") && out.contains("held"), "{out}");
+}
+
 #[test]
 fn each_failed_or_stalled_release_or_deploy_ends_one_watch_and_is_told_again_only_when_new() {
     let dir = rig();

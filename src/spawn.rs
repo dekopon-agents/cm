@@ -410,6 +410,7 @@ impl Supervised {
 
     /// A visible command exit wins over a coincident cutoff. Once cut, the watcher
     /// stays armed through the grace even if the command exits before its descendants.
+    /// Returns when the command ended and when its output was to have drained as well.
     pub(crate) fn wait(
         self,
         shown: &str,
@@ -417,7 +418,7 @@ impl Supervised {
         cancellation: Option<&Path>,
         drain: Duration,
         mut output: impl FnMut(HarnessOutput<'_>),
-    ) -> Result<(Ran, Instant), Error> {
+    ) -> Result<(Ran, Instant, Instant), Error> {
         let Self {
             mut child,
             mut watch,
@@ -489,6 +490,7 @@ impl Supervised {
             output(HarnessOutput::Cutoff);
             stdout.drain(grace_end, true, &mut output);
         }
+        let ended = Instant::now();
         let cleanup = watch.shutdown();
         if let Err(cause) = &cleanup {
             eprintln!("cm work: cleaning up the process group: {cause}");
@@ -503,7 +505,7 @@ impl Supervised {
                 reaped.map_err(|cause| tool_error(shown, cause))?;
                 cleanup.map_err(|cause| tool_error(shown, cause))?;
                 stdout.drain(drain_end, false, &mut output);
-                Ok((ran, drain_end))
+                Ok((ran, ended, drain_end))
             }
             Err(cause) => {
                 if let Err(reap) = reaped {
@@ -943,17 +945,18 @@ pub(crate) fn alive(pid: u32) -> bool {
 }
 
 /// After exec, Tokio has forgotten the previous loop's detached children.
-/// Only call between operations, when no tool or harness owns a child status.
+/// Only call between operations, when no tool or harness owns a child status. True while
+/// another child still runs.
 #[allow(unsafe_code, reason = "reap children inherited through exec")]
-pub(crate) fn reap_detached() -> io::Result<()> {
+pub(crate) fn reap_detached() -> io::Result<bool> {
     loop {
         // SAFETY: waitpid accepts a null status pointer. WNOHANG leaves live workers alone.
         match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
-            0 => return Ok(()),
+            0 => return Ok(true),
             -1 => {
                 let cause = io::Error::last_os_error();
                 match cause.raw_os_error() {
-                    Some(libc::ECHILD) => return Ok(()),
+                    Some(libc::ECHILD) => return Ok(false),
                     Some(libc::EINTR) => continue,
                     _ => return Err(cause),
                 }
