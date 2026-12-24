@@ -364,7 +364,34 @@ struct EntryId {
     id: String,
 }
 
-/// One required check of the pull request's head, as `gh pr checks` gives it.
+/// What the base branch's rules ask of a pull request's checks.
+#[derive(PartialEq, Eq)]
+pub enum Rules {
+    /// The checks they require, by name.
+    Required(BTreeSet<String>),
+    /// GitHub gives a private repository on its free plan no branch rules, so none of its checks
+    /// can be required: the ones the head reported are judged instead.
+    Unavailable,
+}
+
+impl Rules {
+    /// The checks that must report, whether or not they have.
+    pub fn required(&self) -> BTreeSet<String> {
+        match self {
+            Self::Required(names) => names.clone(),
+            Self::Unavailable => BTreeSet::new(),
+        }
+    }
+}
+
+/// GitHub's own words for a branch rules read its plan does not allow. Any other 403 is a token
+/// or a limit, and says nothing of the rules.
+fn no_rules(said: &str) -> bool {
+    said.contains("Upgrade to GitHub Pro or make this repository public")
+        && said.contains("HTTP 403")
+}
+
+/// One check of the pull request's head, as `gh pr checks` gives it.
 #[derive(Deserialize, Serialize)]
 pub struct Check {
     pub name: String,
@@ -656,10 +683,13 @@ impl Forge<'_> {
 
     /// Rulesets can require checks even when both GraphQL rules are null. Read the
     /// rules in force on the base branch, including checks that have yet to report.
-    pub fn required_checks(&self, pull: &Pull) -> Result<BTreeSet<String>, Failed> {
+    pub fn rules(&self, pull: &Pull) -> Result<Rules, Failed> {
         let branch = utf8_percent_encode(&pull.base_ref_name, NON_ALPHANUMERIC);
         let path = format!("repos/{}/rules/branches/{branch}", self.repo);
-        let text = self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"])?;
+        let text = match self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"]) {
+            Err(Failed::Other(said)) if no_rules(&said) => return Ok(Rules::Unavailable),
+            read => read?,
+        };
         let pages: Vec<Vec<BranchRule>> = read(&text, &path)?;
         let mut required = pull.protection_checks();
         for rule in pages.into_iter().flatten() {
@@ -673,24 +703,20 @@ impl Forge<'_> {
             };
             required.extend(checks.into_iter().map(|check| check.context));
         }
-        Ok(required)
+        Ok(Rules::Required(required))
     }
 
-    /// The required checks reported so far on the pull request's head. `gh pr checks` exits
+    /// The checks reported so far on the pull request's head: the required ones, or every one
+    /// where the repository can't have rules. `gh pr checks` exits
     /// 8 while one is pending and 1 when one failed, printing the list either way. A head just
     /// pushed, or one that conflicts with its base, can have no check of any kind yet.
-    pub fn checks(&self) -> Result<Vec<Check>, Failed> {
+    pub fn checks(&self, rules: &Rules) -> Result<Vec<Check>, Failed> {
         let number = self.number.to_string();
-        let args = [
-            "pr",
-            "checks",
-            &number,
-            "-R",
-            &self.repo,
-            "--required",
-            "--json",
-            "name,state,bucket,link",
-        ];
+        let mut args = vec!["pr", "checks", &number, "-R", &self.repo];
+        if let Rules::Required(_) = rules {
+            args.push("--required");
+        }
+        args.extend(["--json", "name,state,bucket,link"]);
         let (command, out) =
             gh_output(self.dir, Class::Local, &args).map_err(|e| Failed::Other(e.to_string()))?;
         let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();

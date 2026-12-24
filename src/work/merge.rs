@@ -480,10 +480,10 @@ fn look(forge: &Forge<'_>, head: &Oid) -> Result<Look, Failed> {
         Err(moved) => return Ok(moved),
     };
     // The rules name a check before it reports: a head just pushed shows none.
-    let required = forge.required_checks(&pull)?;
-    let checks = forge.checks()?;
+    let rules = forge.rules(&pull)?;
+    let checks = forge.checks(&rules)?;
     let unreported = checks.is_empty();
-    let mut missing = required.clone();
+    let mut missing = rules.required();
     // Two jobs can share a name, so one that passed says nothing of one still running.
     let mut pending = BTreeSet::new();
     let mut failed = Vec::new();
@@ -516,10 +516,10 @@ fn look(forge: &Forge<'_>, head: &Oid) -> Result<Look, Failed> {
     if !failed.is_empty() {
         return Ok(Look::Unpassed(Unpassed::Failed(failed)));
     }
-    let now = forge.required_checks(&pull)?;
-    Ok(match now == required {
+    let now = forge.rules(&pull)?;
+    Ok(match now == rules {
         true => Look::Passed,
-        false => Look::Waiting(now),
+        false => Look::Waiting(now.required()),
     })
 }
 
