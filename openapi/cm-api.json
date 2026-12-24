@@ -1535,6 +1535,39 @@
         "title": "CoveredBy",
         "type": "object"
       },
+      "CreateView": {
+        "additionalProperties": false,
+        "description": "A card made from its file on a lane. Only a root create can carry `checked`,\nthe accepted check that covered its draft.",
+        "properties": {
+          "carded_from": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "checked": {
+            "$ref": "#/components/schemas/CoveredBy"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "follows": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "moved_from": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "parent": {
+            "$ref": "#/components/schemas/ParentView"
+          }
+        },
+        "required": [
+          "file",
+          "lane"
+        ],
+        "title": "CreateView",
+        "type": "object"
+      },
       "CredentialWord": {
         "enum": [
           "live",
@@ -1589,7 +1622,7 @@
       },
       "Detail": {
         "additionalProperties": false,
-        "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage. A working card's open\nclaim is its `standing`.",
+        "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage. A working card's open\nclaim is its `standing`. `replaces` is there for a card made in others' place.",
         "properties": {
           "card_notes": {
             "description": "Always sent, optional in the document for older servers.",
@@ -1627,6 +1660,9 @@
           },
           "parent": {
             "type": "string"
+          },
+          "replaces": {
+            "$ref": "#/components/schemas/Replaces"
           },
           "role": {
             "$ref": "#/components/schemas/RoleView"
@@ -1813,6 +1849,9 @@
             "$ref": "#/components/schemas/EventView_CreateView"
           },
           {
+            "$ref": "#/components/schemas/EventView_SupersedeView"
+          },
+          {
             "$ref": "#/components/schemas/EventView_ClaimEvent"
           },
           {
@@ -1880,6 +1919,7 @@
             "repin": "#/components/schemas/EventView_RepinView",
             "restore": "#/components/schemas/EventView_RestoreView",
             "submit": "#/components/schemas/EventView_SubmitView",
+            "supersede": "#/components/schemas/EventView_SupersedeView",
             "verdict": "#/components/schemas/EventView_VerdictView"
           },
           "propertyName": "verb"
@@ -2432,6 +2472,39 @@
           "adopts"
         ],
         "title": "EventView_SubmitView",
+        "type": "object"
+      },
+      "EventView_SupersedeView": {
+        "additionalProperties": false,
+        "description": "A new card made in the place of others: its create, the cards it replaced, each at\nthe file it was replaced at, and why.",
+        "properties": {
+          "create": {
+            "$ref": "#/components/schemas/CreateView"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replaced": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "verb": {
+            "enum": [
+              "supersede"
+            ],
+            "example": "supersede",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "create",
+          "replaced",
+          "reason"
+        ],
+        "title": "EventView_SupersedeView",
         "type": "object"
       },
       "EventView_VerdictView": {
@@ -5038,6 +5111,7 @@
         "discriminator": {
           "mapping": {
             "adoption_not_allowed": "#/components/schemas/Problem_Plain",
+            "already_worked": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
             "always_ask": "#/components/schemas/Problem_Plain",
             "bad_candidate": "#/components/schemas/Problem_Plain",
@@ -5133,9 +5207,11 @@
             "other_epoch": "#/components/schemas/Problem_Plain",
             "other_lane": "#/components/schemas/Problem_Plain",
             "other_packet": "#/components/schemas/Problem_Plain",
+            "other_repo": "#/components/schemas/Problem_Plain",
             "parent_is_gate": "#/components/schemas/Problem_Plain",
             "pauses_lane": "#/components/schemas/Problem_Plain",
             "person_lane": "#/components/schemas/Problem_Plain",
+            "pin_changed": "#/components/schemas/Problem_Plain",
             "preview_long": "#/components/schemas/Problem_Plain",
             "provider_mismatch": "#/components/schemas/Problem_Plain",
             "relied_on": "#/components/schemas/Problem_Plain",
@@ -5161,10 +5237,12 @@
             "token_revoked": "#/components/schemas/Problem_Plain",
             "triaging": "#/components/schemas/Problem_Plain",
             "unaccepted": "#/components/schemas/Problem_Plain",
+            "uncovered": "#/components/schemas/Problem_Plain",
             "unknown_account": "#/components/schemas/Problem_Plain",
             "unknown_class": "#/components/schemas/Problem_Plain",
             "unknown_row": "#/components/schemas/Problem_Plain",
             "unregistered": "#/components/schemas/Problem_Plain",
+            "unsettled": "#/components/schemas/Problem_Plain",
             "unsigned_token": "#/components/schemas/Problem_Plain",
             "upgrade_required": "#/components/schemas/Problem_UpgradeRequired",
             "verdict_exists": "#/components/schemas/Problem_Plain",
@@ -5275,6 +5353,11 @@
               "not_stopped",
               "not_ready",
               "not_judged",
+              "pin_changed",
+              "other_repo",
+              "already_worked",
+              "unsettled",
+              "uncovered",
               "blank",
               "epoch_closed",
               "epoch_live",
@@ -5849,6 +5932,9 @@
             "$ref": "#/components/schemas/Receipt_Created"
           },
           {
+            "$ref": "#/components/schemas/Receipt_Superseded"
+          },
+          {
             "$ref": "#/components/schemas/Receipt_ClaimedCard"
           },
           {
@@ -5912,7 +5998,8 @@
             "released": "#/components/schemas/Receipt_Released",
             "repinned": "#/components/schemas/Receipt_Repinned",
             "restored": "#/components/schemas/Receipt_Restored",
-            "submitted": "#/components/schemas/Receipt_Submitted"
+            "submitted": "#/components/schemas/Receipt_Submitted",
+            "superseded": "#/components/schemas/Receipt_Superseded"
           },
           "propertyName": "kind"
         },
@@ -6311,6 +6398,42 @@
         "title": "Receipt_Submitted",
         "type": "object"
       },
+      "Receipt_Superseded": {
+        "additionalProperties": false,
+        "description": "The new card, the cards it replaced, each at the file it was replaced at, and\n`waiting`, the live cards that waited on one of those and now wait on the new card.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "superseded"
+            ],
+            "example": "superseded",
+            "type": "string"
+          },
+          "replaced": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "waiting": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "replaced",
+          "waiting"
+        ],
+        "title": "Receipt_Superseded",
+        "type": "object"
+      },
       "RecipeKind": {
         "description": "The kind of a template, rule or skill, as its revision's route names it.",
         "enum": [
@@ -6446,6 +6569,36 @@
           "reason"
         ],
         "title": "RepinBody",
+        "type": "object"
+      },
+      "Replaces": {
+        "additionalProperties": false,
+        "description": "The cards a card took the place of when it was made, each at the file it was replaced\nat, with why, the authenticated writer and Unix time.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cards",
+          "reason",
+          "actor",
+          "at"
+        ],
+        "title": "Replaces",
         "type": "object"
       },
       "ReportWord": {
@@ -7502,7 +7655,7 @@
       },
       "StateView_CancelledView": {
         "additionalProperties": false,
-        "description": "A cancelled card, with the submission it was cancelled under.",
+        "description": "A cancelled card, with the submission it was cancelled under, where it moved to or\nthe new card that replaced it.",
         "properties": {
           "kind": {
             "enum": [
@@ -7516,6 +7669,9 @@
           },
           "submission": {
             "$ref": "#/components/schemas/SubmissionView"
+          },
+          "superseded": {
+            "$ref": "#/components/schemas/SupersededMark"
           }
         },
         "required": [
@@ -7759,6 +7915,66 @@
           "adopts"
         ],
         "title": "SubmissionView",
+        "type": "object"
+      },
+      "SupersedeBody": {
+        "additionalProperties": false,
+        "description": "A new card's file and lane as a create takes them, the planned cards it replaces and\nwhy. Each of `replaces` is the `detail.role.file` of that card's read, so a card whose\nfile has changed since you read it is refused.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "follows": {
+            "description": "An earlier work card's local id. Omit to start a new line.",
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replaces": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "file",
+          "lane",
+          "replaces",
+          "reason"
+        ],
+        "title": "SupersedeBody",
+        "type": "object"
+      },
+      "SupersededMark": {
+        "additionalProperties": false,
+        "description": "The new card that took this one's place, with the authenticated writer and Unix time.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "reason",
+          "actor",
+          "at"
+        ],
+        "title": "SupersededMark",
         "type": "object"
       },
       "Tainted": {
@@ -8228,6 +8444,7 @@
         "description": "A write's verb; or `start` for a worker start, `check` for a draft's check and\n`check_verdict` for its verdict.",
         "enum": [
           "create",
+          "supersede",
           "claim",
           "lapse",
           "note",
@@ -9442,6 +9659,70 @@
           }
         },
         "summary": "Move a card to a newer revision of its file, registered only if the move is allowed.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/supersede": {
+      "post": {
+        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
+        "operationId": "supersede_cards",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/SupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Create a card in the place of one or more planned cards, in one write.",
         "tags": [
           "Plan"
         ]

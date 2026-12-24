@@ -141,6 +141,34 @@ cards, give the old names from that list.
 cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
 ```
 
+## Replacing planned cards
+
+To join or redo planned cards, write the whole new card and register it in their place:
+
+```sh
+cm card create --lane build --new-line --file cards/both.md \
+  --replaces topic --replaces other --reason "one change does both"
+```
+
+```text
+both is registered on build, number 2 in line
+it replaced topic, whose file was at 1111111111111111111111111111111111111111
+it replaced other, whose file was at 2222222222222222222222222222222222222222
+now waiting on both: later
+```
+
+It is one write or none, so no worker can claim an old card in between. The new card starts again
+at preflight, even if `cm card check` accepted its draft, and takes the place in line of the
+earliest card it replaces. The old cards keep their files and history, and `cm card show` names
+the other side from either card. Each named card must be waiting, never claimed, with no bug card
+on it, and in the new card's repository. The command needs the plan and read tokens, and one of
+`--follows` and `--new-line` as any create does.
+
+cm reads the named cards before it pushes anything, and stops there if a worker has one. If the
+API refuses, no card changed, but the new file is on origin's main, and cm prints the commit. Run
+the same command again to register the file as it is, or after a lost reply: the new card is
+registered once.
+
 ## Changing an epoch's lanes
 
 Edit the epoch's lane table or a template, rule or skill it names, and look at what its workers
