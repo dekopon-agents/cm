@@ -208,6 +208,8 @@ pub enum Error {
     ReplacementArgs,
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
+    /// `card create --replaces` replaced nothing, or can't tell.
+    NotReplaced(Box<crate::plan::NotReplaced>),
     /// `clobber scan` could not record these epochs' pairs, each with why.
     Unscanned(Vec<(Id, Error)>),
     /// `card repin --behind` went on past these cards, whose re-pins the API refused.
@@ -292,6 +294,7 @@ impl Error {
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
+            | Self::NotReplaced(_)
             | Self::Unscanned(_)
             | Self::NotRepinned(_)
             | Self::Why(_)
@@ -548,6 +551,7 @@ impl fmt::Display for Error {
                 "give --file, --at and --on together for replace, and omit all three for other moves",
             ),
             Self::InProgress(busy) => busy.fmt(f),
+            Self::NotReplaced(why) => why.fmt(f),
             Self::Unscanned(epochs) => {
                 f.write_str("not every pair was recorded, and scanning again records the rest: ")?;
                 let named: Vec<String> = epochs

@@ -70,6 +70,22 @@ impl Epoch {
         );
     }
 
+    /// `card` made in the place of `old`, which it doesn't say it follows.
+    fn supersede(&mut self, card: &str, old: &str, follows: Option<&str>) {
+        let pin = |card: &str| {
+            json!({"hash": "0".repeat(64),
+            "reference": format!("cmrn:{}:card/{card}@{}", self.name, "1".repeat(40))})
+        };
+        let mut create = json!({"lane": "build", "file": pin(card)});
+        if let Some(follows) = follows {
+            create["follows"] = json!(follows);
+        }
+        let event = json!({"create": create, "replaced": [pin(old)], "reason": "one change"});
+        let receipt = json!({"kind": "superseded", "card": card, "replaced": [pin(old)],
+            "waiting": []});
+        self.push("supersede", event, Some(receipt));
+    }
+
     fn submit(&mut self, card: &str, revision: Value) {
         let event = json!({"card": card, "generation": 1, "adopts": [], "revision": revision});
         self.push("submit", event, None);
@@ -472,6 +488,24 @@ fn a_card_on_the_same_line_is_not_a_pair() {
     demo.accept("repair", &second);
     let pairs = world.pairs(vec![demo]);
     assert!(pairs.is_empty(), "{pairs:?}");
+}
+
+#[test]
+fn a_card_made_in_the_place_of_others_is_scanned_and_joins_the_line_it_follows() {
+    let mut world = World::new();
+    let (first, second) = rewritten(&mut world, 60);
+    for (follows, found) in [(None, 1), (Some("first"), 0)] {
+        let mut demo = Epoch::new("demo");
+        demo.ship("first", &first);
+        demo.create("old", None);
+        demo.supersede("joined", "old", follows);
+        demo.accept("joined", &second);
+        let pairs = world.pairs(vec![demo]);
+        assert_eq!(pairs.len(), found, "{follows:?}: {pairs:?}");
+        if found == 1 {
+            assert_eq!(pairs[0]["candidate"]["clobbering_card"], "joined");
+        }
+    }
 }
 
 #[test]

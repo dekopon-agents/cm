@@ -36,9 +36,9 @@ struct Relied {
 
 /// The card's lane as read now: the card's view, the waiting work cards seated ahead of
 /// it in lane order, and the cards being worked on.
-struct Lane {
+pub(super) struct Lane {
     seen: types::CardView,
-    ahead: Vec<String>,
+    pub(super) ahead: Vec<String>,
     working: Vec<String>,
 }
 
@@ -115,6 +115,11 @@ async fn read_lane(epoch: &Id, card: &Id) -> Result<Lane, Error> {
             why,
         });
     }
+    beside(epoch, seen).await
+}
+
+/// Reads the lane of the card as `seen`.
+pub(super) async fn beside(epoch: &Id, seen: types::CardView) -> Result<Lane, Error> {
     let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
     let on_lane = board
         .cards
@@ -176,7 +181,7 @@ async fn unshipped(epoch: &Id, seen: &types::CardView) -> Result<Vec<Relied>, Er
 }
 
 /// The epoch and card a `cmrn:<epoch>:card/<card>@<commit>` reference names.
-fn relied_card(reference: &str) -> Option<(&str, &str)> {
+pub(super) fn relied_card(reference: &str) -> Option<(&str, &str)> {
     let (epoch, rest) = reference.strip_prefix("cmrn:")?.split_once(":card/")?;
     let (card, _) = rest.split_once('@')?;
     Some((epoch, card))

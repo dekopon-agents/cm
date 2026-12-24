@@ -250,9 +250,14 @@ fn seen(epoch: &Epoch) -> BTreeMap<String, Seen<'_>> {
     use types::{EventView, FormView, Receipt, VerdictWord};
     let mut cards = BTreeMap::new();
     for row in &epoch.events {
-        if let Some(Receipt::Created(made)) = &row.receipt {
-            cards.entry(made.card.to_ascii_lowercase()).or_insert(Seen {
-                card: &made.card,
+        let made = match &row.receipt {
+            Some(Receipt::Created(made)) => Some(&made.card),
+            Some(Receipt::Superseded(made)) => Some(&made.card),
+            _ => None,
+        };
+        if let Some(card) = made {
+            cards.entry(card.to_ascii_lowercase()).or_insert(Seen {
+                card,
                 merged: None,
                 submitted: None,
                 forced: false,
