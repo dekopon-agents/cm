@@ -243,7 +243,11 @@ fn declare(rig: &Rig, after: &str) {
 }
 
 fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
-    let state = rig.basic(vec![]);
+    serve_deploy_beside(rig, argo, vec![])
+}
+
+fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Scene) {
+    let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
         turn: Arc::new(Mutex::new(Turn::Answered)),
@@ -708,6 +712,48 @@ fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
     assert_eq!(deploy_writes(&rig).len(), 2);
     assert_eq!(checks(&api), 1);
     assert_eq!(told(&api).len(), notices.len());
+}
+
+#[test]
+fn a_drain_goes_on_with_the_deploy_in_flight() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, scene) = serve_deploy_beside(&rig, argo, vec![build]);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    drain::drain(&runner, &api);
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    let deployed = format!("{REPO}: deployed v0.123.0");
+    until(|| told(&api).last()?.starts_with(&deployed).then_some(()));
+    drain::let_go(&rig);
+    runner.finish();
+}
+
+#[test]
+fn a_drain_begins_no_deploy_and_the_next_loop_does() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, _) = serve_deploy_beside(&rig, live(&merge), vec![build]);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    until(|| (!told(&api).is_empty()).then_some(()));
+    drain::drain(&runner, &api);
+    rig.settings(&settings);
+    drain::more_passes(&api, 3);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    assert!(deploy_writes(&rig).is_empty(), "{log}");
+    passes(&rig, &api, 1);
+    assert!(!deploy_writes(&rig).is_empty());
 }
 
 #[test]

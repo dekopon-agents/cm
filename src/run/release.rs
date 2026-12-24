@@ -890,6 +890,8 @@ enum Step {
         version: Version,
         source: String,
     },
+    /// Nothing is in flight, and a loop that drains begins nothing.
+    Draining,
     Unlisted(Pending),
     Running {
         kind: Kind,
@@ -965,6 +967,7 @@ impl fmt::Display for Step {
                 f,
                 "the release of {version} failed from {source}; nothing more until main moves past it"
             ),
+            Self::Draining => f.write_str("this loop drains, so the next one begins a release"),
             Self::Unlisted(pending) => write!(
                 f,
                 "made {} of {} from {}, and the forge does not show it yet",
@@ -1069,7 +1072,7 @@ impl Step {
     /// Where the release stands, for the status file.
     fn stood(&self) -> Stood {
         let key = match self {
-            Self::Counting { .. } | Self::Blocked { .. } => return Stood::Idle,
+            Self::Counting { .. } | Self::Blocked { .. } | Self::Draining => return Stood::Idle,
             // `main` moving on changes the commit it waits on, not the wait.
             Self::Checking { .. } | Self::Unfloored { .. } => "floor".to_owned(),
             // Filing its card changes the text, not the hold.
@@ -1774,6 +1777,10 @@ struct Store<'a> {
 }
 
 impl Kept {
+    fn in_flight(&self) -> bool {
+        self.pending.is_some() || self.flight.is_some()
+    }
+
     /// The tags of the newest release that was ready: only a release ends with its tags.
     fn ready(&self) -> Option<&Tags> {
         self.ended.iter().rev().find_map(|e| e.tags.as_ref())
@@ -1929,6 +1936,8 @@ struct Found<'a> {
 pub(super) struct Tick {
     pub(super) pass: u64,
     pub(super) every: Duration,
+    /// The loop goes on with the release or deploy in flight, and begins none.
+    pub(super) draining: bool,
 }
 
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
@@ -1971,7 +1980,7 @@ impl Releaser {
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let stood = match self.step(settings, &gh, &mut store, &mut version) {
+        let stood = match self.step(settings, &gh, &mut store, &mut version, tick.draining) {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
@@ -2028,7 +2037,11 @@ impl Releaser {
         gh: &Gh,
         store: &mut Store<'_>,
         version: &mut Option<Version>,
+        draining: bool,
     ) -> Result<Step, Problem> {
+        if draining && !store.kept.in_flight() {
+            return Ok(Step::Draining);
+        }
         // The runs before the tags: a publish run seen finished has pushed its tags.
         let runs = gh.runs(&s.workflow)?;
         let core = gh.tags(&s.tag_prefix)?;
@@ -2082,6 +2095,8 @@ impl Releaser {
                     None => return Ok(missing(Kind::Preview)),
                 }
             }
+            // Its write is settled, and a preview of another attempt is the next loop's.
+            None if draining => None,
             None => Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()]),
         };
         if let Some(attempt) = attempt
@@ -2101,6 +2116,9 @@ impl Releaser {
             }
         }
         *version = None;
+        if draining {
+            return Ok(Step::Draining);
+        }
         if let Some(failed) = store.failed().map(|e| e.version)
             && later_released(s, gh, failed, &core, &chart)?
             && let Some(last) = store.kept.ended.last_mut()

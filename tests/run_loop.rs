@@ -9,6 +9,8 @@ mod claude;
 #[path = "run_loop/cleanup.rs"]
 mod cleanup;
 mod common;
+#[path = "run_loop/drain.rs"]
+mod drain;
 #[path = "run_loop/ended.rs"]
 mod ended;
 #[path = "run_loop/engines.rs"]
@@ -262,8 +264,14 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         settings: &str,
         extra: &[&str],
     ) -> Runner {
+        // Named cards are a motorcade's.
+        if extra.first() == Some(&"--card") {
+            command.args(["motorcade", "--word", WORDS]);
+        } else {
+            command.args(["run", "--loop"]);
+        }
         let child = command
-            .args(["run", "--loop", "--every", every, "--key"])
+            .args(["--every", every, "--key"])
             .arg(&self.key)
             .args(["--lanes", "lanes.toml", "--settings", settings])
             .args(extra)
@@ -345,6 +353,9 @@ claude-model-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 claude-model-b = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 claude-model-c = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 "#;
+
+/// What a test's motorcade says the owner said.
+const WORDS: &str = "drop everything, these two first";
 
 struct Runner(Option<Child>);
 

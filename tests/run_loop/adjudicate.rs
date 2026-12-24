@@ -290,6 +290,26 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 }
 
 #[test]
+fn a_drain_waits_for_a_session_and_starts_none() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    fs::write(rig.path("home/hold-session"), b"").unwrap();
+    let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let mut runner = rig.run(&api, "1");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    let ready = rig.path(&format!("sessions/{launch}/session-ready"));
+    until(|| ready.exists().then_some(()));
+    drain::drain(&runner, &api);
+    listed.lock().unwrap().push(yield_line("b~bug~1", 42));
+    passes(&api, 2);
+    assert!(runner.running());
+    fs::write(rig.path("home/end-session"), b"").unwrap();
+    let log = text(&runner.finish()).1;
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+    assert!(log.contains("cm run: drained: "), "{log}");
+}
+
+#[test]
 fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 2");

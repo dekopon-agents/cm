@@ -629,6 +629,64 @@ fn a_loop_restarted_between_preview_and_publish_publishes_once() {
     assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
 }
 
+/// A drain begins no release however many cards landed, and the next loop does.
+#[test]
+fn a_drain_cuts_nothing() {
+    let (rig, _forge, head) = counted(2, &["card/demo/a"]);
+    drain::hold_workers(&rig);
+    let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    drain::drain(&runner, &api);
+    configure(&rig, 1);
+    drain::more_passes(&api, 3);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    assert_eq!(writes(&rig), Vec::<String>::new(), "{log}");
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+}
+
+/// The release under way goes on through a drain to its end, and the one due after it waits.
+#[test]
+fn a_drain_goes_on_with_the_release_in_flight() {
+    let rig = Rig::new();
+    let (forge, source, commit) = previewed(&rig);
+    forge.after().runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, None),
+    ]);
+    drain::hold_workers(&rig);
+    let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    until(|| (!writes(&rig).is_empty()).then_some(()));
+    drain::drain(&runner, &api);
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    lock.lock().unwrap();
+    let passed = Some("success");
+    let (forge, source) = published(&rig, 1, &[("attest", passed), ("publish-image", passed)]);
+    configure(&rig, 1);
+    let next = sha(21);
+    let landed = [
+        (next.clone(), "card/demo/next"),
+        (source.clone(), "card/demo/z"),
+    ];
+    forge.history("", &source, line(&landed, &sha(19)), None);
+    forge.ci(&next, &[]);
+    drop(lock);
+    until(|| (!told(&api).is_empty()).then_some(()));
+    drain::more_passes(&api, 2);
+    let publish = publish_dispatch(&source, &commit);
+    assert_eq!(writes(&rig), vec![publish]);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    assert_eq!(writes(&rig).len(), 1, "{log}");
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig).len(), 2);
+}
+
 #[test]
 fn tags_that_exist_for_the_version_fail_it_with_nothing_dispatched() {
     for (core, chart, taken) in [

@@ -118,7 +118,7 @@ impl Pass<'_> {
 
 impl Sweep<'_> {
     fn over(&self) -> bool {
-        matches!(self.interrupt, Interrupt::Stopped) || self.began.elapsed() >= BOUND
+        self.interrupt.stopped() || self.began.elapsed() >= BOUND
     }
 
     fn skips(&self, dir: &Path) -> bool {

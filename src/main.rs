@@ -258,6 +258,31 @@ Example settings.toml prices in USD per million tokens
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
     Run(run::RunArgs),
+    /// Drive the cards the owner names before everything else. Only the owner calls one.
+    ///
+    /// The owner says "motorcade for A and B", and an agent runs this with those words. Without
+    /// them, put the cards in line as usual: nothing checks who called it, and it holds the
+    /// whole epoch.
+    ///
+    /// Nothing else starts until the named cards are done. The standing loop for the epoch on
+    /// this machine holds its starts, logs the words and goes on by itself afterwards. Work
+    /// that is already running finishes. The cards' gates, bugs and children are driven with
+    /// them, and the epoch's other duties wait: faults, stalls, adjudication, releases and
+    /// daily copies.
+    ///
+    /// It exits when nothing under the cards remains or all that remains is blocked, including
+    /// by the spend limit or either account ceiling, and logs why. It waits for capacity and
+    /// hourly ceilings. One runs at a time, and it keeps the version of cm it started with.
+    ///
+    /// SIGTERM: starts nothing new, sees running work through, then exits; that can take an
+    /// hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work running with
+    /// nobody renewing its tokens.
+    #[command(
+        after_long_help = "For example, beside a loop that runs with the same files:\n  \
+cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\" --every 30 \
+--key signing.pem --lanes lanes.toml --settings settings.toml"
+    )]
+    Motorcade(run::MotorcadeArgs),
     /// Wait for an operator decision, silent loop, start hold or API outage (read tokens).
     /// Repeat --epoch to select epochs. Without it, watch every epoch with a read token.
     Watch(watch::Args),
@@ -1031,6 +1056,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Stall { lane, card, reason } => plan::stall(&ctx, &lane, &card, reason).await,
         Command::Copy => plan::copy(&ctx).await,
         Command::Run(args) => run::run(&ctx, args).await,
+        Command::Motorcade(args) => run::motorcade(&ctx, args).await,
         Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
         Command::Watch(args) => args.run(&ctx, cli.epoch).await,
@@ -1124,7 +1150,12 @@ async fn run_main() -> ExitCode {
             refused.exit()
         }
     };
-    if matches!(&cli.command, Command::Run(args) if args.loop_mode && !args.check) {
+    let repeats = match &cli.command {
+        Command::Run(args) => args.loop_mode && !args.check,
+        Command::Motorcade(_) => true,
+        _ => false,
+    };
+    if repeats {
         run::logging::run(execute(cli)).await
     } else {
         execute(cli).await
@@ -1136,7 +1167,8 @@ async fn execute(cli: Cli) -> ExitCode {
     let traced = match &cli.command {
         // A check of a start is not one.
         Command::Run(args) => !args.check,
-        Command::ShipWorker(_)
+        Command::Motorcade(_)
+        | Command::ShipWorker(_)
         | Command::AdjudicateWorker(_)
         | Command::Work(_)
         | Command::Review(_)
@@ -1152,6 +1184,7 @@ async fn execute(cli: Cli) -> ExitCode {
     let result = if traced {
         let configured = match &cli.command {
             Command::Run(args) => run::traces(args),
+            Command::Motorcade(args) => run::motorcade_traces(args),
             _ => Ok(None),
         };
         match configured {

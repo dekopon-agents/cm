@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::release::Version;
 use super::{Config, LaneFault, Model, SHIP};
@@ -42,27 +43,81 @@ pub(super) fn hold_pass(dir: &Path, name: &str) -> Result<Option<File>, Error> {
 const OWNER: &str = "named.lock";
 const PASSES: &str = "passes.lock";
 
+/// Who holds the epoch, as the holder wrote it; none before any motorcade ran.
+fn holder(dir: &Path) -> Result<Option<String>, Error> {
+    let path = dir.join(OWNER);
+    match fs::read_to_string(&path) {
+        Ok(holder) => Ok(Some(holder)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(&path, e)),
+    }
+}
+
+/// How often a waiting loop says in its status file that it waits.
+const SAY: Duration = Duration::from_secs(60);
+
+/// A standing loop's wait for a motorcade to end.
+#[derive(Default)]
+pub(super) struct Waiting {
+    /// The holder last logged. Another motorcade can take the epoch between two looks.
+    logged: Option<Option<String>>,
+    said: Option<Instant>,
+}
+
+impl Waiting {
+    /// Logs each holder once and calls `say` each minute. Returns how long until the next call.
+    pub(super) fn look(
+        &mut self,
+        dir: &Path,
+        epoch: &Id,
+        say: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Duration, Error> {
+        let held = holder(dir)?;
+        if self.logged.as_ref() != Some(&held) {
+            let by = held.as_deref().map(|by| format!(": {by}"));
+            tracing::info!(
+                "cm run: holding starts while a named run holds {epoch}{}",
+                by.unwrap_or_default()
+            );
+            self.logged = Some(held);
+        }
+        let since = self.said.map(|said| said.elapsed());
+        if let Some(left) = since.and_then(|since| SAY.checked_sub(since))
+            && !left.is_zero()
+        {
+            return Ok(left);
+        }
+        say()?;
+        self.said = Some(Instant::now());
+        Ok(SAY)
+    }
+}
+
 // Reserve the named run first, so a second one is refused even while we
 // wait for a standing pass already recording starts to finish.
-async fn hold(dir: &Path, epoch: &Id, cards: &[Id]) -> Result<(File, File), Error> {
+async fn hold(dir: &Path, epoch: &Id, cards: &[Id], word: &str) -> Result<(File, File), Error> {
     let path = dir.join(OWNER);
     let Some(mut owner) = hold_pass(dir, OWNER)? else {
-        let holder = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        let by = holder(dir)?.unwrap_or_else(|| "another process".to_owned());
         return Err(Error::Input(format!(
-            "named run for {epoch} already held by {holder}"
+            "named run for {epoch} already held by {by}. Run this again once that one has ended"
         )));
     };
-    let holder = format!("pid {} for {}", std::process::id(), names(cards));
+    let by = format!(
+        "the motorcade pid {} for {}, called with \"{word}\"",
+        std::process::id(),
+        names(cards)
+    );
     owner
-        .write_all(holder.as_bytes())
-        .and_then(|()| owner.set_len(holder.len() as u64))
+        .write_all(by.as_bytes())
+        .and_then(|()| owner.set_len(by.len() as u64))
         .map_err(|e| Error::io(&path, e))?;
     let passes = lock_file(dir, PASSES)?;
     passes.lock().map_err(|e| Error::io(&dir.join(PASSES), e))?;
     let health = call!(api::client(None)?, get_health)?;
     if Version::parse(&health.version) < Some(NAMED_CLAIMS) {
         return Err(Error::Input(format!(
-            "cm run --card needs cm-api {NAMED_CLAIMS} or newer for named claims (found {})",
+            "cm motorcade needs cm-api {NAMED_CLAIMS} or newer for named claims (found {})",
             health.version
         )));
     }
@@ -87,6 +142,9 @@ pub(super) enum Scope {
 pub(super) struct Family {
     _hold: (File, File),
     roots: Vec<Id>,
+    /// Every card under the roots that the last whole read found live, as the board names it.
+    /// None before one.
+    left: Option<Vec<String>>,
     live: BTreeMap<String, String>,
     previous_limit: BTreeMap<String, String>,
     limited: bool,
@@ -97,19 +155,39 @@ pub(super) struct Family {
 }
 
 impl Scope {
-    pub(super) async fn open(dir: &Path, epoch: &Id, roots: Vec<Id>) -> Result<Self, Error> {
-        if roots.is_empty() {
-            return Ok(Self::Standing);
-        }
+    pub(super) async fn motorcade(
+        dir: &Path,
+        epoch: &Id,
+        roots: Vec<Id>,
+        word: &str,
+    ) -> Result<Self, Error> {
+        let hold = hold(dir, epoch, &roots, word).await?;
+        tracing::info!(
+            "cm run: motorcade for {}, called with \"{word}\"",
+            names(&roots)
+        );
         Ok(Self::Named(Family {
-            _hold: hold(dir, epoch, &roots).await?,
+            _hold: hold,
             roots,
+            left: None,
             live: BTreeMap::new(),
             previous_limit: BTreeMap::new(),
             limited: false,
             lineage: String::new(),
             above: BTreeMap::new(),
         }))
+    }
+
+    /// The last lines of a loop whose drain is over.
+    pub(super) fn drained(&self) {
+        tracing::info!("cm run: drained: nothing this loop started is still running");
+        let Self::Named(family) = self else { return };
+        let roots = names(&family.roots);
+        match family.left.as_deref() {
+            Some([]) => tracing::info!("cm run: nothing live under {roots}"),
+            Some(left) => tracing::info!("cm run: left unfinished: {}", left.join(", ")),
+            None => tracing::info!("cm run: left unfinished: {roots}, with no pass of their own"),
+        }
     }
 
     pub(super) fn includes(&self, card: &str) -> bool {
@@ -214,6 +292,8 @@ impl Family {
                 pending.extend(parents.iter().cloned());
             }
         }
+        let left = cards.iter().filter(|line| self.includes(&line.card));
+        self.left = Some(left.map(|line| line.card.clone()).collect());
         Ok(())
     }
 

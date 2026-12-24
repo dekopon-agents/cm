@@ -72,6 +72,9 @@ pub(crate) struct Status {
     pub epoch: Id,
     pub since: u64,
     pub demand_at: Option<u64>,
+    /// When the loop last said that it waits for a motorcade to end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_at: Option<u64>,
     pub running: Vec<Running>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
@@ -130,6 +133,7 @@ impl Notices {
                 epoch: epoch.clone(),
                 since,
                 demand_at,
+                waiting_at: None,
                 running: Vec::new(),
                 held_since_reset: None,
                 unread: BTreeSet::new(),
@@ -162,7 +166,30 @@ impl Notices {
             }
             self.status.unread.insert(name.clone());
         }
+        // A loop that waits for this one can write the same file, and only it sets the time.
+        match self.written(path) {
+            Ok(written) => self.status.waiting_at = written.and_then(|s| s.waiting_at),
+            Err(error) => tracing::info!("cm run: replacing the status file: {error}"),
+        }
         setup::write(path, &self.status)
+    }
+
+    /// Says that this loop waits for a motorcade. One started with the same settings writes the
+    /// same file, so everything else in it stays.
+    pub(super) fn waiting(&mut self, path: &Path) -> Result<(), Error> {
+        let now = Some(tokens::now());
+        if let Some(mut written) = self.written(path)? {
+            written.waiting_at = now;
+            return setup::write(path, &written);
+        }
+        self.status.waiting_at = now;
+        setup::write(path, &self.status)
+    }
+
+    /// The file as it stands, if it is this epoch's.
+    fn written(&self, path: &Path) -> Result<Option<Status>, Error> {
+        let written = setup::read::<Status>(path)?.map(|(_, status)| status);
+        Ok(written.filter(|status| status.epoch == self.status.epoch))
     }
 
     pub(super) fn read<T, E: Display>(&mut self, read: Read, result: &Result<T, E>) {

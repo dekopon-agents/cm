@@ -1091,6 +1091,12 @@ pub(super) struct Kept {
     client: Option<Condition>,
 }
 
+impl Kept {
+    pub(super) fn in_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+}
+
 /// An owner card to file in `owner_cards`.
 #[derive(Clone, Deserialize, Serialize)]
 struct OwnerCard {
@@ -1886,7 +1892,9 @@ impl Deployer {
             None => newest.released.map(super::Tags::core),
         }
         .map(bare);
-        let stopped = self.step(release, s, dir, &mut store, newest).await;
+        let stopped = self
+            .step(release, s, dir, &mut store, newest, tick.draining)
+            .await;
         let silent = matches!(
             stopped,
             Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_))
@@ -1944,6 +1952,7 @@ impl Deployer {
         dir: &Path,
         store: &mut Store<'_>,
         newest: Newest<'_>,
+        draining: bool,
     ) -> Result<Option<Step>, Problem> {
         let gh = Gh {
             dir,
@@ -1954,6 +1963,9 @@ impl Deployer {
             repo: &release.repository,
         };
         let Some(mut flight) = store.kept.flight.clone() else {
+            if draining {
+                return Ok(None);
+            }
             let (core, chart) = match newest.released {
                 Some(super::Tags::Core([core])) => (core, None),
                 Some(super::Tags::WithChart([core, chart])) => (core, Some(chart.as_str())),
@@ -3136,7 +3148,11 @@ mod tests {
     const EVERY: Duration = Duration::from_secs(30);
 
     fn tick(pass: u64) -> Tick {
-        Tick { pass, every: EVERY }
+        Tick {
+            pass,
+            every: EVERY,
+            draining: false,
+        }
     }
 
     /// A watch whose look at pass 1, `ago` before now, was answered or not.

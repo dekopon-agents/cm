@@ -29,7 +29,8 @@ pub(crate) struct Args {
     /// How long to give an unattended yield, in seconds.
     #[arg(long, default_value_t = 1800)]
     yield_grace: u64,
-    /// How long a loop may go without a successful demand read, in seconds.
+    /// How long a loop may go without a successful demand read, in seconds. A loop that waits
+    /// for a motorcade reads none, and counts from when it last said so, each minute.
     #[arg(long, default_value_t = 900)]
     stale: u64,
     /// Seconds between log heartbeats.
@@ -153,7 +154,9 @@ impl Local {
         let mut active = Vec::new();
         let settings = &self.settings;
         let status = &self.status;
-        if tokens::now().saturating_sub(status.demand_at.unwrap_or(status.since)) > stale {
+        // A loop that waits for a motorcade reads no demand, and says each minute that it waits.
+        let heard = status.demand_at.max(status.waiting_at);
+        if tokens::now().saturating_sub(heard.unwrap_or(status.since)) > stale {
             active.push(Cause::Stale {
                 settings: settings.clone(),
                 demand_at: status.demand_at,

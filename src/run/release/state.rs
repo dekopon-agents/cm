@@ -74,6 +74,15 @@ pub(in crate::run) struct Files {
     pub(super) deploys: Option<File<deploy::Kept>>,
 }
 
+impl Files {
+    /// Whether the release `name`, or its deploy, is under way.
+    pub(in crate::run) fn in_flight(&self, name: &str) -> bool {
+        let deploy = self.deploys.as_ref().and_then(|file| file.get(name));
+        self.releases.get(name).is_some_and(Kept::in_flight)
+            || deploy.is_some_and(deploy::Kept::in_flight)
+    }
+}
+
 pub(in crate::run) enum PrepareError {
     Invalid(Error),
     Journal(Error),

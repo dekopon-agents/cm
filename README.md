@@ -378,13 +378,27 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
 
-To drive specific cards with the same lane settings, repeat `--card` (requires cm-api 0.2.11 or newer).
+To stop a loop for the night or for maintenance, send its process SIGTERM. It logs
+`cm run: draining` once and starts nothing more: no worker, ship, merge or adjudicator, no
+release or deploy, and no move to a newer cm. It keeps passing while work it started still runs,
+renewing tokens and recording how each worker ended, and goes on with a release or deploy already
+under way without waiting for its end. Once nothing it started is running it logs
+`cm run: drained` and exits 0. That can take an hour or more. A second SIGTERM, or Ctrl-C at any
+time, exits at the next step and leaves the work running with nobody renewing its tokens. Workers
+that an earlier process of the loop started don't hold the exit.
+
+When the owner calls a motorcade, `cm motorcade` drives the cards the owner names before
+everything else, with the lane settings of the standing loop (requires cm-api 0.2.11 or newer).
+Only the owner calls one. `--word` takes what the owner said:
 
 ```sh
-cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
+cm motorcade --card A --card B --word "motorcade for A and B" --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
 ```
 
-The loop follows gates, bugs and children of A and B through shipment. It exits when none
+Nothing checks who ran it. The words are a record: this run logs them as it starts, and the
+standing loop's `holding starts` line and the refusal of a second motorcade quote them.
+
+The run follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
 the spend limit or either account ceiling, once every account the lane lists is at one. It
@@ -392,15 +406,19 @@ waits for running workers, pending starts, lane capacity, hourly ceilings and un
 gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate
 needs a missing merge queue, the named run returns the claim and skips that gate for the
-rest of the run.
+rest of the run. SIGTERM drains it as it does a loop, and it logs the cards it left unfinished.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. Use `--refresh-from-brew` only on the standing loop. A named run keeps
+the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
+
+While the standing loop waits it makes no passes, and its status file says each minute, under
+`waiting_at`, that it waits. SIGTERM ends it at once if nothing it started is running, and
+otherwise once that work has ended, whether or not the named run has. The named run goes on.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -818,7 +836,7 @@ the next card in line instead, and this one once that change has landed or left 
 three hours. A change is about to land when its ship gate is being worked or waits on nothing,
 or when a merge worker has it. The loop compares the submitted heads in a bare clone of its own,
 under `landing` in the epoch's state folder. The log names the change and a file. If Git can't
-compare them, the merge starts and the log says why. `cm run --loop --card` never steps over one.
+compare them, the merge starts and the log says why. `cm motorcade` never steps over one.
 
 For other lanes, omit `[repositories]` to clone the lane's origin before claiming with
 its main tip. Workers fetch and push through the origin they cloned. Each worker uses
@@ -1376,6 +1394,8 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   Work filed by `triage` or `plan` goes to the log once instead.
 - A loop wakes when its last successful demand read is older than `--stale`
   (900 seconds). Until the first success, time runs from the loop's first pass.
+  A loop that waits for a motorcade reads no demand and says so each minute, which
+  counts as a read.
   Each loop also reports its spend limit and each account held after two failed
   gauge reads. A live override below the ceiling clears that hold. The watch
   uses these reports without checking gauges itself.

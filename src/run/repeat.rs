@@ -6,9 +6,11 @@ mod check;
 mod cleanup;
 mod ended;
 mod image;
+mod interrupt;
 mod named;
 mod step_over;
 
+use interrupt::Interrupt;
 use named::Scope;
 
 pub(crate) use adjudicate::AdjudicateWorker;
@@ -23,7 +25,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
 use super::gauge::{
@@ -47,33 +48,12 @@ use crate::id::{Id, same};
 use crate::lanes;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
-use crate::spawn::Spec;
+use crate::spawn::{self, Spec};
 use crate::spend::{Kit, Price};
 use crate::telemetry;
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
 use crate::worktree::{Checkout, MERGE};
-
-enum Interrupt {
-    Listening(Signal),
-    Stopped,
-}
-
-impl Interrupt {
-    async fn wait(&mut self, duration: Duration) -> bool {
-        let Self::Listening(signal) = self else {
-            return true;
-        };
-        tokio::select! {
-            biased;
-            _ = signal.recv() => {
-                *self = Self::Stopped;
-                true
-            },
-            _ = tokio::time::sleep(duration) => false,
-        }
-    }
-}
 
 // Include interrupted and failed passes, but never the wait between them.
 struct PassTimer(Instant);
@@ -97,26 +77,42 @@ fn interval(every: u64) -> Duration {
     Duration::from_secs(every)
 }
 
-pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
-    let (Some(every), Some(key), Some(lanes), Some(settings)) = (
-        args.every,
-        args.key.as_deref(),
-        args.lanes.as_deref(),
-        args.settings.as_deref(),
-    ) else {
-        return Err(Error::Input(
-            "--loop requires --every, --key, --lanes and --settings".to_owned(),
-        ));
-    };
+/// Whether anything this loop started is still running. Between passes only, as it reaps.
+fn working() -> bool {
+    spawn::reap_detached().unwrap_or_else(|cause| {
+        tracing::warn!("cm run: reaping workers: {cause}");
+        true
+    })
+}
+
+pub(super) async fn run(
+    ctx: &Ctx,
+    epoch: &Id,
+    inputs: super::LoopInputs,
+    work: super::Work,
+) -> Result<(), Error> {
+    let super::LoopInputs {
+        every,
+        key,
+        lanes,
+        settings,
+    } = &inputs;
+    let (every, key) = (*every, key.as_path());
     let dir = setup::state_dir(epoch)?;
-    let mut scope = Scope::open(&dir, epoch, args.card).await?;
+    let (mut scope, refreshes) = match work {
+        super::Work::Standing { refresh_from_brew } => (Scope::Standing, refresh_from_brew),
+        super::Work::Motorcade { cards, word } => {
+            (Scope::motorcade(&dir, epoch, cards, &word).await?, false)
+        }
+    };
     let mut starting = true;
-    let mut held = false;
-    let signal = signal(SignalKind::interrupt())
-        .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
-    let mut interrupt = Interrupt::Listening(signal);
-    let started = image::start(&dir, epoch, args.refresh_from_brew, &mut interrupt).await?;
+    let mut waiting = named::Waiting::default();
+    let mut interrupt = Interrupt::listen()?;
+    let started = image::start(&dir, epoch, refreshes, &mut interrupt).await?;
     let Some((cm, mut refresh)) = started else {
+        if interrupt.draining() {
+            scope.drained();
+        }
         return Ok(());
     };
     let every = interval(every);
@@ -136,23 +132,32 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     while !interrupt.wait(Duration::ZERO).await {
         // Counts a held pass too: a release watches only from one pass to the next.
         pass += 1;
-        let tick = release::Tick { pass, every };
+        let tick = release::Tick {
+            pass,
+            every,
+            draining: false,
+        };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
-                if !held {
-                    tracing::info!("cm run: holding starts while a named run holds {epoch}");
-                    held = true;
+                // No pass can record how its work ended. The motorcade's own passes do.
+                if !working() && interrupt.draining() {
+                    scope.drained();
+                    break;
                 }
-                if interrupt.wait(every).await {
+                let left = waiting.look(&dir, epoch, || notices.waiting(&status))?;
+                if interrupt.rest(every.min(left)).await {
                     break;
                 }
                 continue;
             };
-            held = false;
+            waiting = named::Waiting::default();
             Some(lock)
         } else {
             None
         };
+        let draining = interrupt.draining();
+        // Nothing starts in a drain, so once all of it has ended, one more pass records how.
+        let last = draining && !working();
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
@@ -292,6 +297,14 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                     if interrupt.wait(Duration::ZERO).await {
                         break;
                     }
+                    let tick = release::Tick {
+                        draining: interrupt.draining(),
+                        ..tick
+                    };
+                    // The next loop begins it. What `cm watch` was told of it stands.
+                    if tick.draining && !files.in_flight(&release.name) {
+                        continue;
+                    }
                     let row = releasers
                         .entry(release.name.clone())
                         .or_default()
@@ -311,9 +324,19 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
         drop(timer);
         drop(pass_lock);
+        if last && !interrupt.stopped() {
+            scope.drained();
+            break;
+        }
+        let rest = if interrupt.draining() && !draining {
+            // The drain began during this pass, so the next can already be the last.
+            Duration::ZERO
+        } else {
+            every
+        };
         let stopped = match &mut refresh {
-            Some(refresh) => refresh.between_passes(&mut interrupt, began, every).await,
-            None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
+            Some(refresh) => refresh.between_passes(&mut interrupt, began, rest).await,
+            None => interrupt.rest(rest.saturating_sub(began.elapsed())).await,
         };
         if stopped {
             break;
@@ -580,7 +603,7 @@ enum Pick<'c> {
     Interrupted,
 }
 
-/// The loop was told to stop while it planned.
+/// The loop was told to stop, or to start nothing more, while it planned.
 struct Interrupted;
 
 fn why<'c, 'g>(
@@ -635,6 +658,11 @@ impl<'p> Pass<'p> {
         self.interrupt.wait(Duration::ZERO).await
     }
 
+    /// Whether nothing new may start: the loop is to stop now, or drains.
+    async fn halted(&mut self) -> bool {
+        self.interrupt.halted().await
+    }
+
     pub(super) fn refresh_setups(&mut self, events: &[types::Logged]) {
         self.history.recover(events);
         self.refresh_outcomes();
@@ -686,7 +714,7 @@ impl<'p> Pass<'p> {
             let gate = match gates.entry(account) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    if self.interrupt.wait(Duration::ZERO).await {
+                    if self.halted().await {
                         return Pick::Interrupted;
                     }
                     let Some((gate, windows)) = Gate::read(
@@ -772,7 +800,7 @@ impl<'p> Pass<'p> {
                 if !open {
                     break;
                 }
-                if self.interrupted().await {
+                if self.halted().await {
                     return Err(Interrupted);
                 }
                 let read = tracing::info_span!("model", lane, card);
@@ -800,7 +828,7 @@ impl<'p> Pass<'p> {
                 continue;
             }
             if self.standing() && same(lane, MERGE) {
-                if self.interrupted().await {
+                if self.halted().await {
                     return Err(Interrupted);
                 }
                 if self.stepped_over.steps_over(card, landing) {
@@ -883,7 +911,8 @@ impl<'p> Pass<'p> {
             if let Scope::Named(family) = self.scope {
                 let read = family.select(epoch, &events.lineage, &board.cards).await;
                 self.notices.read(Read::Ancestry, &read);
-                if read.is_err() {
+                // A drain ends the run, whatever still blocks its cards.
+                if read.is_err() || self.interrupt.draining() {
                     return Ok(());
                 }
                 self.notices.read(Read::Configuration, &self.config);
@@ -910,6 +939,9 @@ impl<'p> Pass<'p> {
                     span.in_scope(|| tracing::info!("cm run: faults: {error}"));
                 }
             }
+            if self.interrupt.draining() {
+                return Ok(());
+            }
             // A named run still needs to distinguish pending starts from work held by spend.
             if self.notices.spend_held() && (self.standing() || self.notices.spend_limit.is_none())
             {
@@ -929,6 +961,7 @@ impl<'p> Pass<'p> {
             self.refresh_outcomes();
             if let Scope::Named(family) = self.scope {
                 if self.named_blocks.len() > before
+                    && !self.interrupt.draining()
                     && !in_flight.iter().any(|card| family.includes(card))
                     && family
                         .finished(epoch, &board.cards, &mut self.named_blocks, true)
@@ -951,12 +984,12 @@ impl<'p> Pass<'p> {
                 self.targets,
             )
         };
-        if self.interrupted().await {
+        if self.halted().await {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.
         // Reading its spend can wait on the network, so look for a stop again.
-        if self.spend_held().await || self.interrupted().await {
+        if self.spend_held().await || self.halted().await {
             return Ok(());
         }
         // A retry can succeed after this pass has already held the lane.
@@ -1060,7 +1093,7 @@ impl<'p> Pass<'p> {
             if !row.claimable.iter().any(|card| self.scope.includes(card)) {
                 continue;
             }
-            if self.interrupt.wait(Duration::ZERO).await {
+            if self.halted().await {
                 return in_flight;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
@@ -1236,7 +1269,7 @@ impl<'p> Pass<'p> {
                     // The lane's other cards may be on another account.
                     continue;
                 }
-                if self.interrupt.wait(Duration::ZERO).await {
+                if self.halted().await {
                     return in_flight;
                 }
                 let mut setup = self.refresh_starts(lane);
@@ -1273,7 +1306,7 @@ impl<'p> Pass<'p> {
                     let authorize = async || {
                         // The spend read can wait on the network. A stop or another worker's
                         // refusal can arrive meanwhile, so nothing after it may wait.
-                        if self.spend_held().await || self.interrupted().await {
+                        if self.spend_held().await || self.halted().await {
                             return None;
                         }
                         setup = self.refresh_starts(lane);
