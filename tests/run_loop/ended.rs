@@ -1,6 +1,7 @@
 //! A worker that ends with its claim open: the next pass sends the report it saved or gives the
 //! card back.
 use super::*;
+use std::io::{Read, Write};
 
 const FAR: u64 = 4_000_000_000;
 
@@ -169,6 +170,81 @@ fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
     let reason = given_back(&api);
     assert!(reason.contains("ended without reporting"), "{reason}");
     assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
+}
+
+/// A process a worker left in a session of its own, holding the worker's stderr.
+pub(super) struct Left(PathBuf);
+
+impl Left {
+    pub(super) fn new(rig: &Rig) -> Self {
+        Self(rig.path("left"))
+    }
+
+    /// Starts it, from the worker's harness.
+    pub(super) fn script(&self) -> String {
+        format!(
+            r#"perl -MPOSIX -e 'POSIX::setsid(); open my $f, ">", shift; print $f $$; close $f; exec @ARGV' \
+        '{}' '{}' --exact ended::stands_in --ignored </dev/null >/dev/null &
+    until [ -s '{0}' ]; do sleep .05; done"#,
+            self.0.display(),
+            std::env::current_exe().unwrap().display(),
+        )
+    }
+
+    /// Sends it a signal, and says whether it was there to get it.
+    pub(super) fn signal(&self, name: &str) -> bool {
+        let pid = fs::read_to_string(&self.0).unwrap();
+        let sent = Command::new("kill").args([name, &pid]).output().unwrap();
+        sent.status.success()
+    }
+}
+
+/// A Mac hides the environment of the programs in `/bin`, by which the loop finds this.
+#[test]
+#[ignore = "other tests run it as a process a worker left"]
+fn stands_in() {
+    thread::sleep(Duration::from_secs(60));
+}
+
+/// The worker's watcher ends its harness's group alone, so the loop ends what left it.
+fn a_killed_worker_leaves(between: impl FnOnce(&StandIn)) {
+    let rig = Rig::new();
+    let left = Left::new(&rig);
+    dies_once(&rig, &left.script());
+    let api = work_desk(&rig);
+    // What it left holds its stderr, and the worker counts as ended all the same.
+    let launch = first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    between(&api);
+    let lived = left.signal("-0");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    let gone = !left.signal("-KILL");
+    assert!(lived && gone, "lived {lived}, gone {gone}: {stderr}");
+    let line = format!("launch {launch}, card card-1: ended 1 process the worker left running: ");
+    assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+}
+
+#[test]
+fn what_a_killed_worker_left_running_ends_when_the_loop_finds_it_gone() {
+    a_killed_worker_leaves(|_| {});
+}
+
+#[test]
+fn what_a_killed_worker_left_running_ends_though_its_claim_is_closed() {
+    a_killed_worker_leaves(|api| {
+        let host = api.url.strip_prefix("http://").unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        let path = "/v1/epochs/demo/claims/claim-1/release";
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    });
 }
 
 /// The drain's last pass comes after its last worker, and closes the claim one left open.
