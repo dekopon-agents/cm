@@ -164,12 +164,17 @@ A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none, and `cm card repin --behind` writes its own.
+the history. A swap, a model and `cm card first` take none, and `cm card repin --behind` writes
+its own.
 
 ```sh
 cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
 cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
 ```
+
+`cm card edit --card <card> --model <name>` changes which of its lane's models a waiting card names,
+and `--model default` takes the name off. It needs the admin token, and a re-pin puts back the model
+the card's file names.
 
 After pushing corrected card files, one command re-pins every planned work card whose file on
 `origin/main` differs from its pin:
@@ -1276,6 +1281,12 @@ progress. A cancel is refused when the card, or with `--dependents cancel` a car
 it, is working, submitted, or planned with an earlier submission; a bug, which closes the open
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
+
+A stopped card goes on by force, with the admin token and a reason:
+
+- `cm force --card <card> resume --reason "…"` sends it back to its builder for another round.
+- `cm force --card <card> continue --reason "…"` sends its last submission in again as it
+  stands, with an accept supplied for each review that refused it.
 
 ### Traces
 
