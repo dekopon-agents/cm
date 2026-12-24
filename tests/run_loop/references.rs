@@ -41,9 +41,10 @@ fn a_clone_borrows_from_a_stale_local_copy_and_outlives_it() {
     let rig = Rig::new();
     repository(&rig.path("x"), &[("source", "in x\n")]);
     let mapped = rig.path("x/origin.git");
-    let fallback = rig.path("origin.git");
+    let by_name = rig.path("origin.git");
+    rig.github("a/plain", "origin.git");
     let mut locals = Vec::new();
-    for (work, local) in [("x/work", "local-x"), ("work", "local-lane")] {
+    for (work, local) in [("x/work", "local-x"), ("work", "local-plain")] {
         let local = rig.path(local);
         sh(
             rig.dir.path(),
@@ -61,16 +62,17 @@ fn a_clone_borrows_from_a_stale_local_copy_and_outlives_it() {
     }
     settings(
         &rig,
-        &format!("'a/X' = {mapped:?}\n'a/lane' = {fallback:?}"),
-        &format!("'A/x' = {:?}\n'a/lane' = {:?}", locals[0], locals[1]),
+        &format!("'a/X' = {mapped:?}"),
+        &format!("'A/x' = {:?}\n'A/plain' = {:?}", locals[0], locals[1]),
     );
-    let state = rig.basic(vec![lane("build", &["named", "unnamed"], 2, 0)]);
+    let state = rig.basic(vec![lane("build", &["mapped", "plain"], 2, 0)]);
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
             let body = req.json();
             let card = body["card"].as_str().unwrap();
-            let target = (card == "named").then(|| target(card, "a/x"));
-            return (200, reply(card, "bug", target, None).to_string());
+            let repository = if card == "mapped" { "a/x" } else { "a/plain" };
+            let target = target(card, repository);
+            return (200, reply(card, "bug", Some(target), None).to_string());
         }
         state.answer(req)
     });
@@ -85,8 +87,8 @@ fn a_clone_borrows_from_a_stale_local_copy_and_outlives_it() {
             .iter()
             .map(Request::json)
             .map(|claim| match claim["card"].as_str().unwrap() {
-                "named" => (claim, (&locals[0], &mapped)),
-                _ => (claim, (&locals[1], &fallback)),
+                "mapped" => (claim, (&locals[0], &mapped)),
+                _ => (claim, (&locals[1], &by_name)),
             })
     {
         let clone = clone_path(&rig.path("trees/build"), &claim);

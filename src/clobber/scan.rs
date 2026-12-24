@@ -19,6 +19,7 @@ use crate::line;
 use crate::plan::{call, with};
 use crate::run::forge::{self, Forge, State};
 use crate::tokens;
+use crate::worktree;
 
 const DAY: i64 = 24 * 60 * 60;
 
@@ -114,16 +115,13 @@ struct Report {
 pub(super) async fn run(args: Args, ctx: &Ctx) -> Result<(), Error> {
     let own = ctx.epoch()?;
     let Loaded { settings, origins } = super::load(ctx, args.settings.as_deref())?;
-    let origin = origins
-        .get(&args.repo.to_ascii_lowercase())
-        .cloned()
-        .unwrap_or_else(|| format!("https://github.com/{}.git", args.repo));
+    let origin = origins.of(&args.repo);
     let epochs = epochs::read(own).await?;
     let root = crate::setup::state_root()?.join("clobber").join(format!(
         "{}.git",
         args.repo.to_ascii_lowercase().replace('/', "~")
     ));
-    let tip = git::bare_tip(&root, &origin)?;
+    let tip = git::bare_tip(&root, &origin).map_err(worktree::unprepared(&args.repo, &origin))?;
     let scan = Scan {
         repo: &args.repo,
         settings: &settings,

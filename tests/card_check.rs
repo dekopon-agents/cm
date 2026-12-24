@@ -65,6 +65,8 @@ impl Draft {
         let target = repository(&dir.join("target"), &[("marker", "old")]);
         let old = sh(&target, &["rev-parse", "HEAD"]);
         let tip = commit(&target, &[("marker", "new")], "advance");
+        let origin = dir.join("target/origin.git");
+        common::github(dir, &dir.join("github"), "o/r", &origin);
         token(dir, "demo", "plan", None);
         fs::create_dir(dir.join("scratch")).unwrap();
         fs::write(
@@ -73,7 +75,6 @@ impl Draft {
                 r#"
 [repositories]
 'o/cards' = '{0}/origin.git'
-'o/r' = '{0}/target/origin.git'
 [harnesses]
 codex-exec = ['{0}/codex', 'exec', '--json', '--model={{model}}', 'effort={{effort}}', '-']
 claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']

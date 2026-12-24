@@ -242,7 +242,7 @@ impl Checkout {
     pub(crate) fn needs_origin(&self) -> Result<bool, Error> {
         match self {
             Self::Missing(_) | Self::Default => Ok(true),
-            // A lost reply can leave the fallback clone awaiting its target.
+            // A lost reply can leave a clone awaiting its target.
             Self::Existing(dir) => pending_checkout(dir),
         }
     }
@@ -381,6 +381,15 @@ impl NewClone {
         let io = |error| Error::io(&unused, error);
         check_locked(&unused, &self.lock, unused.symlink_metadata().map_err(io)?)?;
         std::fs::remove_dir_all(&unused).map_err(io)
+    }
+}
+
+/// Says which repository a failed clone was of, and from where.
+pub(crate) fn unprepared(repository: &str, origin: &str) -> impl FnOnce(Error) -> Error {
+    move |why| Error::CloneSetup {
+        repository: repository.to_owned(),
+        origin: uncredentialed(origin),
+        why: Box::new(why),
     }
 }
 

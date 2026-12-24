@@ -45,10 +45,7 @@ impl Scene {
         let waiting = branch(&work, "card-1", &[("source", "one\n"), ("shared", "one\n")]);
         let head = branch(&work, "card-2", ahead);
         commit(&work, &[("shared", "main\n")], "main moves on");
-        let settings = format!(
-            "[lanes.ship]\ncheckout = \"other/work\"\nlogs = \"logs/ship\"\n[repositories]\n\"o/r\" = {:?}\n",
-            rig.path("origin.git")
-        );
+        let settings = "[lanes.ship]\nlogs = \"logs/ship\"\n".to_owned();
         Self {
             rig,
             settings,
@@ -193,15 +190,15 @@ fn a_merge_starts_once_the_change_it_would_conflict_with_has_landed() {
 }
 
 #[test]
-fn a_merge_waits_for_a_change_in_the_repository_of_ships_checkout() {
+fn a_merge_waits_for_a_change_in_a_repository_that_lives_somewhere_else() {
     let mut scene = Scene::new(CLASH);
-    let folder = scene.rig.dir.path().file_name().unwrap();
-    let repository = format!("{}/origin", folder.to_str().unwrap());
-    for (_, submitted, _) in &mut scene.submitted {
-        submitted.clone_from(&repository);
+    for (_, repository, _) in &mut scene.submitted {
+        *repository = "o/moved".to_owned();
     }
-    scene.settings =
-        "[lanes.ship]\ncheckout = \"work\"\nlogs = \"logs/ship\"\n[repositories]\n".to_owned();
+    scene.settings = format!(
+        "[repositories]\n\"O/moved\" = {:?}\n",
+        scene.rig.path("origin.git")
+    );
     waits_until_it_lands(&scene);
 }
 
@@ -278,15 +275,18 @@ fn a_merge_starts_at_once_when_the_clashing_change_is_not_about_to_land() {
 fn a_merge_starts_with_one_log_line_when_the_changes_cannot_be_compared() {
     let mut absent = Scene::new(CLASH);
     absent.submitted[1].2 = "f".repeat(40);
-    let mut unlisted = Scene::new(CLASH);
-    for (_, repository, _) in &mut unlisted.submitted {
+    let mut missing = Scene::new(CLASH);
+    for (_, repository, _) in &mut missing.submitted {
         *repository = "o/another".to_owned();
     }
     let mut unsubmitted = Scene::new(CLASH);
     unsubmitted.submitted.truncate(1);
     for (scene, why) in [
         (absent, "ffffffff"),
-        (unlisted, "no address to clone o/another"),
+        (
+            missing,
+            "could not prepare repository o/another from \"git@github.com:o/another.git\"",
+        ),
         (unsubmitted, "card-2 submitted no pull request"),
     ] {
         let log = scene.starts_at_once(&[]);

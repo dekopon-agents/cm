@@ -129,9 +129,14 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
     let y_tip = commit(&y, &[("source", "y updated\n")], "advance y");
     let x_origin = rig.path("x/origin.git");
     let y_origin = rig.path("y/origin.git");
-    let fallback = rig.path("origin.git");
-    let fallback_tip = sh(&fallback, &["rev-parse", "main"]);
-    for (origin, other_commit) in [(&x_origin, &y_base), (&y_origin, &x_base)] {
+    let unmapped = "git@github.com:a/z.git";
+    let unmapped_tip = sh(&rig.path("origin.git"), &["rev-parse", "main"]);
+    rig.github("a/z", "origin.git");
+    let cards_origin = rig.path("cards/origin.git");
+    let cards_tip = sh(&cards_origin, &["rev-parse", "main"]);
+    let [x_origin, y_origin, cards_origin] =
+        [&x_origin, &y_origin, &cards_origin].map(|path| path.to_str().unwrap());
+    for (origin, other_commit) in [(x_origin, &y_base), (y_origin, &x_base)] {
         let absent = Command::new("git")
             .current_dir(origin)
             .args(["cat-file", "-e", other_commit])
@@ -162,13 +167,13 @@ esac > .cm/result.json
 "#,
     );
     let cases = [
-        ("review-x", "review", Some("A/X"), &x_origin, &x_base),
-        ("review-y", "review", Some("a/y"), &y_origin, &y_base),
-        ("bug-y", "bug", Some("a/y"), &y_origin, &y_tip),
-        ("preflight-x", "preflight", Some("a/x"), &x_origin, &x_tip),
-        ("work-y", "work", Some("a/y"), &y_origin, &y_base),
-        ("unmapped", "bug", Some("a/z"), &fallback, &fallback_tip),
-        ("no-target", "bug", None, &fallback, &fallback_tip),
+        ("review-x", "review", Some("A/X"), x_origin, &x_base),
+        ("review-y", "review", Some("a/y"), y_origin, &y_base),
+        ("bug-y", "bug", Some("a/y"), y_origin, &y_tip),
+        ("preflight-x", "preflight", Some("a/x"), x_origin, &x_tip),
+        ("work-y", "work", Some("a/y"), y_origin, &y_base),
+        ("unmapped", "bug", Some("A/z"), unmapped, &unmapped_tip),
+        ("no-target", "bug", None, cards_origin, &cards_tip),
     ];
     let cards = cases.map(|(card, ..)| card);
     let replies: BTreeMap<_, _> = cases
@@ -247,8 +252,9 @@ esac > .cm/result.json
         );
         let clone = clone_path(&trees, &claim);
         assert_eq!(
-            sh(&clone, &["remote", "get-url", "origin"]),
-            origin.to_str().unwrap()
+            sh(&clone, &["config", "remote.origin.url"]),
+            origin,
+            "{card}"
         );
         assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), *commit);
         assert_eq!(
@@ -292,7 +298,7 @@ pub(super) fn reviews_result(card: &str, result: &str) -> Value {
 }
 
 /// A review card's view, reading `read`.
-fn review_view(card: &str, read: Value) -> Value {
+pub(super) fn review_view(card: &str, read: Value) -> Value {
     let role = json!({"kind":"after","gate":"review","stage":1,"submission":1,"pin":1,"moves":0,
         "read":read});
     card_view(card, "build", "gate", role)
@@ -530,18 +536,27 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 
 #[test]
 fn no_base_claims_again_and_releases_a_target_edited_to_another_repository() {
-    for mode in ["empty", "same", "different"] {
+    for mode in ["named", "mapped", "different"] {
         let rig = Rig::new();
-        let fallback = rig.path("origin.git");
+        let origin = rig.path("origin.git");
         let other = rig.path("different.git");
         let entries = match mode {
-            "empty" => String::new(),
-            "same" => format!("\"A/X\" = {fallback:?}"),
+            "named" => String::new(),
+            "mapped" => format!("\"A/X\" = {origin:?}"),
             _ => format!("\"A/X\" = {other:?}"),
         };
         settings(&rig, &entries);
-        // The file still names the lane's repository when the claim's target is another.
-        let work = filed(&rig, "work", if mode == "same" { "a/x" } else { "a/old" });
+        // The file and the claim's target can write one name in two ways. In the last case the
+        // file named another repository until the claim.
+        let (repo, cloned) = match mode {
+            "named" => ("A/X", "git@github.com:a/x.git"),
+            "mapped" => ("a/x", origin.to_str().unwrap()),
+            _ => ("a/old", "git@github.com:a/old.git"),
+        };
+        if mode != "mapped" {
+            rig.github(&repo.to_ascii_lowercase(), "origin.git");
+        }
+        let work = filed(&rig, "work", repo);
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let trees = rig.path("trees/build");
         let tip = state.base.clone();
@@ -589,15 +604,12 @@ fn no_base_claims_again_and_releases_a_target_edited_to_another_repository() {
         assert!(claims[0].get("base").is_none());
         assert_eq!(claims[1]["base"], tip);
         let clone = clone_path(&trees, &claims[1]);
-        assert_eq!(
-            sh(&clone, &["remote", "get-url", "origin"]),
-            fallback.to_str().unwrap()
-        );
+        assert_eq!(sh(&clone, &["config", "remote.origin.url"]), cloned);
         assert_eq!(clone.join("packet-seen").exists(), !different);
         if different {
             assert!(requests(&api, "/asks").is_empty());
             let reason = reason(&report[0]);
-            for required in ["a/x", fallback.to_str().unwrap(), other.to_str().unwrap()] {
+            for required in ["a/x", cloned, other.to_str().unwrap()] {
                 assert!(reason.contains(required), "{reason}");
             }
             let setup = setup_of(&rig, "build", &claims[1]);
@@ -1018,12 +1030,13 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
             _ => {}
         }
         let lane_bug = case == "lane-bug";
+        // With no target it is cloned from the card files, whose checkout gives this origin.
         if lane_bug {
-            rig.settings(&format!(
-                "{}{}\n[repositories]\n",
-                default_harnesses(),
-                rig.lane_origin("build", &origin, "")
-            ));
+            let url = origin.to_str().unwrap();
+            sh(
+                &rig.path("cards/work"),
+                &["remote", "set-url", "origin", url],
+            );
         } else {
             settings(&rig, &format!("\"a/x\" = {origin:?}"));
         }
@@ -1077,7 +1090,7 @@ done
         assert!(!clone.join(".cm/claim.json").exists());
         let reason = reason(&releases[0]);
         let destination = if lane_bug {
-            "lane build"
+            "repository holding the card files"
         } else {
             "repository a/x"
         };
@@ -1091,6 +1104,55 @@ done
             assert!(reason.contains(required), "{case}: {reason}");
         }
     }
+}
+
+#[test]
+fn a_target_the_table_lacks_is_never_cloned_from_another_repository() {
+    let rig = Rig::new();
+    settings(&rig, &format!("\"a/x\" = {:?}", rig.path("origin.git")));
+    let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let target = Some(target("bug", "a/y"));
+            return (200, reply("bug", "bug", target, None).to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let release = calls(&api, "/release", 1).remove(0);
+    runner.stop();
+    assert_eq!(release.json()["setup"], true);
+    let reason = reason(&release);
+    let named = "could not prepare repository a/y from \"git@github.com:a/y.git\": git clone";
+    assert!(reason.contains(named), "{reason}");
+    let claim = requests(&api, "/claims")[0].json();
+    let clone = clone_path(&rig.path("trees/build"), &claim);
+    assert!(!clone.exists(), "{}", clone.display());
+    let setup = setup_of(&rig, "build", &claim);
+    assert_eq!(setup["setup"], "failed", "{setup}");
+}
+
+#[test]
+fn settings_with_a_lanes_own_origin_or_checkout_start_nothing_and_name_each_line() {
+    let rig = Rig::new();
+    let marker = "SYNTHETIC_USERINFO";
+    let origin = format!("origin = 'https://{marker}@example.invalid/r'");
+    rig.settings(
+        &[
+            default_harnesses(),
+            rig.lane_settings("build", &origin),
+            "[lanes.ship]\ncheckout = 'work'\nlogs = 'logs/ship'\n".to_owned(),
+        ]
+        .concat(),
+    );
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let (stdout, stderr) = text(&runner.stop());
+    let delete = "Delete these lines: `origin` under [lanes.build], `checkout` under [lanes.ship]";
+    assert!(stderr.contains(delete), "{stderr}");
+    assert!(!format!("{stdout}{stderr}").contains(marker), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
 }
 
 #[test]
@@ -1140,6 +1202,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
             _ => {}
         }
         settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        rig.github("a/old", "origin.git");
         let work = filed(&rig, "work", "a/old");
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let trees = rig.path("trees/build");
@@ -1471,7 +1534,6 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
             &[
                 "repositories entry \"a/two\"",
                 "references entry \"A/one\": must be an absolute path",
-                "references entry \"a/three\" has no [repositories] entry",
                 "references entry \"a/two\": must be an absolute path",
             ],
         ),
@@ -1495,7 +1557,6 @@ fn repository_routing_refuses_inline_credentials_without_printing_them() {
     for case in [
         "unused-mapping",
         "selected-mapping",
-        "fallback",
         "duplicate",
         "wrong-type",
     ] {
@@ -1513,13 +1574,6 @@ fn repository_routing_refuses_inline_credentials_without_printing_them() {
                 format!("\"a/x\" = {url:?}"),
                 rig.lane_settings("build", ""),
                 "repositories entry \"a/x\": origin must not contain inline credentials",
-            ),
-            "fallback" => (
-                format!("\"a/x\" = {origin:?}"),
-                format!(
-                    "\n[lanes.build]\norigin = {url:?}\nworktrees = 'trees/build'\nlogs = 'logs/build'\n"
-                ),
-                "lane \"build\": origin must not contain inline credentials",
             ),
             "duplicate" => (
                 format!("\"a/x\" = {origin:?}\n\"a/x\" = {url:?}"),

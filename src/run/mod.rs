@@ -26,7 +26,7 @@ pub(crate) use ship::{CONFLICT, MINUTES, Merged, commit_tree, machine_wait, merg
 pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -36,8 +36,8 @@ use tracing::Instrument;
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::git::References;
 use crate::id::{Id, same};
+use crate::origins::Origins;
 use crate::plan::{call, with};
 use crate::setup::Stage;
 use crate::telemetry::{self, Launch, Start};
@@ -140,13 +140,16 @@ pub struct RunArgs {
     /// adjudicator session for each yield; [run] adjudicate_tries (default: 2) stalls before
     /// the loop escalates the yield itself.
     ///
-    /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
+    /// To ship, set logs under [lanes.ship]. Each ship clones its gate's repository.
     /// The ship lane judges a lane's check gate too, before its reviews: accept once the required
     /// checks pass, fix naming those that fail again after one re-run. It merges nothing. A
     /// check holds one of the lane's slots while CI runs. The loop runs no other script lane.
     ///
+    /// cm clones owner/name from git@github.com:owner/name.git. For a repository that lives
+    /// somewhere else, set [repositories] "owner/name" = "<its address or absolute path>".
+    ///
     /// If a repository is slow to clone, name a copy of it on this machine:
-    /// [references] "owner/name" = "/path/to/checkout". It needs a [repositories] entry too.
+    /// [references] "owner/name" = "/path/to/checkout".
     /// Clones take what they can from the copy and keep their own objects.
     ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
@@ -991,12 +994,8 @@ pub(crate) struct ShipWorker {
     launch: Id,
     #[arg(long)]
     card: Id,
-    #[arg(long, required_unless_present = "repositories")]
-    checkout: Option<PathBuf>,
-    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
-    repositories: Option<BTreeMap<String, String>>,
-    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<References>(arg))]
-    references: Option<References>,
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<Origins>(arg))]
+    origins: Origins,
     #[arg(long)]
     setup_status: PathBuf,
     /// Direct landings and queue summaries from [lanes.ship], in JSON.
@@ -1011,15 +1010,11 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let references = self.references.clone().unwrap_or_default();
-        let repositories = self.repositories.as_ref().map(|r| (r, &references));
-        let source = ship::Source::new(repositories, self.checkout.as_deref())
-            .ok_or_else(|| Error::Input("missing ship checkout or repositories".into()))?;
         let directs = self.direct.clone().unwrap_or_default();
         let worker = claim_ship(
             ctx,
             ctx.epoch()?,
-            source,
+            ship::Source::Clone(&self.origins),
             self.launch,
             ShipStart::Loop {
                 card: self.card,

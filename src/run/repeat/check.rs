@@ -31,11 +31,12 @@ pub(crate) struct CheckDraft {
     /// Full commit SHA in the card repository to name in the file reference.
     #[arg(long, value_parser = Oid::parse)]
     at: Oid,
-    /// Target commit SHA. Defaults to the tip of main at the origin mapped to the card's repo.
+    /// Target commit SHA. Defaults to the tip of main of the card's repo.
     #[arg(long, value_parser = Oid::parse)]
     base: Option<Oid>,
-    /// Runner settings. [repositories] maps the card's repo to its origin. cm fills
-    /// {model} and {effort} in the [harnesses] command selected by the API.
+    /// Runner settings. cm fills {model} and {effort} in the [harnesses] command selected by
+    /// the API, and clones the card's repo from GitHub unless [repositories] says it lives
+    /// somewhere else.
     /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
     /// and weekly windows.
     /// push_through affects only the weekly limit.
@@ -138,10 +139,7 @@ impl CheckDraft {
             .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
             .repo
             .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))?;
-        let origin = settings
-            .repository_origins()?
-            .and_then(|mut named| named.origins.remove(&repo.to_ascii_lowercase()))
-            .ok_or_else(|| Error::Input(format!("no [repositories] entry for {repo}")))?;
+        let origin = settings.origins()?.of(&repo);
         let mut interrupt = signal(SignalKind::interrupt())
             .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
         let mut terminate = signal(SignalKind::terminate())
@@ -153,7 +151,8 @@ impl CheckDraft {
             }
         };
         tokio::pin!(stopped);
-        let base = worktree::draft_checkout(dir, &origin, self.base.as_ref())?;
+        let base = worktree::draft_checkout(dir, &origin, self.base.as_ref())
+            .map_err(worktree::unprepared(&repo, &origin))?;
         let request = CheckBody {
             file,
             base: base.to_string(),

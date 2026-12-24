@@ -26,6 +26,7 @@ esac"#;
 pub(super) const RESOLVE: &str = r#"
 set -eu
 test "$1 $2" = "model-a high"
+test "$(git config remote.origin.url)" = git@github.com:o/r.git
 test "$(git branch --show-current)" = card/demo/card-1
 test "$(git rev-parse HEAD)" = "$ACCEPTED"
 test -z "$(git status --porcelain)"
@@ -90,8 +91,6 @@ impl Scene {
             ("merge", "codex-exec", "model-a", "high"),
             ("build", "codex-exec", "model-a", "high"),
         ]);
-        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-        rig.settings(&format!("{settings}\n[repositories]\n"));
         tool(&rig.path("bin"), "gh", FORGE);
         let work = rig.path("work");
         commit(&work, &[(file, before)], "before both");
@@ -239,21 +238,6 @@ impl Scene {
     pub(super) fn merge(&self, generation: u64, script: &str, env: &[(&str, &str)]) -> Attempt {
         self.attempt("merge", generation, script, env)
     }
-}
-
-#[test]
-fn merge_settings_require_repositories_before_any_start() {
-    let rig = Rig::new();
-    rig.configure(&[("merge", "codex-exec", "model-a", "high")]);
-    let api = rig.basic(vec![lane("merge", &["card-1"], 1, 0)]).serve();
-    let runner = rig.run(&api, "60");
-    calls(&api, "/health", 1);
-    let (_, stderr) = text(&runner.stop());
-    assert!(
-        stderr.contains("merge lane requires [repositories]"),
-        "{stderr}"
-    );
-    assert!(requests(&api, "/starts").is_empty());
 }
 
 #[test]

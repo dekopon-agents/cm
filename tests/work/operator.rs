@@ -43,6 +43,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         )
         .unwrap();
         fixture.settings(r#"["harness"]"#);
+        fixture.github("o/r");
         tool(&fixture.path("bin"), "harness", ASK);
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cm"), fixture.path("bin/cm")).unwrap();
         fixture.gauge(
@@ -57,13 +58,22 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         self.dir.path().join(name)
     }
 
+    /// Puts the fixture's origin on its GitHub as `name`.
+    fn github(&self, name: &str) {
+        common::github(
+            self.dir.path(),
+            &self.path("github"),
+            name,
+            &self.path("origin.git"),
+        );
+    }
+
     fn settings(&self, command: &str) {
         std::fs::write(
             self.path("config/cm/settings.toml"),
             format!(
                 "[harnesses]\ncodex-exec = {command}\n\
-                 [lanes.lane-a]\norigin = {:?}\nworktrees = 'clones'\n",
-                self.path("origin.git"),
+                 [lanes.lane-a]\nworktrees = 'clones'\n",
             ),
         )
         .unwrap();
@@ -843,7 +853,7 @@ fn start_blocked_at_push_through_boundary(reset_first: bool) {
 #[test]
 fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
     let op = Operator::new(false, FILES);
-    let tip = commit(&op.work, &[("new.txt", "main moved\n")], "Advance main");
+    commit(&op.work, &[("new.txt", "main moved\n")], "Advance main");
     let mut claim = op.claim();
     claim["target"]["base"]["from"] = json!("preflight");
     let api = work_api(claim);
@@ -863,12 +873,12 @@ fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
         claim.json()["card"].is_null(),
         "the service chooses the head"
     );
-    assert_eq!(claim.json()["base"], tip);
+    assert!(claim.json().get("base").is_none());
     assert!(ask.path.ends_with("/claim-operator/asks"));
     let work = op.clone_of(start);
     assert_eq!(
-        sh(&work, &["remote", "get-url", "origin"]),
-        op.path("origin.git").to_str().unwrap()
+        sh(&work, &["config", "remote.origin.url"]),
+        "git@github.com:o/r.git"
     );
     assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
@@ -899,10 +909,16 @@ fn manual_card_starts_behind_the_head_or_takes_a_descendant() {
                 r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
             );
         }
+        token(&op.tokens, "demo", "read", None);
+        // A review of a commit reads its own card.
+        let role = json!({"kind":"after","gate":"review","stage":1,"submission":1,"pin":1,
+            "moves":0,"read":{"kind":"commit","commit":op.base}});
+        let view = view_of(taken, role, &[]).to_string();
         let api = api(claim, move |req, _| match req.path.rsplit('/').next()? {
             "demand" => Some((200, demand(&["ahead", taken]))),
             "starts" => Some(started(req)),
             "result" => Some((200, receipt("judged"))),
+            card if card == taken => Some((200, view.clone())),
             _ => None,
         });
         let out = op.work(&api).args(["--card", requested]).output().unwrap();
@@ -1298,10 +1314,14 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
     token(&op.tokens, "demo", "run", None);
     let mut claim = op.claim();
     claim["repeated"] = json!(true);
+    let view = op.card_files("o/r");
     let api = StandIn::start(move |req, n| match n {
         0 => started(req),
-        1 => (503, problem("store", "claim reply was lost")),
-        2 => (200, claim.to_string()),
+        1 => (409, problem("no_base", "a work card needs a base")),
+        2 => (200, queue("lane-a", &["card-1"])),
+        3 => (200, view.clone()),
+        4 => (503, problem("store", "claim reply was lost")),
+        5 => (200, claim.to_string()),
         _ => (200, receipt("asked")),
     });
     let out = op
@@ -1312,7 +1332,7 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 2, "{:?}", text(&out));
+    assert_eq!(seen.len(), 5, "{:?}", text(&out));
     let start = &seen[0];
     let launch = start.json()["launch"].as_str().unwrap().to_owned();
     let work = op.clone_of(start);
@@ -1327,13 +1347,13 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     let seen = api.workflow();
-    assert_eq!(seen.len(), 4);
-    assert_eq!(seen[1].path, seen[2].path);
-    assert_eq!(seen[1].json()["launch"], seen[2].json()["launch"]);
-    assert_eq!(seen[1].json()["card"], seen[2].json()["card"]);
-    assert_eq!(seen[1].json()["base"], op.base);
-    assert_eq!(seen[2].json()["base"], tip);
-    assert!(seen[3].path.ends_with("/asks"));
+    assert_eq!(seen.len(), 7);
+    assert_eq!(seen[4].path, seen[5].path);
+    assert_eq!(seen[4].json()["launch"], seen[5].json()["launch"]);
+    assert_eq!(seen[4].json()["card"], seen[5].json()["card"]);
+    assert_eq!(seen[4].json()["base"], op.base);
+    assert_eq!(seen[5].json()["base"], tip);
+    assert!(seen[6].path.ends_with("/asks"));
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
 }
 
@@ -1379,8 +1399,7 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
     assert_eq!(seen.len(), 2);
-    assert!(work.join(".git").is_dir());
-    assert!(!work.join("src.txt").exists());
+    assert!(!work.exists(), "cloned before its claim");
     let started = seen[0].json();
     let launch = started["launch"].as_str().unwrap();
     let retry = retry_line(&out);
@@ -1741,7 +1760,8 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
         let tip = std::fs::read_to_string(advance).unwrap();
         let seen = api.requests();
         assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].json()["base"], tip);
+        let base = seen[1].json().get("base").cloned();
+        assert_eq!(base, (!missing).then(|| json!(tip)));
         let start = seen[0].json();
         let launch = start["launch"].as_str().unwrap();
         let out = op
@@ -1863,40 +1883,35 @@ fn with_client_base(
 }
 
 fn check_unclaimed(answer: (u16, String), message: &str) {
-    for mapped in [true, false] {
-        let op = Operator::new(false, FILES);
-        if mapped {
-            op.settings_prefix("[repositories]");
+    let op = Operator::new(false, FILES);
+    let view = op.card_files("o/r");
+    let local = op.work.join("src.txt");
+    std::fs::write(&local, "local edits").unwrap();
+    let answer = answer.clone();
+    let api = with_client_base(view, move |_| answer.clone());
+    for existing in [true, false] {
+        let mut cmd = op.work(&api);
+        cmd.args(["--card", "card-1"]);
+        if existing {
+            cmd.arg("--worktree").arg(&op.work);
         }
-        let view = op.card_files("o/r");
-        let local = op.work.join("src.txt");
-        std::fs::write(&local, "local edits").unwrap();
-        let answer = answer.clone();
-        let api = with_client_base(view, move |_| answer.clone());
-        for existing in [true, false] {
-            let mut cmd = op.work(&api);
-            cmd.args(["--card", "card-1"]);
-            if existing {
-                cmd.arg("--worktree").arg(&op.work);
-            }
-            let out = cmd.output().unwrap();
-            let (stdout, stderr) = text(&out);
-            assert!(out.status.success(), "{stdout}\n{stderr}");
-            assert!(stdout.contains(message), "{stdout}");
-            assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
-            assert_eq!(sh(&op.work, &["rev-parse", "HEAD"]), op.base);
-            let mut seen = api.requests();
-            seen.retain(|req| req.path != VIEW && req.path != QUEUE);
-            let claim = seen.last().unwrap();
-            assert!(claim.path.ends_with("/claims"));
-            assert_eq!(claim.json()["base"], op.base);
-            if !existing {
-                let first = &seen[seen.len() - 2];
-                assert_eq!(first.path.ends_with("/claims"), mapped);
-                assert_eq!(first.json()["launch"], claim.json()["launch"]);
-                assert!(first.json().get("base").is_none());
-                assert!(!op.clone_of(claim).try_exists().unwrap());
-            }
+        let out = cmd.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(message), "{stdout}");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
+        assert_eq!(sh(&op.work, &["rev-parse", "HEAD"]), op.base);
+        let mut seen = api.requests();
+        seen.retain(|req| req.path != VIEW && req.path != QUEUE);
+        let claim = seen.last().unwrap();
+        assert!(claim.path.ends_with("/claims"));
+        assert_eq!(claim.json()["base"], op.base);
+        if !existing {
+            let first = &seen[seen.len() - 2];
+            assert!(first.path.ends_with("/claims"));
+            assert_eq!(first.json()["launch"], claim.json()["launch"]);
+            assert!(first.json().get("base").is_none());
+            assert!(!op.clone_of(claim).try_exists().unwrap());
         }
     }
 }
@@ -1907,7 +1922,8 @@ fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
         let op = Operator::new(false, FILES);
         let work = op.path("clones/recorded");
         let dir = work.clone();
-        let api = StandIn::start(move |_, _| {
+        let view = op.card_files("o/r");
+        let api = with_client_base(view, move |_| {
             if replace {
                 std::fs::rename(&dir, dir.with_file_name("moved")).unwrap();
                 std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -1938,132 +1954,119 @@ fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
 
 #[test]
 fn overlapping_retries_cannot_claim_a_clone_still_subject_to_cleanup() {
-    for mapped in [false, true] {
-        let op = Operator::new(false, FILES);
-        if mapped {
-            op.settings_prefix("[repositories]");
-        }
-        let view = op.card_files("o/r");
-        let (finish, wait) = std::sync::mpsc::channel();
-        let api = with_client_base(view, move |_| {
-            wait.recv_timeout(std::time::Duration::from_secs(20))
-                .unwrap();
-            (409, problem("nothing_claimable", "idle"))
-        });
-        let log = op.path("start.log");
-        let child = op
-            .work(&api)
-            .args(["--card", "card-1"])
-            .stderr(std::fs::File::create(&log).unwrap())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+    let op = Operator::new(false, FILES);
+    let view = op.card_files("o/r");
+    let (finish, wait) = std::sync::mpsc::channel();
+    let api = with_client_base(view, move |_| {
+        wait.recv_timeout(std::time::Duration::from_secs(20))
             .unwrap();
-        assert!(wait_for(10, || api
-            .requests()
-            .iter()
-            .any(
-                |req| req.path.ends_with("/claims") && req.json().get("base").is_some()
-            )));
-        let retry = std::fs::read_to_string(log)
-            .unwrap()
-            .lines()
-            .find(|line| line.starts_with("cm --epoch"))
-            .unwrap()
-            .to_owned();
-        // A second server can answer the retry while the first reply is delayed.
-        let other = StandIn::start(|_, _| (503, problem("store", "lost reply")));
-        let out = op
-            .command(&other, "sh")
-            .args(["-c", &retry])
-            .env("CM_PATIENCE_SECONDS", "0")
-            .output()
-            .unwrap();
-        let start = &api.requests()[0];
-        let dir = op.clone_of(start);
-        let hand = op
-            .cmd(&other)
-            .args(["claim", "--lane", "lane-a", "--launch"])
-            .arg(start.json()["launch"].as_str().unwrap())
-            .args(["--card", "card-1", "--worktree"])
-            .arg(&dir)
-            .env("CM_PATIENCE_SECONDS", "0")
-            .output()
-            .unwrap();
-        finish.send(()).unwrap();
-        let idle = child.wait_with_output().unwrap();
-        assert!(idle.status.success(), "{:?}", text(&idle));
+        (409, problem("nothing_claimable", "idle"))
+    });
+    let log = op.path("start.log");
+    let child = op
+        .work(&api)
+        .args(["--card", "card-1"])
+        .stderr(std::fs::File::create(&log).unwrap())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(10, || api
+        .requests()
+        .iter()
+        .any(
+            |req| req.path.ends_with("/claims") && req.json().get("base").is_some()
+        )));
+    let retry = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("cm --epoch"))
+        .unwrap()
+        .to_owned();
+    // A second server can answer the retry while the first reply is delayed.
+    let other = StandIn::start(|_, _| (503, problem("store", "lost reply")));
+    let out = op
+        .command(&other, "sh")
+        .args(["-c", &retry])
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    let start = &api.requests()[0];
+    let dir = op.clone_of(start);
+    let hand = op
+        .cmd(&other)
+        .args(["claim", "--lane", "lane-a", "--launch"])
+        .arg(start.json()["launch"].as_str().unwrap())
+        .args(["--card", "card-1", "--worktree"])
+        .arg(&dir)
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    finish.send(()).unwrap();
+    let idle = child.wait_with_output().unwrap();
+    assert!(idle.status.success(), "{:?}", text(&idle));
+    assert!(
+        other.requests().is_empty(),
+        "retry dispatched before cleanup"
+    );
+    for refused in [out, hand] {
         assert!(
-            other.requests().is_empty(),
-            "retry dispatched before cleanup"
+            !refused.status.success() && text(&refused).1.contains("in use"),
+            "{:?}",
+            text(&refused)
         );
-        for refused in [out, hand] {
-            assert!(
-                !refused.status.success() && text(&refused).1.contains("in use"),
-                "{:?}",
-                text(&refused)
-            );
-        }
-        assert!(!dir.exists());
-        let out = op.retry(&work_api(op.claim()), &retry);
-        assert!(out.status.success(), "{:?}", text(&out));
     }
+    assert!(!dir.exists());
+    let out = op.retry(&work_api(op.claim()), &retry);
+    assert!(out.status.success(), "{:?}", text(&out));
 }
 
 #[test]
 fn interrupted_removal_leaves_the_launch_path_ready_for_retry() {
     use std::os::unix::fs::PermissionsExt;
 
-    for mapped in [false, true] {
-        let op = Operator::new(false, FILES);
-        if mapped {
-            op.settings_prefix("[repositories]");
-        }
-        let view = op.card_files("o/r");
-        let root = op.path("clones");
-        let clones = root.clone();
-        let api = with_client_base(view, move |req| {
-            // Stop recursive removal inside .git, without racing the unlink calls.
-            let git = clones
-                .join(req.json()["launch"].as_str().unwrap())
-                .join(".git");
-            std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o555)).unwrap();
-            (409, problem("nothing_claimable", "idle"))
-        });
-        let out = op.work(&api).args(["--card", "card-1"]).output().unwrap();
-        let dir = op.clone_of(&api.requests()[0]);
-        let left = std::fs::read_dir(root)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        std::fs::set_permissions(left.join(".git"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
-        assert!(
-            !dir.try_exists().unwrap(),
-            "partial removal at {}",
-            dir.display()
-        );
-        assert!(
-            text(&out).1.contains(&left.display().to_string()),
-            "{:?}",
-            text(&out)
-        );
-        let out = op.retry(&work_api(op.claim()), &retry_line(&out));
-        assert!(out.status.success(), "{:?}", text(&out));
-        assert!(dir.join(".cm/packet-seen").is_file());
-    }
+    let op = Operator::new(false, FILES);
+    let view = op.card_files("o/r");
+    let root = op.path("clones");
+    let clones = root.clone();
+    let api = with_client_base(view, move |req| {
+        // Stop recursive removal inside .git, without racing the unlink calls.
+        let git = clones
+            .join(req.json()["launch"].as_str().unwrap())
+            .join(".git");
+        std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o555)).unwrap();
+        (409, problem("nothing_claimable", "idle"))
+    });
+    let out = op.work(&api).args(["--card", "card-1"]).output().unwrap();
+    let dir = op.clone_of(&api.requests()[0]);
+    let left = std::fs::read_dir(root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::set_permissions(left.join(".git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        !dir.try_exists().unwrap(),
+        "partial removal at {}",
+        dir.display()
+    );
+    assert!(
+        text(&out).1.contains(&left.display().to_string()),
+        "{:?}",
+        text(&out)
+    );
+    let out = op.retry(&work_api(op.claim()), &retry_line(&out));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(dir.join(".cm/packet-seen").is_file());
 }
 
 #[test]
-fn unanswered_starts_and_claims_keep_the_clone_for_the_printed_retry() {
-    // Lose the start, the ordinary claim, or the second claim after no_base.
+fn the_printed_retry_finishes_unanswered_starts_and_claims_and_keeps_a_clone() {
+    // Lose the start, the first claim, or the second claim after no_base, the only one with a
+    // clone.
     for lost in [0, 1, 4] {
         let op = Operator::new(false, FILES);
-        if lost == 4 {
-            op.settings_prefix("[repositories]");
-        }
         let view = op.card_files("o/r");
         let api = StandIn::start(move |req, n| {
             if n == lost {
@@ -2091,7 +2094,8 @@ fn unanswered_starts_and_claims_keep_the_clone_for_the_printed_retry() {
         assert_eq!(seen.len(), lost + 1);
         let start = &seen[0];
         let dir = op.clone_of(start);
-        assert!(dir.join(".git").is_dir());
+        let cloned = lost == 4;
+        assert_eq!(dir.join(".git").is_dir(), cloned);
         let retry = retry_line(&out);
         let body = start.json();
         let launch = body["launch"].as_str().unwrap();
@@ -2100,7 +2104,9 @@ fn unanswered_starts_and_claims_keep_the_clone_for_the_printed_retry() {
             "{retry}"
         );
         let marker = dir.join(".git/kept");
-        std::fs::write(&marker, "original").unwrap();
+        if cloned {
+            std::fs::write(&marker, "original").unwrap();
+        }
         let out = op.retry(&api, &retry);
         assert!(out.status.success(), "{lost}: {:?}", text(&out));
         assert!(text(&out).0.contains("nothing claimable"));
@@ -2108,7 +2114,11 @@ fn unanswered_starts_and_claims_keep_the_clone_for_the_printed_retry() {
         let claim = seen.last().unwrap();
         assert_eq!(claim.json()["launch"], launch);
         assert_eq!(claim.json()["base"], op.base);
-        assert_eq!(std::fs::read_to_string(marker).unwrap(), "original");
+        if cloned {
+            assert_eq!(std::fs::read_to_string(marker).unwrap(), "original");
+        } else {
+            assert!(!dir.exists());
+        }
     }
 }
 
@@ -2149,7 +2159,7 @@ fn a_recorded_branch_checkout_is_refused_if_it_now_needs_direct_commits() {
 }
 
 #[test]
-fn invalid_runner_settings_and_failed_clone_leave_no_start() {
+fn invalid_runner_settings_leave_no_start_and_a_failed_clone_gives_the_claim_back() {
     let op = Operator::new(false, FILES);
     let api = work_api(op.claim());
     let settings = op.path("config/cm/settings.toml");
@@ -2157,20 +2167,23 @@ fn invalid_runner_settings_and_failed_clone_leave_no_start() {
     let out = op.work(&api).output().unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let err = text(&out).1;
-    for missing in ["no worktrees", "no origin", "has no command"] {
+    for missing in ["no worktrees", "has no command"] {
         assert!(err.contains(missing), "{err}");
     }
+    assert!(api.requests().is_empty());
+
     op.settings(r#"["harness"]"#);
-    let invalid = std::fs::read_to_string(&settings)
-        .unwrap()
-        .replace("origin.git", "missing.git");
-    std::fs::write(&settings, invalid).unwrap();
+    std::fs::remove_file(op.path("github/o/r.git")).unwrap();
     let work = op.path("worktree");
     let out = op.work(&api).arg("--worktree").arg(&work).output().unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).1.contains("missing.git"));
+    let failed = "could not prepare repository o/r from \"git@github.com:o/r.git\": git clone";
+    assert!(text(&out).1.contains(failed), "{:?}", text(&out));
     assert!(!work.exists());
-    assert!(api.requests().is_empty());
+    let seen = api.workflow();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].path.ends_with("/release"));
+    assert_eq!(seen[2].json()["setup"], true);
 }
 
 #[test]
@@ -2302,6 +2315,7 @@ fn manual_base_retry_releases_a_mismatched_origin_without_running() {
             "[repositories]\n'o/r' = {:?}",
             op.path("other.git")
         ));
+        op.github("o/old");
         // The card's file named another repository until the claim.
         let view = op.card_files("o/old");
         let claim = op.claim();
@@ -2571,18 +2585,12 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
     let path = op.path("config/cm/settings.toml");
     let settings = std::fs::read_to_string(&path).unwrap();
     let invalid = "https://userinfo@example.invalid/r";
-    let mapped = format!("[repositories]\n'o/r' = '{invalid}'\n");
-    for (fallback, table, errors) in [
-        (true, "", 1),
-        (true, "[repositories]\n", 1),
-        (false, mapped.as_str(), 1),
-        (true, mapped.as_str(), 2),
+    let mapped = format!("{settings}[repositories]\n'o/r' = '{invalid}'\n");
+    let retired = settings.replace("worktrees", &format!("origin = '{invalid}'\nworktrees"));
+    for (config, error) in [
+        (mapped, "inline credentials"),
+        (retired, "Delete these lines: `origin` under [lanes.lane-a]"),
     ] {
-        let mut config = settings.clone();
-        if fallback {
-            config = config.replace(op.path("origin.git").to_str().unwrap(), invalid);
-        }
-        config.push_str(table);
         std::fs::write(&path, config).unwrap();
         for args in MANUAL_ARGS {
             let out = op.work(&api).args(args).output().unwrap();
@@ -2590,7 +2598,7 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
             assert!(!out.status.success(), "{args:?}: {err}");
             assert!(!op.path("git-called").exists(), "{err}");
             assert!(!err.contains("userinfo"), "{err}");
-            assert_eq!(err.matches("inline credentials").count(), errors, "{err}");
+            assert_eq!(err.matches(error).count(), 1, "{err}");
             assert!(!op.path("gauge-calls").exists());
             assert!(api.requests().is_empty());
         }
@@ -2603,7 +2611,6 @@ fn kitless_work_creates_an_unpinned_branch_at_fetched_main() {
         for (repeated, missing) in [(false, true), (true, true), (true, false)] {
             let op = Operator::new(false, FILES);
             op.kitless(lane, false);
-            op.settings_prefix("[repositories]");
             let tip = commit(&op.work, &[("src.txt", "new\n")], "Advance main");
             sh(&op.work, &["checkout", "--detach", &op.base]);
             let mut claim = op.claim();
@@ -2845,6 +2852,7 @@ fn manual_retry_cannot_use_a_pending_clone_for_a_different_repository() {
             "[repositories]\n'o/r' = {:?}",
             op.path("other.git")
         ));
+        op.github("o/old");
         let view = op.card_files("o/old");
         let mut claim = op.claim();
         claim["repeated"] = json!(true);

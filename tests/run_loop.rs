@@ -134,6 +134,7 @@ impl Rig {
             token(&rig.path("tokens"), "demo", scope, None);
         }
         fs::create_dir(rig.path("home")).unwrap();
+        rig.github("o/r", "origin.git");
         tool(&rig.path("bin"), "harness", HARNESS);
         tool(&rig.path("bin"), "codexbar", CODEXBAR);
         rig.configure(&[("build", "codex-exec", "model-a", "high")]);
@@ -142,6 +143,16 @@ impl Rig {
 
     fn path(&self, path: &str) -> PathBuf {
         self.dir.path().join(path)
+    }
+
+    /// Puts the bare repository `origin` on the rig's GitHub as `name`.
+    fn github(&self, name: &str, origin: &str) {
+        common::github(
+            &self.path("home"),
+            &self.path("github"),
+            name,
+            &self.path(origin),
+        );
     }
 
     fn configure(&self, lanes: &[(&str, &str, &str, &str)]) {
@@ -175,13 +186,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
     }
 
     fn lane_settings(&self, lane: &str, extra: &str) -> String {
-        self.lane_origin(lane, &self.path("origin.git"), extra)
-    }
-
-    fn lane_origin(&self, lane: &str, origin: &Path, extra: &str) -> String {
-        format!(
-            "\n[lanes.{lane}]\norigin = {origin:?}\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",
-        )
+        format!("\n[lanes.{lane}]\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",)
     }
 
     fn status(&self) -> Value {
@@ -330,13 +335,10 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             tree.canonicalize().unwrap().join(".git").to_str().unwrap(),
         );
         assert!(!tree.join(".git/objects/info/alternates").exists());
-        let origin = self.path("origin.git");
-        for args in [
-            &["remote", "get-url", "origin"][..],
-            &["remote", "get-url", "--push", "origin"],
-        ] {
-            assert_eq!(sh(&tree, args), origin.to_str().unwrap());
-        }
+        assert_eq!(
+            sh(&tree, &["config", "remote.origin.url"]),
+            "git@github.com:o/r.git"
+        );
     }
 }
 
@@ -550,12 +552,19 @@ impl Api {
         };
         (200, body.to_string())
     }
+
+    /// The answer to a review of a commit reading its own card. Only a stand-in that gives such
+    /// a claim uses it: to any other, a card's read is a route it does not have.
+    fn reviewed(&self, req: &Request) -> Option<(u16, String)> {
+        let card = req.path.strip_prefix("/v1/epochs/demo/cards/")?;
+        let read = json!({"kind": "commit", "commit": self.base});
+        Some((200, repositories::review_view(card, read).to_string()))
+    }
 }
 
 fn claimed(req: &Request, base: &str) -> Value {
     let body = req.json();
     let card = body["card"].as_str().unwrap();
-    assert_eq!(body["base"], base);
     json!({"kind": "claimed", "repeated": false, "claim": format!("claim-{card}"),
         "card": card, "card_kind": "work", "generation": 1,
         "lease_until": 4_000_000_000u64, "packet": "Do the work.\n", "pins": [],
@@ -592,16 +601,8 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
         if req.path.ends_with("/build/claims") {
             let body = req.json();
             let launch = body["launch"].as_str().unwrap();
-            let clone = trees.join(launch);
-            assert!(clone.join(".git").is_dir());
-            assert_eq!(sh(&clone, &["branch", "--show-current"]), "main");
-            let status = Command::new("git")
-                .current_dir(clone)
-                .args(["config", "--local", "--get", "cm.fixture"])
-                .stdout(Stdio::null())
-                .status()
-                .unwrap();
-            assert_eq!(status.code(), Some(1), "no config copied from origin");
+            assert!(body.get("base").is_none());
+            assert!(!trees.join(launch).exists(), "cloned before its claim");
         }
         api.answer(req)
     });
@@ -622,6 +623,13 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
     assert_eq!(fs::metadata(object).unwrap().nlink(), 1);
     let launch = started[0].json()["launch"].as_str().unwrap().to_owned();
+    let status = Command::new("git")
+        .current_dir(rig.path(&format!("trees/build/{launch}")))
+        .args(["config", "--local", "--get", "cm.fixture"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "no config copied from origin");
     let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
     assert!(log.starts_with("earlier output\n"), "{log}");
     let stdout = text(&out).0;
@@ -644,12 +652,11 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         let rig = Rig::new();
         let mut files = vec![("source", "from the adopting origin\n")];
         if granted {
-            files.push(DIRECT_GRANT);
+            files.push((DIRECT_GRANT.0, "repository = \"o/direct\"\n"));
         }
         let work = repository(&rig.path("direct"), &files);
         let direct_base = sh(&work, &["rev-parse", "HEAD"]);
-        let direct_origin = rig.path("direct/origin.git");
-        let ordinary_origin = rig.path("origin.git");
+        rig.github("o/direct", "direct/origin.git");
         let profile = rig.path("home/.claude-account");
         create(&profile);
         token(&rig.path("tokens"), "demo", "work", Some("adopting"));
@@ -663,7 +670,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         rig.settings(
             &[
                 default_harnesses(),
-                rig.lane_origin("adopting", &direct_origin, r#"profile = "account""#),
+                rig.lane_settings("adopting", r#"profile = "account""#),
                 rig.lane_settings("build", ""),
             ]
             .concat(),
@@ -674,7 +681,9 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         ]);
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/adopting/claims") {
-                (200, claimed(req, &direct_base).to_string())
+                let mut claim = claimed(req, &direct_base);
+                claim["target"]["repository"] = json!("o/direct");
+                (200, claim.to_string())
             } else {
                 api.answer(req)
             }
@@ -693,11 +702,12 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         let claims = requests(&api, "/claims");
         assert_eq!(claims.len(), 2);
         let expected = [
-            ("adopting", "card-1", "account", direct_origin, true),
-            ("build", "card-2", "-", ordinary_origin, false),
+            ("adopting", "card-1", "account", "o/direct", true),
+            ("build", "card-2", "-", "o/r", false),
         ];
         let mut lines = stdout.lines();
-        for ((lane, card, profile_name, origin, direct), start) in expected.into_iter().zip(starts)
+        for ((lane, card, profile_name, repository, direct), start) in
+            expected.into_iter().zip(starts)
         {
             assert!(start.path.ends_with(&format!("/{lane}/starts")));
             let started = start.json();
@@ -722,8 +732,8 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
             assert!(clone.join(".git").is_dir());
             assert!(!clone.join(".git/objects/info/alternates").exists());
             assert_eq!(
-                sh(&clone, &["remote", "get-url", "origin"]),
-                origin.to_str().unwrap()
+                sh(&clone, &["config", "remote.origin.url"]),
+                format!("git@github.com:{repository}.git")
             );
             if direct && !granted {
                 assert!(!clone.join(".cm/claim.json").exists());
@@ -763,9 +773,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
 #[test]
 fn interrupt_during_clone_does_not_kill_a_confirmed_start() {
     let rig = Rig::new();
-    let api = rig
-        .basic(vec![lane("build", &["card-1", "card-2"], 2, 0)])
-        .serve();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
     let command = rig.git_wrapper(
         &api,
         r#"
@@ -1163,8 +1171,8 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     let head = submitted["revision"]["head"].as_str().unwrap();
     assert_eq!(sh(&new, &["branch", "--show-current"]), branch);
     assert_eq!(
-        sh(&new, &["remote", "get-url", "origin"]),
-        rig.path("origin.git").to_str().unwrap()
+        sh(&new, &["config", "remote.origin.url"]),
+        "git@github.com:o/r.git"
     );
     assert!(!new.join(".git/objects/info/alternates").exists());
     assert_eq!(sh(&new, &["rev-parse", "HEAD"]), head);
@@ -1230,6 +1238,19 @@ fn review_bug_and_direct_work_retries_start_clean() {
             (json!({"ask": "Clean retry"}), "asks")
         };
         let done = format!("/claim-retry/{route}");
+        // A claim with no target works in the card files' repository.
+        let (origin, base, file, text) = if kind == "bug" {
+            let cards = rig.path("cards/work");
+            (
+                sh(&cards, &["config", "remote.origin.url"]),
+                sh(&cards, &["rev-parse", "HEAD"]),
+                "README",
+                "card files",
+            )
+        } else {
+            let made = "git@github.com:o/r.git".to_owned();
+            (made, api.base.clone(), "source", "from the origin")
+        };
         tool(
             &rig.path("bin"),
             "harness",
@@ -1237,18 +1258,18 @@ fn review_bug_and_direct_work_retries_start_clean() {
                 r#"
 set -eu
 test -z "$(git branch --show-current)"
+test "$(git config remote.origin.url)" = '{origin}'
 if mkdir "$HOME/first-attempt" 2>/dev/null; then
-    echo leftover > source
+    echo leftover > {file}
     touch untracked
     exit 1
 fi
-test "$(git rev-parse HEAD)" = {}
-test "$(cat source)" = "from the origin"
+test "$(git rev-parse HEAD)" = {base}
+test "$(cat {file})" = "{text}"
 test ! -e untracked
 test -z "$(git status --porcelain)"
 printf '%s' '{answer}' > .cm/result.json
-"#,
-                api.base
+"#
             ),
         );
         let released = Cell::new(false);
@@ -1259,6 +1280,11 @@ printf '%s' '{answer}' > .cm/result.json
             }
             if req.path.ends_with("/claim-card-1/release") {
                 released.set(true);
+            }
+            if kind == "review"
+                && let Some(card) = api.reviewed(req)
+            {
+                return card;
             }
             if req.path.ends_with("/claim-retry/result") {
                 return (
@@ -1298,10 +1324,7 @@ printf '%s' '{answer}' > .cm/result.json
         let launch = |index: usize| claims[index].json()["launch"].as_str().unwrap().to_owned();
         assert_ne!(launch(0), launch(1));
         let first = rig.path("trees/build").join(launch(0));
-        assert_eq!(
-            fs::read_to_string(first.join("source")).unwrap(),
-            "leftover\n"
-        );
+        assert_eq!(fs::read_to_string(first.join(file)).unwrap(), "leftover\n");
         assert!(first.join("untracked").exists());
     }
 }
@@ -1512,7 +1535,7 @@ fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
         assert!(requests(&api, "/starts").is_empty());
         assert!(
             stderr.contains(
-                "build held (fault: settings: settings.toml: line 20, column 11: run.ceiling"
+                "build held (fault: settings: settings.toml: line 19, column 11: run.ceiling"
             ),
             "{bad}: {stderr}"
         );
@@ -1756,7 +1779,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         ("unsupported", "claude-cli", "model-a", "high"),
         ("uncommanded", "claude-print", "claude-model-a", "high"),
         ("unconfigured", "codex-exec", "model-a", "high"),
-        ("relative", "codex-exec", "model-a", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
     create(&rig.path("home/.claude-example"));
@@ -1767,7 +1789,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
             rig.lane_settings("unsupported", r#"profile = "example""#),
             rig.lane_settings("uncommanded", r#"profile = "example""#),
             "\n[lanes.unconfigured]\nlogs = \"logs/unconfigured\"\n".to_owned(),
-            rig.lane_origin("relative", Path::new("./local:origin.git"), ""),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -1778,7 +1799,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
             lane("unsupported", &["unsupported-card"], 1, 0),
             lane("uncommanded", &["uncommanded-card"], 1, 0),
             lane("unconfigured", &["unconfigured-card"], 1, 0),
-            lane("relative", &["relative-card"], 1, 0),
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
@@ -1790,8 +1810,7 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         "unlisted held (fault: no model row in the lane table",
         "unsupported held (fault: unsupported harness claude-cli",
         "uncommanded held (fault: harness claude-print has no command",
-        "unconfigured held (fault: no origin in settings, no worktrees in settings",
-        "relative held (fault: origin must be an absolute path or a network address",
+        "unconfigured held (fault: no worktrees in settings",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -2480,30 +2499,6 @@ fn interrupt_rejects_a_started_reply_for_another_launch() {
 }
 
 #[test]
-fn interrupt_logs_the_confirmed_launch_if_clone_fails() {
-    let rig = Rig::new();
-    let origin = rig.path("origin.git");
-    let (api, out) = interrupt_pending_start_with(
-        &rig,
-        StartReply::Started,
-        |api| rig.cmd(api),
-        || fs::rename(&origin, rig.path("unavailable-origin.git")).unwrap(),
-    );
-    let starts = requests(&api, "/starts");
-    assert_eq!(starts.len(), 1);
-    assert!(requests(&api, "/claims").is_empty());
-    let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
-    let (stdout, stderr) = text(&out);
-    assert!(stdout.is_empty());
-    assert!(
-        stderr.lines().any(|line| line.contains(&launch)
-            && line.contains("git clone")
-            && line.contains("does not exist")),
-        "{stderr}"
-    );
-}
-
-#[test]
 fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
     let rig = Rig::new();
     // The loop starts workers from its own copy, whatever becomes of the file it was run from.
@@ -2526,7 +2521,7 @@ fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
             .any(|line| line.contains(&launch) && line.contains("cm work:")),
         "{stderr}"
     );
-    assert!(rig.path(&format!("trees/build/{launch}")).is_dir());
+    assert!(!rig.path(&format!("trees/build/{launch}")).exists());
 }
 
 #[test]
@@ -3544,7 +3539,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
 }
 
 #[test]
-fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
+fn a_confirmed_start_whose_worker_never_launches_preserves_the_previous_hold() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["card"], 1, 0)]);
     api.events[0]["at"] = json!(rig.now - 2 * 86400);
@@ -3552,7 +3547,7 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
         json!({"seq":2,"at":rig.now - 2 * 86400,"actor":"run","verb":"file",
         "event":{"verb":"file","filing":{"kind":"fault","lane":"build"},"reason":"an old fault"}}),
     );
-    fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
+    let logs = rig.path("logs/build");
     let pass = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
@@ -3571,6 +3566,11 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
                 board(json!([{"lane":"build","paused":true}])).to_string(),
             );
         }
+        if req.path.ends_with("/starts") {
+            // A folder where the worker's log goes stops its launch.
+            let launch = req.json()["launch"].as_str().unwrap().to_owned();
+            fs::create_dir_all(logs.join(launch + ".log")).unwrap();
+        }
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
@@ -3581,8 +3581,8 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
         1,
         "{stderr}"
     );
-    assert!(stderr.contains("git clone"), "{stderr}");
     assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(stderr.contains("cm run: starts: build launch="), "{stderr}");
     assert!(requests(&api, "/claims").is_empty());
     // The paused passes still file stalls. Only the confirmed start skips one.
     assert_eq!(requests(&api, "/stalls").len(), 2, "{stderr}");

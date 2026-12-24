@@ -176,9 +176,9 @@ pub enum Error {
         repository: String,
         why: GrantProblem,
     },
-    /// The destination clone could not be made ready after claiming.
+    /// A repository could not be cloned, or its clone made ready.
     CloneSetup {
-        destination: String,
+        repository: String,
         origin: String,
         why: Box<Error>,
     },
@@ -543,10 +543,13 @@ impl fmt::Display for Error {
                 }
             }
             Self::CloneSetup {
-                destination,
+                repository,
                 origin,
                 why,
-            } => write!(f, "could not prepare {destination} from {origin:?}: {why}"),
+            } => write!(
+                f,
+                "could not prepare repository {repository} from {origin:?}: {why}"
+            ),
             Self::LanesOutsideCheckout { lanes, why } => write!(
                 f,
                 "the lane table {} must be in a Git checkout of the card files' repository, with an origin: {why}",

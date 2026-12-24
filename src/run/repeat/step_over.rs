@@ -12,7 +12,7 @@ use crate::api::types::{CardLine, EventView, LaneDemand, Logged, RevisionBody, S
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::{Id, same};
-use crate::{line, setup};
+use crate::{line, setup, worktree};
 
 /// How long the loop steps over a card, from the first time, before the card starts anyway.
 const LIMIT: u64 = 3 * HOUR;
@@ -221,16 +221,11 @@ impl<'a> Landing<'a> {
 /// The loop's own bare clone of `repository`, fetched from where ship clones it, and the tip of
 /// its default branch.
 fn fetch(epoch: &Id, config: &Config, repository: &str) -> Result<(PathBuf, Oid), Error> {
-    let origin = match config.source() {
-        Some(source) => source.origin(repository)?,
-        None => None,
-    };
-    let origin = origin
-        .ok_or_else(|| Error::Input(format!("ship has no address to clone {repository} from")))?;
+    let origin = config.origins.of(repository);
     let dir = setup::state_dir(epoch)?
         .join("landing")
         .join(format!("{}.git", repository.replace('/', "~")));
-    let tip = git::bare_tip(&dir, &origin)?;
+    let tip = git::bare_tip(&dir, &origin).map_err(worktree::unprepared(repository, &origin))?;
     Ok((dir, tip))
 }
 

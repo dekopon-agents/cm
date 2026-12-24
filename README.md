@@ -338,9 +338,7 @@ runner lane table and settings file. Place them beside `config.toml` as `lanes.t
 `--settings`. Relative config paths start at the config directory.
 
 The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
-`--worktree`, cm clones the lane's origin unless `[repositories]` is present. With that table,
-cm claims first and selects the origin by repository as described below. Manual clones
-reject inline credentials even without the table.
+`--worktree`, cm claims first, then clones the claim's repository as [described below](#runner).
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
 under it in or out of turn. On a lane whose kit lists [several engines](#runner), `cm work --card A`
@@ -410,8 +408,7 @@ Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
 `--settings` to select the files. It checks the kit's account as `cm usage` does
 with those settings before cloning, but `[reserve]` applies only when you give
 `--settings`. If the lane lists several `profiles`, the first with room runs the review.
-A mapped repository uses its configured
-origin. Otherwise cm clones the named GitHub repository. Pull requests need
+cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
 The reviewer runs in a temporary detached checkout. Codex gets a read-only
@@ -505,7 +502,7 @@ model and effort. Keep it in a Git checkout of the card files' repository: cm re
 files from there. A `claude-print` kit, its `also` engines included, names each model by its
 full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
 can change without an edit. The runner settings map each harness to its command and each lane
-to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`.
+to its directories. Model lanes use either `codex-exec` or `claude-print`.
 For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
 `.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
@@ -597,20 +594,18 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 [prices]
 "example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 
-[repositories]
+[repositories]   # only what lives somewhere other than git@github.com:<owner/name>.git
 "owner/another-repository" = "/path/to/another-repository.git"
 
 [references]
 "owner/another-repository" = "/path/to/another-checkout"
 
 [lanes.example-worker]
-origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ceiling = 2
 
 [lanes.ship]
-checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
 
@@ -619,20 +614,12 @@ models included, in US dollars per million tokens. The loop reports a lane witho
 fault, `model example-model has no [prices] row`, and starts nothing on it until a pass finds
 the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
-Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, a
-`[repositories]` table or both. In the example, the checkout serves `owner/repository`
-and the table adds `owner/another-repository`.
-
-After claiming, each worker makes its own temporary clone. It clones the origin
-listed in the table for the target, or the Git origin of `checkout` if that matches
-an unlisted target. Keep credentials out of the origin URL. If neither source
-matches, the worker gives the claim back with a reason without spending an attempt.
-
-With a table, the loop remembers the unmatched repository beside the launch log and
-skips just that gate until the table or checkout covers it, even across restarts.
-With only a checkout, the loop reports the mismatch and skips shipping on the next
-pass that sees the gate available again. It saves that skip beside the launch log.
-Another successful setup resets the backoff but leaves the skip in place.
+Shipping is optional. Set `logs` under `[lanes.ship]` to turn it on. After claiming, each
+worker makes its own temporary clone of the gate's repository. If the clone fails, the worker
+gives the claim back with a reason that names the repository and its address, without spending
+an attempt. The loop skips shipping on the next pass that sees the gate available again, then
+retries with backoff. It saves that skip beside the launch log. Another successful setup resets
+the backoff but leaves the skip in place.
 
 The loop fills the ship capacity in the lane table as demand allows. Each ship
 uses the ship token and the target repository's merge queue, writes to
@@ -689,7 +676,7 @@ run lands a revert as a new commit and ends the gate in `conflict`, naming the r
 revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
 on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
-Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
+Ships use no model or usage gauge. The `logs` path can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.
 
@@ -709,14 +696,19 @@ claim arrives, the loop can recover the requested card from the launch’s
 `.setup.card` file beside its log. For pending starts it cannot identify, including
 older launches without this record, it skips the first remaining cards in demand order. The one-off count still charges every start in the last hour.
 
-Use an absolute local path or a network address for each origin. Each model lane requires an
-`origin`. The optional `[repositories]` table uses case-insensitive repository names, with
-one entry per repository. With the table present, use Git's credential helpers or SSH keys
-for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
+cm clones `owner/name` from `git@github.com:owner/name.git`, in lower case, so a repository the
+lane table lets a lane's cards name needs nothing in the settings. On a machine with a GitHub
+token and no SSH key, have Git use HTTPS for those addresses:
+`git config --global url."https://github.com/".insteadOf "git@github.com:"`.
+The optional `[repositories]` table is for a repository that lives somewhere else. Its names
+ignore case, with one entry per repository, and each origin is an absolute local path or a
+network address. Use Git's credential helpers or SSH keys for authentication: an origin must
+omit inline credentials. A lane has no `origin` or `checkout` of its own. cm refuses settings
+that still have one, naming each lane and line to delete. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
 
 If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
-on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
+on this machine by absolute path. When the
 loop's workers and ships clone that origin, they take the objects the copy holds from there and
 the rest from the origin. The new clone keeps its own
 objects, so the copy can change or go away. The commit still comes from the origin, so an old
@@ -850,9 +842,9 @@ gauge is unread, and refuses an `until` more than seven days away. A real readin
 wins. An override at or over the account's weekly ceiling allows no start, even with `push_through`.
 The loop logs one owner note when an override starts standing in and one when it has ended.
 
-With `[repositories]`, a model worker claims without a base commit, then clones the origin
-mapped to the claim's target repository. It uses the lane's origin if the repository is
-unmapped or the claim has no target.
+A model worker claims without a base commit, then clones the claim's target repository. A claim
+that names no repository, and a review of a `replace`, get the card files' repository, cloned
+from the origin of the checkout the lane table is in.
 
 If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
 cm removes what that try left and clones once more without `[references]`. A second failure
@@ -871,7 +863,7 @@ no branch or file there changes. If the file can't be read, nothing is claimed: 
 setup failure that names the card, the commit and the checkout, and is retried with backoff.
 A manual `cm work` does the same with its own lane table.
 
-If the claim's target maps to another origin than the one cloned, because the card was edited in
+If the claim's target has another address than the one cloned, because the card was edited in
 between, the worker gives the claim back before starting the harness. This release and releases
 for clone, fetch or checkout failures after claiming spend no attempt (API 0.2.2). If a
 preflight is claimed before cloning and has no target base, its verdict names the selected
@@ -891,14 +883,12 @@ A `resume` or `replace` says why in one line: `reason` in a worker's `.cm/result
 claim note. A worker's `resume` or `replace` without one gives the claim back. A lane bug's
 result has none.
 
-With `[repositories]`, a `replace` review clones the origin of the checkout the lane table is
-in. When a worker lays out a review's, ship gate's or preflight's worktree and origin
+When a worker lays out a review's, ship gate's or preflight's worktree and origin
 refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
 claim back once and the next pass pauses the lane with a fault naming the commit and the
 origin. Any other failed fetch is an ordinary setup failure, retried with backoff.
 
-Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
-`[repositories]` so the worker can claim before cloning. When a ship gate reports
+Only `cm run --loop` starts merge work. When a ship gate reports
 `conflict`, the merge worker checks out the accepted head from origin in a fresh clone.
 It can resume at a later branch tip if the first commit after the accepted head on the
 first-parent line merges main into it. The worker submits to the existing pull request
@@ -936,8 +926,7 @@ or when a merge worker has it. The loop compares the submitted heads in a bare c
 under `landing` in the epoch's state folder. The log names the change and a file. If Git can't
 compare them, the merge starts and the log says why. `cm motorcade` never steps over one.
 
-For other lanes, omit `[repositories]` to clone the lane's origin before claiming with
-its main tip. Workers fetch and push through the origin they cloned. Each worker uses
+Workers fetch and push through the origin they cloned. Each worker uses
 an independent clone at `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
 For ordinary work on a branch, the next attempt starts in its own clone with the commits
 on that branch from the newest matching earlier clone. If the earlier clone has that
@@ -2020,7 +2009,7 @@ A card shipped by force has no merge commit in cm. Its last submission gives the
 request, which `gh` resolves, or the commit. `gh` also finds the pull request of a
 rewriting commit that no card made. The scan keeps a bare clone in
 `$XDG_STATE_HOME/cm/clobber/` (default `~/.local/state/cm/clobber/`), made from the
-repository's `[repositories]` origin in the runner settings, or else from GitHub.
+address the runner clones the repository from.
 
 These settings, in the runner's `settings.toml` or the file `--settings` names, are optional.
 The values shown are the defaults, except for `ignore`, which has none.

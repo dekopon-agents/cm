@@ -7,7 +7,6 @@ pub(crate) mod answer;
 pub(crate) mod ended;
 mod merge;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,9 +16,10 @@ use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::card_files::{self, CardFiles};
 use crate::error::{DIRECT_GRANT, EngineMismatch, Error, GrantProblem};
-use crate::git::{Oid, References, git};
+use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
+use crate::origins::Origins;
 use crate::plan::{Remedy, call, with};
 use crate::reason::{Decision, Flag, Reason, one_line};
 use crate::review::trunk;
@@ -823,20 +823,20 @@ impl Take<'_> {
 }
 
 pub(crate) enum WorkerClone {
-    BeforeClaim(String),
     AfterClaim(CloneOrigins),
-    Pending(CloneOrigins),
+    /// The clone is there, made from `origin`, and its claim may have been answered.
+    Pending {
+        origins: CloneOrigins,
+        origin: String,
+    },
 }
 
 /// The validated origins for this launch. The loop passes these to its own executable.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct CloneOrigins {
-    pub(crate) fallback: String,
-    pub(crate) repositories: BTreeMap<String, String>,
+    pub(crate) origins: Origins,
     /// The lane table. The card files are read from the checkout it is in.
     pub(crate) lanes: PathBuf,
-    #[serde(default, skip_serializing_if = "References::is_empty")]
-    pub(crate) references: References,
 }
 
 impl CloneOrigins {
@@ -845,50 +845,55 @@ impl CloneOrigins {
         serde_json::from_str(arg)
     }
 
-    fn origin(&self, repository: Option<&str>) -> &str {
-        repository
-            .and_then(|name| self.repositories.get(&name.to_ascii_lowercase()))
-            .unwrap_or(&self.fallback)
+    fn repository(&self, name: &str) -> Destination {
+        Destination {
+            repository: name.to_owned(),
+            origin: self.origins.of(name),
+        }
     }
 
-    /// The card files' own origin for a review of a `replace`, else the target's.
+    fn card_files(&self) -> Result<Destination, Error> {
+        Ok(Destination {
+            repository: "holding the card files".to_owned(),
+            origin: CardFiles::beside(&self.lanes)?.origin,
+        })
+    }
+
+    /// The target, or the card files for a claim with none and for a review of a `replace`.
     async fn destination(
         &self,
         epoch: &Id,
         claimed: &types::ClaimReplyClaimed,
     ) -> Result<Destination, Error> {
-        let target = claimed.target.as_ref().map(|t| t.repository.as_str());
-        let (repository, origin) = match reviews_replace(epoch, claimed).await? {
-            true => (
-                Some("holding the card files"),
-                CardFiles::beside(&self.lanes)?.origin,
-            ),
-            false => (target, self.origin(target).to_owned()),
-        };
-        Ok(Destination {
-            repository: repository.map(str::to_owned),
-            origin,
-        })
+        match &claimed.target {
+            Some(target) if !reviews_replace(epoch, claimed).await? => {
+                Ok(self.repository(&target.repository))
+            }
+            _ => self.card_files(),
+        }
     }
 }
 
 /// Where a claim's worktree is cloned from.
 struct Destination {
-    /// None for a claim with no target, which any clone serves.
-    repository: Option<String>,
+    repository: String,
     origin: String,
 }
 
 impl Destination {
     fn check_base(&self, base_origin: &str) -> Result<(), Error> {
-        match &self.repository {
-            Some(repository) if self.origin != base_origin => Err(Error::BaseOriginMismatch {
-                repository: repository.clone(),
-                base_origin: worktree::uncredentialed(base_origin),
-                target_origin: worktree::uncredentialed(&self.origin),
-            }),
-            _ => Ok(()),
+        if self.origin == base_origin {
+            return Ok(());
         }
+        Err(Error::BaseOriginMismatch {
+            repository: self.repository.clone(),
+            base_origin: worktree::uncredentialed(base_origin),
+            target_origin: worktree::uncredentialed(&self.origin),
+        })
+    }
+
+    fn unprepared(&self, why: Error) -> Error {
+        worktree::unprepared(&self.repository, &self.origin)(why)
     }
 }
 
@@ -1106,17 +1111,17 @@ impl ClaimRequest<'_> {
 
     /// The origin of the repository a claim's base must come from: the one the card's file
     /// names, or for a gate or bug card the file of the card it is about.
-    async fn base_origin(&self, origins: &CloneOrigins) -> Result<String, Error> {
+    async fn base_origin(&self, origins: &CloneOrigins) -> Result<Destination, Error> {
         let mut card = self.next_card().await?;
         loop {
             let view = crate::plan::view(self.epoch, &card).await?;
             if let types::RoleView::WorkView(work) = &view.detail.role {
                 let repository =
                     card_files::repository(&origins.lanes, self.epoch, &card, &work.file)?;
-                return Ok(origins.origin(Some(&repository)).to_owned());
+                return Ok(origins.repository(&repository));
             }
             if reads_replace(&view.detail.role) {
-                return Ok(CardFiles::beside(&origins.lanes)?.origin);
+                return origins.card_files();
             }
             let subject = view.line.subject.ok_or_else(|| Error::BadReply {
                 operation: "get_card",
@@ -1150,9 +1155,13 @@ impl ClaimRequest<'_> {
             }
             reply => return Ok((reply?, None)),
         }
-        let cloned = self.base_origin(origins).await.and_then(|origin| {
-            let fresh = mode.clone_into(dir, &origin, origins.references.of(&origin))?;
-            Ok((origin, ready_tip(dir)?, fresh))
+        let cloned = self.base_origin(origins).await.and_then(|from| {
+            let origin = &from.origin;
+            let made = mode
+                .clone_into(dir, origin, origins.origins.references.of(origin))
+                .and_then(|fresh| Ok((ready_tip(dir)?, fresh)));
+            let (main, fresh) = made.map_err(|why| from.unprepared(why))?;
+            Ok((from.origin, main, fresh))
         });
         let (origin, main, fresh) = cloned.inspect_err(|error| {
             setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
@@ -1175,14 +1184,6 @@ impl ClaimRequest<'_> {
             Err(why) => Err((why, client_tip.is_some().then_some(dir))),
             Ok(destination) => {
                 let origin = destination.origin.as_str();
-                let clone_setup = |why| Error::CloneSetup {
-                    destination: match &destination.repository {
-                        Some(repository) => format!("repository {repository}"),
-                        None => format!("lane {}", self.lane),
-                    },
-                    origin: worktree::uncredentialed(origin),
-                    why: Box::new(why),
-                };
                 match client_tip {
                     Some((base_origin, main)) => destination
                         .check_base(&base_origin)
@@ -1191,8 +1192,8 @@ impl ClaimRequest<'_> {
                     None => match clone_after_claim(dir, origins, origin, mode) {
                         Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
-                            .map_err(|why| (clone_setup(why), Some(dir))),
-                        Err((why, site)) => Err((clone_setup(why), site)),
+                            .map_err(|why| (destination.unprepared(why), Some(dir))),
+                        Err((why, site)) => Err((destination.unprepared(why), site)),
                     },
                 }
             }
@@ -1273,7 +1274,7 @@ fn clone_after_claim<'a>(
     mode: Take<'_>,
 ) -> Result<(), (Error, Option<&'a Path>)> {
     if let Take::LoopWorker(_) = mode {
-        let reference = origins.references.of(origin);
+        let reference = origins.origins.references.of(origin);
         return worktree::clone_claimed(dir, origin, reference)
             .map_err(|(error, kept)| (error, kept.then_some(dir)));
     }
@@ -1350,17 +1351,13 @@ async fn take(
     let epoch = ctx.epoch()?;
     let worker = !matches!(mode, Take::Claim);
     let manual = mode.manual();
-    let (origins, fresh) = match mode {
+    let origins = match mode {
         Take::ConfiguredWorker { plan, .. } => match &plan.clone {
-            Some(WorkerClone::BeforeClaim(origin)) => (
-                None,
-                Some(worktree::clone_for_work(&plan.dir, origin, None)?),
-            ),
-            Some(WorkerClone::AfterClaim(origins)) => (Some(origins), None),
-            Some(WorkerClone::Pending(_)) => (None, None),
-            None => (origins, None),
+            Some(WorkerClone::AfterClaim(origins)) => Some(origins),
+            Some(WorkerClone::Pending { .. }) => None,
+            None => origins,
         },
-        _ => (origins, None),
+        _ => origins,
     };
     let clone = args.worktree.as_deref().zip(origins);
     let existing = args.worktree.as_deref().filter(|_| clone.is_none());
@@ -1374,7 +1371,7 @@ async fn take(
     // Both a printed retry and a hand claim can reach a pending clone while
     // its creator can still discard it. Lock before sending a start or claim.
     let _pending_lock = existing
-        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker(_)))
+        .filter(|_| pending_checkout && !matches!(mode, Take::LoopWorker(_)))
         .map(worktree::lock_pending)
         .transpose()?;
     let pending = worker && pending_checkout;
@@ -1387,14 +1384,7 @@ async fn take(
     let mut tip = if manual { None } else { main_tip()? };
     let start = if let Launch::New(_) = launch {
         let trace = Reserved::new();
-        if let Err(error) = trace.scope(launch.record(epoch, &args.lane, mode)).await {
-            if let Error::WorkerStartHeld { .. } = error
-                && let Some(clone) = fresh
-            {
-                clone.discard();
-            }
-            return Err(error);
-        }
+        trace.scope(launch.record(epoch, &args.lane, mode)).await?;
         Some(telemetry::Start::finished(&trace))
     } else if matches!(mode, Take::LoopWorker(_)) {
         telemetry::Start::inherited()
@@ -1431,7 +1421,7 @@ async fn take(
                 .map(Oid::to_string)
                 .or_else(|| args.base.clone());
             request
-                .send(base, fresh)
+                .send(base, None)
                 .await
                 .map(|reply| (reply, tip.map(CheckoutTip::BeforeClaim)))
         }
@@ -1470,7 +1460,7 @@ async fn take(
             target: claimed.target.clone(),
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
-            // A retry can find the mapped clone before its claim file was written.
+            // A retry can find the clone before its claim file was written.
             preflight_at_tip: (claimed_before_clone || (manual && pending && claimed.repeated))
                 && claimed.card_kind == CardKind::Preflight
                 && claimed
@@ -1486,14 +1476,14 @@ async fn take(
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
         }
-        // Verify both an interrupted mapped clone and a no_base fallback
+        // Verify both an interrupted clone and one made for a client base,
         // whose claim may have reached the API before its reply was lost.
         let cloned = match mode {
             Take::ConfiguredWorker { plan, .. } if !already_laid => match &plan.clone {
-                Some(WorkerClone::Pending(origins)) => origins
+                Some(WorkerClone::Pending { origins, origin }) => origins
                     .destination(epoch, claimed)
                     .await
-                    .and_then(|destination| destination.check_base(&origins.fallback)),
+                    .and_then(|destination| destination.check_base(origin)),
                 _ => Ok(()),
             },
             _ => Ok(()),

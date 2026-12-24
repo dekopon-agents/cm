@@ -33,8 +33,8 @@ use super::gauge::{
 };
 use super::history::{self, Budget, Targets};
 use super::release::{self, PrepareError};
-use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
-use super::ship::{Directs, Source};
+use super::setup::{History, Lanes as SetupLanes, Starts, log_path};
+use super::ship::Directs;
 use super::wait::{Idle, Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
@@ -48,8 +48,9 @@ use crate::error::{EngineMismatch, Error};
 use crate::git::{self, References};
 use crate::id::{Id, same};
 use crate::lanes;
+use crate::origins::Origins;
 use crate::plan::{call, with};
-use crate::setup::{self, Outcome, Stage};
+use crate::setup;
 use crate::spawn::{self, Spec};
 use crate::spend::{Kit, Price};
 use crate::telemetry;
@@ -475,14 +476,8 @@ struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
     directs: Directs,
-    repositories: Option<Repositories>,
+    origins: Origins,
     accounts: AccountEntries,
-}
-
-/// `[repositories]`, by lowercase name, and the `[references]` for their origins.
-struct Repositories {
-    origins: BTreeMap<String, String>,
-    references: References,
 }
 
 impl Config {
@@ -522,19 +517,10 @@ impl Config {
     fn ship(&self) -> Option<Ship<'_>> {
         let logs = self.runner.lane(SHIP)?.logs()?;
         Some(Ship {
-            source: self.source()?,
+            origins: &self.origins,
             logs,
             directs: &self.directs,
         })
-    }
-
-    /// Where ship clones each repository from, whether or not this loop starts its workers.
-    fn source(&self) -> Option<Source<'_>> {
-        let checkout = (self.runner.lane(SHIP))
-            .and_then(|settings| settings.checkout.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
-        let repositories = self.repositories.as_ref();
-        Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)
     }
 
     fn read(
@@ -543,12 +529,7 @@ impl Config {
         runner: Settings,
     ) -> Result<Self, Error> {
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
-        let repositories = runner.repository_origins().map_err(invalid)?;
-        if repositories.is_none() && runner.lane(MERGE).is_some() {
-            return Err(invalid(Error::Input(
-                "the merge lane requires [repositories] so cm can claim before cloning".to_owned(),
-            )));
-        }
+        let origins = runner.origins().map_err(invalid)?;
         let accounts = runner.account_entries(&table).map_err(invalid)?;
         let directs = runner.directs().map_err(invalid)?;
         Ok(Self {
@@ -556,7 +537,7 @@ impl Config {
             table,
             directs,
             runner,
-            repositories,
+            origins,
             accounts,
         })
     }
@@ -929,11 +910,7 @@ impl<'p> Pass<'p> {
                 &mut faulted,
                 Some(self.history),
             );
-            if let Ok(config) = self.config
-                && let Some(Ship { source, .. }) = config.ship()
-            {
-                history.blocked_ships = self.history.blocked_ships(&history, source);
-            }
+            history.blocked_ships = self.history.blocked_ships(&history);
             if let Scope::Named(family) = self.scope {
                 let read = family.select(epoch, &events.lineage, &board.cards).await;
                 self.notices.read(Read::Ancestry, &read);
@@ -1387,11 +1364,7 @@ impl<'p> Pass<'p> {
                 }
                 match started {
                     Ok(None) => break,
-                    Ok(Some(Launch::SetupFailed { at, outcome })) => {
-                        self.history.record(&launch, at, outcome);
-                        break;
-                    }
-                    Ok(Some(Launch::Worker)) => {
+                    Ok(Some(())) => {
                         self.notices.started(lane);
                         if matches!(setup, Starts::Retry) {
                             break;
@@ -1477,8 +1450,10 @@ struct Settings {
     /// Read by `cm clobber`, not by the loop: [`clobbers`].
     #[serde(default)]
     clobber: crate::clobber::Settings,
-    repositories: Option<BTreeMap<String, toml::Value>>,
-    /// For a `[repositories]` name, a repository on this machine its clones can borrow from.
+    /// Only the repositories that live somewhere other than the address their name makes.
+    #[serde(default)]
+    repositories: BTreeMap<String, toml::Value>,
+    /// By name, a repository on this machine that repository's clones can borrow from.
     #[serde(default)]
     references: BTreeMap<String, toml::Value>,
     release: Option<release::Settings>,
@@ -1546,13 +1521,12 @@ impl Settings {
         (!self.prices.contains_key(model)).then(|| format!("model {model} has no [prices] row"))
     }
 
-    fn repository_origins(&self) -> Result<Option<Repositories>, Error> {
-        let mut origins = BTreeMap::new();
+    fn origins(&self) -> Result<Origins, Error> {
+        let mut origins = Origins::default();
         let mut seen = BTreeMap::new();
         let mut problems = Vec::new();
-        for (repository, origin) in self.repositories.iter().flatten() {
-            let key = repository.to_ascii_lowercase();
-            if let Some(first) = seen.insert(key.clone(), repository) {
+        for (repository, origin) in &self.repositories {
+            if let Some(first) = seen.insert(repository.to_ascii_lowercase(), repository) {
                 problems.push(format!(
                     "repositories entry {repository:?} names the same repository as {first:?}"
                 ));
@@ -1562,7 +1536,7 @@ impl Settings {
                     "repositories entry {repository:?}: origin must not contain inline credentials"
                 )),
                 Some(origin) if absolute_or_remote(origin) => {
-                    origins.insert(key, origin.to_owned());
+                    origins.except(repository, origin);
                 }
                 _ => problems.push(format!(
                     "repositories entry {repository:?}: origin must be an absolute path or a network address"
@@ -1571,44 +1545,42 @@ impl Settings {
         }
         let mut references = References::default();
         for (repository, path) in &self.references {
-            let key = repository.to_ascii_lowercase();
-            if !seen.contains_key(&key) {
-                problems.push(format!(
-                    "references entry {repository:?} has no [repositories] entry"
-                ));
-            }
             match path.as_str().map(Path::new) {
                 Some(path) if path.is_absolute() => {
-                    if let Some(origin) = origins.get(&key) {
-                        references.insert(origin, path);
-                    }
+                    references.insert(&origins.of(repository), path);
                 }
                 _ => problems.push(format!(
                     "references entry {repository:?}: must be an absolute path"
                 )),
             }
         }
-        // The worker receives the entire map and its fallback in its process arguments.
-        for (lane, settings) in &self.lanes {
-            if self.repositories.is_some()
-                && settings
-                    .origin
-                    .as_deref()
-                    .is_some_and(has_inline_credentials)
-            {
-                problems.push(format!(
-                    "lane {lane:?}: origin must not contain inline credentials"
-                ));
-            }
-        }
         if problems.is_empty() {
-            Ok(self.repositories.is_some().then_some(Repositories {
-                origins,
-                references,
-            }))
+            origins.references = references;
+            Ok(origins)
         } else {
             Err(Error::Input(problems.join(". ")))
         }
+    }
+
+    /// The keys an earlier cm read under a lane, each with its lane, in one sentence. Their
+    /// values can hold a credential, so it shows none.
+    fn retired(&self) -> Option<String> {
+        let lines: Vec<_> = self
+            .lanes
+            .iter()
+            .flat_map(|(name, lane)| {
+                let keys = [("origin", &lane.origin), ("checkout", &lane.checkout)];
+                keys.into_iter()
+                    .filter(|(_, value)| value.is_some())
+                    .map(move |(key, _)| format!("`{key}` under [lanes.{name}]"))
+            })
+            .collect();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines: {}",
+                lines.join(", ")
+            )
+        })
     }
 
     /// Queue summaries and direct repositories from `[lanes.ship]`. Two
@@ -1928,8 +1900,10 @@ fn read_entries<T>(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lane {
-    checkout: Option<PathBuf>,
-    origin: Option<String>,
+    /// Retired, and refused by [`Settings::retired`].
+    checkout: Option<toml::Value>,
+    /// Retired too.
+    origin: Option<toml::Value>,
     worktrees: Option<PathBuf>,
     logs: Option<PathBuf>,
     profile: Option<String>,
@@ -1977,24 +1951,10 @@ impl Lane {
     }
 }
 
-fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
-    match config
-        .and_then(|c| c.origin.as_deref())
-        .filter(|s| !s.trim().is_empty())
-    {
-        None => Err("no origin in settings"),
-        Some(origin) if absolute_or_remote(origin) => Ok(origin),
-        Some(_) => Err("origin must be an absolute path or a network address"),
-    }
-}
-
-/// `[clobber]` in the settings file `path`, and the origins `[repositories]` maps.
-pub(crate) fn clobbers(
-    path: &Path,
-) -> Result<(crate::clobber::Settings, BTreeMap<String, String>), Error> {
+/// `[clobber]` in the settings file `path`, and where it says each repository is.
+pub(crate) fn clobbers(path: &Path) -> Result<(crate::clobber::Settings, Origins), Error> {
     let settings = read_settings(path)?;
-    let repositories = settings.repository_origins()?;
-    let origins = repositories.map(|named| named.origins).unwrap_or_default();
+    let origins = settings.origins()?;
     Ok((settings.clobber, origins))
 }
 
@@ -2091,6 +2051,7 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         .prices
         .iter()
         .flat_map(|(name, p)| p.problems(name))
+        .chain(settings.retired())
         .collect();
     if settings
         .run
@@ -2367,7 +2328,7 @@ fn model_row<'a>(
 }
 
 /// Resolve the same model and usage authorization as the runner, without needing
-/// worker directories or treating an unrelated fallback origin as the requested repo.
+/// worker directories.
 pub(crate) fn review_plan(
     lane: &Id,
     repo: &str,
@@ -2383,12 +2344,9 @@ pub(crate) fn review_plan(
     let command = runner.command(&kit.harness, &kit.model, &kit.effort);
     let logins = logins::<String>(&kit.harness, runner.named(lane.as_str()));
     let entries = runner.overrides(settings);
-    let origins = runner.repository_origins();
+    let origins = runner.origins();
     match (command, logins, entries, origins) {
         (Some(command), Ok(logins), Ok(mut entries), Ok(origins)) => {
-            let origin = origins
-                .and_then(|mut named| named.origins.remove(&repo.to_ascii_lowercase()))
-                .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
             if !use_reserves {
                 entries.reserves.clear();
             }
@@ -2400,7 +2358,7 @@ pub(crate) fn review_plan(
                 command,
                 account: account.to_string(),
                 profile: login.dir().map(Path::to_owned),
-                origin,
+                origin: origins.of(repo),
             })
         }
         (command, logins, entries, origins) => {
@@ -2711,24 +2669,14 @@ pub(crate) fn manual(
         (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
         (checkout, _) => checkout,
     };
-    let repositories = match &runner {
-        Some(settings) if settings.repositories.is_some() && checkout.needs_origin()? => {
-            settings.repository_origins()
-        }
+    let origins = match &runner {
+        Some(settings) if checkout.needs_origin()? => settings.origins().map(Some),
         _ => Ok(None),
     };
-    let fallback = || {
-        let url = origin(config)?;
-        // With a map, repository_origins checks every fallback together.
-        if matches!(repositories, Ok(None)) && has_inline_credentials(url) {
-            return Err("origin must not contain inline credentials");
-        }
-        Ok(Some(url.to_owned()))
-    };
-    let (dir, origin) = match checkout {
-        Checkout::Existing(dir) => (Ok(dir), Ok(None)),
-        Checkout::Missing(dir) => (Ok(dir), fallback()),
-        Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
+    let (dir, missing) = match checkout {
+        Checkout::Existing(dir) => (Ok(dir), false),
+        Checkout::Missing(dir) => (Ok(dir), true),
+        Checkout::Default => (Err("no worktrees in settings. Give --worktree"), true),
     };
     // Any engine that can't start is the lane's fault, whichever one this worker runs on.
     let chosen = match configured {
@@ -2742,8 +2690,8 @@ pub(crate) fn manual(
             .map_err(|error| format!("{}: {error}", path.display())),
         _ => Ok(AccountEntries::default()),
     };
-    match (dir, origin, repositories, chosen, accounts) {
-        (Ok(dir), Ok(origin), Ok(repositories), Ok(chosen), Ok(mut entries)) => {
+    match (dir, origins, chosen, accounts) {
+        (Ok(dir), Ok(origins), Ok(chosen), Ok(mut entries)) => {
             if !use_reserves {
                 entries.reserves.clear();
             }
@@ -2761,26 +2709,26 @@ pub(crate) fn manual(
                 None => (command, None, false, ManualStart::Unmetered),
             };
             Ok(WorkerPlan {
-                clone: match (origin, repositories) {
-                    (Some(fallback), Some(repositories)) => {
-                        Some(WorkerClone::AfterClaim(CloneOrigins {
-                            fallback,
-                            repositories: repositories.origins,
+                clone: match origins {
+                    None => None,
+                    Some(mut origins) => {
+                        // A clone made by hand takes every object from the origin.
+                        origins.references = References::default();
+                        let origins = CloneOrigins {
+                            origins,
                             lanes: lanes.to_owned(),
-                            references: References::default(),
-                        }))
+                        };
+                        Some(match missing {
+                            true => WorkerClone::AfterClaim(origins),
+                            false => WorkerClone::Pending {
+                                origins,
+                                origin: git::git(
+                                    &dir,
+                                    &["config", "--local", "--get", "remote.origin.url"],
+                                )?,
+                            },
+                        })
                     }
-                    (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
-                    (None, Some(repositories)) => Some(WorkerClone::Pending(CloneOrigins {
-                        fallback: git::git(
-                            &dir,
-                            &["config", "--local", "--get", "remote.origin.url"],
-                        )?,
-                        repositories: repositories.origins,
-                        lanes: lanes.to_owned(),
-                        references: References::default(),
-                    })),
-                    (None, None) => None,
                 },
                 dir,
                 command,
@@ -2790,14 +2738,13 @@ pub(crate) fn manual(
                 start,
             })
         }
-        (dir, origin, repositories, chosen, accounts) => {
+        (dir, origins, chosen, accounts) => {
             let engines = chosen.err().unwrap_or_default();
             Err(Error::WorkerSettings {
                 lane: lane.clone(),
                 problems: [
                     dir.err().map(str::to_owned),
-                    origin.err().map(str::to_owned),
-                    repositories.err().map(|error| error.to_string()),
+                    origins.err().map(|error| error.to_string()),
                 ]
                 .into_iter()
                 .flatten()
@@ -2811,7 +2758,7 @@ pub(crate) fn manual(
 }
 
 struct Ship<'a> {
-    source: Source<'a>,
+    origins: &'a Origins,
     logs: &'a Path,
     directs: &'a Directs,
 }
@@ -2838,8 +2785,7 @@ enum Worker<'a> {
 }
 
 struct Model<'a> {
-    origin: &'a str,
-    repositories: Option<&'a Repositories>,
+    origins: &'a Origins,
     lanes: &'a Path,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
@@ -2923,11 +2869,10 @@ impl<'a> Model<'a> {
             return Err(unrun_script(&config.table, lane)
                 .unwrap_or_else(|| Error::Input("no model row in the lane table".to_owned())));
         };
-        let repositories = config.repositories.as_ref();
+        let origins = &config.origins;
         let lanes = &config.lanes;
         let settings = &config.runner;
         let config = settings.lane(lane);
-        let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
         let rows = table_row.engines();
@@ -2937,32 +2882,29 @@ impl<'a> Model<'a> {
             .into_iter()
             .filter_map(|model| settings.unpriced(model))
             .collect::<Vec<_>>();
-        let mut problems: Vec<_> = origin.err().map(str::to_owned).into_iter().collect();
+        let mut problems = Vec::new();
         problems.extend(
             worktrees
                 .is_none()
                 .then(|| "no worktrees in settings".to_owned()),
         );
         problems.extend(logs.is_none().then(|| "no logs in settings".to_owned()));
-        match (engines, origin, worktrees, logs) {
-            (Ok(engines), Ok(origin), Some(worktrees), Some(logs)) if unpriced.is_empty() => {
-                Ok(Self {
-                    origin,
-                    repositories,
-                    lanes,
-                    worktrees,
-                    attempt_roots: settings
-                        .lanes
-                        .iter()
-                        .filter(|(name, _)| !same(name, MERGE))
-                        .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                        .filter(|root| !root.as_os_str().is_empty())
-                        .collect(),
-                    logs,
-                    engines,
-                    direct: row.lane.adopts,
-                })
-            }
+        match (engines, worktrees, logs) {
+            (Ok(engines), Some(worktrees), Some(logs)) if unpriced.is_empty() => Ok(Self {
+                origins,
+                lanes,
+                worktrees,
+                attempt_roots: settings
+                    .lanes
+                    .iter()
+                    .filter(|(name, _)| !same(name, MERGE))
+                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
+                    .filter(|root| !root.as_os_str().is_empty())
+                    .collect(),
+                logs,
+                engines,
+                direct: row.lane.adopts,
+            }),
             (engines, ..) => {
                 let engines = engines.err().unwrap_or_default();
                 let said = [engines.commands, problems, engines.accounts, unpriced];
@@ -2999,20 +2941,10 @@ impl<'a> Model<'a> {
         clone: &Path,
         note: Option<&str>,
         history: &History,
-    ) -> Result<Launch, Error> {
+    ) -> Result<(), Error> {
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let status = setup::path(self.logs, launch);
         let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
-        if self.repositories.is_none()
-            && let Err(error) = git::clone_into(clone, self.origin, None)
-        {
-            let outcome = Outcome::failed(Stage::BeforeClaim, &error);
-            setup::publish(Some(&status), &outcome);
-            return Ok(Launch::SetupFailed {
-                at: SystemTime::now(),
-                outcome,
-            });
-        }
         let mut command = worker_command(epoch, cm)?;
         command.arg("work");
         for log in history.pending(lane) {
@@ -3027,23 +2959,13 @@ impl<'a> Model<'a> {
                 command.arg("--attempts-in").arg(path);
             }
         }
-        match self.repositories {
-            Some(repositories) => {
-                let origins = CloneOrigins {
-                    fallback: self.origin.to_owned(),
-                    repositories: repositories.origins.clone(),
-                    references: repositories.references.clone(),
-                    lanes: std::path::absolute(self.lanes).map_err(|e| Error::io(self.lanes, e))?,
-                };
-                let arg = serde_json::to_string(&origins).map_err(|e| {
-                    Error::Input(format!("could not pass clone origins to cm work: {e}"))
-                })?;
-                command.arg("--clone-origins").arg(arg);
-            }
-            None => {
-                command.current_dir(clone);
-            }
-        }
+        let origins = CloneOrigins {
+            origins: self.origins.clone(),
+            lanes: std::path::absolute(self.lanes).map_err(|e| Error::io(self.lanes, e))?,
+        };
+        let arg = serde_json::to_string(&origins)
+            .map_err(|e| Error::Input(format!("could not pass clone origins to cm work: {e}")))?;
+        command.arg("--clone-origins").arg(arg);
         if let Some(note) = note {
             command.args(["--start-note", note]);
         }
@@ -3100,7 +3022,7 @@ fn detach(
     logs: &Path,
     launch: &Id,
     model: Option<(&str, &Kit)>,
-) -> Result<Launch, Error> {
+) -> Result<(), Error> {
     let log_path = log_path(logs, launch);
     let open = || {
         OpenOptions::new()
@@ -3133,7 +3055,7 @@ fn detach(
         effort = kit.map(|kit| kit.effort.as_str()),
         "worker launched"
     );
-    Ok(Launch::Worker)
+    Ok(())
 }
 
 /// Git accepts both URLs and SSH addresses of the form `[user@]host:path`.
@@ -3255,10 +3177,10 @@ fn launch_worker(
     (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
     scope: &Scope,
-) -> Result<Launch, Error> {
+) -> Result<(), Error> {
     let (model, engine, login) = match worker {
         Worker::Ship(Ship {
-            source,
+            origins,
             logs,
             directs,
         }) => {
@@ -3276,40 +3198,17 @@ fn launch_worker(
                     .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
                 command.arg("--direct").arg(arg);
             }
-            let mut started = serde_json::json!({"lane": lane, "launch": launch, "card": card});
-            let description = match source {
-                Source::Checkout(dir) => {
-                    command.arg("--checkout").arg(dir);
-                    started["checkout"] = serde_json::json!(dir);
-                    format!("checkout={}", dir.display())
-                }
-                Source::Repositories {
-                    origins,
-                    references,
-                    checkout,
-                } => {
-                    let arg = serde_json::to_string(origins)
-                        .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
-                    command.arg("--repositories").arg(arg);
-                    if !references.is_empty() {
-                        let arg = serde_json::to_string(references).map_err(|e| {
-                            Error::Input(format!("could not pass ship references: {e}"))
-                        })?;
-                        command.arg("--references").arg(arg);
-                    }
-                    if let Some(dir) = checkout {
-                        command.arg("--checkout").arg(dir);
-                    }
-                    "checkout=after-claim".to_owned()
-                }
-            };
-            let worker = detach(command, "cm ship-worker", logs, launch, None)?;
+            let arg = serde_json::to_string(origins)
+                .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
+            command.arg("--origins").arg(arg);
+            let started = serde_json::json!({"lane": lane, "launch": launch, "card": card});
+            detach(command, "cm ship-worker", logs, launch, None)?;
             if let Err(error) = ctx.show(&started, || {
-                format!("lane={lane} launch={launch} card={card} {description}")
+                format!("lane={lane} launch={launch} card={card} checkout=after-claim")
             }) {
                 tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
             }
-            return Ok(worker);
+            return Ok(());
         }
         Worker::Model(model, engine, login) => (model, engine, login),
     };
@@ -3320,7 +3219,7 @@ fn launch_worker(
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    let worker = model.spawn(
+    model.spawn(
         (epoch, cm),
         (lane, card),
         (
@@ -3333,14 +3232,6 @@ fn launch_worker(
         note,
         history,
     )?;
-    if let Launch::SetupFailed {
-        outcome: Outcome::Failed { reason, .. },
-        ..
-    } = &worker
-    {
-        tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
-        return Ok(worker);
-    }
     if let Some(warning) = warning {
         tracing::warn!("{}", warning.line);
     }
@@ -3355,7 +3246,7 @@ fn launch_worker(
     ) {
         tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
     }
-    Ok(worker)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3470,11 +3361,32 @@ mod settings_tests {
     }
 
     #[test]
-    fn numeric_origin() {
+    fn numeric_profile() {
         assert_settings_error(
-            "[lanes.build]\norigin = 98765",
-            "line 2, column 10: invalid type, expected a string",
+            "[lanes.build]\nprofile = 98765",
+            "line 2, column 11: invalid type, expected a string",
         );
+    }
+
+    #[test]
+    fn a_lanes_origin_and_checkout_are_refused_together_whatever_they_hold() {
+        const WHY: &str = "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines:";
+        for (text, lines) in [
+            (
+                "[lanes.build]\norigin = 'https://secret@example.invalid/r'",
+                "`origin` under [lanes.build]",
+            ),
+            (
+                "[lanes.ship]\ncheckout = '/w'\nlogs = 'l'",
+                "`checkout` under [lanes.ship]",
+            ),
+            (
+                "[lanes.build]\norigin = 5\ncheckout = ''\n[lanes.plan]\norigin = '/r'",
+                "`origin` under [lanes.build], `checkout` under [lanes.build], `origin` under [lanes.plan]",
+            ),
+        ] {
+            assert_settings_error(text, &format!("{WHY} {lines}"));
+        }
     }
 
     #[test]

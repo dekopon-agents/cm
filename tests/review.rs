@@ -44,12 +44,11 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
 "#));
         }
         fs::write(config.join("lanes.toml"), table).unwrap();
-        fs::write(config.join("settings.toml"), format!(r#"
-[repositories]
-"O/R" = {:?}
+        common::github(root, &root.join("github"), "o/r", &root.join("origin.git"));
+        fs::write(config.join("settings.toml"), r#"
 [harnesses]
-codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{{model}}", "{{effort}}", "-"]
-claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{{model}}", "{{effort}}"]
+codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{model}", "{effort}", "-"]
+claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{model}", "{effort}"]
 [lanes.other]
 profile = "test"
 [prices.sample]
@@ -57,7 +56,7 @@ input = 1.0
 cached_input = 0.5
 cache_write = 1.5
 output = 2.0
-"#, root.join("origin.git"))).unwrap();
+"#).unwrap();
         fs::write(root.join("brief"), "Check the new line.").unwrap();
         fs::write(root.join("prior"), "Earlier finding.").unwrap();
         let bin = root.join("bin");

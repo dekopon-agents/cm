@@ -372,7 +372,7 @@ exit 1
             reply["judges"] = json!({"kind":"commit", "commit":state.base});
             return (200, reply.to_string());
         }
-        state.answer(req)
+        state.reviewed(req).unwrap_or_else(|| state.answer(req))
     });
     let runner = rig.run(&api, "1");
     let body = calls(&api, "/release", 1)[0].json();

@@ -494,6 +494,19 @@ fn keep(root: &Path, under: &Path, entries: &mut Vec<(PathBuf, u32, Option<Vec<u
     }
 }
 
+/// Sends every GitHub address Git meets under `home` to the folder `github`, so no test asks
+/// the real one, and puts the bare repository `origin` there as `name`.
+pub fn github(home: &Path, github: &Path, name: &str, origin: &Path) {
+    let rule = format!(
+        "[url \"{}/\"]\n\tinsteadOf = git@github.com:\n",
+        github.display()
+    );
+    std::fs::write(home.join(".gitconfig"), rule).unwrap();
+    let link = github.join(format!("{name}.git"));
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(origin, link).unwrap();
+}
+
 /// A checkout with a bare `origin`, `files` committed and pushed to main. Git makes it once for
 /// each set of `files` in a test binary, and each test has its own copy.
 pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {

@@ -1776,7 +1776,12 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
                     Some(repositories::target("work", "a/x")),
                     None,
                 ),
-                "verdict" => repositories::reply(piece, "review", None, Some(&state.base)),
+                "verdict" => repositories::reply(
+                    piece,
+                    "review",
+                    Some(repositories::target("work", "o/r")),
+                    Some(&state.base),
+                ),
                 _ => {
                     let mut reply = claimed(req, &state.base);
                     reply["card"] = json!(piece);
@@ -1787,6 +1792,11 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
         }
         if req.path.ends_with("/release") || req.path.ends_with("/result") {
             return (503, problem("unavailable", PACKET));
+        }
+        if case == "verdict"
+            && let Some(card) = state.reviewed(req)
+        {
+            return card;
         }
         state.answer(req)
     });
@@ -1905,6 +1915,11 @@ fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
             if req.path.ends_with("/result") && kind != "work" {
                 return (200, json!({"repeated": false, "receipt":{"kind":"judged","card":piece,"verdict":"accept"},"opened":[]}).to_string());
             }
+            if kind == "review"
+                && let Some(card) = state.reviewed(req)
+            {
+                return card;
+            }
             state.answer(req)
         });
         let mut command = rig.cmd(&api);
@@ -2010,12 +2025,13 @@ esac
             let mut claim = claimed(req, &state.base);
             let card = claim["card"].as_str().unwrap();
             if matches!(card, "blocked" | "preparation_failed") {
-                claim = repositories::reply(card, "review", None, Some(&state.base));
+                let target = repositories::target(card, "o/r");
+                claim = repositories::reply(card, "review", Some(target), Some(&state.base));
             }
             claim["packet"] = claim["card"].clone();
             return (200, claim.to_string());
         }
-        state.answer(req)
+        state.reviewed(req).unwrap_or_else(|| state.answer(req))
     });
     let otlp = collector();
     let mut command = rig.cmd(&api);
