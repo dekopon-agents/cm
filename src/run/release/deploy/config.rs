@@ -88,7 +88,8 @@ fn landed<'a>(line: impl Iterator<Item = &'a Node>, prefix: &str) -> Vec<Landed<
         .filter(|node| reverted.stands(node))
         .filter_map(|node| {
             let named = node
-                .merged(prefix)
+                .merged()
+                .find_map(|branch| branch.strip_prefix(prefix))
                 .or_else(|| paths::landed(&node.message))?;
             Some(match named.rsplit_once('/') {
                 Some((epoch, card)) => Landed {
@@ -197,7 +198,7 @@ pub(super) fn collect(
     let was = format!("{}{was}", release.tag_prefix);
     let (from, to) = (source.tagged(&was)?, source.tagged(core)?);
     let mut nodes = BTreeMap::new();
-    let line = match source.line(&from.sha, &release.card_prefix, &mut nodes) {
+    let line = match source.line(&from.sha, release, &mut nodes) {
         Ok(line) => line,
         Err(Unwalked::Forge(failed)) => return Err(failed.into()),
         Err(why) => {

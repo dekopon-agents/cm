@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 use super::forge::{self, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::git::{self, Oid};
+use crate::git::{self, Oid, References};
 use crate::id::Id;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::work::Held;
+use crate::worktree;
 
 /// How a pass ends: its report, a give-back, or cancellation without a report.
 pub enum End {
@@ -301,17 +302,22 @@ pub(super) enum Source<'a> {
     Checkout(&'a Path),
     Repositories {
         origins: &'a BTreeMap<String, String>,
+        references: &'a References,
         checkout: Option<&'a Path>,
     },
 }
 
 impl<'a> Source<'a> {
     pub(super) fn new(
-        origins: Option<&'a BTreeMap<String, String>>,
+        repositories: Option<(&'a BTreeMap<String, String>, &'a References)>,
         checkout: Option<&'a Path>,
     ) -> Option<Self> {
-        match origins {
-            Some(origins) => Some(Self::Repositories { origins, checkout }),
+        match repositories {
+            Some((origins, references)) => Some(Self::Repositories {
+                origins,
+                references,
+                checkout,
+            }),
             None => checkout.map(Self::Checkout),
         }
     }
@@ -319,20 +325,29 @@ impl<'a> Source<'a> {
     /// Detached ships need independent fetches, refs and object databases.
     /// Only a repository table can leave a target unlisted.
     fn clone_for(self, repository: &str) -> Result<Option<tempfile::TempDir>, Error> {
-        let origin = match self {
+        let (origin, references) = match self {
             Self::Checkout(dir) => {
                 let url = checkout_origin(dir)?;
                 if let Some(reason) = wrong_repository(&url, repository) {
                     return Err(Error::Input(reason));
                 }
-                Some(url)
+                (Some(url), None)
             }
-            Self::Repositories { origins, checkout } => origins
-                .get(&repository.to_ascii_lowercase())
-                .cloned()
-                .or_else(|| fallback(checkout)(repository)),
+            Self::Repositories {
+                origins,
+                references,
+                checkout,
+            } => (
+                origins
+                    .get(&repository.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| fallback(checkout)(repository)),
+                Some(references),
+            ),
         };
-        origin.as_deref().map(ship_clone).transpose()
+        origin
+            .map(|origin| ship_clone(&origin, references.and_then(|r| r.of(&origin))))
+            .transpose()
     }
 }
 
@@ -355,14 +370,16 @@ pub(super) fn fallback(checkout: Option<&Path>) -> impl Fn(&str) -> Option<Strin
     }
 }
 
-fn ship_clone(origin: &str) -> Result<tempfile::TempDir, Error> {
+fn ship_clone(origin: &str, reference: Option<&Path>) -> Result<tempfile::TempDir, Error> {
     if super::repeat::has_inline_credentials(origin) {
         return Err(Error::Input(
             "ship origin must not contain inline credentials".into(),
         ));
     }
     let dir = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-    git::clone_into(dir.path(), origin)?;
+    git::clone_twice(dir.path(), origin, reference, || {
+        worktree::empty(dir.path())
+    })?;
     Ok(dir)
 }
 

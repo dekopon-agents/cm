@@ -4,8 +4,10 @@
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`, else
-`api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
-key (`cm key new`, `cm token mint`, `cm token renew`) and read
+`api = "<url>"` in the user's `config.toml` (below). It must be `https://`: `http://` is taken only
+to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`, and such an
+address is never reached through a proxy, whatever `HTTP_PROXY` or `ALL_PROXY` says. Tokens are
+minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file. It reads
 only `min_client` from `/health`, so an API whose answer this binary cannot otherwise read still
@@ -409,7 +411,10 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
-"owner/card-files" = "/path/to/card-files.git"
+"owner/card-files" = "https://forge.example/owner/card-files.git"
+
+[references]
+"owner/card-files" = "/path/to/card-files-checkout"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -509,6 +514,15 @@ Use an absolute local path or a network address for each origin. Each model lane
 one entry per repository. With the table present, use Git's credential helpers or SSH keys
 for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
+
+If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
+on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
+loop's workers and ships clone that origin, or a preflight reads the ledger from it, they take
+the objects the copy holds from there and the rest from the origin. The new clone keeps its own
+objects, so the copy can change or go away. The commit still comes from the origin, so an old
+copy only saves less time. If the path holds no repository Git can use, such as a missing or
+shallow one, the clone is an ordinary one. Manual starts do not use these entries.
+
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
@@ -639,6 +653,11 @@ With `[repositories]`, a model worker claims without a base commit, then clones 
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target.
 
+If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
+cm removes what that try left and clones once more without `[references]`. A second failure
+gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
+those starts, with Git's error in the setup record, until you remove its `[references]` line.
+
 Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
 If `repo` maps to a different origin from the lane's, the worker clones that origin and
 sends its current `main` tip with the first claim. If the file cannot be read or verified,
@@ -768,6 +787,7 @@ floor = "semver-floor"           # default CI artifact name
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
+also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
 owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards, and to read cards from
 ```
@@ -791,17 +811,23 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
 commits down. A card counts once for its commit on that line after the source: a pull request's
-merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
-a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
-line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+merge commit when the head branch starts with `card_prefix` or a prefix in `also_counts`, or a
+direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
+commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
+ride along in the release.
 When configured, the chart takes the next patch of the newest chart tag.
+
+`also_counts` names more branches whose merged pull requests count as a card's do. With
+`every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
+released at once. Left out, only cards count.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
 With `paths`:
 
-- Only cards whose commit changes a selected path count.
+- Only cards whose commit changes a selected path count. A pull request from an `also_counts` branch
+  has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
@@ -810,7 +836,8 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` refuses settings that have it, at startup.
+A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
+loop's cm before adding either.
 
 Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
@@ -872,8 +899,10 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   included, and no later version has succeeded. A later tag the loop did not cut counts
   once every job in `jobs` passed for it;
 - as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
-  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
-  has nothing to do;
+  hours. A `[release]` table the loop refuses is such an error, and so is a `release.json` that
+  does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
+  as a file that is not TOML, and a lanes file that does not read are only logged: they do not
+  start the two hours. A row still counting cards has nothing to do;
 - as `waiting`, at once, while its deploy waits for a person to merge the pull request
   ([below](#config-a-release-needs)).
 
@@ -1051,8 +1080,8 @@ Deploy config: config/new-command
 
 Before it opens a deploy, the loop finds the cards that landed after the release the pin file on
 `main` names, up to the release it deploys, reverted ones left out. So a release that was never
-deployed leaves no config behind. It fetches the card files' repository and reads each card's file on
-its `main`: `<card>.md` in the folder beside `owner_cards` named as the epoch in the card's branch
+deployed leaves no config behind. A merge that counts only by `also_counts` is no card's. The loop
+fetches the card files' repository and reads each card's file on its `main`: `<card>.md` in the folder beside `owner_cards` named as the epoch in the card's branch
 (`<card_prefix><epoch>/<card>`), else in `owner_cards` itself. A branch that isn't there, a card file
 that cannot be read, or a pin file with no one line that names a release holds the deploy with nothing
 opened. The log line names each card it waits for, and the loop looks again next pass. After two hours
@@ -1637,7 +1666,10 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
 private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
+workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
+standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so

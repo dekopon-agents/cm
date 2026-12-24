@@ -159,6 +159,13 @@ fn every_card_since_the_pinned_release_brings_its_config_and_an_update_sends_it_
     // one branch.
     let z = format!("{}Deploy config: config/w\n", naming("config/z"));
     card_files(&rig, Some(&z), Some(&naming("config/w")));
+    // `bump/library` counts toward a release, and has no card file.
+    settle(&rig, |text| {
+        text.replace(
+            "webhook_file = ",
+            "also_counts = [\"bump/\"]\nwebhook_file = ",
+        )
+    });
     let log = passes(&rig, &api, 6);
     has(&log, &format!("{REPO}: deployed v0.123.0"));
     let both = ["config/w", "config/z"];
