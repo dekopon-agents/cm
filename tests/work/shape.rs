@@ -21,16 +21,17 @@ fn shape(api: &StandIn) -> Value {
     shape
 }
 
+fn item(event: &str, command: &str, output: &str, id: &str) -> String {
+    let item = json!({"id": id, "type": "command_execution", "command": command,
+        "aggregated_output": output});
+    json!({"type": event, "item": item}).to_string()
+}
+
 fn ran(command: &str, output: &str, id: &str) -> String {
-    let item = |kind: &str, output: &str| {
-        let item = json!({"id": id, "type": "command_execution", "command": command,
-            "aggregated_output": output});
-        json!({"type": kind, "item": item}).to_string()
-    };
     format!(
         "{}\n{}",
-        item("item.started", ""),
-        item("item.completed", output)
+        item("item.started", command, "", id),
+        item("item.completed", command, output, id)
     )
 }
 
@@ -137,6 +138,44 @@ fn a_search_reads_the_file_it_names_and_not_a_folder() {
     assert_eq!(shape["read_commands"], 1);
     assert_eq!(shape["read_commands_output_bytes"], 2);
     assert_eq!(shape["read_paths"], json!(["src/a.rs"]));
+}
+
+/// Codex redacts a printed command after quoting it, which can leave the rest outside the quotes.
+#[test]
+fn a_command_that_is_no_whole_wrapper_does_not_hold_up_the_report() {
+    let events = [
+        ran("cat src/a.rs | head; ls", "a\n", "item_1"),
+        ran("<command included NUL byte>", "", "item_2"),
+        ran(
+            r#"/bin/zsh -lc "rg -n \"token: [REDACTED_SECRET]" src && sed -n '1,40p' src/b.rs""#,
+            "b\n",
+            "item_3",
+        ),
+    ];
+    let shape = codex(&events, None);
+    assert_eq!(shape["tool_calls"], json!({"command_execution": 3}));
+    assert_eq!(shape["read_commands"], 1, "{shape}");
+    assert_eq!(shape["read_paths"], json!(["src/a.rs"]));
+}
+
+#[test]
+fn a_codex_read_that_never_ended_leaves_out_the_output_and_no_more() {
+    let whole = ran("/bin/zsh -lc 'cat src/a.rs'", "a\n", "item_1");
+    let cut = |command: &str| item("item.started", command, "", "item_2");
+    let shape = codex(&[whole.clone(), cut("/bin/zsh -lc 'cat src/b.rs'")], None);
+    assert_eq!(shape["tool_calls"], json!({"command_execution": 2}));
+    assert_eq!(shape["read_commands"], 2);
+    assert_eq!(shape["read_paths"], json!(["src/a.rs", "src/b.rs"]));
+    assert_eq!(shape.get("read_commands_output_bytes"), None, "{shape}");
+    assert_eq!(
+        shape["left_out"]["read_commands_output_bytes"],
+        "a read has no recorded output"
+    );
+    // A command that reads nothing takes nothing from the total, and an empty output is a size.
+    let empty = ran("/bin/zsh -lc 'cat src/b.rs'", "", "item_3");
+    let shape = codex(&[empty, cut("/bin/zsh -lc 'cargo test'")], None);
+    assert_eq!(shape["read_commands_output_bytes"], 0, "{shape}");
+    assert_eq!(shape["left_out"].as_object().unwrap().len(), 1, "{shape}");
 }
 
 #[test]
@@ -288,6 +327,35 @@ END"#,
         assert_eq!(value["intValue"], count, "{key}: {span}");
     }
     assert!(!common::telemetry::attribute(&span, "cm.shape.wall_ms").is_null());
+}
+
+#[test]
+fn a_claude_read_with_no_result_leaves_out_its_own_output_and_no_more() {
+    let blocks = |of: &str, id: &str, blocks: Value| json!({"type": of, "message": {"id": id, "model": "model-a", "content": blocks}});
+    let read = json!({"type": "tool_use", "id": "read", "name": "Read",
+        "input": {"file_path": "src/a.rs"}});
+    let shell = json!({"type": "tool_use", "id": "shell", "name": "Bash",
+        "input": {"command": "cat src/b.rs"}});
+    let gave = |id: &str| json!([{"type": "tool_result", "tool_use_id": id, "content": ""}]);
+    let calls = blocks("assistant", "reply-1", json!([read, shell]));
+    let (reads, commands) = ("read_calls_output_bytes", "read_commands_output_bytes");
+    for (answered, known, unknown) in [("read", reads, commands), ("shell", commands, reads)] {
+        let result = blocks("user", "", gave(answered));
+        let (shape, span) = claude(&format!(
+            r#"mkdir -p "$folder"; printf '%s\n' '{calls}' '{result}' > "$folder/session-1.jsonl""#
+        ));
+        assert_eq!(shape[known], 0, "{shape}");
+        assert_eq!(shape.get(unknown), None, "{shape}");
+        let why = "a read has no recorded output";
+        assert_eq!(shape["left_out"], json!({unknown: why}));
+        assert_eq!(
+            (&shape["read_calls"], &shape["read_commands"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(shape["read_paths"], json!(["src/a.rs", "src/b.rs"]));
+        let traced = common::telemetry::attribute(&span, &format!("cm.shape.{unknown}"));
+        assert!(traced.is_null(), "{span}");
+    }
 }
 
 #[test]

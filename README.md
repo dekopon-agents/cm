@@ -1285,8 +1285,9 @@ if any, and `session_id` is the thread ID.
 The line's `shape` says what the run did, counted when it ended from what the harness
 had already written. The API stores it with the run:
 
-- `wall_ms` is how long the command ran. `packet_bytes` is the size of the packet and
-  `added_bytes` what cm sent after it, such as a pull request's diff and files.
+- `wall_ms` is how long the command ran, with the seconds of grace if cm stopped it.
+  `packet_bytes` is the size of the packet and `added_bytes` what cm sent after it, such as a
+  pull request's diff and files.
 - `model_calls` counts Claude's different reply IDs, or the different running token totals in
   the Codex thread's journal.
 - `tool_calls` counts calls by tool name for Claude and by item type for Codex, which needs
@@ -1300,7 +1301,8 @@ had already written. The API stores it with the run:
 - `files_read` counts the different files of the worktree both kinds of read named, and
   `read_paths` lists the first 500 of them.
 - `left_out` gives the reason for each of `model_calls`, `tool_calls` and `reads` that cm
-  could not see. A missing count is never written as 0.
+  could not see. If a read has no recorded output, as when the run was cut during it, the
+  total that would hold it is left out too. A missing count is never written as 0.
 
 Claude's counts come from the session's transcript and those of its subagents, in
 `<session_id>/subagents/` beside it. If a run was cut before it named its session, cm takes the

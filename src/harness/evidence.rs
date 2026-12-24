@@ -267,7 +267,7 @@ impl Events {
                 thread_id,
                 ..Evidence::default()
             };
-            return (evidence, Err(Unseen::EarlierTurn));
+            return (evidence, Err(Unseen::OtherTurn));
         }
         let mut calls = Err(Unseen::Thread);
         let mut turn_id = seen.turn.value();
@@ -283,13 +283,13 @@ impl Events {
                     turn_id = Some(turn);
                     seen.model.merge(model);
                     seen.effort.merge(effort);
+                    if resumed {
+                        seen.usage = None;
+                    }
                     match calls {
-                        _ if resumed => {
-                            seen.usage = None;
-                            Err(Unseen::EarlierTurn)
-                        }
-                        0 => Err(Unseen::Totals),
-                        calls => Ok(calls),
+                        None => Err(Unseen::OtherTurn),
+                        Some(0) => Err(Unseen::Totals),
+                        Some(calls) => Ok(calls),
                     }
                 }
                 Ok(Some(Context::Ambiguous)) => {
@@ -297,7 +297,7 @@ impl Events {
                         thread_id,
                         ..Evidence::default()
                     };
-                    return (evidence, Err(Unseen::EarlierTurn));
+                    return (evidence, Err(Unseen::OtherTurn));
                 }
                 Ok(None) => Err(Unseen::Journal),
                 Err(e) => {
@@ -326,9 +326,9 @@ enum Context {
         model: Observed,
         effort: Observed,
         resumed: bool,
-        /// The different running totals. Each model call moves the total once, and Codex can
-        /// write the same one again.
-        calls: u64,
+        /// The different running totals, unless other turns moved them too. Each model call moves
+        /// the total once, and Codex can write the same one again.
+        calls: Option<u64>,
     },
 }
 
@@ -459,6 +459,6 @@ fn context(
         turn: turn.map_or(first, str::to_owned),
         model,
         effort,
-        calls: totals.len() as u64,
+        calls: (!multiple).then_some(totals.len() as u64),
     }))
 }

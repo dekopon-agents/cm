@@ -25,7 +25,7 @@ pub(super) enum Unseen {
     Journal,
     JournalUnread(io::Error),
     /// The journal counts a turn that was not this run's, or may not have been.
-    EarlierTurn,
+    OtherTurn,
     Totals,
     Worktree(io::Error),
     ConfigDir,
@@ -34,6 +34,8 @@ pub(super) enum Unseen {
     Transcript,
     Transcripts(usize),
     TranscriptUnread(io::Error),
+    /// The run ended before a read did, or its output was not recorded.
+    Output,
 }
 
 impl fmt::Display for Unseen {
@@ -44,7 +46,7 @@ impl fmt::Display for Unseen {
             Self::Thread => f.write_str("Codex named no single thread"),
             Self::Journal => f.write_str("no one journal shows the turn of this Codex thread"),
             Self::JournalUnread(error) => write!(f, "the Codex journal could not be read: {error}"),
-            Self::EarlierTurn => f.write_str("the Codex journal holds another turn"),
+            Self::OtherTurn => f.write_str("the Codex journal holds another turn"),
             Self::Totals => f.write_str("the Codex journal holds no token totals"),
             Self::Worktree(error) => write!(f, "the worktree could not be resolved: {error}"),
             Self::ConfigDir => f.write_str("no Claude config directory is known"),
@@ -60,6 +62,7 @@ impl fmt::Display for Unseen {
             Self::TranscriptUnread(error) => {
                 write!(f, "the Claude transcript could not be read: {error}")
             }
+            Self::Output => f.write_str("a read has no recorded output"),
         }
     }
 }
@@ -107,6 +110,9 @@ impl Shape {
             })
             .ok()
             .unzip();
+        for key in reads.iter().flat_map(Counted::unmeasured) {
+            left_out.insert(key, Unseen::Output.to_string());
+        }
         Self {
             handed,
             model_calls,
@@ -150,12 +156,11 @@ pub(super) struct Items {
     items: BTreeMap<String, Item>,
 }
 
-#[derive(Deserialize)]
 struct Item {
-    id: String,
-    r#type: String,
+    kind: String,
     command: Option<String>,
-    aggregated_output: Option<String>,
+    /// The size of its output, once it has ended.
+    output: Option<u64>,
 }
 
 impl Items {
@@ -163,7 +168,14 @@ impl Items {
         #[derive(Deserialize)]
         struct Line {
             r#type: String,
-            item: Option<Item>,
+            item: Option<Printed>,
+        }
+        #[derive(Deserialize)]
+        struct Printed {
+            id: String,
+            r#type: String,
+            command: Option<String>,
+            aggregated_output: Option<String>,
         }
         let Ok(text) = std::str::from_utf8(line) else {
             return;
@@ -174,9 +186,16 @@ impl Items {
         };
         match (line.r#type.as_str(), line.item) {
             ("thread.started", _) => self.seen = true,
-            ("item.started" | "item.updated" | "item.completed", Some(item)) => {
+            (event @ ("item.started" | "item.updated" | "item.completed"), Some(item)) => {
                 self.seen = true;
-                self.items.insert(item.id.clone(), item);
+                let output = item.aggregated_output.map(|text| text.len() as u64);
+                let id = item.id;
+                let item = Item {
+                    kind: item.r#type,
+                    command: item.command,
+                    output: output.filter(|_| event == "item.completed"),
+                };
+                self.items.insert(id, item);
             }
             _ => {}
         }
@@ -191,17 +210,16 @@ impl Items {
         for item in self.items.into_values() {
             // The rest are calls. A to-do list is one item however often it is written.
             if matches!(
-                item.r#type.as_str(),
+                item.kind.as_str(),
                 "agent_message" | "reasoning" | "error" | "todo_list"
             ) {
                 continue;
             }
             if let Some(command) = item.command {
                 let command = unwrapped(&command).unwrap_or(command);
-                let output = item.aggregated_output.unwrap_or_default().len() as u64;
-                reads.command(&command, None, output);
+                reads.command(&command, None, item.output);
             }
-            *tools.entry(item.r#type).or_default() += 1;
+            *tools.entry(item.kind).or_default() += 1;
         }
         Ok((tools, reads.counted()))
     }
@@ -274,7 +292,7 @@ impl Session<'_> {
         }
         let mut tools = BTreeMap::new();
         for (id, call) in calls {
-            let output = outputs.get(&id).copied().unwrap_or_default();
+            let output = outputs.get(&id).copied();
             let (input, cwd) = (call.input.as_deref(), call.cwd.as_deref());
             match (call.name.as_str(), input) {
                 ("Read", path) => reads.call(path, cwd, output),

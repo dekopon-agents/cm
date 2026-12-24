@@ -23,7 +23,9 @@ const PATHS: usize = 500;
 #[derive(Serialize)]
 pub(super) struct Counted {
     read_commands: u64,
-    read_commands_output_bytes: u64,
+    /// Absent when the output of one is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_commands_output_bytes: Option<u64>,
     /// Absent for Codex, which has no such tool.
     #[serde(flatten)]
     calls: Option<Calls>,
@@ -31,18 +33,37 @@ pub(super) struct Counted {
     read_paths: Vec<String>,
 }
 
+impl Counted {
+    /// The keys left out for want of an output.
+    pub(super) fn unmeasured(&self) -> impl Iterator<Item = &'static str> {
+        let calls = self.calls.as_ref();
+        let commands =
+            (self.read_commands_output_bytes.is_none()).then_some("read_commands_output_bytes");
+        let calls = calls
+            .is_some_and(|calls| calls.read_calls_output_bytes.is_none())
+            .then_some("read_calls_output_bytes");
+        commands.into_iter().chain(calls)
+    }
+}
+
 /// Claude's `Read`.
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct Calls {
     read_calls: u64,
-    read_calls_output_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_calls_output_bytes: Option<u64>,
+}
+
+/// None once any part is not known: a sum of the rest would pass for the whole.
+fn add_output(sum: &mut Option<u64>, output: Option<u64>) {
+    *sum = sum.zip(output).map(|(sum, output)| sum + output);
 }
 
 pub(super) struct Reads {
     /// Free of links, as each file found is before it is compared.
     root: PathBuf,
     commands: u64,
-    commands_output: u64,
+    commands_output: Option<u64>,
     calls: Option<Calls>,
     files: BTreeSet<PathBuf>,
 }
@@ -52,7 +73,7 @@ impl Reads {
         Ok(Self {
             root: worktree.canonicalize()?,
             commands: 0,
-            commands_output: 0,
+            commands_output: Some(0),
             calls: None,
             files: BTreeSet::new(),
         })
@@ -60,24 +81,30 @@ impl Reads {
 
     pub(super) fn claude(worktree: &Path) -> io::Result<Self> {
         Ok(Self {
-            calls: Some(Calls::default()),
+            calls: Some(Calls {
+                read_calls: 0,
+                read_calls_output_bytes: Some(0),
+            }),
             ..Self::codex(worktree)?
         })
     }
 
-    /// A `Read` of `path`, by a session in `from` or in the worktree.
-    pub(super) fn call(&mut self, path: Option<&str>, from: Option<&str>, output: u64) {
-        let calls = self.calls.get_or_insert_default();
-        calls.read_calls += 1;
-        calls.read_calls_output_bytes += output;
+    /// A `Read` of `path`, by a session in `from` or in the worktree. Without an `output`, it
+    /// was cut before it gave one.
+    pub(super) fn call(&mut self, path: Option<&str>, from: Option<&str>, output: Option<u64>) {
+        if let Some(calls) = &mut self.calls {
+            calls.read_calls += 1;
+            add_output(&mut calls.read_calls_output_bytes, output);
+        }
         let from = self.root.join(from.unwrap_or_default());
         if let Some(file) = path.and_then(|path| self.file(&from.join(path))) {
             self.files.insert(file);
         }
     }
 
-    /// The shell command `text`, started in `from` or in the worktree.
-    pub(super) fn command(&mut self, text: &str, from: Option<&str>, output: u64) {
+    /// The shell command `text`, started in `from` or in the worktree, with its output as `call`
+    /// has it.
+    pub(super) fn command(&mut self, text: &str, from: Option<&str>, output: Option<u64>) {
         let mut at = Some(self.root.join(from.unwrap_or_default()));
         let mut outside = Vec::new();
         let mut part = Vec::new();
@@ -101,7 +128,7 @@ impl Reads {
         }
         if !found.is_empty() {
             self.commands += 1;
-            self.commands_output += output;
+            add_output(&mut self.commands_output, output);
             self.files.append(&mut found);
         }
     }
@@ -175,12 +202,16 @@ fn assigns(word: &str) -> bool {
 /// What Codex ran, out of the `/bin/zsh -lc "..."` it prints around it.
 pub(super) fn unwrapped(command: &str) -> Option<String> {
     let mut lexer = Lexer::new(command, false);
-    let mut words = Vec::new();
-    while lexer.rest.peek().is_some() {
-        words.push(lexer.word()??);
+    let mut word = || {
+        let word = lexer.word()??;
         lexer.blanks();
+        Some(word)
+    };
+    let (shell, flags, script) = (word()?, word()?, word()?);
+    // More words, or a `;` or the like, which no word takes.
+    if lexer.rest.peek().is_some() {
+        return None;
     }
-    let [shell, flags, script] = words.try_into().ok()?;
     let shell = Path::new(&shell).file_name()?.to_str()?;
     (matches!(shell, "zsh" | "bash" | "sh") && matches!(flags.as_str(), "-lc" | "-c"))
         .then_some(script)
@@ -443,11 +474,15 @@ mod tests {
             std::fs::write(path, "text").unwrap();
         }
         let mut reads = Reads::codex(dir.path()).unwrap();
-        reads.command(command, None, 7);
+        reads.command(command, None, Some(7));
         let counted = reads.counted();
         let read = u64::from(!counted.read_paths.is_empty());
         assert_eq!(counted.read_commands, read, "{command}");
-        assert_eq!(counted.read_commands_output_bytes, 7 * read, "{command}");
+        assert_eq!(
+            counted.read_commands_output_bytes,
+            Some(7 * read),
+            "{command}"
+        );
         assert_eq!(counted.files_read, counted.read_paths.len());
         counted.read_paths.join(" ")
     }
@@ -522,7 +557,23 @@ mod tests {
         ] {
             assert_eq!(unwrapped(command).as_deref(), Some(inside), "{command}");
         }
-        for command in ["cat a.rs", "zsh -lc 'open", "python3 -c 'cat a.rs'"] {
+        for command in [
+            "cat a.rs",
+            "zsh -lc 'open",
+            "python3 -c 'cat a.rs'",
+            "zsh -lc ls -l",
+            // Codex redacts after it quotes, which can take the backslash of a quote.
+            r#"/bin/zsh -lc "rg -n \"token: [REDACTED_SECRET]" src && sed -n '1,40p' src/a.rs""#,
+            "<command included NUL byte>",
+            "cat a.rs; ls",
+            "cat a.rs | head",
+            "cat a.rs\nls",
+            "cat a.rs & ls",
+            "cat < a.rs",
+            "cat a.rs > b.rs",
+            "(cat a.rs)",
+            "zsh -lc ls; ls",
+        ] {
             assert_eq!(unwrapped(command), None, "{command}");
         }
     }
@@ -535,7 +586,7 @@ mod tests {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
         let mut reads = Reads::codex(dir.path()).unwrap();
-        reads.command(&format!("cat {}", names.join(" ")), None, 0);
+        reads.command(&format!("cat {}", names.join(" ")), None, Some(0));
         let counted = reads.counted();
         assert_eq!(counted.files_read, 501);
         assert_eq!(counted.read_paths, names[..500]);

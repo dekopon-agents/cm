@@ -2964,6 +2964,8 @@ echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
         assert_eq!(spend[0]["session_id"], "thread-owned");
         assert_eq!(stored["session"], "thread-owned");
         assert_eq!(stored["id"], row["attempt"]);
+        let calls = matches!(case, "single" | "journal-only").then_some(1);
+        assert_eq!(stored["shape"]["model_calls"].as_u64(), calls, "{case}");
         assert_eq!(stored["pins"], row["pins"]);
         assert_eq!(stored["packet_hash"], row["packet_sha256"]);
         assert!(requests[2].path.ends_with("/asks"));
