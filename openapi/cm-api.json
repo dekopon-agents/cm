@@ -5752,6 +5752,50 @@
         "title": "QuotaReading",
         "type": "object"
       },
+      "QuotaReload": {
+        "additionalProperties": false,
+        "description": "How the account's login stands now. `cause` comes with vault_unreachable and\nrefresh_failed alone.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "cause": {
+            "$ref": "#/components/schemas/ReloadCauseWord"
+          },
+          "prefix": {
+            "description": "The first 8 hex digits of the SHA-256 of the login read, to compare with the one put\nthere. Left out when none was read.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReloadWord"
+          }
+        },
+        "required": [
+          "account",
+          "state"
+        ],
+        "title": "QuotaReload",
+        "type": "object"
+      },
+      "QuotaReloadBody": {
+        "additionalProperties": false,
+        "description": "The account whose login to read again.",
+        "properties": {
+          "account": {
+            "description": "A registered account.",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "reason"
+        ],
+        "title": "QuotaReloadBody",
+        "type": "object"
+      },
       "QuotaReserves": {
         "additionalProperties": false,
         "properties": {
@@ -6541,6 +6585,34 @@
         ],
         "title": "ReleaseBody",
         "type": "object"
+      },
+      "ReloadCauseWord": {
+        "description": "pending, timeout, auth, budget and other are of 1Password; vendor_error, no_answer and\nunreadable are of the vendor. rate_limited is of whichever `state` names.",
+        "enum": [
+          "pending",
+          "timeout",
+          "auth",
+          "rate_limited",
+          "budget",
+          "other",
+          "vendor_error",
+          "no_answer",
+          "unreadable"
+        ],
+        "type": "string"
+      },
+      "ReloadWord": {
+        "description": "refresh_failed: the login is held, and the vendor did not refresh it. It is tried again.",
+        "enum": [
+          "live",
+          "refused",
+          "needs_login",
+          "rotated_unsaved",
+          "vault_unreachable",
+          "refresh_failed",
+          "none"
+        ],
+        "type": "string"
       },
       "RemedyWord": {
         "enum": [
@@ -11789,7 +11861,48 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a subscription or update its reserves (admin). For example,\n{\"account\":\"claude:demo\",\"provider\":\"anthropic-subscription\",\"reason\":\"reserve time\"}.\nNew accounts reserve 0% of five hours and 10% (Claude) or 5% (Codex)\nof the week. Registration makes no provider call.",
+        "summary": "Register a subscription or update its reserves (admin). For example,\n{\"account\":\"claude:demo\",\"provider\":\"anthropic-subscription\",\"reason\":\"reserve time\"}.\nNew accounts reserve 0% of five hours and 10% (Claude) or 5% (Codex)\nof the week. Registration makes no provider call. Where logins are\nkept in a vault, an account registered since the API started is `vault_unreachable`,\n`pending`, until its login is reloaded.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/quota/credentials/reload": {
+      "post": {
+        "operationId": "reload_quota_credential",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaReloadBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaReload"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Read an account's login from its 1Password item again and refresh it once (admin).\nFor example, {\"account\":\"claude:demo\",\"reason\":\"a new login\"}. Send it after putting\na login in the item, or after emptying it to take the login away. `state` is `live`\nonce the vendor has refreshed the login and the item holds the new one. An answer can\ntake a minute. It waits for no usage read.",
         "tags": [
           "Admin"
         ]

@@ -194,8 +194,14 @@ fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
     }
 }
 
-/// A client that sends `cm-version`, and the token's bearer header when given one.
+/// A client that sends `cm-version`, and the token's bearer header when given one. It waits a
+/// minute for an answer.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
+    client_within(token, Duration::from_secs(60))
+}
+
+/// [`client`], waiting for `limit` instead.
+pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, Error> {
     let (base, how) = address()?;
     let mut headers = HeaderMap::new();
     headers.insert("cm-version", HeaderValue::from_static(VERSION));
@@ -212,7 +218,7 @@ pub fn client(token: Option<&Token>) -> Result<Client, Error> {
     let http = http
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .timeout(limit)
         .redirect(if telemetry::enabled() {
             redirect::Policy::custom(within_the_api)
         } else {

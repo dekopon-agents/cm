@@ -38,6 +38,7 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod quota;
 mod reason;
 mod review;
 mod run;
@@ -129,6 +130,9 @@ enum Command {
     /// Subscription logins the API reads usage with, made on this machine (no token or API).
     #[command(subcommand)]
     Auth(auth::Command),
+    /// Subscription accounts, their usage and the reserve kept back in each usage window.
+    #[command(subcommand)]
+    Quota(quota::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -1001,6 +1005,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             })
         }
         Command::Auth(command) => auth::run(&ctx, command).await,
+        Command::Quota(command) => quota::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Preview { table, lane, file }) => {
