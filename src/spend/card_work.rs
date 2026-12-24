@@ -13,7 +13,7 @@ use self::history::{History, Kind};
 use super::{Reader, Run, Sources, runs};
 use crate::api::{
     self,
-    types::{CardLine, Logged, StateWord, VerbWord},
+    types::{CardLine, StateWord, VerbWord},
 };
 use crate::id::same;
 use crate::plan::{self, call, with};
@@ -247,56 +247,6 @@ async fn select(
         );
     }
     Ok(cards)
-}
-
-/// What `cm card work` charges a card: its runs and their list-price dollars, `None` when
-/// no run of it was priced.
-pub(crate) struct Charged {
-    pub runs: u64,
-    pub cost_usd: Option<f64>,
-}
-
-/// What `cm card work` charges each of `cards` in `epoch`, from the same run records,
-/// each run attributed as it attributes them, read with the read token of `token`. Keyed
-/// by the card's lowercase id.
-pub(crate) async fn charged(
-    token: &Id,
-    epoch: &Id,
-    board: &[CardLine],
-    events: &[Logged],
-    cards: &[&str],
-) -> Result<BTreeMap<String, Charged>, Error> {
-    let history = History::read(board, events);
-    let mut totals: BTreeMap<String, Totals> = cards
-        .iter()
-        .map(|card| (card.to_ascii_lowercase(), Totals::default()))
-        .collect();
-    runs(
-        &super::path()?,
-        Some(&Reader::new(token, vec![epoch.clone()])?),
-        false,
-        |run, _| {
-            if !same(&run.epoch, epoch.as_str()) {
-                return;
-            }
-            let card = run.card.to_ascii_lowercase();
-            let (root, _) = history.attribute(&card, &run.stage);
-            if let Some(total) = totals.get_mut(root) {
-                total.add(&run);
-            }
-        },
-    )
-    .await?;
-    Ok(totals
-        .into_iter()
-        .map(|(card, total)| {
-            let charged = Charged {
-                runs: total.runs,
-                cost_usd: total.cost_usd,
-            };
-            (card, charged)
-        })
-        .collect())
 }
 
 pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error> {

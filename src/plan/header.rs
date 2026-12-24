@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use crate::id::same;
+
 /// Why a file's header could not be read.
 #[derive(Debug)]
 pub enum Unheaded {
@@ -38,6 +40,46 @@ impl Header {
     pub(crate) fn read(text: &str) -> Result<Self, Unheaded> {
         read_header(text)
     }
+}
+
+/// The fields the API needs in a new card's header.
+#[derive(Deserialize)]
+struct Whole {
+    name: Option<String>,
+    title: Option<String>,
+    classes: Option<Vec<String>>,
+    repo: Option<String>,
+    relies_on: Option<Vec<String>>,
+}
+
+/// Everything that keeps `text` from being the file of the card whose full name is `own`: a
+/// header that can't be read, or each field it lacks and a `name` that is another card's.
+pub(crate) fn unfit(text: &str, own: &str) -> Vec<String> {
+    let header: Whole = match read_header(text) {
+        Ok(header) => header,
+        Err(why) => return vec![why.to_string()],
+    };
+    let lacks: Vec<&str> = [
+        ("name", header.name.is_none()),
+        ("title", header.title.is_none()),
+        ("classes", header.classes.is_none()),
+        ("repo", header.repo.is_none()),
+        ("relies_on", header.relies_on.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(field, lacks)| lacks.then_some(field))
+    .collect();
+    let mut whys = Vec::new();
+    if !lacks.is_empty() {
+        whys.push(format!("its header lacks {}", lacks.join(", ")));
+    }
+    whys.extend(header.name.and_then(|name| misnamed(&name, own)));
+    whys
+}
+
+/// Why a header's `name` is not the card whose full name is `own`, if it isn't.
+pub(super) fn misnamed(name: &str, own: &str) -> Option<String> {
+    (!same(name, own)).then(|| format!("its header names {name}, and this card is {own}"))
 }
 
 /// The opening TOML header shared by cards and ideas.

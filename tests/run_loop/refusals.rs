@@ -54,10 +54,10 @@ pub(super) fn next_pass(api: &StandIn) {
 }
 
 fn configure(rig: &Rig, account: &str, until: &str) {
-    let harness = if account == "codex" {
-        "codex-exec"
+    let (harness, build, check) = if account == "codex" {
+        ("codex-exec", "model-a", "model-b")
     } else {
-        "claude-print"
+        ("claude-print", "claude-model-a", "claude-model-b")
     };
     let profile = if account == "codex" {
         ""
@@ -65,9 +65,9 @@ fn configure(rig: &Rig, account: &str, until: &str) {
         "profile = 'blue'"
     };
     rig.configure(&[
-        ("build", harness, "a", "high"),
-        ("check", harness, "b", "low"),
-        ("other", "claude-print", "c", "low"),
+        ("build", harness, build, "high"),
+        ("check", harness, check, "low"),
+        ("other", "claude-print", "claude-model-c", "low"),
     ]);
     for name in ["blue", "green"] {
         create(&rig.path(&format!("home/.claude-{name}")));

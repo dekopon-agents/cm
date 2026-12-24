@@ -124,7 +124,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
-    let mut clean = BTreeSet::new();
+    let mut cleanup = cleanup::Progress::default();
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
     let mut pass = 0;
@@ -262,7 +262,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             history: &mut history,
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
-            clean: &mut clean,
+            cleanup: &mut cleanup,
             began: pass_time,
             every,
             key,
@@ -364,8 +364,7 @@ pub(super) struct Pass<'a> {
     history: &'a mut History,
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
-    // Clones found with no build after their worker exited, not walked again.
-    clean: &'a mut BTreeSet<PathBuf>,
+    cleanup: &'a mut cleanup::Progress,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -609,7 +608,7 @@ impl<'p> Pass<'p> {
         // from its passes.
         self.close_ended(epoch, &events.lineage, &history).await;
         if self.standing() {
-            self.clear_builds(epoch, &events.lineage, &history).await;
+            self.clear_clones(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
                 self.notices.demand(lanes);
                 return Ok(());
@@ -1203,6 +1202,11 @@ impl Settings {
             effort: effort.to_owned(),
             price: self.prices.get(model).copied(),
         }
+    }
+
+    /// What to say when `model` has no `[prices]` row.
+    fn unpriced(&self, model: &str) -> Option<String> {
+        (!self.prices.contains_key(model)).then(|| format!("model {model} has no [prices] row"))
     }
 
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
@@ -2501,30 +2505,43 @@ impl<'a> Model<'a> {
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
         let logins = logins(&kit.harness, settings.named(lane));
+        // Two engines may share a model at different efforts.
+        let models: BTreeSet<&str> = std::iter::once(&kit.model)
+            .chain(kit.also.iter().map(|engine| &engine.model))
+            .map(String::as_str)
+            .collect();
+        let unpriced: Vec<_> = models
+            .into_iter()
+            .filter_map(|model| settings.unpriced(model))
+            .collect();
         match (command, origin, worktrees, logs, logins) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins)) => Ok(Self {
-                origin,
-                repositories,
-                ledger: settings.ledger.as_deref(),
-                worktrees,
-                attempt_roots: settings
-                    .lanes
-                    .iter()
-                    .filter(|(name, _)| !same(name, MERGE))
-                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                    .filter(|root| !root.as_os_str().is_empty())
-                    .collect(),
-                logs,
-                logins,
-                command: args,
-                runner_kit: serde_json::to_string(&settings.kit(
-                    &kit.harness,
-                    &kit.model,
-                    &kit.effort,
-                ))
-                .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
-                direct: row.lane.adopts,
-            }),
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins))
+                if unpriced.is_empty() =>
+            {
+                Ok(Self {
+                    origin,
+                    repositories,
+                    ledger: settings.ledger.as_deref(),
+                    worktrees,
+                    attempt_roots: settings
+                        .lanes
+                        .iter()
+                        .filter(|(name, _)| !same(name, MERGE))
+                        .filter_map(|(_, lane)| lane.worktrees.as_deref())
+                        .filter(|root| !root.as_os_str().is_empty())
+                        .collect(),
+                    logs,
+                    logins,
+                    command: args,
+                    runner_kit: serde_json::to_string(&settings.kit(
+                        &kit.harness,
+                        &kit.model,
+                        &kit.effort,
+                    ))
+                    .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
+                    direct: row.lane.adopts,
+                })
+            }
             (command, origin, worktrees, logs, logins) => {
                 let problems = [
                     command
@@ -2541,6 +2558,7 @@ impl<'a> Model<'a> {
                         .into_iter()
                         .flatten()
                         .chain(logins.err().into_iter().flatten())
+                        .chain(unpriced)
                         .collect::<Vec<_>>()
                         .join(", "),
                 ))

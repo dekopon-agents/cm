@@ -14,7 +14,7 @@
 //! last start the hourly ceiling leaves.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions, TryLockError};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,6 +35,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
+use crate::lanes;
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
@@ -69,10 +70,11 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn kit(&self, epoch: &Id) -> Option<&EpochKit> {
+    /// The epoch's kit, under the name the settings give the epoch.
+    pub(super) fn kit(&self, epoch: &Id) -> Option<(&String, &EpochKit)> {
         self.epochs
             .iter()
-            .find_map(|(name, kit)| same(name, epoch.as_str()).then_some(kit))
+            .find(|(name, _)| same(name, epoch.as_str()))
     }
 }
 
@@ -126,7 +128,7 @@ impl<'a> Duty<'a> {
     /// when they start some but say too little to.
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
-        let kit = table.kit(epoch)?;
+        let (name, kit) = table.kit(epoch)?;
         let given = |path: &'a Option<PathBuf>, key: &str| {
             path.as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -145,29 +147,39 @@ impl<'a> Duty<'a> {
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
         let logins = logins(&kit.harness, kit.named());
+        // An alias is to be replaced, so its missing price is not worth a word.
+        let model = lanes::alias(&kit.harness, &kit.model)
+            .or_else(|| config.runner.unpriced(&kit.model))
+            .map_or(Ok(()), |why| {
+                Err(format!("[adjudicate.epochs.{name}]: {why}"))
+            });
         match (
             skill,
             given(&table.logs, "logs"),
             given(&table.sessions, "sessions"),
             command,
             logins,
+            model,
         ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins)) => Some(Ok(Self {
-                skill,
-                logs,
-                sessions,
-                kit,
-                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
-                command,
-                logins,
-                tries: config.runner.run.adjudicate_tries,
-                ceiling: config.runner.run.ceiling,
-            })),
-            (skill, logs, sessions, command, logins) => Some(Err([
+            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins), Ok(())) => {
+                Some(Ok(Self {
+                    skill,
+                    logs,
+                    sessions,
+                    kit,
+                    priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
+                    command,
+                    logins,
+                    tries: config.runner.run.adjudicate_tries,
+                    ceiling: config.runner.run.ceiling,
+                }))
+            }
+            (skill, logs, sessions, command, logins, model) => Some(Err([
                 skill.err(),
                 logs.err(),
                 sessions.err(),
                 command.err(),
+                model.err(),
             ]
             .into_iter()
             .flatten()
@@ -260,15 +272,34 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
 /// Whether a worker holds the log: its worker locks it before it starts and holds it until it
 /// exits. A start with no log never ran.
 fn locked(log: &Path) -> Result<bool, Error> {
-    let file = match OpenOptions::new().read(true).write(true).open(log) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(Error::io(log, error)),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    match super::super::setup::lock_log(log) {
+        Ok(lock) => Ok(lock.is_none()),
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl Table {
+    /// Only a recorded launch can own a session. Its name becomes a path component.
+    pub(super) fn sessions(&self, epoch: &Id) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
+        let (Some(logs), Some(root)) = (&self.logs, &self.sessions) else {
+            return Ok(Vec::new());
+        };
+        if logs.as_os_str().is_empty() || root.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for start in starts(logs)? {
+            if !start.running && same(&start.record.epoch, epoch.as_str()) {
+                let launch = start.launch.parse::<Id>().map_err(Error::Input)?;
+                sessions.push((
+                    root.join(launch.as_str()),
+                    super::log_path(logs, &launch),
+                    start.record.card,
+                ));
+            }
+        }
+        Ok(sessions)
     }
 }
 

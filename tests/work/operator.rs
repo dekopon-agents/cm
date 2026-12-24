@@ -97,7 +97,8 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
             let path = self.path(&format!("config/cm/{file}"));
             let mut text = std::fs::read_to_string(&path)
                 .unwrap()
-                .replace("codex-exec", "claude-print");
+                .replace("codex-exec", "claude-print")
+                .replace("\"test-model\"", "\"claude-test-model\"");
             if file == "settings.toml" {
                 text.push_str("profile = 'testing'\n");
             }
@@ -2660,7 +2661,8 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
         assert_eq!(record["lane"], "lane-a");
         assert_eq!(record["card"], "card-1");
         assert_eq!(record["launch"], model);
-        assert_eq!(record["model"], model);
+        let named = if claude { "claude-first" } else { model };
+        assert_eq!(record["model"], named);
         assert_eq!(record["effort"], "low");
         assert_eq!(
             record["harness"],
@@ -2713,7 +2715,7 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
         report["by_model"],
         json!([
             row("second", 1.27, 1, 0),
-            row("first", 0.8921, 1, 0),
+            row("claude-first", 0.8921, 1, 0),
             row("unpriced", 0., 1, 1)
         ])
     );
@@ -2724,7 +2726,7 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
         "Total  $2.16  3 runs  1 unknown",
         "By model",
         "second  $1.27",
-        "first  $0.89",
+        "claude-first  $0.89",
         "unpriced  $0.00  1 run  1 unknown",
         "By lane",
         "lane-a  $2.16",

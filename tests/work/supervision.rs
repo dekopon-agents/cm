@@ -465,7 +465,7 @@ wait
 
 #[test]
 #[cfg(debug_assertions)]
-fn cancellation_during_lease_grace_preserves_reap_paths_and_skips_reporting() {
+fn cancellation_during_lease_grace_preserves_builds_and_skips_reporting() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
@@ -488,12 +488,7 @@ wait
         (&api.url, &tokens),
         &work,
         "lane-a",
-        &[
-            "--reap",
-            "target",
-            "--setup-status",
-            status.to_str().unwrap(),
-        ],
+        &["--setup-status", status.to_str().unwrap()],
     )
     .env("CM_RUN_WORKER_LAUNCH", "launch-1")
     .env("CANCEL", status.with_extension("cancelled"))

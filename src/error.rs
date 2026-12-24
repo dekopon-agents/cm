@@ -89,6 +89,12 @@ pub enum Error {
         registered: Vec<String>,
         why: Box<Error>,
     },
+    /// A child's file is on origin's main at `commit`, and its registration there failed.
+    ChildUnregistered {
+        path: String,
+        commit: String,
+        why: Box<Error>,
+    },
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -171,6 +177,10 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// What a command says of a card's line is refused: nothing was sent.
+    Line(crate::line::Refused),
+    /// A line's versions were printed, but not the count of its refusals.
+    LineUncounted(Box<Error>),
     /// The card line has been refused twice: nothing was registered.
     LineStopped(Box<crate::line::Stopped>),
     /// The new version's arguments are all required, and only for replace.
@@ -179,6 +189,8 @@ pub enum Error {
     InProgress(crate::plan::InProgress),
     /// `clobber scan` could not record these epochs' pairs, each with why.
     Unscanned(Vec<(Id, Error)>),
+    /// `card repin --behind` went on past these cards, whose re-pins the API refused.
+    NotRepinned(Vec<String>),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
     /// Problems in a writer's local promise declaration.
@@ -222,6 +234,7 @@ impl Error {
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
+            | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -251,10 +264,13 @@ impl Error {
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
             | Self::Auth(_)
+            | Self::Line(_)
+            | Self::LineUncounted(_)
             | Self::LineStopped(_)
             | Self::ReplacementArgs
             | Self::InProgress(_)
             | Self::Unscanned(_)
+            | Self::NotRepinned(_)
             | Self::Why(_)
             | Self::Promises(_)
             | Self::PacketCard { .. }
@@ -465,6 +481,8 @@ impl fmt::Display for Error {
                 }
             }
             Self::Auth(failure) => failure.fmt(f),
+            Self::Line(refused) => refused.fmt(f),
+            Self::LineUncounted(why) => write!(f, "refusals can't be counted here: {why}"),
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::ReplacementArgs => f.write_str(
                 "give --file, --at and --on together for replace, and omit all three for other moves",
@@ -478,6 +496,12 @@ impl fmt::Display for Error {
                     .collect();
                 f.write_str(&named.join("; "))
             }
+            Self::NotRepinned(cards) => write!(
+                f,
+                "the API refused {} of the re-pins, each printed with its refusal: {}",
+                cards.len(),
+                cards.join(" ")
+            ),
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
@@ -495,6 +519,12 @@ impl fmt::Display for Error {
                     f.write_str(&registered.join(", "))
                 }
             }
+            Self::ChildUnregistered { path, commit, why } => write!(
+                f,
+                "{why}\norigin's main holds {path} at {commit}, but the child's registration did not finish. \
+                 If the file is right, run this again with --at {commit}. If it isn't, write the \
+                 corrected card under a new id: a file on main is never edited"
+            ),
             Self::Promises(problems) => {
                 f.write_str("invalid promise declaration")?;
                 for problem in problems {

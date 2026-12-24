@@ -4,11 +4,13 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod sweep;
 mod trail;
 mod why;
 pub use first::first;
-pub(crate) use header::Header;
+pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
+pub use sweep::repin_behind;
 pub use why::why;
 
 use std::path::Path;
@@ -52,16 +54,17 @@ impl From<Dependents> for types::DependentsWord {
     }
 }
 
-/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD`,
-/// never from the disk; registers every recipe file the table names, at the commit that
-/// last changed it, so a re-run sends a revision the store already holds and adds no row;
-/// accepts the first revision of a name with none accepted, and never moves a mark;
-/// then applies the table.
+/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD` and
+/// still has that table, never from the disk; registers every recipe file the table names,
+/// at the commit that last changed it, so a re-run sends a revision the store already holds
+/// and adds no row; accepts the first revision of a name with none accepted, and never moves
+/// a mark; then says which lanes the table adds and drops, and applies it.
 pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let (root, path) = git::locate(file)?;
-    let head = git::published(&root, "HEAD")?;
+    let git::Published { commit: head, tip } = git::published_at_tip(&root, "HEAD")?;
     let table = git::revision(&root, &path, &head)?;
+    as_main_has_it(&root, &path, &table, &tip)?;
     let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
@@ -95,6 +98,7 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
         }));
     }
     let admin = with(epoch, "admin")?;
+    say_lane_changes(epoch, &lanes.body).await;
     let started = call!(admin, apply_epoch, epoch.as_str(), &lanes.body)?;
     let out =
         serde_json::json!({"epoch": started.epoch, "lanes": started.lanes, "recipes": recipes});
@@ -107,6 +111,58 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
             recipes.len()
         )
     })
+}
+
+/// Refuses a table that is not the one main holds at `tip`: an older one would drop a lane
+/// added since, and a dropped lane's name can't come back in the epoch.
+fn as_main_has_it(
+    root: &Path,
+    path: &str,
+    table: &types::FileBody,
+    tip: &git::Oid,
+) -> Result<(), Error> {
+    let head = &table.commit;
+    let why = match git::revision(root, path, tip) {
+        Ok(main) if main.hash == table.hash => return Ok(()),
+        Ok(_) => {
+            format!("{path} at HEAD, {head}, is not the table origin/main holds now, at {tip}")
+        }
+        Err(why) => format!("origin/main has no table to match {path} at HEAD, {head}: {why}"),
+    };
+    Err(Error::Input(format!(
+        "{why}. Nothing was sent: pull origin/main, then apply again"
+    )))
+}
+
+/// Prints the lanes `table` adds to the epoch and the lanes it drops, one a line. The API
+/// judges the table, so a failed read is said and stops nothing; an epoch the API doesn't
+/// know has no lanes to compare.
+async fn say_lane_changes(epoch: &Id, table: &types::LanesBody) {
+    let read = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) };
+    let board = match read.await {
+        Ok(board) => board,
+        Err(error) if crate::line::no_such_epoch(&error) => return,
+        Err(error) => {
+            eprintln!(
+                "cm: can't compare the table with epoch {epoch}'s lanes, and sends it all the same: {error}"
+            );
+            return;
+        }
+    };
+    let new: Vec<&str> = table.lanes.iter().map(|r| r.head().name.as_str()).collect();
+    let now: Vec<&str> = board.lanes.iter().map(|l| l.lane.as_str()).collect();
+    for lane in missing(&new, &now) {
+        eprintln!("cm: the table adds lane {lane}");
+    }
+    for lane in missing(&now, &new) {
+        eprintln!("cm: the table drops lane {lane}");
+    }
+}
+
+/// The names in `from` that `other` lacks.
+fn missing<'a>(from: &[&'a str], other: &[&str]) -> Vec<&'a str> {
+    let lacks = |name: &&str| !other.iter().any(|o| same(o, name));
+    from.iter().copied().filter(lacks).collect()
 }
 
 /// An accept sent again, with the same body, while the API gives no answer: a store
@@ -135,25 +191,22 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-/// A card's registration: first its line's refusals counted, then its file's header checked,
-/// then the file pushed, or read at `at`, then the card created.
+/// A card's registration: first the refusals of the line it says it is in counted, then its
+/// file's header checked, then the file pushed, or read at `at`, then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
+    said: crate::line::Said,
 ) -> Result<(), Error> {
+    let follows = said.follows(lane)?;
     let epoch = ctx.epoch()?;
     // A line refused twice registers nothing, and its stop card is filed.
-    crate::line::check(crate::line::New {
-        card: &card,
-        lane,
-        file,
-        epoch,
-        under: None,
-    })
-    .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(epoch, follows, file).await?;
+    }
     // The client next: without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
     let file = match at {
@@ -171,7 +224,7 @@ pub async fn create_card(
     };
     let body = types::CardBody {
         file,
-        follows: None,
+        follows: follows.map(Id::into),
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
@@ -192,11 +245,9 @@ fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Err
         Err(why) => why.to_string(),
         Ok(header) => {
             let own = format!("cmrn:{epoch}:card/{card}");
-            match header.name {
-                Some(name) if !same(&name, &own) => {
-                    format!("its header names {name}, and this card is {own}")
-                }
-                Some(_) | None => return Ok(()),
+            match header.name.and_then(|name| header::misnamed(&name, &own)) {
+                Some(why) => why,
+                None => return Ok(()),
             }
         }
     };
@@ -268,6 +319,17 @@ fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
     })
 }
 
+/// The commit a work card's file is pinned at.
+fn pinned_at(work: &types::RoleViewWorkView) -> Result<&str, Error> {
+    match work.file.reference.rsplit_once('@') {
+        Some((_, commit)) => Ok(commit),
+        None => Err(Error::BadReply {
+            operation: "get_card",
+            why: format!("the file pin {} names no commit", work.file.reference),
+        }),
+    }
+}
+
 /// A re-pin names the commit the card is moved from, as its view shows it, and why.
 pub async fn repin(
     ctx: &Ctx,
@@ -284,18 +346,10 @@ pub async fn repin(
             "{card} is not a work card: only a work card has a file to re-pin"
         )));
     };
-    let from = work
-        .file
-        .reference
-        .rsplit_once('@')
-        .map(|(_, commit)| commit.to_owned())
-        .ok_or(Error::BadReply {
-            operation: "get_card",
-            why: format!("the file pin {} names no commit", work.file.reference),
-        })?;
+    let from = pinned_at(work)?;
     let body = types::RepinBody {
         file: git::registered(file, at)?,
-        from,
+        from: from.to_owned(),
         reason: reason.into_text(),
     };
     ctx.answer(&call!(
@@ -545,6 +599,23 @@ pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), E
         epoch.as_str(),
         card.as_str(),
         &types::CardNoteBody { answer: None, note }
+    )?)
+}
+
+/// The owner's own answer, on the version of a line it is about: the commit that holds it and
+/// the owner's words. The line's refusals before it no longer count.
+pub async fn note_answer(ctx: &Ctx, card: &Id, commit: String, note: String) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    crate::line::takes_answer(epoch, card).await?;
+    ctx.answer(&call!(
+        with(epoch, "admin")?,
+        add_card_note,
+        epoch.as_str(),
+        card.as_str(),
+        &types::CardNoteBody {
+            answer: Some(commit),
+            note
+        }
     )?)
 }
 

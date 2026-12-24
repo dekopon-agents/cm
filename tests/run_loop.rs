@@ -85,6 +85,7 @@ if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
     exit 1
 fi
 printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}"
+printf '%s' "${CLAUDE_CODE_BASH_EDIT_DIFF:-none}" > edit-diff-seen
 printf 'stderr from harness\n' >&2
 if [ -f "$HOME/hold-worker" ]; then
     touch worker-ready
@@ -316,7 +317,18 @@ codex-exec = ["harness", "{model}", "{effort}"]
 claude-print = ["harness", "{model}", "{effort}"]
 "#
     .to_owned()
+        + PRICES
 }
+
+/// A row for each model the lane tables name.
+const PRICES: &str = r#"
+[prices]
+model-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+model-b = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+claude-model-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+claude-model-b = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+claude-model-c = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+"#;
 
 struct Runner(Option<Child>);
 
@@ -603,7 +615,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         token(&rig.path("tokens"), "demo", "work", Some("adopting"));
         rig.lane_table(
             &[
-                ("adopting", "claude-print", "model-b", "low"),
+                ("adopting", "claude-print", "claude-model-b", "low"),
                 ("build", "codex-exec", "model-a", "high"),
             ],
             &["adopting"],
@@ -685,7 +697,10 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
                     let log =
                         fs::read_to_string(rig.path(&format!("logs/{lane}/{launch}.log"))).unwrap();
                     assert!(
-                        log.contains(&format!("kit=model-b low profile={}", profile.display())),
+                        log.contains(&format!(
+                            "kit=claude-model-b low profile={}",
+                            profile.display()
+                        )),
                         "{log}"
                     );
                 }
@@ -1457,7 +1472,7 @@ fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
         assert!(requests(&api, "/starts").is_empty());
         assert!(
             stderr.contains(
-                "build held (fault: settings: settings.toml: line 13, column 11: run.ceiling"
+                "build held (fault: settings: settings.toml: line 20, column 11: run.ceiling"
             ),
             "{bad}: {stderr}"
         );
@@ -1592,12 +1607,12 @@ fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
 fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() {
     let rig = Rig::new();
     rig.configure(&[
-        ("unconfigured", "claude-print", "model-b", "low"),
-        ("absent", "claude-print", "model-b", "low"),
-        ("memory", "claude-print", "model-b", "low"),
-        ("slash", "claude-print", "model-b", "low"),
-        ("claudebuild", "claude-print", "model-b", "low"),
-        ("customclaude", "claude-print", "model-c", "high"),
+        ("unconfigured", "claude-print", "claude-model-b", "low"),
+        ("absent", "claude-print", "claude-model-b", "low"),
+        ("memory", "claude-print", "claude-model-b", "low"),
+        ("slash", "claude-print", "claude-model-b", "low"),
+        ("claudebuild", "claude-print", "claude-model-b", "low"),
+        ("customclaude", "claude-print", "claude-model-c", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
     // The reserved name and the slash must be refused even when the directory exists.
@@ -1629,7 +1644,9 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
         ])
         .serve();
     let mut command = rig.cmd(&api);
-    command.env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"));
+    command
+        .env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"))
+        .env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
     let runner = rig.run_with(command, "60");
     calls(&api, "/asks", 3);
     let out = runner.stop();
@@ -1669,8 +1686,8 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     for req in requests(&api, "/claims") {
         let lane = req.path.split('/').nth(5).unwrap();
         let (card, kit, profile) = match lane {
-            "claudebuild" => ("claude-card", "model-b low", "account"),
-            "customclaude" => ("custom-card", "model-c high", "custom"),
+            "claudebuild" => ("claude-card", "claude-model-b low", "account"),
+            "customclaude" => ("custom-card", "claude-model-c high", "custom"),
             "build" => ("card-1", "model-a high", "none"),
             _ => panic!("unexpected claim on {lane}"),
         };
@@ -1684,6 +1701,11 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
                 .to_owned()
         };
         rig.assert_worker(&req, lane, card, kit, &profile);
+        // Claude runs without its file-diff watcher; Codex keeps the environment it was given.
+        let launch = req.json()["launch"].as_str().unwrap().to_owned();
+        let seen = rig.path(&format!("trees/{lane}/{launch}/edit-diff-seen"));
+        let edit_diff = fs::read_to_string(seen).unwrap();
+        assert_eq!(edit_diff, if lane == "build" { "1" } else { "0" }, "{lane}");
     }
 }
 
@@ -1692,7 +1714,7 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let rig = Rig::new();
     rig.configure(&[
         ("unsupported", "claude-cli", "model-a", "high"),
-        ("uncommanded", "claude-print", "model-a", "high"),
+        ("uncommanded", "claude-print", "claude-model-a", "high"),
         ("unconfigured", "codex-exec", "model-a", "high"),
         ("relative", "codex-exec", "model-a", "high"),
         ("build", "codex-exec", "model-a", "high"),
@@ -1701,6 +1723,7 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     rig.settings(
         &[
             "[harnesses]\ncodex-exec = [\"harness\", \"{model}\", \"{effort}\"]\nclaude-cli = [\"harness\"]\n".to_owned(),
+            PRICES.to_owned(),
             rig.lane_settings("unsupported", r#"profile = "example""#),
             rig.lane_settings("uncommanded", r#"profile = "example""#),
             "\n[lanes.unconfigured]\nlogs = \"logs/unconfigured\"\n".to_owned(),
@@ -1737,6 +1760,84 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     assert!(starts[0].path.ends_with("/build/starts"));
 }
 
+/// One lane's first engine has no price and another's `also` engine has none. Each is a fault
+/// for its lane alone, until the row is there.
+#[test]
+fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
+    let rig = Rig::new();
+    let kits = [
+        ("first", "codex-exec", "model-x", "high"),
+        ("second", "codex-exec", "model-a", "high"),
+        ("build", "codex-exec", "model-a", "high"),
+    ];
+    rig.configure(&kits);
+    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let (head, second) = table.split_once("[[lanes]]").unwrap();
+    let mut rows: Vec<String> = second.split("[[lanes]]").map(str::to_owned).collect();
+    rows[1] = rows[1].replace(
+        r#"effort = "high","#,
+        r#"effort = "high", also = [{ harness = "claude-print", model = "claude-model-x", effort = "low" }, { harness = "claude-print", model = "claude-model-x", effort = "high" }],"#,
+    );
+    let table = format!("{head}[[lanes]]{}", rows.join("[[lanes]]"));
+    assert!(table.contains("claude-model-x"), "{table}");
+    fs::write(rig.path("lanes.toml"), table).unwrap();
+    let api = rig
+        .basic(vec![
+            lane("first", &["first-card"], 1, 0),
+            lane("second", &["second-card"], 1, 0),
+            lane("build", &["card-1"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/build/starts", 1);
+    calls(&api, "/health", 2);
+    let started: Vec<String> = requests(&api, "/starts")
+        .into_iter()
+        .map(|req| req.path)
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let price = "{ input = 2, cached_input = 0.5, cache_write = 3, output = 8 }";
+    rig.settings(&settings.replace(
+        "[prices]\n",
+        &format!("[prices]\nmodel-x = {price}\nclaude-model-x = {price}\n"),
+    ));
+    calls(&api, "/first/starts", 1);
+    calls(&api, "/second/starts", 1);
+    let stderr = text(&runner.stop()).1;
+    for held in [
+        "first held (fault: model model-x has no [prices] row)",
+        "second held (fault: model claude-model-x has no [prices] row)",
+    ] {
+        assert_eq!(stderr.matches(held).count(), 1, "{held}: {stderr}");
+    }
+    assert!(!stderr.contains("build held"), "{stderr}");
+}
+
+#[test]
+fn a_pass_refuses_a_lane_table_that_names_a_model_alias() {
+    let rig = Rig::new();
+    create(&rig.path("home/.claude-account"));
+    rig.settings(
+        &[
+            default_harnesses(),
+            "opus = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }\n".to_owned(),
+            rig.lane_settings("build", r#"profile = "account""#),
+        ]
+        .concat(),
+    );
+    rig.lane_table(&[("build", "claude-print", "opus", "high")], &[]);
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("lanes: lane row 1 (build): model opus is not a full Claude model ID"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+}
+
 #[test]
 fn both_files_are_reread_for_the_next_pass() {
     let rig = Rig::new();
@@ -1765,6 +1866,7 @@ fn both_files_are_reread_for_the_next_pass() {
     rig.settings(
         &[
             "[harnesses]\ncodex-exec = [\"harness\", \"new-{model}\", \"{effort}\"]\n".to_owned(),
+            PRICES.to_owned(),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -3475,9 +3577,6 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
 fn spend_keeps_the_loops_kit_and_price_after_settings_change() {
     let rig = Rig::new();
     let path = rig.path("settings.toml");
-    let prices = r#"[prices]
-"model-a" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#;
-    rig.settings(&format!("{prices}\n{}", fs::read_to_string(&path).unwrap()));
     tool(
         &rig.path("bin"),
         "harness",
