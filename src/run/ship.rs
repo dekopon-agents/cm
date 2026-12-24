@@ -11,6 +11,7 @@ mod direct;
 mod machine;
 
 pub(crate) use direct::Directs;
+pub(super) use direct::{Merged, commit_tree, merged};
 pub(crate) use machine::machine_wait;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,7 +98,7 @@ impl Named {
 }
 
 /// The owner and name a remote's URL ends in: `https://host/o/r.git`, `git@host:o/r`, a path.
-fn repository_of(url: &str) -> String {
+pub(super) fn repository_of(url: &str) -> String {
     let url = url.trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let mut parts = url.rsplit(['/', ':']);
@@ -346,32 +347,45 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Detached ships need independent fetches, refs and object databases.
+    /// The address ship clones `repository` from.
     /// Only a repository table can leave a target unlisted.
-    fn clone_for(self, repository: &str) -> Result<Option<tempfile::TempDir>, Error> {
-        let (origin, references) = match self {
+    pub(super) fn origin(&self, repository: &str) -> Result<Option<String>, Error> {
+        let origin = match self {
             Self::Checkout(dir) => {
                 let url = checkout_origin(dir)?;
                 if let Some(reason) = wrong_repository(&url, repository) {
                     return Err(Error::Input(reason));
                 }
-                (Some(url), None)
+                Some(url)
             }
             Self::Repositories {
-                origins,
-                references,
-                checkout,
-            } => (
-                origins
-                    .get(&repository.to_ascii_lowercase())
-                    .cloned()
-                    .or_else(|| fallback(checkout)(repository)),
-                Some(references),
-            ),
+                origins, checkout, ..
+            } => origins
+                .get(&repository.to_ascii_lowercase())
+                .cloned()
+                .or_else(|| fallback(*checkout)(repository)),
         };
-        origin
-            .map(|origin| ship_clone(&origin, references.and_then(|r| r.of(&origin))))
-            .transpose()
+        if origin
+            .as_deref()
+            .is_some_and(super::repeat::has_inline_credentials)
+        {
+            return Err(Error::Input(
+                "ship origin must not contain inline credentials".into(),
+            ));
+        }
+        Ok(origin)
+    }
+
+    /// Detached ships need independent fetches, refs and object databases.
+    fn clone_for(self, repository: &str) -> Result<Option<tempfile::TempDir>, Error> {
+        let Some(origin) = self.origin(repository)? else {
+            return Ok(None);
+        };
+        let reference = match self {
+            Self::Checkout(_) => None,
+            Self::Repositories { references, .. } => references.of(&origin),
+        };
+        ship_clone(&origin, reference).map(Some)
     }
 }
 
@@ -395,11 +409,6 @@ pub(super) fn fallback(checkout: Option<&Path>) -> impl Fn(&str) -> Option<Strin
 }
 
 fn ship_clone(origin: &str, reference: Option<&Path>) -> Result<tempfile::TempDir, Error> {
-    if super::repeat::has_inline_credentials(origin) {
-        return Err(Error::Input(
-            "ship origin must not contain inline credentials".into(),
-        ));
-    }
     let dir = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
     git::clone_twice(dir.path(), origin, reference, || {
         worktree::empty(dir.path())

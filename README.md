@@ -758,6 +758,14 @@ first-parent line merges main into it. The worker submits to the existing pull r
 only if the branch still points to its starting tip. Merge clones never supply or
 inherit work from other attempts.
 
+The loop steps over a waiting merge while another card's change to the same repository is
+about to land and would leave it with a conflict it doesn't have with `main` now. It starts
+the next card in line instead, and this one once that change has landed or left ship, or after
+three hours. A change is about to land when its ship gate is being worked or waits on nothing,
+or when a merge worker has it. The loop compares the submitted heads in a bare clone of its own,
+under `landing` in the epoch's state folder. The log names the change and a file. If Git can't
+compare them, the merge starts and the log says why. `cm run --loop --card` never steps over one.
+
 For other lanes, omit `[repositories]` to clone the lane's origin before claiming with
 its main tip. Workers fetch and push through the origin they cloned. Each worker uses
 an independent clone at `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.

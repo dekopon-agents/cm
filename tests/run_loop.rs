@@ -43,6 +43,8 @@ mod setup;
 mod ship;
 #[path = "run_loop/spend.rs"]
 mod spend;
+#[path = "run_loop/step_over.rs"]
+mod step_over;
 #[path = "run_loop/trace.rs"]
 mod trace;
 
