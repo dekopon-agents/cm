@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "dry.rs"]
+mod dry;
+
 const ASK: &str = r#"#!/bin/sh
 set -eu
 cat > .cm/packet-seen

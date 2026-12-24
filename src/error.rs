@@ -213,6 +213,11 @@ pub enum Error {
         origin: String,
         why: Box<Error>,
     },
+    /// `cm work --until-dry` had two claims in a row given back.
+    GivenBackTwice {
+        lane: Id,
+        claims: Box<[crate::work::dry::GivenBack; 2]>,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
@@ -318,6 +323,7 @@ impl Error {
             | Self::NoCardForBase { .. }
             | Self::BaseOriginMismatch { .. }
             | Self::NotInOrigin { .. }
+            | Self::GivenBackTwice { .. }
             | Self::Stale(_)
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
@@ -588,6 +594,15 @@ impl fmt::Display for Error {
                 why,
             } => {
                 write!(f, "{commit} is not in {origin:?}: {why}")
+            }
+            Self::GivenBackTwice { lane, claims } => {
+                let [first, second] = claims.as_ref();
+                write!(
+                    f,
+                    "two claims in a row on {lane} ended without a submission: {first}; {second}. \
+                     Something is wrong with this machine, not with the cards: mend it before you \
+                     start cm work here again"
+                )
             }
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
