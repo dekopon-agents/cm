@@ -1306,6 +1306,25 @@ struct Described {
     body: String,
 }
 
+/// The title and body of the card's pull request, by the number it adopts or its branch.
+pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String), Error> {
+    let repo = forge_repo(dir)?.shown;
+    let number = target.pull.map(|number| number.to_string());
+    let which = number.as_deref().unwrap_or(&target.branch);
+    let fields = format!("{PULL_FIELDS},title,body");
+    let args = ["pr", "view", which, "-R", &repo, "--json", &fields];
+    let read: Described = pulls(&gh(dir, Class::Local, &args)?, "pr view")?;
+    Ok((read.title, read.body))
+}
+
+/// A merge clone back at the accepted head, on the card's branch, with nothing of cm's own
+/// merge in it. `.cm/` is ignored, so it stays.
+pub(crate) fn put_back(dir: &Path, branch: &str, accepted: &Oid) -> Result<(), Error> {
+    let at = accepted.as_str();
+    git(dir, &["checkout", "--quiet", "--force", "-B", branch, at])?;
+    git(dir, &["clean", "-ffdq"]).map(drop)
+}
+
 /// After the push: the existing pull request or one opened now, accepted from one
 /// read of it alone, which must say it is open, from `repo` and at `head`, the commit cm
 /// pushed. The forge may take a moment to move a pull request's head after a push, so that

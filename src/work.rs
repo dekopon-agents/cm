@@ -5,6 +5,7 @@
 
 pub(crate) mod answer;
 pub(crate) mod ended;
+mod merge;
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
@@ -1794,6 +1795,8 @@ type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 struct Bounds<'a> {
     /// Where a merge card's branch stood when its clone was made.
     merge_tip: Option<&'a Oid>,
+    /// cm's own merge, which the branch may hold though its agent merges the card after all.
+    tried: Option<&'a Oid>,
     /// When the reads before the push are no longer tried again. With none they are made once.
     until: Option<u64>,
     /// The file the loop makes once the card is cancelled.
@@ -1898,6 +1901,14 @@ async fn worked(
                 ))
                 .into());
             }
+            let mut start = merge.map(|(_, start)| start);
+            let mut head = head;
+            if let Some(tried) = bounds.tried.filter(|_| merge.is_some())
+                && bounds.reread(|| crate::git::remote_tip(dir, name)).await? == *tried
+            {
+                head = merge::joined(dir, &head, tried)?;
+                start = Some(tried);
+            }
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
             let listed = bounds
@@ -1913,7 +1924,7 @@ async fn worked(
                 .into());
             }
             // `reread` has just looked for a cancellation, so the push needs no look of its own.
-            worktree::push_to(dir, &repo, name, &head, merge.map(|(_, start)| start))?;
+            worktree::push_to(dir, &repo, name, &head, start)?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
@@ -2776,8 +2787,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         && worker.launch.as_ref().is_some_and(|launch| {
             std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
         });
-    let merge = same(worker.lane.as_str(), worktree::MERGE);
-    if merge && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
+    let merging = same(worker.lane.as_str(), worktree::MERGE);
+    if merging && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
         return Err(Error::MergeNeedsLoop);
     }
     if worker.launch.is_none() && !worker.command.is_empty() {
@@ -2786,7 +2797,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     ctx.epoch()?;
     let launch = Launch::resolve(worker.launch.take())?;
     let checkout = Checkout::find(args.worktree)?;
-    if merge && !matches!(checkout, Checkout::Missing(_)) {
+    if merging && !matches!(checkout, Checkout::Missing(_)) {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
     let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker).await?;
@@ -2839,7 +2850,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
     });
     // Built once, so a retry after a refusal reads the same text.
-    let change = change(dir, &file);
+    let mut change = change(dir, &file);
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -2855,12 +2866,34 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let account = plan.configured_account().or_else(telemetry::account);
     let launch = held.launch(account.as_deref());
     let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
-    let bounds = Bounds {
+    let mut bounds = Bounds {
         merge_tip: merge_tip.as_ref(),
+        tried: None,
         // The harness is cut at the same time, so what is left is for the report.
         until: lease_until.map(|end| end.saturating_sub(harness::LEFT)),
         cancellation: cancellation.as_deref(),
     };
+    let left_alone =
+        || eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+    let tried;
+    if merging {
+        match merge::tried(&held, bounds, worker.setup_status.as_deref()).await {
+            Ok(merge::Tried::Submits(ready, args)) => {
+                let written = sent(&held, *ready, &args, Error::unfinal).await?;
+                return ctx.answer(&written);
+            }
+            Ok(merge::Tried::Agent(agent)) => {
+                change = agent.told;
+                tried = agent.merge;
+                bounds.tried = tried.as_ref();
+            }
+            Ok(merge::Tried::Cancelled) => {
+                left_alone();
+                return Ok(());
+            }
+            Err(stop) => return stopped(&held, stop, Stop::Work(None)).await,
+        }
+    }
     enum OnRefusal {
         Retry,
         Ask(Option<Id>),
@@ -2876,9 +2909,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         let cancelled = || {
             cancelled(bounds.cancellation).inspect_err(|_| trace.failed(Failure::CancellationCheck))
         };
-        let left_alone = || {
+        let traced_left_alone = || {
             trace.outcome("cancelled");
-            eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+            left_alone();
         };
         if cancelled()? {
             trace.outcome("cancelled");
@@ -2956,7 +2989,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         let ended = match run.status {
             Ran::Cancelled => {
-                left_alone();
+                traced_left_alone();
                 return Ok(());
             }
             Ran::Exited(status) if !status.success() => {
@@ -3019,7 +3052,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         let written = match result {
             Ok(Some(written)) => written,
             Ok(None) => {
-                left_alone();
+                traced_left_alone();
                 return Ok(());
             }
             Err((failure, error)) => {

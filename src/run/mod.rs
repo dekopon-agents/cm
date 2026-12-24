@@ -22,7 +22,7 @@ pub(crate) use repeat::{
     usage,
 };
 pub(crate) use setup::wait_for_claims;
-pub(crate) use ship::machine_wait;
+pub(crate) use ship::{CONFLICT, MINUTES, Merged, commit_tree, machine_wait, merged_with, minute};
 pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 

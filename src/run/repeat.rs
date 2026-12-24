@@ -650,6 +650,7 @@ impl<'p> Pass<'p> {
 
     fn refresh_outcomes(&mut self) {
         self.history.refresh();
+        self.history.log_merges();
         self.setups.refresh(self.history, self.every);
         self.setups.print_holds(self.setup_holds);
         // Ship reports failures per launch, outside print_holds.
