@@ -3,6 +3,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "work/change.rs"]
+mod change;
 mod common;
 #[path = "work/operator.rs"]
 mod operator;

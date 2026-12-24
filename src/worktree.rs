@@ -195,7 +195,7 @@ pub(crate) fn based(target: &Target) -> Result<Oid, Error> {
 }
 
 /// A commit the reply names, which must read as a full object id before Git sees it.
-fn replied(text: &str, what: &str) -> Result<Oid, Error> {
+pub(crate) fn replied(text: &str, what: &str) -> Result<Oid, Error> {
     Oid::parse(text).map_err(|why| Error::BadReply {
         operation: "claim",
         why: format!("the {what}: {why}"),
