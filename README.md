@@ -262,6 +262,9 @@ a head card that names another goes back with a message naming the card to give:
 cm --epoch demo work --lane build --card A
 ```
 
+If any of the lane's engines has no command or login in the settings, `cm work` names its harness
+and starts nothing. A command given after `--` still runs.
+
 To retry a recorded launch, use the command printed when cm began
 recording the start.
 

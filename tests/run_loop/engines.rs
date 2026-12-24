@@ -155,6 +155,54 @@ fn a_card_runs_on_the_engine_it_names_and_its_records_say_so() {
     }
 }
 
+/// Codex reports tokens and no cost, so its row shows the price it was given.
+#[test]
+fn a_card_is_priced_at_the_rates_of_the_engine_it_names() {
+    let rig = Rig::new();
+    let table = rig.path("lanes.toml");
+    let text = fs::read_to_string(&table).unwrap();
+    let first = r#"effort = "high", "#;
+    let also = r#"effort = "high", also = [{ harness = "codex-exec", model = "model-b", effort = "low" }], "#;
+    fs::write(&table, text.replace(first, also)).unwrap();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let rates = "model-b = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }";
+    assert!(settings.contains(rates), "{settings}");
+    let dearer = "model-b = { input = 20, cached_input = 5, cache_write = 30, output = 80 }";
+    rig.settings(&settings.replace(rates, dearer));
+    let usage = r#"{"usage":{"input_tokens":1000000,"cached_input_tokens":1000000,"output_tokens":500000}}"#;
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("{HARNESS}\necho '{usage}'\n"),
+    );
+    let state = rig.basic(vec![lane("build", &["named-1", "plain-1"], 2, 0)]);
+    let on_b = |card: &str| card == "named-1";
+    let api = StandIn::start(move |req, _| {
+        if let Some(card) = read_of(req) {
+            return view(card, on_b(card).then_some("model-b"));
+        }
+        if req.path.ends_with("/claims") {
+            let mut reply = claimed(req, &state.base);
+            if on_b(req.json()["card"].as_str().unwrap()) {
+                reply["engine"] =
+                    json!({"harness": "codex-exec", "model": "model-b", "effort": "low"});
+            }
+            return (200, reply.to_string());
+        }
+        state.answer(req)
+    });
+    let (_, log) = one_pass(&rig, &api, 2);
+    let rows = until(|| {
+        let rows = fs::read_to_string(rig.path("state/cm/spend.jsonl")).ok()?;
+        (rows.lines().count() == 2).then_some(rows)
+    });
+    for row in rows.lines() {
+        let row: Value = serde_json::from_str(row).unwrap();
+        let cost = if row["card"] == "named-1" { 45. } else { 4.5 };
+        assert_eq!(row["cost_usd"], cost, "{row} {log}");
+    }
+}
+
 #[test]
 fn a_lane_of_one_engine_reads_no_card_before_it_starts() {
     let rig = Rig::new();

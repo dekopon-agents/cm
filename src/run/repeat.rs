@@ -621,7 +621,7 @@ impl<'p> Pass<'p> {
     async fn pick_engine<'c, 'o>(
         &mut self,
         picked: &mut Picked<'c>,
-        engine: &Engine<'c>,
+        engine: &Engine<&'c str>,
         entries: &'o AccountEntries,
         gates: &mut Gates<'c, 'o>,
     ) -> Result<(), Interrupted> {
@@ -2502,12 +2502,11 @@ pub(crate) fn manual(
     let row = table
         .row(lane.as_str())
         .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
-    let kit = row.engines().into_iter().nth(engine);
-    let configured = if command.is_empty() {
-        Some(kit.ok_or_else(|| Error::WorkerWithoutKit(lane.clone()))?)
-    } else {
-        None
-    };
+    let rows = row.engines();
+    let configured = command.is_empty();
+    if configured && engine >= rows.len() {
+        return Err(Error::WorkerWithoutKit(lane.clone()));
+    }
     let runner = settings.map(read_settings).transpose()?;
     let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
     let checkout = match (checkout, config.and_then(Lane::worktrees)) {
@@ -2534,35 +2533,36 @@ pub(crate) fn manual(
         Checkout::Missing(dir) => (Ok(dir), fallback()),
         Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
     };
-    let (command, logins, accounts) = match &configured {
-        Some(types::EngineRow {
-            harness,
-            model,
-            effort,
-        }) => {
-            let command = runner
-                .as_ref()
-                .and_then(|s| s.command(harness, model, effort))
-                .ok_or_else(|| format!("harness {harness} has no command in settings"));
-            let named = runner
-                .as_ref()
-                .map_or_else(Named::default, |runner| runner.named(lane.as_str()));
-            let logins = logins(harness, named);
-            let accounts = match runner.as_ref().zip(settings) {
-                Some((runner, path)) => runner
-                    .account_entries(table)
-                    .map_err(|error| format!("{}: {error}", path.display())),
-                None => Ok(AccountEntries::default()),
-            };
-            (command, logins, accounts)
-        }
-        None => (Ok(command), Ok(Vec::new()), Ok(AccountEntries::default())),
+    // Any engine that can't start is the lane's fault, whichever one this worker runs on.
+    let chosen = match configured {
+        true => engines::<String>(runner.as_ref(), lane.as_str(), &rows)
+            .map(|engines| engines.into_iter().nth(engine)),
+        false => Ok(None),
     };
-    match (dir, origin, repositories, command, logins, accounts) {
-        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(logins), Ok(mut entries)) => {
+    let accounts = match runner.as_ref().zip(settings) {
+        Some((runner, path)) if configured => runner
+            .account_entries(table)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        _ => Ok(AccountEntries::default()),
+    };
+    match (dir, origin, repositories, chosen, accounts) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(chosen), Ok(mut entries)) => {
             if !use_reserves {
                 entries.reserves.clear();
             }
+            let (command, kit, also, start) = match chosen {
+                Some(engine) => (
+                    engine.command,
+                    Some(engine.kit),
+                    engine.also,
+                    ManualStart::Metered {
+                        logins: engine.logins,
+                        entries,
+                        picked: OnceCell::new(),
+                    },
+                ),
+                None => (command, None, false, ManualStart::Unmetered),
+            };
             Ok(WorkerPlan {
                 clone: match (origin, repositories) {
                     (Some(fallback), Some(repositories)) => {
@@ -2589,37 +2589,29 @@ pub(crate) fn manual(
                 },
                 dir,
                 command,
-                kit: configured
-                    .as_ref()
-                    .zip(runner.as_ref())
-                    .map(|(engine, settings)| settings.engine_kit(engine)),
-                also: engine > 0,
+                kit,
+                also,
                 adopts: row.head().adopts,
-                start: if configured.is_some() {
-                    ManualStart::Metered {
-                        logins,
-                        entries,
-                        picked: OnceCell::new(),
-                    }
-                } else {
-                    ManualStart::Unmetered
-                },
+                start,
             })
         }
-        (dir, origin, repositories, command, logins, accounts) => Err(Error::WorkerSettings {
-            lane: lane.clone(),
-            problems: [
-                dir.err().map(str::to_owned),
-                origin.err().map(str::to_owned),
-                repositories.err().map(|error| error.to_string()),
-                command.err(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(logins.err().into_iter().flatten())
-            .chain(accounts.err())
-            .collect(),
-        }),
+        (dir, origin, repositories, chosen, accounts) => {
+            let engines = chosen.err().unwrap_or_default();
+            Err(Error::WorkerSettings {
+                lane: lane.clone(),
+                problems: [
+                    dir.err().map(str::to_owned),
+                    origin.err().map(str::to_owned),
+                    repositories.err().map(|error| error.to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(engines.commands)
+                .chain(engines.accounts)
+                .chain(accounts.err())
+                .collect(),
+            })
+        }
     }
 }
 
@@ -2646,7 +2638,7 @@ impl Ready<'_> {
 /// What one start launches: an engine's worker on the account picked for it, or ship's.
 #[derive(Clone, Copy)]
 enum Worker<'a> {
-    Model(&'a Model<'a>, &'a Engine<'a>, &'a Login<&'a str>),
+    Model(&'a Model<'a>, &'a Engine<&'a str>, &'a Login<&'a str>),
     Ship(&'a Ship<'a>),
 }
 
@@ -2658,17 +2650,76 @@ struct Model<'a> {
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
     /// The lane's first engine, then those in `also`.
-    engines: Vec<Engine<'a>>,
+    engines: Vec<Engine<&'a str>>,
     direct: bool,
 }
 
 /// One engine of a lane, with what starting a worker on it needs.
-struct Engine<'a> {
+struct Engine<T> {
     kit: Kit,
     /// One of the lane's `also` engines, not its first.
     also: bool,
     command: Vec<String>,
-    logins: Vec<Login<&'a str>>,
+    logins: Vec<Login<T>>,
+}
+
+/// Why some of a lane's engines can't start, each said once.
+#[derive(Default)]
+struct EngineProblems {
+    commands: Vec<String>,
+    accounts: Vec<String>,
+}
+
+/// Each engine of a lane, ready to start, or what is wrong with any that can't.
+fn engines<'a, T: From<&'a str>>(
+    settings: Option<&'a Settings>,
+    lane: &str,
+    rows: &[types::EngineRow],
+) -> Result<Vec<Engine<T>>, EngineProblems> {
+    let named = || settings.map_or_else(Named::default, |settings| settings.named(lane));
+    let mut engines = Vec::new();
+    let mut problems = EngineProblems::default();
+    // Two engines may share a harness, or a model at different efforts.
+    let once = |said: &mut Vec<String>, problem: String| {
+        if !said.contains(&problem) {
+            said.push(problem);
+        }
+    };
+    for (index, engine) in rows.iter().enumerate() {
+        let harness = &engine.harness;
+        let command = settings.and_then(|settings| {
+            let command = settings.command(harness, &engine.model, &engine.effort)?;
+            Some((settings.engine_kit(engine), command))
+        });
+        match (command, logins(harness, named())) {
+            (Some((kit, command)), Ok(logins)) => engines.push(Engine {
+                kit,
+                also: index > 0,
+                command,
+                logins,
+            }),
+            (command, logins) => {
+                if command.is_none() {
+                    once(
+                        &mut problems.commands,
+                        format!("harness {harness} has no command in settings"),
+                    );
+                }
+                for problem in logins.err().into_iter().flatten() {
+                    let problem = match rows.len() {
+                        1 => problem,
+                        _ => format!("harness {harness}: {problem}"),
+                    };
+                    once(&mut problems.accounts, problem);
+                }
+            }
+        }
+    }
+    if problems.commands.is_empty() && problems.accounts.is_empty() {
+        Ok(engines)
+    } else {
+        Err(problems)
+    }
 }
 
 impl<'a> Model<'a> {
@@ -2683,69 +2734,42 @@ impl<'a> Model<'a> {
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
         let rows = table_row.engines();
-        let mut engines = Vec::new();
-        // Two engines may share a harness, or a model at different efforts.
-        let mut commands = Vec::new();
-        let mut accounts = Vec::new();
-        for (index, engine) in rows.iter().enumerate() {
-            let harness = &engine.harness;
-            let command = settings.command(harness, &engine.model, &engine.effort);
-            let logins = logins(harness, settings.named(lane));
-            match (command, logins) {
-                (Some(command), Ok(logins)) => engines.push(Engine {
-                    kit: settings.engine_kit(engine),
-                    also: index > 0,
-                    command,
-                    logins,
-                }),
-                (command, logins) => {
-                    if command.is_none() {
-                        commands.push(format!("harness {harness} has no command in settings"));
-                    }
-                    accounts.extend(logins.err().into_iter().flatten().map(|problem| {
-                        match rows.len() {
-                            1 => problem,
-                            _ => format!("harness {harness}: {problem}"),
-                        }
-                    }));
-                }
-            }
-        }
+        let engines = engines(Some(settings), lane, &rows);
         let models: BTreeSet<&str> = rows.iter().map(|engine| engine.model.as_str()).collect();
         let unpriced = models
             .into_iter()
-            .filter_map(|model| settings.unpriced(model));
-        let mut problems = commands;
-        problems.extend(origin.err().map(str::to_owned));
+            .filter_map(|model| settings.unpriced(model))
+            .collect::<Vec<_>>();
+        let mut problems: Vec<_> = origin.err().map(str::to_owned).into_iter().collect();
         problems.extend(
             worktrees
                 .is_none()
                 .then(|| "no worktrees in settings".to_owned()),
         );
         problems.extend(logs.is_none().then(|| "no logs in settings".to_owned()));
-        problems.extend(accounts);
-        problems.extend(unpriced);
-        match (origin, worktrees, logs) {
-            (Ok(origin), Some(worktrees), Some(logs)) if problems.is_empty() => Ok(Self {
-                origin,
-                repositories,
-                ledger: settings.ledger.as_deref(),
-                worktrees,
-                attempt_roots: settings
-                    .lanes
-                    .iter()
-                    .filter(|(name, _)| !same(name, MERGE))
-                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                    .filter(|root| !root.as_os_str().is_empty())
-                    .collect(),
-                logs,
-                engines,
-                direct: row.lane.adopts,
-            }),
-            _ => {
-                let mut said = BTreeSet::new();
-                problems.retain(|problem| said.insert(problem.clone()));
-                Err(Error::Input(problems.join(", ")))
+        match (engines, origin, worktrees, logs) {
+            (Ok(engines), Ok(origin), Some(worktrees), Some(logs)) if unpriced.is_empty() => {
+                Ok(Self {
+                    origin,
+                    repositories,
+                    ledger: settings.ledger.as_deref(),
+                    worktrees,
+                    attempt_roots: settings
+                        .lanes
+                        .iter()
+                        .filter(|(name, _)| !same(name, MERGE))
+                        .filter_map(|(_, lane)| lane.worktrees.as_deref())
+                        .filter(|root| !root.as_os_str().is_empty())
+                        .collect(),
+                    logs,
+                    engines,
+                    direct: row.lane.adopts,
+                })
+            }
+            (engines, ..) => {
+                let engines = engines.err().unwrap_or_default();
+                let said = [engines.commands, problems, engines.accounts, unpriced];
+                Err(Error::Input(said.concat().join(", ")))
             }
         }
     }
@@ -2774,7 +2798,7 @@ impl<'a> Model<'a> {
         &self,
         epoch: &Id,
         (lane, card): (&str, &str),
-        (launch, engine, login, watch): (&Id, &Engine<'_>, &Login<&str>, Watch),
+        (launch, engine, login, watch): (&Id, &Engine<&str>, &Login<&str>, Watch),
         clone: &Path,
         note: Option<&str>,
         history: &History,
