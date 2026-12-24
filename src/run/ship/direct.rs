@@ -1,16 +1,17 @@
 //! A direct landing, for a repository the settings name direct: the reviewed head's changes put
 //! on main as one commit and pushed without force, then the named workflows' runs on that
-//! commit waited for. A red run lands a revert as a new commit and sends the card back to
-//! its builder. Before each push a note names the commit, so a pass after a crash finds what
-//! landed and never lands it twice. The pull request only carried the review: it is closed once
-//! the runs pass, and stays open after a revert for the builder's next submission.
+//! commit waited for. A red run lands a revert as a new commit and ends in a conflict, as a
+//! queue's failed checks do: the card goes to its merge worker, and no review round is spent.
+//! Before each push a note names the commit, so a pass after a crash finds what landed and
+//! never lands it twice. The pull request only carried the review: it is closed once the runs
+//! pass, and stays open after a revert for the merge that follows.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::forge::{Forge, Pull, State};
-use super::{CLOSED, CONFLICT, End, Halt, MOVED, Pass};
+use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Pass};
 use crate::error::Error;
 use crate::git::{self, Oid, Pushed};
 
@@ -76,6 +77,11 @@ fn reverting(text: &str) -> Option<(&str, Oid, &str)> {
     let (landed, rest) = text.strip_prefix(REVERTING)?.split_once(" as ")?;
     let (revert, why) = rest.split_once(": ")?;
     Some((landed, Oid::parse(revert).ok()?, why))
+}
+
+/// How a landing main no longer holds ends: the run that failed and the revert.
+fn broken(why: &str, revert: &Oid) -> End {
+    End::Conflict(format!("{BROKEN}{why}; reverted as {revert}"))
 }
 
 /// `git merge-tree --write-tree` with `args`: the tree, or `None` for a conflict.
@@ -212,7 +218,7 @@ impl Pass<'_> {
         if let Some((revert, why)) = self.reverted(&landing.landed) {
             let tip = git::remote_tip(self.forge.dir, MAIN)?;
             if holds(self.forge.dir, &revert, &tip)? {
-                return Ok(End::Fix(format!("{why}; reverted as {revert}")));
+                return Ok(broken(&why, &revert));
             }
             return self.revert(&landing, why).await;
         }
@@ -388,7 +394,7 @@ impl Pass<'_> {
     }
 
     /// The landing's revert, as a new commit on main's tip, noted, then pushed without force;
-    /// once more if main moved. The card goes back to its builder with `why`.
+    /// once more if main moved. The gate ends in a conflict with `why`.
     async fn revert(&mut self, landing: &Landing, why: String) -> Result<End, Halt> {
         let (dir, landed) = (self.forge.dir, &landing.landed);
         let message = format!("Revert {landed}\n\nThis reverts commit {landed}: {why}.");
@@ -409,7 +415,7 @@ impl Pass<'_> {
             self.note(format!("{REVERTING}{landed} as {revert}: {why}"))
                 .await?;
             if self.push(&revert, &tip)? {
-                return Ok(End::Fix(format!("{why}; reverted as {revert}")));
+                return Ok(broken(&why, &revert));
             }
         }
         Ok(End::Release(format!(
