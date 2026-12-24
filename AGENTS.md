@@ -44,7 +44,9 @@ and go on.
 
 - `openapi/cm-api.json` is the API's OpenAPI document, vendored. `build.rs` generates the client
   from it, so a route the client and the API disagree on does not compile. The API server is not in
-  this repository; a change to the document lands with the client code that uses it.
+  this repository; a change to the document lands with the client code that uses it. A release
+  whose document needs no code comes by itself: `.github/workflows/api-document.yml` opens the pull
+  request and queues it when CI passes. `ruby .github/scripts/check-api-document.rb` tests that.
 - `src/api.rs` is the generated client and the one way commands call the API. `src/strict.rs`
   refuses an answer with a key the document does not give.
 - `src/spawn.rs` is the only place that starts a process, and `cm-ci/src/git.rs` the only one in
