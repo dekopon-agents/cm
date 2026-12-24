@@ -2,24 +2,27 @@
 use super::*;
 
 pub(super) const BRANCH: &str = "card/demo/card-1";
+/// Runs after [`REST`]. The branch has a merged pull request too, newer than the card's.
 pub(super) const FORGE: &str = r#"
 set -eu
 echo "$*" >> "$HOME/gh.log"
-branch=refs/heads/card/demo/card-1
-head=$(git ls-remote origin "$branch" | cut -f1)
-pull=https://forge.example.invalid/o/r/pull/1
+branch=card/demo/card-1
+head=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
 state=${PULL_STATE:-OPEN}
-case "$1 $2" in
-"pr list") if [ "$state" = MISSING ]; then echo '[]'; exit 0; fi
-    printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}]\n' "$pull" "$head" "$state" ;;
-"pr view")
+case $call in
+list) if [ "$state" = MISSING ]; then echo '[]'; exit 0; fi
+    echo "[$(title='"Another change"'; pull 2 "$head" MERGED),"
+    title='"Resolve the conflict"' body='"Resolve the conflict"'
+    echo "$(pull 1 "$head" "$state")]" ;;
+read)
     if [ "$head" != "$ACCEPTED" ]; then
         case "${INTERRUPT:-}" in
             kill) kill -KILL "$PPID"; exit 0 ;;
             forge) echo 'lost forge reply' >&2; exit 1 ;;
         esac
     fi
-    printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s","headRefName":"%s","title":"Resolve the conflict","body":"Resolve the conflict"}\n' "$pull" "$head" "$state" "${branch#refs/heads/}" ;;
+    title='"Resolve the conflict"' body='"Resolve the conflict"'
+    pull "$number" "$head" "$state" ;;
 *) exit 1 ;;
 esac"#;
 
@@ -91,7 +94,7 @@ impl Scene {
             ("merge", "codex-exec", "model-a", "high"),
             ("build", "codex-exec", "model-a", "high"),
         ]);
-        tool(&rig.path("bin"), "gh", FORGE);
+        tool(&rig.path("bin"), "gh", &format!("{REST}{FORGE}"));
         let work = rig.path("work");
         commit(&work, &[(file, before)], "before both");
         sh(&work, &["checkout", "-qb", BRANCH]);
@@ -306,7 +309,7 @@ exec git "$@"
         assert!(
             !fs::read_to_string(rig.path("home/gh.log"))
                 .unwrap()
-                .contains("pr create")
+                .contains("POST")
         );
     }
 }
@@ -662,7 +665,11 @@ fn a_merge_worker_requires_an_open_pull_before_pushing() {
         assert!(reason.contains(why), "{reason}");
         let calls = fs::read_to_string(scene.rig.path("home/gh.log")).unwrap();
         assert_eq!(calls.lines().count(), 1, "{calls}");
-        assert!(calls.starts_with(if adopt == "yes" { "pr view" } else { "pr list" }));
+        assert!(calls.starts_with(if adopt == "yes" {
+            "api repos/o/r/pulls/1 "
+        } else {
+            "api repos/o/r/pulls "
+        }));
     }
 }
 

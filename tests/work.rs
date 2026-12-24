@@ -268,7 +268,7 @@ fn offline(dir: &Path, fetches: usize) -> PathBuf {
     let bin = forge(
         dir,
         &format!(
-            "[ \"$1 $2\" != 'pr list' ] || [ $(grep -c '^pr list' '{}') -gt 1 ] || exit 1\n{OPENS_ONE}",
+            "[ $call != list ] || [ $(grep -c '/pulls --method GET ' '{}') -gt 1 ] || exit 1\n{OPENS_ONE}",
             dir.join("gh.log").display()
         ),
     );
@@ -420,7 +420,7 @@ fn a_card_cancelled_while_its_fetch_waits_is_never_pushed() {
 
 #[test]
 fn a_card_cancelled_while_its_pull_request_read_waits_is_never_pushed() {
-    cancelled_before_its_push("pr list", &[]);
+    cancelled_before_its_push("list", &[]);
 }
 
 /// A direct card's fetch is made once, so the cancellation comes during it.
@@ -440,7 +440,7 @@ fn cancelled_before_its_push(down: &str, more: &[&str]) {
     let shown = marker.display();
     let bin = forge(
         dir.path(),
-        &format!("[ \"$1 $2\" != '{down}' ] || [ -f '{shown}' ] || exit 1\n{OPENS_ONE}"),
+        &format!("[ $call != {down} ] || [ -f '{shown}' ] || exit 1\n{OPENS_ONE}"),
     );
     let fetch = match down {
         "fetch" => format!("[ -f '{shown}' ] || exit 128"),
@@ -489,7 +489,7 @@ exec git "$@""#
     assert!(results(&api).is_empty(), "{down}: {stderr}");
     assert_eq!(refs(), before, "{down}: {stderr}");
     let forge_calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap_or_default();
-    assert!(!forge_calls.contains("pr create"), "{forge_calls}");
+    assert!(!forge_calls.contains("POST"), "{forge_calls}");
     assert!(work.join(".cm/result.json").exists());
     let source = std::fs::read_to_string(work.join("src.txt")).unwrap();
     assert_eq!(source, "change\n");
@@ -508,23 +508,14 @@ fn resend(url: &str, tokens: &Path, work: &Path) -> Output {
         .unwrap()
 }
 
-/// The `gh` stand-in for a pull-request card whose list is empty: it opens one pull request
-/// and reports it open at the worktree's `HEAD`.
-const OPENS_ONE: &str = r#"case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#;
-
-/// A folder holding `gh` as `script`, which logs every call to `gh.log` beside it.
+/// A folder holding `gh` as [`REST`] and `script`, which logs every call to `gh.log` beside it.
 fn forge(dir: &Path, script: &str) -> PathBuf {
     let bin = dir.join("bin");
     let log = dir.join("gh.log");
     tool(
         &bin,
         "gh",
-        &format!("echo \"$*\" >> '{}'\n{script}", log.display()),
+        &format!("echo \"$*\" >> '{}'\n{REST}{script}", log.display()),
     );
     bin
 }
@@ -1279,13 +1270,9 @@ fn an_adopted_branch_is_worked_and_submitted() {
     let url = "https://forge.example.invalid/o/r/pull/7";
     let bin = forge(
         dir.path(),
-        &format!(
-            r#"case "$1 $2 $3" in
-"pr view 7") printf '{{"url":"{url}","headRefOid":"x","isCrossRepository":false,"state":"OPEN","headRefName":"card/demo/card-1"}}\n' ;;
-"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"More","body":"More"}}\n' "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#
-        ),
+        r#"[ "$call $number" = "read 7" ] || exit 1
+branch=card/demo/card-1 title='"More"' body='"More"'
+pull 7 "$(git rev-parse HEAD)" OPEN"#,
     );
     let script = r#"echo more >> src.txt; printf '{"summary":"More"}' > .cm/result.json"#;
     let out = run(
@@ -1305,10 +1292,7 @@ esac"#
         "a person's start\nmore"
     );
     let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
-    assert!(
-        !log.contains("pr create") && !log.contains("pr edit"),
-        "{log}"
-    );
+    assert!(!log.contains("POST") && !log.contains("PATCH"), "{log}");
 }
 
 /// A gate card whose worktree the command moved off the judged commit posts no verdict: the
@@ -2791,7 +2775,7 @@ printf '{"summary":"Do cmrn:demo:card/card-1\\n\\nAs CMRN:demo:card/card-1 asks.
     let origin = dir.path().join("origin.git");
     assert_eq!(sh(&origin, &["for-each-ref", "refs/heads/card/"]), "");
     let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap_or_default();
-    assert!(!log.contains("pr create"), "{log}");
+    assert!(!log.contains("POST"), "{log}");
     assert_eq!(
         sh(&work, &["rev-parse", "HEAD"]),
         base,

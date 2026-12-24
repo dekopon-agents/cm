@@ -101,9 +101,9 @@ esac
         &rig.path("bin"),
         "gh",
         &format!(
-            r#"
-case "$1 $2" in
-    "pr list"|"pr view") {} ;;
+            r#"{REST}
+case $call in
+    list|read) {} ;;
     *) {} ;;
 esac
 "#,

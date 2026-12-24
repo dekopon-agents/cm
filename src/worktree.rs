@@ -1116,13 +1116,24 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, 
 /// `gh` run in `dir` as [`gh`] runs it, with the name a failure gives it and its whole output,
 /// for a caller that reads the exit code.
 pub fn gh_output(dir: &Path, class: Class, args: &[&str]) -> Result<(String, Output), Error> {
+    gh_fed(dir, class, args, None)
+}
+
+fn gh_fed(
+    dir: &Path,
+    class: Class,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<(String, Output), Error> {
     let mut command = format!(
         "gh {}",
         args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
     );
-    if let Some(at) = args.iter().position(|a| *a == "-R") {
+    // `--method` tells the calls on one REST path apart.
+    if let Some(at) = args.iter().position(|a| matches!(*a, "-R" | "--method")) {
         command = format!(
-            "{command} -R {}",
+            "{command} {} {}",
+            args[at],
             args.get(at + 1).copied().unwrap_or_default()
         );
     }
@@ -1132,42 +1143,169 @@ pub fn gh_output(dir: &Path, class: Class, args: &[&str]) -> Result<(String, Out
         .env_remove("GH_FORCE_TTY")
         .env_remove("CLICOLOR_FORCE")
         .args(args)
-        .start(&command, Mode::run(class))?;
+        .start(
+            &command,
+            Mode::Run {
+                class,
+                shorter: None,
+                stdin,
+            },
+        )?;
     Ok((command, out))
 }
 
 /// `gh` run in the worktree, with none of the variables that pick another repository or
-/// decorate what it prints. Each call names its repository, by `-R` or a pull request's
-/// address. A failure names the subcommand and that repository, never every argument.
+/// decorate what it prints. Each call names its repository, by `-R`, a pull request's
+/// address or a REST path. A failure names the subcommand and that repository, never every
+/// argument.
 pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
     let (command, out) = gh_output(dir, class, args)?;
     match out.status.success() {
-        true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
+        true => Ok(printed(&out)),
         false => Err(Error::Tool {
             command,
-            why: match String::from_utf8_lossy(&out.stderr).trim() {
-                "" => out.status.to_string(),
-                why => why.to_owned(),
-            },
+            why: complaint(&out),
         }),
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Pull {
-    url: String,
-    head_ref_oid: String,
-    is_cross_repository: bool,
-    state: String,
+fn printed(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository,state";
+fn complaint(out: &Output) -> String {
+    match String::from_utf8_lossy(&out.stderr).trim() {
+        "" => out.status.to_string(),
+        why => why.to_owned(),
+    }
+}
 
-fn pulls<T: serde::de::DeserializeOwned + Serialize>(text: &str, args: &str) -> Result<T, Error> {
+/// One REST call through `gh api`, on `path`. GraphQL is not asked: the proxy a cloud session
+/// reaches GitHub through refuses it. `body` goes on standard input, so no title or
+/// description is ever an argument. `gh` prints only the message of a refusal, such as
+/// `Validation Failed`: what was invalid is in the answer's `errors`, so they are kept.
+fn rest<T: serde::de::DeserializeOwned + Serialize>(
+    dir: &Path,
+    class: Class,
+    (method, path): (&str, &str),
+    fields: &[&str],
+    body: Option<&serde_json::Value>,
+) -> Result<T, Error> {
+    let mut args = vec!["api", path, "--method", method];
+    for field in fields {
+        args.extend(["-f", field]);
+    }
+    let body = body.map(serde_json::Value::to_string);
+    if body.is_some() {
+        args.extend(["--input", "-"]);
+    }
+    let (command, out) = gh_fed(dir, class, &args, body.as_deref().map(str::as_bytes))?;
+    if !out.status.success() {
+        let mut why = complaint(&out);
+        if let Ok(Refusal { errors }) = serde_json::from_slice(&out.stdout) {
+            why = format!("{why}: {errors}");
+        }
+        return Err(Error::Tool { command, why });
+    }
     // An answer, though unreadable: only a command that failed is an `Error::Tool`, tried again.
-    crate::strict::subset(text.as_bytes())
-        .map_err(|e| Error::Input(format!("gh {args}: its answer does not read: {e}")))
+    crate::strict::subset(printed(&out).as_bytes())
+        .map_err(|e| Error::Input(format!("{command}: its answer does not read: {e}")))
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    errors: serde_json::Value,
+}
+
+/// A pull request as REST gives it, in a list or alone.
+#[derive(Deserialize, Serialize)]
+struct Pull {
+    number: u64,
+    html_url: String,
+    state: Listed,
+    merged_at: Option<String>,
+    title: String,
+    /// `null` for a pull request without a description.
+    body: Option<String>,
+    head: Head,
+    base: Base,
+}
+
+/// REST's own two states: a merged pull request is `closed`, with `merged_at` set.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Listed {
+    Open,
+    Closed,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Head {
+    #[serde(rename = "ref")]
+    branch: String,
+    sha: String,
+    /// `null` once the fork it came from is deleted.
+    repo: Option<Repository>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Base {
+    repo: Repository,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+struct Repository {
+    full_name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RepositoryView {
+    default_branch: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullState {
+    Open,
+    Closed,
+    Merged,
+}
+
+impl std::fmt::Display for PullState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "OPEN",
+            Self::Closed => "CLOSED",
+            Self::Merged => "MERGED",
+        })
+    }
+}
+
+impl Pull {
+    fn state(&self) -> PullState {
+        match (self.state, &self.merged_at) {
+            (Listed::Open, _) => PullState::Open,
+            (Listed::Closed, None) => PullState::Closed,
+            (Listed::Closed, Some(_)) => PullState::Merged,
+        }
+    }
+
+    /// Whether its branch is in another repository than the one it is for. A deleted fork is.
+    fn is_cross_repository(&self) -> bool {
+        self.head.repo.as_ref() != Some(&self.base.repo)
+    }
+
+    fn body(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
+    }
+}
+
+/// The owner and name a remote's URL ends in: `https://host/o/r.git`, `git@host:o/r`, a path.
+pub(crate) fn repository_of(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let mut parts = url.rsplit(['/', ':']);
+    let name = parts.next().unwrap_or_default();
+    format!("{}/{name}", parts.next().unwrap_or_default())
 }
 
 /// `url` without the credentials an `http`, `https` or `file` URL may carry before its host
@@ -1249,99 +1387,114 @@ fn require_fetch_url(dir: &Path, push: &str, shown: &str, what: &str) -> Result<
 }
 
 impl Destination {
+    /// The REST path of the repository, which `gh api` reads in place of a URL.
+    fn path(&self) -> String {
+        format!("repos/{}", repository_of(&self.shown))
+    }
+
     pub(crate) fn confirm_merge_on_origin(&self, dir: &Path) -> Result<(), Error> {
         require_fetch_url(dir, &self.url, &self.shown, "a merge submission")
     }
 }
 
-/// Before the card's branch is pushed: the open pull request of the branch `name` in
-/// `repo` that the list proposes, the one at `head` if any. With none open, a closed one
-/// that was not merged is a person's close, which stands: the submit stops there and opens
+/// Every pull request of `repo` from its own branch `name`, newest first, whatever its state.
+/// One page holds more than any card's branch has had.
+fn listed(dir: &Path, repo: &Destination, name: &str) -> Result<Vec<Pull>, Error> {
+    let repository = repository_of(&repo.shown);
+    let owner = repository.split('/').next().unwrap_or_default();
+    let head = format!("head={owner}:{name}");
+    let mut pulls: Vec<Pull> = rest(
+        dir,
+        Class::Local,
+        ("GET", &format!("{}/pulls", repo.path())),
+        &[&head, "state=all", "per_page=100"],
+        None,
+    )?;
+    pulls.retain(|pull| !pull.is_cross_repository());
+    Ok(pulls)
+}
+
+fn read_pull(dir: &Path, repo: &Destination, number: u64) -> Result<Pull, Error> {
+    let path = format!("{}/pulls/{number}", repo.path());
+    rest(dir, Class::Local, ("GET", &path), &[], None)
+}
+
+/// Before the card's branch is pushed: the number of the open pull request of the branch
+/// `name` in `repo` that the list proposes, the one at `head` if any. With none open, a closed
+/// one that was not merged is a person's close, which stands: the submit stops there and opens
 /// no other. The list failing stops the submit while nothing is published.
-pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option<String>, Error> {
-    let list = [
-        "pr",
-        "list",
-        "-R",
-        repo,
-        "--head",
-        name,
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        PULL_FIELDS,
-    ];
-    let listed: Vec<Pull> = pulls(&gh(dir, Class::Local, &list)?, "pr list")?;
-    let here: Vec<&Pull> = listed.iter().filter(|p| !p.is_cross_repository).collect();
-    let open: Vec<&Pull> = here.iter().copied().filter(|p| p.state == "OPEN").collect();
-    let chosen = open
-        .iter()
-        .find(|p| p.head_ref_oid == head.as_str())
-        .or(open.first());
-    match (chosen, here.iter().find(|p| p.state == "CLOSED")) {
-        (Some(pull), _) => Ok(Some(pull.url.clone())),
+pub fn proposed(
+    dir: &Path,
+    repo: &Destination,
+    name: &str,
+    head: &Oid,
+) -> Result<Option<u64>, Error> {
+    let listed = listed(dir, repo, name)?;
+    let in_state = |state| listed.iter().filter(move |p| p.state() == state);
+    let chosen = in_state(PullState::Open)
+        .find(|p| p.head.sha == head.as_str())
+        .or(in_state(PullState::Open).next());
+    match (chosen, in_state(PullState::Closed).next()) {
+        (Some(pull), _) => Ok(Some(pull.number)),
         (None, Some(closed)) => Err(Error::Input(format!(
             "the pull request {} of {name} was closed without a merge, and a close stands: cm opens no other for the card, so ask with `cm ask`",
-            closed.url
+            closed.html_url
         ))),
         (None, None) => Ok(None),
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Named {
-    #[serde(flatten)]
-    pull: Pull,
-    head_ref_name: String,
-}
-
 /// Before the card's branch is pushed: the pull request the card adopts, read by its number,
 /// which must be open, from `repo` and from the branch `name`. cm opens no other for the card,
 /// so anything else stops the submit while nothing is published.
-pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String, Error> {
-    let number = number.to_string();
-    let fields = format!("{PULL_FIELDS},headRefName");
-    let view: Named = pulls(
-        &gh(
-            dir,
-            Class::Local,
-            &["pr", "view", &number, "-R", repo, "--json", &fields],
-        )?,
-        "pr view",
-    )?;
-    match (
-        view.pull.state.as_str(),
-        view.pull.is_cross_repository,
-        view.head_ref_name == name,
-    ) {
-        ("OPEN", false, true) => Ok(view.pull.url),
+pub fn adopted(dir: &Path, repo: &Destination, number: u64, name: &str) -> Result<u64, Error> {
+    let pull = read_pull(dir, repo, number)?;
+    let branch = &pull.head.branch;
+    match (pull.state(), pull.is_cross_repository(), branch == name) {
+        (PullState::Open, false, true) => Ok(number),
         (state, cross, _) => Err(Error::Input(format!(
-            "the pull request #{number} the card adopts is {state} from {} (from another repository: {cross}), not open from {name} in {repo}: cm opens no other for the card, so ask with `cm ask`",
-            view.head_ref_name
+            "the pull request #{number} the card adopts is {state} from {branch} (from another repository: {cross}), not open from {name} in {}: cm opens no other for the card, so ask with `cm ask`",
+            repo.shown
         ))),
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Described {
-    #[serde(flatten)]
-    pull: Pull,
-    title: String,
-    body: String,
+/// The title and body of the card's pull request, by the number it adopts or else its branch:
+/// the open one, or the newest.
+pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String), Error> {
+    let repo = forge_repo(dir)?;
+    let pull = match target.pull {
+        Some(number) => read_pull(dir, &repo, number)?,
+        None => {
+            let mut listed = listed(dir, &repo, &target.branch)?;
+            let open = listed.iter().position(|p| p.state() == PullState::Open);
+            if listed.is_empty() {
+                // A failed command, so the caller reads it again.
+                return Err(Error::Tool {
+                    command: format!("gh api {}/pulls --method GET", repo.path()),
+                    why: format!("no pull request from {}", target.branch),
+                });
+            }
+            listed.swap_remove(open.unwrap_or_default())
+        }
+    };
+    Ok((pull.title, pull.body.unwrap_or_default()))
 }
 
-/// The title and body of the card's pull request, by the number it adopts or its branch.
-pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String), Error> {
-    let repo = forge_repo(dir)?.shown;
-    let number = target.pull.map(|number| number.to_string());
-    let which = number.as_deref().unwrap_or(&target.branch);
-    let fields = format!("{PULL_FIELDS},title,body");
-    let args = ["pr", "view", which, "-R", &repo, "--json", &fields];
-    let read: Described = pulls(&gh(dir, Class::Local, &args)?, "pr view")?;
-    Ok((read.title, read.body))
+/// Opens a pull request from `name` against the repository's default branch, which REST, unlike
+/// `gh pr create`, has to be told. Its number.
+fn open(dir: &Path, repo: &Destination, name: &str, title: &str, body: &str) -> Result<u64, Error> {
+    let path = repo.path();
+    let view: RepositoryView = rest(dir, Class::Local, ("GET", &path), &[], None)?;
+    let asked = serde_json::json!({
+        "title": title,
+        "body": body,
+        "head": name,
+        "base": view.default_branch,
+    });
+    let path = format!("{path}/pulls");
+    let made: Pull = rest(dir, Class::Network, ("POST", &path), &[], Some(&asked))?;
+    Ok(made.number)
 }
 
 /// After the push: the existing pull request or one opened now, accepted from one
@@ -1351,63 +1504,53 @@ pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String),
 /// existing pull request only on that accepted read. An edit failure leaves it usable.
 pub fn opened(
     dir: &Path,
-    repo: &str,
+    repo: &Destination,
     name: &str,
     head: &Oid,
-    proposed: Option<String>,
+    proposed: Option<u64>,
     title: &str,
     body: &str,
 ) -> Result<String, Error> {
-    let existing = proposed.is_some();
-    let url = match proposed {
-        Some(url) => url,
-        None => {
-            let made = gh(
-                dir,
-                Class::Network,
-                &[
-                    "pr", "create", "-R", repo, "--head", name, "--title", title, "--body", body,
-                ],
-            )?;
-            made.lines().last().unwrap_or_default().to_owned()
-        }
+    let number = match proposed {
+        Some(number) => number,
+        None => open(dir, repo, name, title, body)?,
     };
-    let read = |fields: &str| gh(dir, Class::Local, &["pr", "view", &url, "--json", fields]);
     let mut seen = String::new();
     for _ in 0..10 {
-        let (view, changed) = if existing {
-            let current: Described =
-                pulls(&read(&format!("{PULL_FIELDS},title,body"))?, "pr view")?;
-            (current.pull, current.title != title || current.body != body)
-        } else {
-            (pulls(&read(PULL_FIELDS)?, "pr view")?, false)
-        };
-        let at = view.head_ref_oid == head.as_str();
-        match (view.state.as_str(), view.is_cross_repository, at) {
-            ("OPEN", false, true) => {
-                if changed
-                    && let Err(error) = gh(
-                        dir,
-                        Class::Network,
-                        &["pr", "edit", &view.url, "--title", title, "--body", body],
-                    )
-                {
-                    eprintln!("cm: could not update {}: {error}", view.url);
+        let pull = read_pull(dir, repo, number)?;
+        let url = &pull.html_url;
+        let at = pull.head.sha == head.as_str();
+        match (pull.state(), pull.is_cross_repository(), at) {
+            (PullState::Open, false, true) => {
+                if proposed.is_some() && (pull.title != title || pull.body() != body) {
+                    let path = format!("{}/pulls/{number}", repo.path());
+                    let asked = serde_json::json!({ "title": title, "body": body });
+                    let edited: Result<Pull, Error> =
+                        rest(dir, Class::Network, ("PATCH", &path), &[], Some(&asked));
+                    if let Err(error) = edited {
+                        eprintln!("cm: could not update {url}: {error}");
+                    }
                 }
-                return Ok(view.url);
+                return Ok(pull.html_url);
             }
-            ("OPEN", false, false) => seen = format!("at {}", view.head_ref_oid),
-            ("OPEN", true, _) => {
+            (PullState::Open, false, false) => {
+                seen = format!(
+                    "the pull request {url} for {name} is at {}, not at the pushed {head}",
+                    pull.head.sha
+                );
+            }
+            (PullState::Open, true, _) => {
                 return Err(Error::Input(format!(
-                    "the pull request {url} for {name} is from another repository than {repo}"
+                    "the pull request {url} for {name} is from another repository than {}",
+                    repo.shown
                 )));
             }
-            ("MERGED", _, _) => {
+            (PullState::Merged, _, _) => {
                 return Err(Error::Input(format!(
                     "the pull request {url} for {name} is merged: if the work is already merged, submit with --commit"
                 )));
             }
-            (state, _, _) => {
+            (state @ PullState::Closed, _, _) => {
                 return Err(Error::Input(format!(
                     "the pull request {url} for {name} is {state}, not open"
                 )));
@@ -1415,14 +1558,12 @@ pub fn opened(
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    Err(Error::Input(format!(
-        "the pull request {url} for {name} is {seen}, not at the pushed {head}"
-    )))
+    Err(Error::Input(seen))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClaimFile, NewClone, commit_all, idle, patch_id, uncredentialed};
+    use super::{ClaimFile, NewClone, commit_all, idle, patch_id, repository_of, uncredentialed};
     use crate::git::{Oid, git};
     use std::process::Command;
 
@@ -1439,6 +1580,19 @@ mod tests {
 
     fn id(work: &std::path::Path, at: &str) -> Oid {
         Oid::parse(&git(work, &["rev-parse", at]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_remote_names_its_repository_in_every_form() {
+        for url in [
+            "https://github.com/o/r.git",
+            "https://github.com/o/r",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r/",
+            "/tmp/forge/o/r.git",
+        ] {
+            assert_eq!(repository_of(url), "o/r", "{url}");
+        }
     }
 
     #[test]

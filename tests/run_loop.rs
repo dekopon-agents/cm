@@ -858,18 +858,7 @@ git rev-parse HEAD > "$HOME/published"
 "#
         ),
     };
-    tool(
-        &rig.path("bin"),
-        "gh",
-        r#"
-case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac
-"#,
-    );
+    tool(&rig.path("bin"), "gh", &format!("{REST}{OPENS_ONE}"));
     let expect = if remove_previous {
         r#"
 test "$(cat published-change)" = published

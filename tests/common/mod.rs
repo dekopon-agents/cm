@@ -376,6 +376,46 @@ pub fn tool(bin: &Path, name: &str, script: &str) {
     executable(&bin.join(name), &format!("#!/bin/sh\n{script}\n"));
 }
 
+/// The start of a stand-in `gh` for cm's pull-request calls, which are REST. It names the one it
+/// was given in `$call`: `list`, `read`, `open` or `edit`, with the pull request in `$number`,
+/// and `other` for the rest. Only the exact arguments count, so a title or body among them is
+/// no such call; what `open` and `edit` got on standard input is in `$0.<call>`. The
+/// repository's default branch is `trunk`, and the `gh pr` commands that ask GraphQL are refused.
+///
+/// `pull <number> <head> <OPEN|CLOSED|MERGED>` prints a pull request as REST does, from
+/// `$branch`, with `$title`, `$body` and the head's repository `$from` as JSON.
+pub const REST: &str = r#"
+number= call=other
+case "$*" in
+"api repos/"*"/pulls --method GET -f head="*":"*" -f state=all -f per_page=100") call=list ;;
+"api repos/"*"/pulls --method POST --input -") call=open ;;
+"api repos/"*"/pulls/"*" --method PATCH --input -") call=edit number=${2##*/} ;;
+"api repos/"*"/pulls/"*" --method GET") call=read number=${2##*/} ;;
+"api repos/"*" --method GET") echo '{"default_branch":"trunk"}'; exit 0 ;;
+"pr list "*|"pr view "*|"pr create "*|"pr edit "*) echo 'HTTP 403: GraphQL is refused' >&2; exit 1 ;;
+esac
+case $call in open|edit) cat > "$0.$call" ;; esac
+branch=$(git branch --show-current) from='{"full_name":"o/r"}' title='"old"' body='"old"'
+pull() {
+  case $3 in
+  OPEN) set -- "$1" "$2" open null ;;
+  CLOSED) set -- "$1" "$2" closed null ;;
+  MERGED) set -- "$1" "$2" closed '"2026-01-02T03:04:05Z"' ;;
+  esac
+  printf '{"number":%s,"html_url":"https://forge.example.invalid/o/r/pull/%s","state":"%s","merged_at":%s,' "$1" "$1" "$3" "$4"
+  printf '"title":%s,"body":%s,"head":{"ref":"%s","sha":"%s","repo":%s},' "$title" "$body" "$branch" "$2" "$from"
+  printf '"base":{"ref":"trunk","repo":{"full_name":"o/r"}}}\n'
+}
+"#;
+
+/// The rest of a stand-in `gh`, after [`REST`], for a branch with no pull request: it opens
+/// number 1, and reads it back open at the worktree's `HEAD`.
+pub const OPENS_ONE: &str = r#"case $call in
+list) echo '[]' ;;
+open|read) pull 1 "$(git rev-parse HEAD)" OPEN ;;
+*) exit 1 ;;
+esac"#;
+
 /// Writes `text` to `path` as an executable, in a child process. Tests run in parallel
 /// threads, and a file this process held open for writing is inherited by every child
 /// another thread forks until that child execs: running the file in that window fails

@@ -1065,20 +1065,11 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
     }
 }
 
-const GH: &str = r#"
-case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac
-"#;
-
 /// Builds and submits one card, with the first try of each write refused.
 fn submit_through_retries(prepare: impl FnOnce(&mut Command)) -> StandIn {
     let rig = Rig::new();
     fixture(&rig);
-    tool(&rig.path("bin"), "gh", GH);
+    tool(&rig.path("bin"), "gh", &format!("{REST}{OPENS_ONE}"));
     let state = rig.basic(vec![lane("build", &["item"], 1, 0)]);
     let failed = RefCell::new(BTreeSet::new());
     let api = StandIn::start(move |req, _| {
@@ -1877,7 +1868,7 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
     let rig = Rig::new();
     fixture(&rig);
-    tool(&rig.path("bin"), "gh", GH);
+    tool(&rig.path("bin"), "gh", &format!("{REST}{OPENS_ONE}"));
     let otlp = collector();
     for (lane_name, kind, piece) in [
         ("pre", "preflight", "item~child~pre~1"),
