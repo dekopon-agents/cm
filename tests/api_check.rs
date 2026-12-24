@@ -76,6 +76,11 @@ fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accep
         live["paths"]["/v1/epochs/{epoch}/runs/{id}/provenance"]["get"]["operationId"],
         "get_run_provenance"
     );
+    assert!(schemas["QuotaCredential"].is_object());
+    assert_eq!(
+        live["paths"]["/v1/epochs/{epoch}/quota/admit"]["post"]["operationId"],
+        "admit_quota"
+    );
     let codes = &live["components"]["schemas"]["Problem_Plain"]["properties"]["code"]["enum"];
     for code in [
         "move_open",

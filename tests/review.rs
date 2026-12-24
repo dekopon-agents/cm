@@ -258,6 +258,7 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
     }
     for part in [
         "Check the new line.",
+        "Read it first, cite it directly, and don't fetch the diff again.",
         "diff --git a/a",
         "+new line",
         "     2\tnew line",

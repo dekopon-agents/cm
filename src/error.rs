@@ -3,7 +3,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::api::types::{Problem, StateWord};
+use crate::api::types::{EngineRow, Problem, StateWord};
+use crate::api::{AddressProblem, AddressSource};
 use crate::id::Id;
 
 pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
@@ -25,6 +26,14 @@ pub enum Unmovable {
     Started(StateWord),
     /// Shipped or cancelled.
     Finished(StateWord),
+}
+
+/// The engine a claim is to be started on and the one its worker was.
+#[derive(Debug)]
+pub struct EngineMismatch {
+    /// None for the lane's first, which the API leaves unsaid.
+    pub claimed: Option<EngineRow>,
+    pub started: EngineRow,
 }
 
 #[derive(Debug)]
@@ -64,6 +73,11 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// The API's address would not keep a token private: nothing was sent.
+    Address {
+        source: AddressSource,
+        why: AddressProblem,
+    },
     /// A write that changes a card was given no usable reason: nothing was sent.
     Reason(crate::reason::Problem),
     Review(crate::review::Failure),
@@ -131,6 +145,13 @@ pub enum Error {
     WorkerStartHeld {
         lane: Id,
         reason: String,
+    },
+    /// The claimed card is to be started on another engine than the worker was.
+    OtherEngine {
+        card: String,
+        engines: Box<EngineMismatch>,
+        /// The caller did not name this card, so it chose the engine without reading it.
+        unnamed: bool,
     },
     /// Every account the start could use, and why each is held.
     UsageHeld(Vec<(String, String)>),
@@ -230,6 +251,7 @@ impl Error {
             | Self::Reason(_)
             | Self::Review(_)
             | Self::Input(_)
+            | Self::Address { .. }
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
@@ -251,6 +273,7 @@ impl Error {
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
+            | Self::OtherEngine { .. }
             | Self::UsageHeld(_)
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
@@ -308,6 +331,23 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::Address { source, why } => {
+                let source = match source {
+                    AddressSource::Environment => "CM_API",
+                    AddressSource::Config => "api in the user's cm config",
+                };
+                write!(f, "the API's address, from {source}, ")?;
+                match why {
+                    AddressProblem::NoScheme => f.write_str("has no scheme")?,
+                    AddressProblem::Unreadable { scheme, why } => {
+                        write!(f, "has the scheme {scheme:?} and cannot be read ({why})")?;
+                    }
+                    AddressProblem::Scheme(scheme) => write!(f, "has the scheme {scheme:?}")?,
+                }
+                f.write_str(
+                    ": nothing was sent. Use https://<host>; http:// is only for a loopback IP address, such as http://127.0.0.1:<port>",
+                )
+            }
             Self::SecretExists(path) => write!(
                 f,
                 "{} already exists, and a connector's secret is never written over: nothing was sent. Revoke that connector, or move the file, first",
@@ -401,6 +441,26 @@ impl fmt::Display for Error {
             }
             Self::WorkerStartHeld { lane, reason } => {
                 write!(f, "cannot start lane {lane}: {reason}")
+            }
+            Self::OtherEngine {
+                card,
+                engines,
+                unnamed,
+            } => {
+                let engine = |e: &EngineRow| format!("{} {} at {}", e.harness, e.model, e.effort);
+                let claimed = engines
+                    .claimed
+                    .as_ref()
+                    .map_or_else(|| "the lane's first engine".to_owned(), engine);
+                write!(
+                    f,
+                    "{card} is to run on {claimed}, and this worker was started on {}. It ran nothing",
+                    engine(&engines.started)
+                )?;
+                match unnamed {
+                    true => write!(f, ". To start {card} on its own engine, give --card {card}"),
+                    false => Ok(()),
+                }
             }
             Self::UsageHeld(accounts) => {
                 let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");

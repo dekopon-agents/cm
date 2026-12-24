@@ -99,8 +99,11 @@ pub(super) struct Release {
     chart_tag_prefix: Option<String>,
     /// Names of jobs in the runs for the new tags that must all succeed.
     jobs: Vec<String>,
-    /// The head branch of a pull request that counts starts with this.
+    /// The head branch of a card's pull request starts with this.
     card_prefix: String,
+    /// A pull request counts as a card's does when its head branch starts with one of these.
+    #[serde(default)]
+    also_counts: Vec<String>,
     /// The paths a card must change to count here. Left out, every card counts.
     paths: Option<Paths>,
     /// A file holding a Slack incoming webhook's address.
@@ -110,6 +113,14 @@ pub(super) struct Release {
     owner_cards: Option<PathBuf>,
     /// `[release.<name>.deploy]`: deploys each release once it is ready.
     deploy: Option<deploy::Settings>,
+}
+
+impl Release {
+    /// Whether a pull request merged from `branch` counts toward a release.
+    fn counts(&self, branch: &str) -> bool {
+        branch.starts_with(&self.card_prefix)
+            || (self.also_counts.iter()).any(|prefix| branch.starts_with(prefix))
+    }
 }
 
 fn default_floor() -> String {
@@ -1143,7 +1154,7 @@ impl fmt::Display for Problem {
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
             Self::Unreached(commit) => write!(
                 f,
-                "neither the newest release's commit {commit} nor its parent is on main's \
+                "neither the release's commit {commit} nor its parent is on main's \
                  first-parent line within {} commits",
                 PAGES * 100
             ),
@@ -1166,7 +1177,7 @@ struct Line {
 
 struct Commit {
     oid: String,
-    /// It landed a card, and no later commit reverted that landing.
+    /// It landed a card, or a pull request that counts as one, and no later commit reverted it.
     card: bool,
 }
 
@@ -1231,15 +1242,35 @@ struct Node {
 }
 
 impl Node {
-    /// Whether it merged a pull request into `main` from a branch that starts with `prefix`.
-    fn merged(&self, prefix: &str) -> bool {
-        self.associated_pull_requests.nodes.iter().any(|pull| {
-            pull.merge_commit
-                .as_ref()
-                .is_some_and(|m| m.oid == self.oid)
-                && pull.base_ref_name == MAIN
-                && pull.head_ref_name.starts_with(prefix)
-        })
+    /// The branches it merged a pull request into `main` from.
+    fn merged(&self) -> impl Iterator<Item = &str> {
+        self.associated_pull_requests
+            .nodes
+            .iter()
+            .filter(|pull| {
+                pull.merge_commit
+                    .as_ref()
+                    .is_some_and(|m| m.oid == self.oid)
+                    && pull.base_ref_name == MAIN
+            })
+            .map(|pull| pull.head_ref_name.as_str())
+    }
+}
+
+/// The commits reverted by those seen so far, on a line walked newest first.
+#[derive(Default)]
+struct Reverted(BTreeSet<String>);
+
+impl Reverted {
+    /// Whether `node` still stands. One that does reverts what its message says; one that was
+    /// itself reverted is known by now, and reverts nothing.
+    fn stands(&mut self, node: &Node) -> bool {
+        let stands = !self.0.contains(&node.oid);
+        if stands {
+            self.0
+                .extend(paths::reverts(&node.message).map(str::to_owned));
+        }
+        stands
     }
 }
 
@@ -1543,12 +1574,12 @@ impl Gh<'_> {
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
     /// the line has it and otherwise its parent. A commit counts as a card when it merged a pull
-    /// request whose head branch starts with `prefix`, or ship landed it directly, and no later
-    /// commit on the way reverted it. `known` keeps the commits read, for the next pass.
+    /// request whose head branch counts for `s`, or ship landed it directly, and no later commit
+    /// on the way reverted it. `known` keeps the commits read, for the next pass.
     fn line(
         &self,
         tag: &str,
-        prefix: &str,
+        s: &Release,
         known: &mut BTreeMap<String, Node>,
     ) -> Result<Line, Problem> {
         let (owner, name) = self
@@ -1586,19 +1617,16 @@ impl Gh<'_> {
         let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
         let mut pages = 1;
         let mut commits = Vec::new();
-        let mut reverted = BTreeSet::new();
+        let mut reverted = Reverted::default();
         loop {
             known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
             while at != tag && parent.as_deref() != Some(at.as_str()) {
                 let Some(node) = known.get(&at) else {
                     break;
                 };
-                // Newest first, so a revert that was itself reverted is known by now.
-                if !reverted.contains(&at) {
-                    reverted.extend(paths::reverts(&node.message).map(str::to_owned));
-                }
-                let card = (node.merged(prefix) || paths::landed(&node.message))
-                    && !reverted.contains(&at);
+                let card = reverted.stands(node)
+                    && (node.merged().any(|branch| s.counts(branch))
+                        || paths::landed(&node.message).is_some());
                 let next = node.parents.nodes.first().ok_or_else(unreached)?;
                 commits.push(Commit {
                     oid: std::mem::replace(&mut at, next.oid.clone()),
@@ -1965,6 +1993,7 @@ impl Releaser {
                 what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
                 at: e.at,
             }),
+            waits: None,
             stood,
             version: version.map(|v| v.to_string()),
         };
@@ -2080,7 +2109,7 @@ impl Releaser {
             store.save()?;
         }
         let tag = gh.peel(&newest_tag.object)?;
-        let line = gh.line(&tag, &s.card_prefix, &mut self.known)?;
+        let line = gh.line(&tag, s, &mut self.known)?;
         // The commit to release, then with `paths` those above it, where its floor may be.
         let (cards, from) = match &s.paths {
             Some(paths) => {

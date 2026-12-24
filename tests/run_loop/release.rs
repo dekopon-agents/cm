@@ -6,7 +6,8 @@
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
 //! seconds, is answered that much later. While `silent` exists no read is answered, as when
-//! `gh` cannot connect.
+//! `gh` cannot connect. Main's history down to the tag at `<sha>` is the page `-at-<sha>` when
+//! there is one.
 
 use super::*;
 
@@ -68,9 +69,11 @@ case "$1 $2" in
         cursor=*) page="-${a#cursor=}" ;;
         owner=*) owner="${a#owner=}" ;;
         name=*) name="${a#name=}" ;;
+        tag=*) at="-at-${a#tag=}" ;;
         esac
     done
-    cat "$d/graphql-$owner-$name$page.json"
+    [ -f "$d/graphql-$owner-$name$at$page.json" ] || at=""
+    cat "$d/graphql-$owner-$name$at$page.json"
     exit 0 ;;
 "api "*)
     if [ -f "$d/silent" ]; then

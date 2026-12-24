@@ -24,6 +24,43 @@ fn work_and_claim_no_longer_accept_reap() {
 }
 
 #[test]
+fn making_a_repository_starts_no_git_maintenance() {
+    const TRACED: &str = "CM_TEST_TRACED_REPOSITORY";
+    if let Some(dir) = std::env::var_os(TRACED) {
+        repository(std::path::Path::new(&dir), &[("a.txt", "a\n")]);
+        return;
+    }
+    // This test again in a child, so the trace is on for that repository's Git alone.
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "making_a_repository_starts_no_git_maintenance"])
+        .env(TRACED, dir.path().join("made"))
+        .env("GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("git commit"), "{trace}");
+    assert!(trace.contains("git push"), "{trace}");
+    assert!(!trace.contains("git maintenance"), "{trace}");
+}
+
+#[test]
+fn a_repository_that_fails_to_be_made_does_not_fail_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let failing = dir.path().join("failing");
+    // `a` is written as a file, so the folder `a` cannot be made.
+    let failed = std::thread::spawn(move || repository(&failing, &[("a", ""), ("a/b", "")])).join();
+    assert!(failed.is_err());
+    let work = repository(&dir.path().join("next"), &[("next.txt", "next\n")]);
+    assert_eq!(
+        std::fs::read_to_string(work.join("next.txt")).unwrap(),
+        "next\n"
+    );
+}
+
+#[test]
 fn version_names_the_build_commit() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let revision = if source.join(".git").exists() {
@@ -220,6 +257,118 @@ fn the_api_address_comes_from_the_config_unless_cm_api_is_set() {
     assert!(show(Some(&given.url)).contains("refused no_such_card"));
     assert_eq!(given.requests().len(), 1);
     assert_eq!(configured.requests().len(), 1);
+}
+
+/// Each address is tried with a stand-in as the proxy for every host, so a request to any of
+/// them, sent in the clear or as a `CONNECT`, is one the proxy keeps. A loopback `http://`
+/// address is the exception: the proxy could be another machine, so only the API is sent it.
+#[test]
+fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_is_sent() {
+    let answer = |_: &Request, _| Reply::Answer(404, problem("no_such_card", "no card"));
+    let proxy = StandIn::start_with(answer);
+    let v4 = StandIn::start_with(answer);
+    let v6 = StandIn::start_at("[::1]:0", answer);
+    let port = v4.url.rsplit(':').next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let config = dir.path().join("cm/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let command = |args: &[&str]| {
+        let mut command = cm_command();
+        for unset in ["CM_API", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            command.env_remove(unset);
+        }
+        for variable in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(variable, &proxy.url);
+        }
+        command
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args);
+        command
+    };
+    let show = ["--epoch", "demo", "card", "show", "--card", "card-9"];
+    // What `address` came to from CM_API, then from the config: how it ended, stderr, and
+    // the methods sent to the proxy, then to the API on either loopback address.
+    let sent = || {
+        [&proxy, &v4, &v6].map(|at| {
+            let seen = std::mem::take(&mut *at.seen.lock().unwrap());
+            seen.into_iter().map(|r| r.method).collect::<Vec<_>>()
+        })
+    };
+    let tried = |address: &str| {
+        std::fs::write(&config, "").unwrap();
+        let given = command(&show).env("CM_API", address).output().unwrap();
+        let given = (given.status.success(), text(&given).1, sent());
+        std::fs::write(&config, format!("api = {address:?}\n")).unwrap();
+        let configured = command(&show).output().unwrap();
+        let configured = (configured.status.success(), text(&configured).1, sent());
+        [
+            ("CM_API", given),
+            ("api in the user's cm config", configured),
+        ]
+    };
+
+    let in_the_clear = r#"has the scheme "http":"#;
+    for (address, why) in [
+        ("http://cm.example.test", in_the_clear),
+        ("HTTP://cm.example.test/", in_the_clear),
+        (&format!("http://localhost:{port}"), in_the_clear),
+        ("http://127.0.0.1.example.test", in_the_clear),
+        ("http://127.0.0.1@cm.example.test", in_the_clear),
+        ("http://128.0.0.1", in_the_clear),
+        ("http://0.0.0.0", in_the_clear),
+        ("http://[::2]", in_the_clear),
+        ("ftp://127.0.0.1", r#"has the scheme "ftp":"#),
+        (
+            "cm.example.test:443",
+            r#"has the scheme "cm.example.test":"#,
+        ),
+        ("cm.example.test", "has no scheme:"),
+        ("", "has no scheme:"),
+        ("https://", r#"has the scheme "https" and cannot be read"#),
+        ("http://", r#"has the scheme "http" and cannot be read"#),
+    ] {
+        for (source, (succeeded, err, sent)) in tried(address) {
+            assert!(!succeeded, "{address:?} from {source}: {err}");
+            assert!(
+                sent.iter().all(Vec::is_empty),
+                "{address:?} from {source}: {sent:?}"
+            );
+            let start = format!("cm: the API's address, from {source}, {why}");
+            assert!(err.starts_with(&start), "{address:?}: {err}");
+            assert!(err.contains("Use https://<host>"), "{address:?}: {err}");
+        }
+    }
+    for (address, to) in [
+        (&*v4.url, [&[][..], &["GET"], &[]]),
+        (&format!("{}/", v6.url), [&[], &[], &["GET"]]),
+        ("https://cm.example.test", [&["CONNECT"], &[], &[]]),
+    ] {
+        for (source, (_, err, sent)) in tried(address) {
+            assert!(!err.contains("nothing was sent"), "{address:?}: {err}");
+            assert_eq!(sent, to, "{address:?} from {source}: {err}");
+        }
+    }
+
+    // The commands that read the address with no token, or before they serve, get it too.
+    for args in [&["health"][..], &["upgrade"], &["board", "--web"]] {
+        let out = command(args)
+            .env("CM_API", "http://cm.example.test")
+            .output()
+            .unwrap();
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(in_the_clear), "{args:?}: {err}");
+    }
+    assert!(sent().iter().all(Vec::is_empty));
 }
 
 #[test]
@@ -1070,6 +1219,55 @@ fn a_header_that_names_another_card_is_refused_changing_nothing() {
     assert_eq!(rig.created().len(), 1);
 }
 
+/// The refusal of an Importance that is no level, as `cm card create` and `cm child` print it.
+fn no_level(path: &str, word: &str) -> String {
+    format!(
+        "{path}: its Importance is \"{word}\", and the levels are `must hold`, `should work`, \
+         `cheap guard`, `curiosity` (no Importance line means `should work`, and only the owner \
+         gives `must hold`): nothing was pushed or registered"
+    )
+}
+
+const LEVELS: [&str; 4] = ["must hold", "should work", "cheap guard", "curiosity"];
+
+#[test]
+fn a_new_card_whose_importance_is_no_level_is_refused_changing_nothing() {
+    let rig = Publish::new();
+    let path = "cards/card-2.md";
+    let file = |id: &str, word: &str| format!("{}\nImportance: {word}.\n", child_file(id));
+    for word in ["must work", "nice to have"] {
+        let before = rig.origin_main();
+        rig.write(path, &file("card-2", word));
+        let out = rig.create(path, None);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains(&no_level(path, word)), "{out:?}");
+        assert_eq!(rig.origin_main(), before);
+    }
+    // With another card's name, both are said at once.
+    rig.write(path, &file("card-3", "must work"));
+    let (_, err) = text(&rig.create(path, None));
+    assert!(
+        err.contains("and this card is cmrn:demo:card/card-2; its Importance is"),
+        "{err}"
+    );
+    // From a commit main holds, the same.
+    let at = commit(&rig.work, &[(path, &file("card-2", "must work"))], "add");
+    let out = rig.create_with(path, &["--at", &at]);
+    assert!(
+        text(&out).1.contains(&no_level(path, "must work")),
+        "{out:?}"
+    );
+    assert!(rig.api.requests().is_empty());
+    for (n, word) in LEVELS.iter().enumerate() {
+        let id = format!("level-{n}");
+        let path = format!("cards/{id}.md");
+        rig.write(&path, &file(&id, word));
+        let out = rig.create(&path, None);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(rig.created().len(), LEVELS.len());
+}
+
 #[test]
 fn a_new_card_file_is_refused_off_main_or_ahead_of_origin() {
     let rig = Publish::new();
@@ -1534,6 +1732,37 @@ fn a_child_whose_push_fails_or_whose_lane_has_no_token_is_not_registered() {
     rig.untouched(&before);
 }
 
+#[test]
+fn a_child_whose_importance_is_no_level_is_refused_changing_nothing() {
+    let rig = Publish::new_child();
+    let path = "cards/demo/new.md";
+    let file = |id: &str, word: &str| format!("{}\nImportance: {word}.\n", child_file(id));
+    for word in ["must work", "nice to have"] {
+        let before = rig.origin_main();
+        let draft = rig.write(path, &file("new", word));
+        let out = rig.child(&draft, None, &[]);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains(&no_level(path, word)), "{out:?}");
+        rig.untouched(&before);
+    }
+    // From a commit main holds, the same.
+    let at = commit(&rig.work, &[(path, &file("new", "must work"))], "add");
+    let out = rig.child(&rig.work.join(path), None, &["--at", &at]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains(&no_level(path, "must work")),
+        "{out:?}"
+    );
+    assert!(rig.api.requests().is_empty());
+    for (n, word) in LEVELS.iter().enumerate() {
+        let id = format!("level-{n}");
+        let draft = rig.write(&format!("cards/demo/{id}.md"), &file(&id, word));
+        let out = rig.child(&draft, None, &[]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(rig.api.writes().len(), LEVELS.len());
+}
+
 /// The way on it names registers the file as pushed; a corrected one needs a new id.
 #[test]
 fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
@@ -1583,7 +1812,8 @@ fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
     assert_eq!(rig.api.writes().len(), 2);
 }
 
-/// `--at` reads the file at the commit as it always did: no folder or header is asked for.
+/// `--at` reads the file at the commit as it always did: no folder or header is asked for,
+/// only that an Importance is a level.
 #[test]
 fn a_child_registered_at_a_commit_pushes_nothing_and_needs_no_epoch_folder() {
     let rig = Publish::new_child();
@@ -6084,9 +6314,9 @@ fn a_card_history_with_an_empty_opened_list_reads() {
     );
 }
 
-/// Every force carries what its caller read of the card: a release and a ship the lineage,
-/// generation and count of submissions, a cancel and a reset the lineage, so one read before
-/// a restore, a new claim or a submit is refused stale and never applied.
+/// Every force carries what its caller read of the card: a release, a ship, a resume and a
+/// continue the lineage, generation and count of submissions, a cancel and a reset the lineage,
+/// so one read before a restore, a new claim or a submit is refused stale and never applied.
 #[test]
 fn every_force_sends_what_it_read_of_the_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -6116,6 +6346,8 @@ fn every_force_sends_what_it_read_of_the_card() {
             vec!["--counter", "attempts"],
             json!({"lineage": "l-1"}),
         ),
+        ("resume", vec![], read.clone()),
+        ("continue", vec![], read.clone()),
     ] {
         let mut args = vec!["--epoch", "demo", "force", "--card", "card-1", form];
         args.extend(["--reason", "r"]);
@@ -6127,6 +6359,8 @@ fn every_force_sends_what_it_read_of_the_card() {
         assert_eq!(view.path, "/v1/epochs/demo/cards/card-1", "{form}");
         assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{form}");
         let body = force.json();
+        assert_eq!(body["form"], form, "{body}");
+        assert_eq!(body["reason"], "r", "{body}");
         for (key, value) in sent.as_object().unwrap() {
             assert_eq!(&body[key], value, "{form}: {key} in {body}");
         }
@@ -6137,6 +6371,41 @@ fn every_force_sends_what_it_read_of_the_card() {
                 "{form}: {body}"
             );
         }
+    }
+}
+
+#[test]
+fn a_resume_and_a_continue_need_a_reason_and_print_the_apis_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    for (form, code) in [("resume", "not_stopped"), ("continue", "not_ready")] {
+        let api = StandIn::start(move |req, _| match req.method.as_str() {
+            "GET" => (200, card_view(3, 2).to_string()),
+            _ => (409, problem(code, "card-1 can't go on")),
+        });
+        let args = ["--epoch", "demo", "force", "--card", "card-1", form];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(!out.status.success(), "{form}");
+        assert!(text(&out).1.contains("--reason"), "{:?}", text(&out));
+        assert!(api.requests().is_empty(), "{form}");
+
+        let out = cm(
+            &api.url,
+            dir.path(),
+            &[&args[..], &["--reason", "r"]].concat(),
+        );
+        assert!(!out.status.success(), "{form}");
+        let said = text(&out).1;
+        let refusal = format!("refused {code}: card-1 can't go on");
+        assert!(said.contains(&refusal), "{said}");
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2, "{form}");
+        let admin = std::fs::read_to_string(dir.path().join("demo/admin.jwt")).unwrap();
+        assert_eq!(
+            sent[1].header("authorization"),
+            Some(format!("Bearer {}", admin.trim()).as_str())
+        );
     }
 }
 

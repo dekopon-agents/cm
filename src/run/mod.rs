@@ -27,6 +27,7 @@ pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -35,6 +36,7 @@ use tracing::Instrument;
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
+use crate::git::References;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::Stage;
@@ -82,18 +84,33 @@ pub struct RunArgs {
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
     /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
     /// including by the spend limit or either account ceiling. Wait for capacity and
-    /// hourly ceilings. Incompatible with --reload-from.
+    /// hourly ceilings. Incompatible with --refresh-from-brew.
     #[arg(
         long,
         requires = "loop",
-        conflicts_with = "reload_from",
+        conflicts_with = "refresh_from_brew",
         value_name = "CARD"
     )]
     card: Vec<Id>,
-    /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
-    /// build a locked release and continue as that version. Requires Git and Cargo.
-    #[arg(long, requires = "loop", value_name = "CHECKOUT")]
-    reload_from: Option<PathBuf>,
+    /// Between passes, at most every ten minutes, update Homebrew, upgrade
+    /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
+    ///
+    /// An epoch has at most one such loop on a machine, and a second is refused at start. Needs
+    /// brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
+    /// formula, a version that is not newer, one that fails cm api check or --check with these
+    /// arguments and a Homebrew that fails each keep the running version, with the reason
+    /// logged once. A restart checks a version this loop has not run the same way, and goes
+    /// back to the last that worked. Without this option the loop and its workers keep the
+    /// version they started with.
+    #[arg(long, requires = "loop")]
+    refresh_from_brew: bool,
+    /// Check these arguments, the key, the settings and the lanes as a start does, print what
+    /// this cm refuses and exit. Starts no work and writes nothing.
+    #[arg(long, requires = "loop", conflicts_with = "card")]
+    pub(crate) check: bool,
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
+    #[expect(dead_code, reason = "every value is refused")]
+    reload_from: Option<Infallible>,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -122,6 +139,10 @@ pub struct RunArgs {
     ///
     /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
     ///
+    /// If a repository is slow to clone, name a copy of it on this machine:
+    /// [references] "owner/name" = "/path/to/checkout". It needs a [repositories] entry too.
+    /// Clones take what they can from the copy and keep their own objects.
+    ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
     /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
     /// workflow names whose runs on that commit to wait for]; direct_wait_minutes under
@@ -132,7 +153,8 @@ pub struct RunArgs {
     /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
     /// for a chart and [release.<name>.deploy] to configure deployment. Set paths, such as
     /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
-    /// a leading ! excludes one.
+    /// a leading ! excludes one. Set also_counts, such as ["dependabot/cargo/"], to count pull
+    /// requests merged from branches that start with those too, as the cards' are.
     ///
     /// Under [reserve], set percentages per account, for example
     /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at
@@ -164,16 +186,57 @@ pub struct RunArgs {
     no_ship: bool,
 }
 
+fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
+    Err("--refresh-from-brew replaces --reload-from: \
+         it takes each new release from Homebrew and needs no checkout")
+}
+
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
 pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
     match &args.settings {
+        // The first process of a loop that refreshes only picks the version that runs. That
+        // one reads them, so settings this version refuses do not stop it from going back.
+        Some(_) if args.refresh_from_brew && !repeat::handed_over() => Ok(None),
         Some(settings) if args.loop_mode => repeat::telemetry(settings),
         _ => Ok(None),
     }
 }
 
+/// For a command line this cm refuses: if it starts a loop that refreshes, and another version
+/// last worked there, continues as that one. Otherwise returns, and the refusal stands.
+pub(crate) fn go_back(
+    refused: &clap::Error,
+    epoch: impl FnOnce(Option<Id>) -> Result<Id, Error>,
+) -> Result<(), Error> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let given = |flag: &str| args.iter().any(|arg| arg == flag);
+    let refreshes = given("run") && given("--loop") && given("--refresh-from-brew");
+    if !refused.use_stderr() || !refreshes || given("--check") {
+        return Ok(());
+    }
+    let mut rest = args.iter();
+    let mut named = None;
+    while let Some(arg) = rest.next() {
+        let value = match arg.strip_prefix("--epoch") {
+            Some("") => rest.next().map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => None,
+        };
+        if let Some(value) = value {
+            named = Some(value.parse().map_err(Error::Input)?);
+        }
+    }
+    repeat::go_back(&epoch(named)?, refused)
+}
+
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    if args.check {
+        return repeat::check_start(ctx, epoch, &args);
+    }
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
         // The loop carries the worker and release passes. Keep its future off the
@@ -464,7 +527,7 @@ fn pending_cards<'a>(
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        let (_, reserved, _) = history.candidates(
+        let found = history.candidates(
             row,
             (events, demand),
             count,
@@ -472,7 +535,7 @@ fn pending_cards<'a>(
             |_| false,
             |id| demand.stopped_before_claim(setups.and_then(|s| s.stopped(id))),
         );
-        in_flight.extend(reserved);
+        in_flight.extend(found.in_flight);
     }
     in_flight
 }
@@ -499,7 +562,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let (mut cards, _, _) = history::History::read(events).candidates(
+    let mut found = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,
@@ -507,8 +570,9 @@ fn wanted<'a>(
         |_| true,
         |id| demand.stopped_before_claim(stopped(id)),
     );
-    cards.truncate(ceiling.saturating_sub(hour));
-    Some(cards)
+    let slots = found.room.min(ceiling.saturating_sub(hour));
+    found.cards.truncate(slots);
+    Some(found.cards)
 }
 
 fn starts(
@@ -835,6 +899,8 @@ pub(crate) struct ShipWorker {
     checkout: Option<PathBuf>,
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
     repositories: Option<BTreeMap<String, String>>,
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<References>(arg))]
+    references: Option<References>,
     #[arg(long)]
     setup_status: PathBuf,
     /// Direct landings and queue summaries from [lanes.ship], in JSON.
@@ -849,7 +915,9 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let source = ship::Source::new(self.repositories.as_ref(), self.checkout.as_deref())
+        let references = self.references.clone().unwrap_or_default();
+        let repositories = self.repositories.as_ref().map(|r| (r, &references));
+        let source = ship::Source::new(repositories, self.checkout.as_deref())
             .ok_or_else(|| Error::Input("missing ship checkout or repositories".into()))?;
         let directs = self.direct.clone().unwrap_or_default();
         let worker = claim_ship(

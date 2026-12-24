@@ -4,12 +4,14 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod preview;
 mod sweep;
 mod trail;
 mod why;
 pub use first::first;
-pub(crate) use header::{Header, unfit};
+pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
+pub use preview::preview;
 pub use sweep::repin_behind;
 pub use why::why;
 
@@ -192,7 +194,8 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
 }
 
 /// A card's registration: first the refusals of the line it says it is in counted, then its
-/// file's header checked, then the file pushed, or read at `at`, then the card created.
+/// file's header and Importance checked, then the file pushed, or read at `at`, then the card
+/// created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
@@ -236,24 +239,26 @@ pub async fn create_card(
     )?)
 }
 
-/// Refuses a new card's file whose header can't be read or names another card, before it is on
-/// main, where cm never changes it. A file with no header, or a header with no name, is the
-/// API's to judge.
+/// Refuses a new card's file whose header can't be read or names another card, or whose
+/// Importance is no level, before it is on main, where cm never changes it. A file with no
+/// header, or a header with no name, is the API's to judge.
 fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Error> {
-    let why = match Header::read(text) {
-        Err(Unheaded::Missing) => return Ok(()),
-        Err(why) => why.to_string(),
+    let unnamed = match Header::read(text) {
+        Err(Unheaded::Missing) => None,
+        Err(why) => Some(why.to_string()),
         Ok(header) => {
             let own = format!("cmrn:{epoch}:card/{card}");
-            match header.name.and_then(|name| header::misnamed(&name, &own)) {
-                Some(why) => why,
-                None => return Ok(()),
-            }
+            header.name.and_then(|name| header::misnamed(&name, &own))
         }
     };
-    Err(Error::Input(format!(
-        "{path}: {why}: nothing was pushed or registered"
-    )))
+    let whys: Vec<String> = unnamed.into_iter().chain(misjudged(text)).collect();
+    match whys.is_empty() {
+        true => Ok(()),
+        false => Err(Error::Input(format!(
+            "{path}: {}: nothing was pushed or registered",
+            whys.join("; ")
+        ))),
+    }
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
@@ -268,23 +273,27 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
 enum Edit {
     Lane(Id, Reason),
     Swap(Id),
+    /// The model the card is to name, or `None` for none.
+    Model(Option<String>),
 }
 
 /// An edit sends the card's count of edits and the lineage it read them in, and a lane move
-/// why.
+/// why. A model goes to its own route, with the admin token.
 pub async fn edit(
     ctx: &Ctx,
     card: &Id,
     lane: Option<Id>,
     swap: Option<Id>,
+    model: Option<String>,
     reason: Option<String>,
 ) -> Result<(), Error> {
-    let edit = match (lane, swap, reason) {
-        (Some(lane), None, reason) => Edit::Lane(lane, Reason::given(Flag::Reason, reason)?),
-        (None, Some(other), None) => Edit::Swap(other),
-        (Some(_), Some(_), _) | (None, _, _) => {
+    let edit = match (lane, swap, model, reason) {
+        (Some(lane), None, None, reason) => Edit::Lane(lane, Reason::given(Flag::Reason, reason)?),
+        (None, Some(other), None, None) => Edit::Swap(other),
+        (None, None, Some(model), None) => Edit::Model((model != "default").then_some(model)),
+        _ => {
             return Err(Error::Input(
-                "give --lane with --reason, or --swap alone".to_owned(),
+                "give --lane with --reason, --swap alone, or --model alone".to_owned(),
             ));
         }
     };
@@ -299,6 +308,20 @@ pub async fn edit(
             reason: reason.into_text(),
         }),
         Edit::Swap(other) => swap_with(&seen, other.as_str()),
+        Edit::Model(model) => {
+            let body = types::ModelBody {
+                edits: seen.detail.edits,
+                lineage: seen.lineage,
+                model,
+            };
+            return ctx.answer(&call!(
+                with(epoch, "admin")?,
+                name_model,
+                epoch.as_str(),
+                card.as_str(),
+                &body
+            )?);
+        }
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -953,6 +976,21 @@ pub enum Force {
         #[arg(long)]
         reason: String,
     },
+    /// Send a stopped card back to its builder for another round: counters at their cap go to
+    /// zero and its open bug cards ship with `resume` (reads the card's generation, submissions
+    /// and lineage first).
+    Resume {
+        #[arg(long)]
+        reason: String,
+    },
+    /// Send a stopped card on as it stands: a resume, then its last submission goes in again at
+    /// the same revision, with an accept supplied for each review that refused it. A ship gate
+    /// or check that refused it runs again (reads the card's generation, submissions and
+    /// lineage first).
+    Continue {
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1052,6 +1090,20 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
             form: types::ForceBodyForceResetForm::Reset,
             lineage,
             reason,
+        }),
+        Force::Resume { reason } => types::ForceBody::Resume(types::ForceBodyForceResume {
+            form: types::ForceBodyForceResumeForm::Resume,
+            generation,
+            lineage,
+            reason,
+            submissions,
+        }),
+        Force::Continue { reason } => types::ForceBody::Continue(types::ForceBodyForceContinue {
+            form: types::ForceBodyForceContinueForm::Continue,
+            generation,
+            lineage,
+            reason,
+            submissions,
         }),
     };
     ctx.answer(&call!(

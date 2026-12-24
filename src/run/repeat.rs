@@ -5,8 +5,8 @@ mod adjudicate;
 mod check;
 mod cleanup;
 mod ended;
+mod image;
 mod named;
-mod reload;
 
 use named::Scope;
 
@@ -40,9 +40,10 @@ use super::{
 };
 use crate::Ctx;
 use crate::api::{self, types};
-use crate::error::Error;
-use crate::git;
+use crate::error::{EngineMismatch, Error};
+use crate::git::{self, References};
 use crate::id::{Id, same};
+use crate::lanes;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::spawn::Spec;
@@ -113,8 +114,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload_from = args.reload_from;
-    let mut reload = None;
+    let started = image::start(&dir, epoch, args.refresh_from_brew, &mut interrupt).await?;
+    let Some((cm, mut refresh)) = started else {
+        return Ok(());
+    };
     let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
@@ -179,9 +182,6 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         } else {
             None
         };
-        if let Some(checkout) = reload_from.take() {
-            reload = Some(reload::Reload::start(checkout));
-        }
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
@@ -266,6 +266,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             began: pass_time,
             every,
             key,
+            cm: &cm,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         let overrides = |name: &str| {
@@ -307,8 +308,8 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
         drop(timer);
         drop(pass_lock);
-        let stopped = match &mut reload {
-            Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
+        let stopped = match &mut refresh {
+            Some(refresh) => refresh.between_passes(&mut interrupt, began, every).await,
             None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
         };
         if stopped {
@@ -316,6 +317,56 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Whether this process is a loop's own copy of cm.
+pub(super) fn handed_over() -> bool {
+    image::handed_over()
+}
+
+/// Continues as the version that last worked for `epoch`'s loop, if it is another one.
+pub(super) fn go_back(epoch: &Id, refused: &clap::Error) -> Result<(), Error> {
+    image::refused_arguments(&setup::state_dir(epoch)?, epoch, &refused.to_string())
+}
+
+/// `cm run --loop --check`: everything a start would refuse, and every lane it would hold.
+/// A lane without settings is another loop's.
+pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Result<(), Error> {
+    let (Some(key), Some(lanes), Some(settings)) = (&args.key, &args.lanes, &args.settings) else {
+        return Err(Error::Input(
+            "--loop requires --every, --key, --lanes and --settings".to_owned(),
+        ));
+    };
+    let mut problems = Vec::new();
+    if let Err(error) = tokens::read_key(key) {
+        problems.push(format!("key: {error}"));
+    }
+    let table = read_lanes(lanes)
+        .map_err(|error| problems.push(format!("lanes: {error}")))
+        .ok();
+    match read_settings(settings) {
+        Err(error) => problems.push(format!("settings: {error}")),
+        Ok(mut runner) => {
+            if let Err(error) = telemetry(settings) {
+                problems.push(error.to_string());
+            }
+            let releases = release::prepare(&setup::state_dir(epoch)?, runner.release.take());
+            if let Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) = releases {
+                problems.push(format!("release: {error}"));
+            }
+            match table.map(|table| Config::read(table, settings, runner)) {
+                Some(Ok(config)) => problems.extend(config.held_lanes(epoch)),
+                Some(Err(error)) => problems.push(error.to_string()),
+                None => {}
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Error::Input(problems.join(". ")));
+    }
+    ctx.show(&serde_json::json!({"accepted": true}), || {
+        "this cm can start the loop with these arguments, settings and lanes".to_owned()
+    })
 }
 
 fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
@@ -369,14 +420,22 @@ pub(super) struct Pass<'a> {
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
     key: &'a Path,
+    /// This loop's own copy of cm, which every worker starts from.
+    cm: &'a Path,
 }
 
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
     directs: Directs,
-    repositories: Option<BTreeMap<String, String>>,
+    repositories: Option<Repositories>,
     accounts: AccountEntries,
+}
+
+/// `[repositories]`, by lowercase name, and the `[references]` for their origins.
+struct Repositories {
+    origins: BTreeMap<String, String>,
+    references: References,
 }
 
 impl Config {
@@ -389,6 +448,30 @@ impl Config {
         })
     }
 
+    /// Why each lane that has settings, and the adjudicators, could start nothing.
+    fn held_lanes(&self, epoch: &Id) -> Vec<String> {
+        let mut problems = Vec::new();
+        for row in &self.table.body.lanes {
+            let lane = row.head().name.as_str();
+            if self.runner.lane(lane).is_none() {
+                continue;
+            }
+            if let types::LaneRow::ModelLane(_) = row
+                && let Err(error) = Model::lane(self, lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+            // A ceiling of zero is a pause someone asked for.
+            if self.runner.run.ceiling != 0
+                && let Err(error) = self.runner.ceiling(lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+        }
+        problems.extend(adjudicate::refused(self, epoch));
+        problems
+    }
+
     fn ship(&self) -> Option<Ship<'_>> {
         let settings = self.runner.lane(SHIP)?;
         let logs = settings.logs()?;
@@ -396,7 +479,8 @@ impl Config {
             .checkout
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty());
-        let source = Source::new(self.repositories.as_ref(), checkout)?;
+        let repositories = self.repositories.as_ref();
+        let source = Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)?;
         Some(Ship {
             source,
             logs,
@@ -426,12 +510,59 @@ impl Config {
 
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
+    /// On a lane of several engines, every card that may start, to pass over the held ones.
     cards: Vec<&'a str>,
+    room: usize,
     unknown_target: bool,
     ready: Ready<'c>,
-    /// The account a model lane with cards starts on this pass, once picked.
-    picked: Option<Login<&'c str>>,
+    /// The cards to start, each with the index of its engine. Ship has none, and gives 0.
+    starts: Vec<(&'a str, usize)>,
+    /// The cards passed over, since every account of their engine is held.
+    held: Vec<(&'a str, usize)>,
+    /// What each of a model lane's engines starts on this pass.
+    picked: Vec<Picked<'c>>,
     budget: Budget,
+}
+
+/// The account one engine of a lane starts on this pass.
+#[derive(Clone)]
+enum Picked<'c> {
+    Unread,
+    Start(Login<&'c str>),
+    Held,
+}
+
+impl<'c> Picked<'c> {
+    fn login(&self) -> Option<&Login<&'c str>> {
+        match self {
+            Self::Start(login) => Some(login),
+            Self::Unread | Self::Held => None,
+        }
+    }
+}
+
+/// A model lane with cards left at the end of a pass's starts.
+struct Waiting<'a, 'c> {
+    lane: &'a str,
+    engines: Vec<WaitingEngine<'c>>,
+}
+
+struct WaitingEngine<'c> {
+    listed: Vec<Account<'c>>,
+    picked: Option<Account<'c>>,
+    /// A card of this engine was passed over.
+    held: bool,
+}
+
+/// Every account the engines list, each once.
+fn every_account<'c>(engines: &[WaitingEngine<'c>]) -> Vec<Account<'c>> {
+    let mut accounts = Vec::new();
+    for account in engines.iter().flat_map(|engine| &engine.listed) {
+        if !accounts.contains(account) {
+            accounts.push(*account);
+        }
+    }
+    accounts
 }
 
 /// The gauges read this pass, each at most once, for the lanes and adjudication alike.
@@ -442,6 +573,9 @@ enum Pick<'c> {
     Held,
     Interrupted,
 }
+
+/// The loop was told to stop while it planned.
+struct Interrupted;
 
 fn why<'c, 'g>(
     refusals: &Refusals,
@@ -577,6 +711,89 @@ impl<'p> Pass<'p> {
                 allows
             });
         }
+    }
+
+    /// Picks one engine's account, unless this pass already has.
+    async fn pick_engine<'c, 'o>(
+        &mut self,
+        picked: &mut Picked<'c>,
+        engine: &Engine<&'c str>,
+        entries: &'o AccountEntries,
+        gates: &mut Gates<'c, 'o>,
+    ) -> Result<(), Interrupted> {
+        if matches!(picked, Picked::Unread) {
+            *picked = match self.pick(&engine.logins, entries, gates).await {
+                Pick::Start(login) => Picked::Start(login),
+                Pick::Held => Picked::Held,
+                Pick::Interrupted => return Err(Interrupted),
+            };
+        }
+        Ok(())
+    }
+
+    /// Puts each card on its engine, in the lane's order, until the free slots are full. A
+    /// card whose engine's accounts are all held takes no slot. Cards are read only on a lane
+    /// of several engines, and only while one of those can start something. One that can't be
+    /// read waits for the next pass.
+    async fn assign<'c, 'o>(
+        &mut self,
+        epoch: &Id,
+        plan: &mut PlannedLane<'_, 'c>,
+        entries: &'o AccountEntries,
+        gates: &mut Gates<'c, 'o>,
+    ) -> Result<(), Interrupted> {
+        let Ready::Model(model) = &plan.ready else {
+            plan.starts = plan.cards.iter().map(|&card| (card, 0)).collect();
+            return Ok(());
+        };
+        let lane = plan.row.lane.as_str();
+        plan.picked = vec![Picked::Unread; model.engines.len()];
+        for &card in &plan.cards {
+            if plan.starts.len() == plan.room {
+                break;
+            }
+            let mut index = 0;
+            if model.engines.len() > 1 {
+                let mut open = false;
+                for (picked, engine) in plan.picked.iter_mut().zip(&model.engines) {
+                    self.pick_engine(picked, engine, entries, gates).await?;
+                    if picked.login().is_some() {
+                        open = true;
+                        break;
+                    }
+                }
+                if !open {
+                    break;
+                }
+                if self.interrupted().await {
+                    return Err(Interrupted);
+                }
+                let read = tracing::info_span!("model", lane, card);
+                match history::standing(epoch, card).instrument(read).await {
+                    Ok(view) => index = model.engine_of(lane, &view),
+                    Err(error) => {
+                        tracing::info!(
+                            lane,
+                            card,
+                            "cm run: cannot read the model {card} names, so it waits for the next pass: {error}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            self.pick_engine(
+                &mut plan.picked[index],
+                &model.engines[index],
+                entries,
+                gates,
+            )
+            .await?;
+            match plan.picked[index].login() {
+                Some(_) => plan.starts.push((card, index)),
+                None => plan.held.push((card, index)),
+            }
+        }
+        Ok(())
     }
 
     fn refresh_starts(&mut self, lane: &str) -> Starts {
@@ -786,14 +1003,19 @@ impl<'p> Pass<'p> {
     }
 
     fn block_named(&mut self, row: &types::LaneDemand, reason: String) {
+        self.block_cards(&row.lane, row.claimable.iter().map(String::as_str), reason);
+    }
+
+    fn block_cards<'a>(
+        &mut self,
+        lane: &str,
+        cards: impl Iterator<Item = &'a str>,
+        reason: String,
+    ) {
         let Scope::Named(family) = self.scope else {
             return;
         };
-        for card in row
-            .claimable
-            .iter()
-            .filter(|card| family.on_lane(card, &row.lane))
-        {
+        for card in cards.filter(|card| family.on_lane(card, lane)) {
             self.named_blocks
                 .entry(card.to_ascii_lowercase())
                 .or_insert_with(|| reason.clone());
@@ -820,7 +1042,12 @@ impl<'p> Pass<'p> {
                 return in_flight;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            let (mut cards, reserved, unknown_target) = history.candidates(
+            let history::Candidates {
+                mut cards,
+                room,
+                in_flight: reserved,
+                unknown_target,
+            } = history.candidates(
                 row,
                 (&events.entries, demand),
                 pending,
@@ -829,6 +1056,12 @@ impl<'p> Pass<'p> {
                 |id| demand.stopped_before_claim(self.history.stopped(id)),
             );
             in_flight.extend(reserved);
+            let several = self.config.is_ok_and(|config| {
+                model_row(&config.table, lane).is_some_and(|row| !row.kit.also.is_empty())
+            });
+            if !several {
+                cards.truncate(room);
+            }
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
@@ -915,8 +1148,7 @@ impl<'p> Pass<'p> {
             if cards.is_empty() {
                 let account = match &ready {
                     Ready::Model(model) => Some(
-                        model
-                            .accounts()
+                        every_account(&model.waiting(&[], &[]))
                             .iter()
                             .map(Account::to_string)
                             .collect::<Vec<_>>()
@@ -933,23 +1165,22 @@ impl<'p> Pass<'p> {
             planned.push(PlannedLane {
                 row,
                 cards,
+                room,
                 unknown_target,
                 ready,
-                picked: None,
+                starts: Vec::new(),
+                held: Vec::new(),
+                picked: Vec::new(),
                 budget,
             });
         }
         let Ok(config) = self.config else {
             return in_flight;
         };
-        for plan in planned.iter_mut().filter(|plan| !plan.cards.is_empty()) {
-            let Ready::Model(model) = &plan.ready else {
-                continue;
-            };
-            match self.pick(&model.logins, &config.accounts, gates).await {
-                Pick::Start(login) => plan.picked = Some(login),
-                Pick::Held => {}
-                Pick::Interrupted => return in_flight,
+        for plan in &mut planned {
+            let assigned = self.assign(epoch, plan, &config.accounts, gates).await;
+            if let Err(Interrupted) = assigned {
+                return in_flight;
             }
         }
 
@@ -957,22 +1188,21 @@ impl<'p> Pass<'p> {
         'lanes: for mut plan in planned {
             let lane = plan.row.lane.as_str();
             let ready = &plan.ready;
-            let picked = plan.picked.as_ref();
-            let worker = match ready {
-                Ready::Ship(ship) => Some(Worker::Ship(ship)),
-                Ready::Model(model) => picked.map(|login| Worker::Model(model, login)),
-            };
-            let mut meter = picked.and_then(|login| {
-                let account = login.account();
-                let until = config.accounts.push_through.get(&account.to_string());
-                Some((account, gates.get_mut(&account)?, until))
-            });
-            let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
-            for &card in &plan.cards {
-                // Every account the lane lists is held.
-                let Some(worker) = worker else {
-                    break;
+            for &(card, index) in &plan.starts {
+                let login = plan.picked.get(index).and_then(Picked::login);
+                let worker = match (ready, login) {
+                    (Ready::Ship(ship), _) => Worker::Ship(ship),
+                    (Ready::Model(model), Some(login)) => {
+                        Worker::Model(model, &model.engines[index], login)
+                    }
+                    (Ready::Model(_), None) => continue,
                 };
+                let mut meter = login.and_then(|login| {
+                    let account = login.account();
+                    let until = config.accounts.push_through.get(&account.to_string());
+                    Some((account, gates.get_mut(&account)?, until))
+                });
+                let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
                 if plan.budget.slots() == 0 {
                     if let Some((limit, release)) = plan.budget.hold() {
                         self.notices.ceiling(lane, limit, release);
@@ -983,14 +1213,18 @@ impl<'p> Pass<'p> {
                     .as_ref()
                     .is_some_and(|(_, gauge, _)| gauge.hold().is_some())
                 {
-                    break;
+                    // The lane's other cards may be on another account.
+                    continue;
                 }
                 if self.interrupt.wait(Duration::ZERO).await {
                     return in_flight;
                 }
                 let mut setup = self.refresh_starts(lane);
-                if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
+                if matches!(setup, Starts::Hold) {
                     break;
+                }
+                if self.refused(account_name.as_deref()) {
+                    continue;
                 }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
@@ -1009,7 +1243,7 @@ impl<'p> Pass<'p> {
                     None => Permission::Start,
                 };
                 if matches!(permission(OffsetDateTime::now_utc()), Permission::Hold) {
-                    break;
+                    continue;
                 }
                 let mut pushed_through = None;
                 let trace = telemetry::Reserved::new();
@@ -1058,7 +1292,7 @@ impl<'p> Pass<'p> {
                     let _timing = telemetry::Start::finished(&trace).attach();
                     launch_worker(
                         ctx,
-                        epoch,
+                        (epoch, self.cm),
                         (lane, card),
                         worker,
                         (&launch, self.refusals),
@@ -1098,23 +1332,43 @@ impl<'p> Pass<'p> {
                     .iter()
                     .any(|card| !in_flight.contains(card.as_str()))
             {
-                let listed = model.accounts();
-                if !self.standing()
-                    && !plan.unknown_target
-                    && !plan.cards.is_empty()
-                    && let Some(detail) = at_ceilings(gates, &listed)
-                {
-                    self.block_named(plan.row, format!("held by {detail}"));
+                let engines = model.waiting(&plan.picked, &plan.held);
+                if !self.standing() && !plan.unknown_target && !plan.cards.is_empty() {
+                    if let Some(detail) = at_ceilings(gates, &every_account(&engines)) {
+                        self.block_named(plan.row, format!("held by {detail}"));
+                    } else {
+                        for (index, engine) in engines.iter().enumerate() {
+                            let Some(detail) = at_ceilings(gates, &engine.listed) else {
+                                continue;
+                            };
+                            let cards = plan.held.iter().filter(|(_, at)| *at == index);
+                            self.block_cards(
+                                lane,
+                                cards.map(|(card, _)| *card),
+                                format!("held by {detail}"),
+                            );
+                        }
+                    }
                 }
-                waiting.push((lane, listed, picked.map(|login| login.account())));
+                waiting.push(Waiting { lane, engines });
             }
         }
         // A later lane may be the first to encounter an account's gauge hold.
-        for (lane, listed, picked) in waiting {
-            if let Some(held) = all_held(self.refusals, gates, &listed) {
+        for Waiting { lane, mut engines } in waiting {
+            let picked: Vec<_> = engines.iter().filter_map(|engine| engine.picked).collect();
+            let held = all_held(self.refusals, gates, &every_account(&engines)).or_else(|| {
+                // Another engine can start, but a card waits for one that can't.
+                engines.retain(|engine| engine.held);
+                all_held(self.refusals, gates, &every_account(&engines))
+                    .filter(|held| !held.is_empty())
+            });
+            if let Some(held) = held {
                 self.account_holds.insert(lane.to_owned());
                 self.notices.accounts_hold(lane, &held);
-            } else if picked.is_some_and(|account| why(self.refusals, gates, account).is_some()) {
+            } else if picked
+                .into_iter()
+                .any(|account| why(self.refusals, gates, account).is_some())
+            {
                 // Its account ran out part-way through the pass. The next one picks again.
                 self.account_holds.insert(lane.to_owned());
             }
@@ -1145,6 +1399,9 @@ struct Settings {
     #[serde(default)]
     clobber: crate::clobber::Settings,
     repositories: Option<BTreeMap<String, toml::Value>>,
+    /// For a `[repositories]` name, a repository on this machine its clones can borrow from.
+    #[serde(default)]
+    references: BTreeMap<String, toml::Value>,
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
     telemetry: Option<crate::telemetry::Settings>,
@@ -1204,24 +1461,20 @@ impl Settings {
         }
     }
 
+    fn engine_kit(&self, engine: &types::EngineRow) -> Kit {
+        self.kit(&engine.harness, &engine.model, &engine.effort)
+    }
+
     /// What to say when `model` has no `[prices]` row.
     fn unpriced(&self, model: &str) -> Option<String> {
         (!self.prices.contains_key(model)).then(|| format!("model {model} has no [prices] row"))
     }
 
-    fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
-        let Some(entries) = &self.repositories else {
-            return match &self.ledger {
-                Some(ledger) => Err(Error::Input(format!(
-                    "ledger {ledger:?} has no [repositories] entry"
-                ))),
-                None => Ok(None),
-            };
-        };
+    fn repository_origins(&self) -> Result<Option<Repositories>, Error> {
         let mut origins = BTreeMap::new();
         let mut seen = BTreeMap::new();
         let mut problems = Vec::new();
-        for (repository, origin) in entries {
+        for (repository, origin) in self.repositories.iter().flatten() {
             let key = repository.to_ascii_lowercase();
             if let Some(first) = seen.insert(key.clone(), repository) {
                 problems.push(format!(
@@ -1245,12 +1498,32 @@ impl Settings {
         {
             problems.push(format!("ledger {ledger:?} has no [repositories] entry"));
         }
+        let mut references = References::default();
+        for (repository, path) in &self.references {
+            let key = repository.to_ascii_lowercase();
+            if !seen.contains_key(&key) {
+                problems.push(format!(
+                    "references entry {repository:?} has no [repositories] entry"
+                ));
+            }
+            match path.as_str().map(Path::new) {
+                Some(path) if path.is_absolute() => {
+                    if let Some(origin) = origins.get(&key) {
+                        references.insert(origin, path);
+                    }
+                }
+                _ => problems.push(format!(
+                    "references entry {repository:?}: must be an absolute path"
+                )),
+            }
+        }
         // The worker receives the entire map and its fallback in its process arguments.
         for (lane, settings) in &self.lanes {
-            if settings
-                .origin
-                .as_deref()
-                .is_some_and(has_inline_credentials)
+            if self.repositories.is_some()
+                && settings
+                    .origin
+                    .as_deref()
+                    .is_some_and(has_inline_credentials)
             {
                 problems.push(format!(
                     "lane {lane:?}: origin must not contain inline credentials"
@@ -1258,7 +1531,10 @@ impl Settings {
             }
         }
         if problems.is_empty() {
-            Ok(Some(origins))
+            Ok(self.repositories.is_some().then_some(Repositories {
+                origins,
+                references,
+            }))
         } else {
             Err(Error::Input(problems.join(". ")))
         }
@@ -1373,21 +1649,14 @@ impl Settings {
         let mut accounts = BTreeSet::new();
         let mut unassigned = Vec::new();
         for row in &table.body.lanes {
-            let (lane, harness) = match row {
-                types::LaneRow::ModelLane(row) => (&row.lane.name, Some(&row.kit.harness)),
-                types::LaneRow::PersonLane(row) => {
-                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
-                }
-                types::LaneRow::ScriptLane(row) => {
-                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
-                }
-            };
-            let Some(harness) = harness else {
-                continue;
-            };
-            let (named, problems) = Account::listed(harness, self.named(lane));
-            accounts.extend(named.iter().map(Account::to_string));
-            unassigned.extend(problems.iter().map(|error| format!("{lane}: {error}")));
+            let lane = &row.head().name;
+            let engines = row.engines();
+            let harnesses: BTreeSet<_> = engines.iter().map(|e| e.harness.as_str()).collect();
+            for harness in harnesses {
+                let (named, problems) = Account::listed(harness, self.named(lane));
+                accounts.extend(named.iter().map(Account::to_string));
+                unassigned.extend(problems.iter().map(|error| format!("{lane}: {error}")));
+            }
         }
         let kits = self.adjudicate.iter().flat_map(adjudicate::Table::kits);
         for (epoch, harness, named) in kits {
@@ -1653,7 +1922,8 @@ pub(crate) fn clobbers(
     path: &Path,
 ) -> Result<(crate::clobber::Settings, BTreeMap<String, String>), Error> {
     let settings = read_settings(path)?;
-    let origins = settings.repository_origins()?.unwrap_or_default();
+    let repositories = settings.repository_origins()?;
+    let origins = repositories.map(|named| named.origins).unwrap_or_default();
     Ok((settings.clobber, origins))
 }
 
@@ -2033,7 +2303,7 @@ pub(crate) fn review_plan(
     match (command, logins, entries, origins) {
         (Some(command), Ok(logins), Ok(mut entries), Ok(origins)) => {
             let origin = origins
-                .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
+                .and_then(|mut named| named.origins.remove(&repo.to_ascii_lowercase()))
                 .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
             if !use_reserves {
                 entries.reserves.clear();
@@ -2073,6 +2343,8 @@ pub(crate) struct WorkerPlan {
     pub(crate) clone: Option<WorkerClone>,
     pub(crate) command: Vec<String>,
     pub(crate) kit: Option<Kit>,
+    /// The kit is one of its lane's `also` engines, not the lane's first.
+    pub(crate) also: bool,
     pub(crate) adopts: bool,
     start: ManualStart,
 }
@@ -2115,9 +2387,33 @@ impl WorkerPlan {
             clone: None,
             command,
             kit: None,
+            also: false,
             adopts: false,
             start: ManualStart::Unmetered,
         }
+    }
+
+    /// Why this plan's worker may not run a claim that says to start on `engine`, if it may
+    /// not. The API leaves `engine` out for a card that names no model, which runs on the
+    /// lane's first. A command given by hand has no kit, and runs whatever the claim says.
+    pub(crate) fn other_engine(&self, engine: Option<&types::EngineRow>) -> Option<EngineMismatch> {
+        let kit = self.kit.as_ref()?;
+        let same = match engine {
+            None => !self.also,
+            Some(engine) => {
+                engine.harness == kit.harness
+                    && engine.model == kit.model
+                    && engine.effort == kit.effort
+            }
+        };
+        (!same).then(|| EngineMismatch {
+            claimed: engine.cloned(),
+            started: types::EngineRow {
+                harness: kit.harness.clone(),
+                model: kit.model.clone(),
+                effort: kit.effort.clone(),
+            },
+        })
     }
 
     pub(crate) fn meter_supplied_command(&mut self, settings: Option<&Path>) -> Result<(), Error> {
@@ -2306,9 +2602,10 @@ impl<'a> WorkerGate<'a> {
     }
 }
 
-/// Resolve only the defaults used by a manual worker. Its output stays on the terminal.
+/// Resolve only the defaults used by a manual worker, on the lane's engine at `engine`. Its
+/// output stays on the terminal.
 pub(crate) fn manual(
-    lane: &Id,
+    (lane, engine): (&Id, usize),
     launch: &Id,
     table: &crate::lanes::Lanes,
     settings: Option<&Path>,
@@ -2316,35 +2613,14 @@ pub(crate) fn manual(
     checkout: Checkout,
     command: Vec<String>,
 ) -> Result<WorkerPlan, Error> {
-    let (head, kit) = table
-        .body
-        .lanes
-        .iter()
-        .map(|row| match row {
-            types::LaneRow::ModelLane(row) => {
-                let kit = &row.kit;
-                (&row.lane, Some((&kit.harness, &kit.model, &kit.effort)))
-            }
-            types::LaneRow::PersonLane(row) => (
-                &row.lane,
-                row.kit
-                    .as_ref()
-                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
-            ),
-            types::LaneRow::ScriptLane(row) => (
-                &row.lane,
-                row.kit
-                    .as_ref()
-                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
-            ),
-        })
-        .find(|(head, _)| same(&head.name, lane.as_str()))
+    let row = table
+        .row(lane.as_str())
         .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
-    let configured = if command.is_empty() {
-        Some(kit.ok_or_else(|| Error::WorkerWithoutKit(lane.clone()))?)
-    } else {
-        None
-    };
+    let rows = row.engines();
+    let configured = command.is_empty();
+    if configured && engine >= rows.len() {
+        return Err(Error::WorkerWithoutKit(lane.clone()));
+    }
     let runner = settings.map(read_settings).transpose()?;
     let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
     let checkout = match (checkout, config.and_then(Lane::worktrees)) {
@@ -2371,39 +2647,45 @@ pub(crate) fn manual(
         Checkout::Missing(dir) => (Ok(dir), fallback()),
         Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
     };
-    let (command, logins, accounts) = match configured {
-        Some((harness, model, effort)) => {
-            let command = runner
-                .as_ref()
-                .and_then(|s| s.command(harness, model, effort))
-                .ok_or_else(|| format!("harness {harness} has no command in settings"));
-            let named = runner
-                .as_ref()
-                .map_or_else(Named::default, |runner| runner.named(lane.as_str()));
-            let logins = logins(harness, named);
-            let accounts = match runner.as_ref().zip(settings) {
-                Some((runner, path)) => runner
-                    .account_entries(table)
-                    .map_err(|error| format!("{}: {error}", path.display())),
-                None => Ok(AccountEntries::default()),
-            };
-            (command, logins, accounts)
-        }
-        None => (Ok(command), Ok(Vec::new()), Ok(AccountEntries::default())),
+    // Any engine that can't start is the lane's fault, whichever one this worker runs on.
+    let chosen = match configured {
+        true => engines::<String>(runner.as_ref(), lane.as_str(), &rows)
+            .map(|engines| engines.into_iter().nth(engine)),
+        false => Ok(None),
     };
-    match (dir, origin, repositories, command, logins, accounts) {
-        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(logins), Ok(mut entries)) => {
+    let accounts = match runner.as_ref().zip(settings) {
+        Some((runner, path)) if configured => runner
+            .account_entries(table)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        _ => Ok(AccountEntries::default()),
+    };
+    match (dir, origin, repositories, chosen, accounts) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(chosen), Ok(mut entries)) => {
             if !use_reserves {
                 entries.reserves.clear();
             }
+            let (command, kit, also, start) = match chosen {
+                Some(engine) => (
+                    engine.command,
+                    Some(engine.kit),
+                    engine.also,
+                    ManualStart::Metered {
+                        logins: engine.logins,
+                        entries,
+                        picked: OnceCell::new(),
+                    },
+                ),
+                None => (command, None, false, ManualStart::Unmetered),
+            };
             Ok(WorkerPlan {
                 clone: match (origin, repositories) {
                     (Some(fallback), Some(repositories)) => {
                         Some(WorkerClone::AfterClaim(CloneOrigins {
                             fallback,
-                            repositories,
+                            repositories: repositories.origins,
                             base_repository: None,
                             ledger,
+                            references: References::default(),
                         }))
                     }
                     (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
@@ -2412,43 +2694,38 @@ pub(crate) fn manual(
                             &dir,
                             &["config", "--local", "--get", "remote.origin.url"],
                         )?,
-                        repositories,
+                        repositories: repositories.origins,
                         base_repository: None,
                         ledger,
+                        references: References::default(),
                     })),
                     (None, None) => None,
                 },
                 dir,
                 command,
-                kit: configured
-                    .zip(runner.as_ref())
-                    .map(|((h, m, e), settings)| settings.kit(h, m, e)),
-                adopts: head.adopts,
-                start: if configured.is_some() {
-                    ManualStart::Metered {
-                        logins,
-                        entries,
-                        picked: OnceCell::new(),
-                    }
-                } else {
-                    ManualStart::Unmetered
-                },
+                kit,
+                also,
+                adopts: row.head().adopts,
+                start,
             })
         }
-        (dir, origin, repositories, command, logins, accounts) => Err(Error::WorkerSettings {
-            lane: lane.clone(),
-            problems: [
-                dir.err().map(str::to_owned),
-                origin.err().map(str::to_owned),
-                repositories.err().map(|error| error.to_string()),
-                command.err(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(logins.err().into_iter().flatten())
-            .chain(accounts.err())
-            .collect(),
-        }),
+        (dir, origin, repositories, chosen, accounts) => {
+            let engines = chosen.err().unwrap_or_default();
+            Err(Error::WorkerSettings {
+                lane: lane.clone(),
+                problems: [
+                    dir.err().map(str::to_owned),
+                    origin.err().map(str::to_owned),
+                    repositories.err().map(|error| error.to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(engines.commands)
+                .chain(engines.accounts)
+                .chain(accounts.err())
+                .collect(),
+            })
+        }
     }
 }
 
@@ -2472,52 +2749,120 @@ impl Ready<'_> {
     }
 }
 
-/// What one start launches: a model's worker on the account picked for it, or ship's.
+/// What one start launches: an engine's worker on the account picked for it, or ship's.
 #[derive(Clone, Copy)]
 enum Worker<'a> {
-    Model(&'a Model<'a>, &'a Login<&'a str>),
+    Model(&'a Model<'a>, &'a Engine<&'a str>, &'a Login<&'a str>),
     Ship(&'a Ship<'a>),
 }
 
 struct Model<'a> {
     origin: &'a str,
-    repositories: Option<&'a BTreeMap<String, String>>,
+    repositories: Option<&'a Repositories>,
     ledger: Option<&'a str>,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
-    logins: Vec<Login<&'a str>>,
-    command: Vec<String>,
-    runner_kit: String,
+    /// The lane's first engine, then those in `also`.
+    engines: Vec<Engine<&'a str>>,
     direct: bool,
+}
+
+/// One engine of a lane, with what starting a worker on it needs.
+struct Engine<T> {
+    kit: Kit,
+    /// One of the lane's `also` engines, not its first.
+    also: bool,
+    command: Vec<String>,
+    logins: Vec<Login<T>>,
+}
+
+/// Why some of a lane's engines can't start, each said once.
+#[derive(Default)]
+struct EngineProblems {
+    commands: Vec<String>,
+    accounts: Vec<String>,
+}
+
+/// Each engine of a lane, ready to start, or what is wrong with any that can't.
+fn engines<'a, T: From<&'a str>>(
+    settings: Option<&'a Settings>,
+    lane: &str,
+    rows: &[types::EngineRow],
+) -> Result<Vec<Engine<T>>, EngineProblems> {
+    let named = || settings.map_or_else(Named::default, |settings| settings.named(lane));
+    let mut engines = Vec::new();
+    let mut problems = EngineProblems::default();
+    // Two engines may share a harness, or a model at different efforts.
+    let once = |said: &mut Vec<String>, problem: String| {
+        if !said.contains(&problem) {
+            said.push(problem);
+        }
+    };
+    for (index, engine) in rows.iter().enumerate() {
+        let harness = &engine.harness;
+        let command = settings.and_then(|settings| {
+            let command = settings.command(harness, &engine.model, &engine.effort)?;
+            Some((settings.engine_kit(engine), command))
+        });
+        match (command, logins(harness, named())) {
+            (Some((kit, command)), Ok(logins)) => engines.push(Engine {
+                kit,
+                also: index > 0,
+                command,
+                logins,
+            }),
+            (command, logins) => {
+                if command.is_none() {
+                    once(
+                        &mut problems.commands,
+                        format!("harness {harness} has no command in settings"),
+                    );
+                }
+                for problem in logins.err().into_iter().flatten() {
+                    let problem = match rows.len() {
+                        1 => problem,
+                        _ => format!("harness {harness}: {problem}"),
+                    };
+                    once(&mut problems.accounts, problem);
+                }
+            }
+        }
+    }
+    if problems.commands.is_empty() && problems.accounts.is_empty() {
+        Ok(engines)
+    } else {
+        Err(problems)
+    }
 }
 
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
-        let row = model_row(&config.table, lane);
-        let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
-        let kit = &row.kit;
+        let Some(table_row @ types::LaneRow::ModelLane(row)) = config.table.row(lane) else {
+            return Err(Error::Input("no model row in the lane table".to_owned()));
+        };
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;
         let config = settings.lane(lane);
-        let command = settings.command(&kit.harness, &kit.model, &kit.effort);
         let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
-        let logins = logins(&kit.harness, settings.named(lane));
-        // Two engines may share a model at different efforts.
-        let models: BTreeSet<&str> = std::iter::once(&kit.model)
-            .chain(kit.also.iter().map(|engine| &engine.model))
-            .map(String::as_str)
-            .collect();
-        let unpriced: Vec<_> = models
+        let rows = table_row.engines();
+        let engines = engines(Some(settings), lane, &rows);
+        let models: BTreeSet<&str> = rows.iter().map(|engine| engine.model.as_str()).collect();
+        let unpriced = models
             .into_iter()
             .filter_map(|model| settings.unpriced(model))
-            .collect();
-        match (command, origin, worktrees, logs, logins) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins))
-                if unpriced.is_empty() =>
-            {
+            .collect::<Vec<_>>();
+        let mut problems: Vec<_> = origin.err().map(str::to_owned).into_iter().collect();
+        problems.extend(
+            worktrees
+                .is_none()
+                .then(|| "no worktrees in settings".to_owned()),
+        );
+        problems.extend(logs.is_none().then(|| "no logs in settings".to_owned()));
+        match (engines, origin, worktrees, logs) {
+            (Ok(engines), Ok(origin), Some(worktrees), Some(logs)) if unpriced.is_empty() => {
                 Ok(Self {
                     origin,
                     repositories,
@@ -2531,50 +2876,43 @@ impl<'a> Model<'a> {
                         .filter(|root| !root.as_os_str().is_empty())
                         .collect(),
                     logs,
-                    logins,
-                    command: args,
-                    runner_kit: serde_json::to_string(&settings.kit(
-                        &kit.harness,
-                        &kit.model,
-                        &kit.effort,
-                    ))
-                    .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
+                    engines,
                     direct: row.lane.adopts,
                 })
             }
-            (command, origin, worktrees, logs, logins) => {
-                let problems = [
-                    command
-                        .is_none()
-                        .then(|| format!("harness {} has no command in settings", kit.harness)),
-                    origin.err().map(str::to_owned),
-                    worktrees
-                        .is_none()
-                        .then(|| "no worktrees in settings".to_owned()),
-                    logs.is_none().then(|| "no logs in settings".to_owned()),
-                ];
-                Err(Error::Input(
-                    problems
-                        .into_iter()
-                        .flatten()
-                        .chain(logins.err().into_iter().flatten())
-                        .chain(unpriced)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ))
+            (engines, ..) => {
+                let engines = engines.err().unwrap_or_default();
+                let said = [engines.commands, problems, engines.accounts, unpriced];
+                Err(Error::Input(said.concat().join(", ")))
             }
         }
     }
 
-    fn accounts(&self) -> Vec<Account<'a>> {
-        self.logins.iter().map(|login| login.account()).collect()
+    fn engine_of(&self, lane: &str, view: &types::CardView) -> usize {
+        let models = self.engines.iter().map(|engine| engine.kit.model.as_str());
+        lanes::engine_of(models, lane, view)
+    }
+
+    /// Each engine's accounts, what this pass picked for it and whether a card waits for it.
+    fn waiting(&self, picked: &[Picked<'a>], held: &[(&str, usize)]) -> Vec<WaitingEngine<'a>> {
+        let engines = self.engines.iter().enumerate();
+        engines
+            .map(|(index, engine)| WaitingEngine {
+                listed: engine.logins.iter().map(|login| login.account()).collect(),
+                picked: picked
+                    .get(index)
+                    .and_then(Picked::login)
+                    .map(|login| login.account()),
+                held: held.iter().any(|(_, at)| *at == index),
+            })
+            .collect()
     }
 
     fn spawn(
         &self,
-        epoch: &Id,
+        (epoch, cm): (&Id, &Path),
         (lane, card): (&str, &str),
-        (launch, login, watch): (&Id, &Login<&str>, Watch),
+        (launch, engine, login, watch): (&Id, &Engine<&str>, &Login<&str>, Watch),
         clone: &Path,
         note: Option<&str>,
         history: &History,
@@ -2583,7 +2921,7 @@ impl<'a> Model<'a> {
         let status = setup::path(self.logs, launch);
         let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
         if self.repositories.is_none()
-            && let Err(error) = git::clone_into(clone, self.origin)
+            && let Err(error) = git::clone_into(clone, self.origin, None)
         {
             let outcome = Outcome::failed(Stage::BeforeClaim, &error);
             setup::publish(Some(&status), &outcome);
@@ -2592,7 +2930,7 @@ impl<'a> Model<'a> {
                 outcome,
             });
         }
-        let mut command = worker_command(epoch)?;
+        let mut command = worker_command(epoch, cm)?;
         command.arg("work");
         for log in history.pending(lane) {
             let path = std::path::absolute(log).map_err(|error| Error::io(log, error))?;
@@ -2610,7 +2948,8 @@ impl<'a> Model<'a> {
             Some(repositories) => {
                 let origins = CloneOrigins {
                     fallback: self.origin.to_owned(),
-                    repositories: repositories.clone(),
+                    repositories: repositories.origins.clone(),
+                    references: repositories.references.clone(),
                     base_repository: history.base_repository(card).map(str::to_owned),
                     ledger: self.ledger.map(str::to_owned),
                 };
@@ -2626,8 +2965,13 @@ impl<'a> Model<'a> {
         if let Some(note) = note {
             command.args(["--start-note", note]);
         }
+        let kit = serde_json::to_string(&engine.kit)
+            .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?;
+        command.args(["--runner-kit", &kit]);
+        if engine.also {
+            command.arg("--also-engine");
+        }
         command
-            .args(["--runner-kit", &self.runner_kit])
             .arg("--refusal")
             .arg(watch.argument()?)
             .arg("--setup-status")
@@ -2643,20 +2987,19 @@ impl<'a> Model<'a> {
                 card,
                 "--",
             ])
-            .args(&self.command);
+            .args(&engine.command);
         login.give(&mut command);
         detach(
             command,
             "cm work",
             self.logs,
             launch,
-            Some(&login.account().to_string()),
+            Some((&login.account().to_string(), &engine.kit)),
         )
     }
 }
 
-fn worker_command(epoch: &Id) -> Result<Spec, Error> {
-    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
+fn worker_command(epoch: &Id, cm: &Path) -> Result<Spec, Error> {
     let tokens = tokens::root()?;
     let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
     let mut command = Spec::new(cm);
@@ -2674,7 +3017,7 @@ fn detach(
     name: &str,
     logs: &Path,
     launch: &Id,
-    account: Option<&str>,
+    model: Option<(&str, &Kit)>,
 ) -> Result<Launch, Error> {
     let log_path = log_path(logs, launch);
     let log = OpenOptions::new()
@@ -2689,12 +3032,20 @@ fn detach(
         .map_err(|error| Error::io(&log_path, error.into()))?;
     let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
-    telemetry::runner_child(&mut command, account);
+    telemetry::runner_child(&mut command, model.map(|(account, _)| account));
     let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
         command: name.to_owned(),
         why: e.to_string(),
     })?;
-    tracing::info!(pid, log_path = ?log_path, "worker launched");
+    let kit = model.map(|(_, kit)| kit);
+    tracing::info!(
+        pid,
+        log_path = ?log_path,
+        harness = kit.map(|kit| kit.harness.as_str()),
+        model = kit.map(|kit| kit.model.as_str()),
+        effort = kit.map(|kit| kit.effort.as_str()),
+        "worker launched"
+    );
     Ok(Launch::Worker)
 }
 
@@ -2811,21 +3162,21 @@ async fn confirm_start(
 
 fn launch_worker(
     ctx: &Ctx,
-    epoch: &Id,
+    (epoch, cm): (&Id, &Path),
     (lane, card): (&str, &str),
     worker: Worker<'_>,
     (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
     scope: &Scope,
 ) -> Result<Launch, Error> {
-    let (model, login) = match worker {
+    let (model, engine, login) = match worker {
         Worker::Ship(Ship {
             source,
             logs,
             directs,
         }) => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
-            let mut command = worker_command(epoch)?;
+            let mut command = worker_command(epoch, cm)?;
             command
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
@@ -2845,10 +3196,20 @@ fn launch_worker(
                     started["checkout"] = serde_json::json!(dir);
                     format!("checkout={}", dir.display())
                 }
-                Source::Repositories { origins, checkout } => {
+                Source::Repositories {
+                    origins,
+                    references,
+                    checkout,
+                } => {
                     let arg = serde_json::to_string(origins)
                         .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
                     command.arg("--repositories").arg(arg);
+                    if !references.is_empty() {
+                        let arg = serde_json::to_string(references).map_err(|e| {
+                            Error::Input(format!("could not pass ship references: {e}"))
+                        })?;
+                        command.arg("--references").arg(arg);
+                    }
                     if let Some(dir) = checkout {
                         command.arg("--checkout").arg(dir);
                     }
@@ -2863,7 +3224,7 @@ fn launch_worker(
             }
             return Ok(worker);
         }
-        Worker::Model(model, login) => (model, login),
+        Worker::Model(model, engine, login) => (model, engine, login),
     };
     let clone = model.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
@@ -2873,9 +3234,14 @@ fn launch_worker(
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
     let worker = model.spawn(
-        epoch,
+        (epoch, cm),
         (lane, card),
-        (launch, login, refusals.watch(launch, login.account())),
+        (
+            launch,
+            engine,
+            login,
+            refusals.watch(launch, login.account()),
+        ),
         &clone,
         note,
         history,
@@ -2970,7 +3336,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
         let mapped = named("ledger = 'O/Trail'\n[repositories]\n'o/trail' = '/trail.git'\n");
-        assert!(matches!(mapped, Ok(Some(origins)) if origins.contains_key("o/trail")));
+        assert!(matches!(mapped, Ok(Some(named)) if named.origins.contains_key("o/trail")));
         let Err(said) = named(
             "ledger = 'o/missing'\n[repositories]\n'o/trail' = '/trail.git'\n'o/x' = 'relative'\n",
         ) else {
@@ -2981,10 +3347,15 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("repositories entry \"o/x\""), "{said}");
-        let Err(said) = named("ledger = 'o/trail'\n") else {
-            panic!("a ledger without [repositories] reads");
+        let Err(said) = named("ledger = 'o/trail'\n[references]\n'o/copied' = '/copy'\n") else {
+            panic!("a ledger and a reference without [repositories] read");
         };
-        assert!(said.contains("has no [repositories] entry"), "{said}");
+        for name in ["ledger \"o/trail\"", "references entry \"o/copied\""] {
+            assert!(
+                said.contains(&format!("{name} has no [repositories] entry")),
+                "{said}"
+            );
+        }
     }
 
     #[test]

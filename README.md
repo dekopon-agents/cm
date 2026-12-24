@@ -4,8 +4,10 @@
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`, else
-`api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
-key (`cm key new`, `cm token mint`, `cm token renew`) and read
+`api = "<url>"` in the user's `config.toml` (below). It must be `https://`: `http://` is taken only
+to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`, and such an
+address is never reached through a proxy, whatever `HTTP_PROXY` or `ALL_PROXY` says. Tokens are
+minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file. It reads
 only `min_client` from `/health`, so an API whose answer this binary cannot otherwise read still
@@ -141,7 +143,19 @@ cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain
 
 ## Changing an epoch's lanes
 
-Edit the epoch's lane table, merge it to `origin/main`, pull, then apply it:
+Edit the epoch's lane table or a template, rule or skill it names, and look at what its workers
+would be handed before you publish it:
+
+```sh
+cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/card-9.md
+```
+
+cm reads the table, the files it names and the card from the disk, committed or not, and writes
+nothing. A file the table names must be inside the table's checkout, by its own path. With the read token it follows that one card down that one lane and prints a line for each
+claim: the lane, the card, its kind, and the packet's size in bytes or `no packet`. `--json` has the
+packet texts. The card's `relies_on` must be empty.
+
+Then merge the table to `origin/main`, pull, and apply it:
 
 ```sh
 cm --epoch demo epoch apply epochs/demo.toml
@@ -164,12 +178,17 @@ A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none, and `cm card repin --behind` writes its own.
+the history. A swap, a model and `cm card first` take none, and `cm card repin --behind` writes
+its own.
 
 ```sh
 cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
 cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
 ```
+
+`cm card edit --card <card> --model <name>` changes which of its lane's models a waiting card names,
+and `--model default` takes the name off. It needs the admin token, and a re-pin puts back the model
+the card's file names.
 
 After pushing corrected card files, one command re-pins every planned work card whose file on
 `origin/main` differs from its pin:
@@ -252,7 +271,18 @@ cm claims first and selects the origin by repository as described below. Manual 
 reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
-under it in or out of turn. To retry a recorded launch, use the command printed when cm began
+under it in or out of turn. On a lane whose kit lists [several engines](#runner), `cm work --card A`
+reads A first and runs the engine A names. Without `--card` it runs the lane's first engine, and
+a head card that names another goes back with a message naming the card to give:
+
+```sh
+cm --epoch demo work --lane build --card A
+```
+
+If any of the lane's engines has no command or login in the settings, `cm work` names its harness
+and starts nothing. A command given after `--` still runs.
+
+To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
@@ -275,7 +305,12 @@ profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
 
-Harnesses read the packet from stdin.
+Harnesses read the packet from stdin. For a review of a pull request, cm adds the change
+after it: the diff against `origin/main` as fetched for the claim, then the touched files at
+the head, whole and line-numbered, under the 120,000-byte limit `cm review` has. If cm cannot
+build that text, for example because the diff alone is over the limit, the review runs on the
+packet alone and one line on stderr says why. `.cm/packet.md` never holds the addition.
+
 For a `codex exec` command without an explicit last-message option, cm sets
 `--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
 does not already specify a schema. An explicit last-message option or a wrapper can continue
@@ -364,8 +399,8 @@ Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
-process would release its locks.
+the holder and exits. Use `--refresh-from-brew` only on the standing loop. A named run keeps
+the version it started with, and replacing its process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -381,19 +416,83 @@ to its fallback origin and directories. Model lanes use either `codex-exec` or `
 For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
 `.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
-Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
-The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
-fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
-the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
-release's reported commit. It runs the release's `cm api check`, which compares the API
-document the release was built from with the live API's `/openapi.json` and refuses a
-release that cannot read every answer the API can send. It then replaces itself with a copy
-of that release using the same arguments. Running workers finish on their original version.
+A kit can list more engines in `also`, and a card can name one of their models:
 
-The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
-reload leaves the current version running. The loop logs the failure once and retries
-after later passes, even if the checkout already advanced. Without `--reload-from`
-the loop does no update checks.
+```toml
+kit = { harness = "claude-print", model = "claude-opus-5-6", effort = "high", also = [
+  { harness = "codex-exec", model = "example-model", effort = "high" },
+], recipe = { template = "worker", rules = [], skills = [] } }
+```
+
+On such a lane the loop reads each card before it starts it, which takes the `read` token, and
+starts it on the engine it names: that harness's command with that model and effort, on that
+harness's account. A card that names no model, a gate or bug card, and a model the lane doesn't
+list all run on the lane's first engine. A card whose engine's accounts are all held takes no
+slot, so the next card on the lane goes, and it starts once its own account has room, even while
+the first engine's is held. A card that can't be read waits for the next pass. Every engine needs
+its harness in `[harnesses]` and an account: a lane with one that lacks either starts nothing and
+is held as a fault that names the harness. `codex-exec` ignores `profile` and `profiles`, so a
+Claude lane needs nothing more for a Codex engine. If the card's model changes between that read
+and the claim, the worker runs nothing and gives the claim back as a setup failure, which spends
+no attempt. The next pass reads the card again.
+
+Each loop starts its workers from its own copy of cm, in `loops/<n>` under the epoch's runner
+state, so a `brew upgrade` or `brew cleanup` changes nothing for a loop that is running.
+Add `--refresh-from-brew` to have the loop follow releases. An epoch has one such loop on a
+machine, and its copies and the record of the last version that worked are always in
+`loops/refresh`:
+
+```sh
+brew install dekopon-agents/tap/cm
+cm run --loop --refresh-from-brew --every 60 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+Between passes, and no sooner than ten minutes after the last refresh, the loop runs `brew
+update`, then `brew upgrade` for `dekopon-agents/tap/cm` alone if the formula has a newer
+version than the loop runs. `brew update` also refreshes Homebrew itself and its other taps,
+and no other package is upgraded. The loop copies the installed binary into its folder and
+checks that the copy reports the formula's version and a commit. It then runs the copy's `cm
+api check`, which compares the API document the release was built from with the live API's
+`/openapi.json` and refuses a release that cannot read every answer the API can send, and the
+copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
+the copy, using the same arguments and the epoch it started with, even if the default epoch in
+your config has changed since. Running workers finish on the version they started with.
+
+`cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
+does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
+adjudicators, whose settings could start nothing. It starts no work, calls no API and writes
+nothing, so you can run it on an edited settings file too:
+
+```text
+cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
+```
+
+While that loop runs, a second one with the option for the same epoch is refused at start:
+
+```text
+cm: another loop with --refresh-from-brew already runs for demo on this machine: stop it first, or start this one without the option
+```
+
+Workers of a stopped loop do not count, so a restart need not wait for them.
+
+A restarted loop runs the version its launcher names. If that is not the last one that finished a
+pass here, the loop first checks it as a refresh does, against the version Homebrew installed it
+as, and goes back to the last that worked if it is refused. A release that refuses an argument goes
+back the same way. If the record of that version, or its file, cannot be read, a refused release
+stops the start instead.
+
+The loop needs `brew` on its `PATH`, and no checkout or compiler. The running version stays when:
+
+- the formula is pinned (the loop never unpins it) or its version is not newer
+- Homebrew's `cm` came from another formula
+- the new binary fails a check, refuses the loop's arguments, settings or lanes, or does not start
+- Homebrew is missing, fails, holds its lock for another process or does not answer in time
+
+`cm run: keeping cm …` gives the reason once, until it changes, and the loop tries again at the
+next refresh. `cm run: running cm …` and `cm run: handing over from cm … to cm …` name each
+version, its commit and the file it came from. To go back, start the loop without the option.
+Loops of different epochs can share one Homebrew: one upgrades, and the others copy what it
+installed.
 
 ```toml
 ledger = "owner/card-files"
@@ -409,7 +508,10 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
-"owner/card-files" = "/path/to/card-files.git"
+"owner/card-files" = "https://forge.example/owner/card-files.git"
+
+[references]
+"owner/card-files" = "/path/to/card-files-checkout"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -452,6 +554,9 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
+When the queue drops a pull request because a required check timed out or was cancelled,
+and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
+both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -480,9 +585,9 @@ force to origin's one URL (once more if main moved), and waits up to
 based on another branch lands nothing. A workflow with no run after five minutes counts
 as passed, since its path filters matched nothing. When the runs pass and the forge's
 own main holds the commit, the pull request is closed with a comment naming it. A red
-run lands a revert as a new commit and sends the card back with the run's id; a
-cancelled run asks instead. Each commit is noted on the ship card before its push, so a
-rerun after a crash never lands twice.
+run lands a revert as a new commit and ends the gate in `conflict`, naming the run and the
+revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
+on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
 Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
@@ -509,6 +614,15 @@ Use an absolute local path or a network address for each origin. Each model lane
 one entry per repository. With the table present, use Git's credential helpers or SSH keys
 for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
+
+If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
+on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
+loop's workers and ships clone that origin, or a preflight reads the ledger from it, they take
+the objects the copy holds from there and the rest from the origin. The new clone keeps its own
+objects, so the copy can change or go away. The commit still comes from the origin, so an old
+copy only saves less time. If the path holds no repository Git can use, such as a missing or
+shallow one, the clone is an ordinary one. Manual starts do not use these entries.
+
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
@@ -527,7 +641,7 @@ Each pass starts the lane's workers on the first account with room: one below bo
 unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
 room does it use the first account a live `push_through` lets start. A later account's gauge is
 read only when every earlier one is held or needs a push-through. If the account runs out during
-a pass, the lane's starts end there and the next pass picks again. A running worker is never
+a pass, its engine's starts end there and the next pass picks again. A running worker is never
 moved. Every name in the list must be one `profile` accepts. An empty list, a name given twice,
 a missing directory, or both keys together stop that lane alone.
 
@@ -569,8 +683,8 @@ It needs no cm token, epoch, API or lane table. By default only the limits apply
 Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
-`cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
-It records pass starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
+`cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
+It records pass starts and durations, each worker's PID, log path, harness, model and effort, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
@@ -582,7 +696,8 @@ resets and error wording do not. A worker launch, a pass with no claimable cards
 the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 A lane with several `profiles` is held only when every one of them is, and its one line gives
-each account's own reason. A change of window, account or cause for any of them says it again.
+each account's own reason. A lane of several engines is also reported held when a card waits for
+an engine whose accounts all are, though its other cards go on. A change of window, account or cause for any of them says it again.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
 failed read once until it succeeds. It remembers the previous lane holds across
@@ -638,6 +753,11 @@ The loop logs one owner note when an override starts standing in and one when it
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target.
+
+If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
+cm removes what that try left and clones once more without `[references]`. A second failure
+gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
+those starts, with Git's error in the setup record, until you remove its `[references]` line.
 
 Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
 If `repo` maps to a different origin from the lane's, the worker clones that origin and
@@ -768,8 +888,9 @@ floor = "semver-floor"           # default CI artifact name
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
+also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
-owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
+owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards, and to read cards from
 ```
 
 Two assets in the same repository (such as `cm` and `cm-ci`) need distinct workflows,
@@ -791,17 +912,23 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
 commits down. A card counts once for its commit on that line after the source: a pull request's
-merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
-a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
-line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+merge commit when the head branch starts with `card_prefix` or a prefix in `also_counts`, or a
+direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
+commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
+ride along in the release.
 When configured, the chart takes the next patch of the newest chart tag.
+
+`also_counts` names more branches whose merged pull requests count as a card's do. With
+`every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
+released at once. Left out, only cards count.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
 With `paths`:
 
-- Only cards whose commit changes a selected path count.
+- Only cards whose commit changes a selected path count. A pull request from an `also_counts` branch
+  has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
@@ -810,7 +937,8 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` refuses settings that have it, at startup.
+A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
+loop's cm before adding either.
 
 Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
@@ -872,16 +1000,21 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   included, and no later version has succeeded. A later tag the loop did not cut counts
   once every job in `jobs` passed for it;
 - as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
-  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
-  has nothing to do.
+  hours. A `[release]` table the loop refuses is such an error, and so is a `release.json` that
+  does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
+  as a file that is not TOML, and a lanes file that does not read are only logged: they do not
+  start the two hours. A row still counting cards has nothing to do;
+- as `waiting`, at once, while its deploy waits for a person to merge the pull request
+  ([below](#config-a-release-needs)).
 
-Both are kept across a restart and a handoff to a newer cm.
+All are kept across a restart and a handoff to a newer cm.
 
 #### Deploying each release
 
 With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
-ready, as soon as it is, with no one approving it. It says the release is deployed only once the new
-version is the one serving; otherwise it names the step that failed and what it saw.
+ready, as soon as it is, with no one approving it, unless it carries
+[config a person must merge](#config-a-release-needs). It says the release is deployed only once
+the new version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
 [release.dekopon.deploy]
@@ -898,6 +1031,7 @@ argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
 argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
 store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
+config_free = ["apps/example/policy/"]   # optional: config here merges without a person
 
 [release.dekopon.deploy.client]    # optional: wait for a client that reads this release
 row = "example-client"             # another [release.<name>] in these settings
@@ -932,12 +1066,14 @@ form too, so take the whole `deploy` table out before moving a loop from one to 
 it back in the new form once the loop runs the new cm.
 
 The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
-or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
+or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and, for
+[config](#config-a-release-needs), `config` or `revert`. It names
 its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
 head, waits for the pull request and its `render_check` on its head, dispatches `update` first
 if `main` moved, then `merge` at the head. A run of the same dispatch already made, or any run
 queued or running for the branch, is followed instead of dispatching. A failed render check (a
-release that needs a config change in the deploy repository) stops the deploy there.
+release that needs a config change no card named) stops the deploy there. When a person merges the
+pull request first, at any head, the loop goes on to the live check of that merge.
 
 With a `client` table, a deploy opens nothing until a released client can read what it would serve.
 Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
@@ -1014,7 +1150,9 @@ once. The outcome is one line in the log, posted to the release's webhook.
 A failed live check puts the previous release back by itself, and the owner is told after: the
 release whose pin lines the deploy's merge replaced, read from the pin file at the merge's first
 parent. The loop dispatches `open` and then `merge` of it with `rollback = true`, on the branch
-its own pins name, and runs the same live check on the rollback's merge commit. It opens nothing:
+its own pins name, and runs the same live check on the rollback's merge commit. When the failed
+deploy carried config, both dispatches have `revert` set to its merge commit, and nobody is waited
+for, whatever files that changes. It opens nothing:
 
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
@@ -1032,6 +1170,45 @@ A rollback that fails, before its merge or at its live check, is not tried again
 is deployed for that release. A release that was rolled back is never deployed again; the next
 release supersedes it. The one line posted names the failed release and step, the release put back,
 the rollback's live check result and both merge commits.
+
+##### Config a release needs
+
+A card whose change needs config in the deploy repository, such as a grant for a new command, says so
+with one line in its file's body, naming a branch of that repository:
+
+```text
+Deploy config: config/new-command
+```
+
+Before it opens a deploy, the loop finds the cards that landed after the release the pin file on
+`main` names, up to the release it deploys, reverted ones left out. So a release that was never
+deployed leaves no config behind. A merge that counts only by `also_counts` is no card's. The loop
+fetches the card files' repository and reads each card's file on its `main`: `<card>.md` in the folder beside `owner_cards` named as the epoch in the card's branch
+(`<card_prefix><epoch>/<card>`), else in `owner_cards` itself. A branch that isn't there, a card file
+that cannot be read, or a pin file with no one line that names a release holds the deploy with nothing
+opened. The log line names each card it waits for, and the loop looks again next pass. After two hours
+the hold is a stalled deploy. Without `owner_cards` the loop reads no card, and logs that.
+
+The workflow takes two more inputs. Each is sent only when there is something in it, with all three
+actions of its deploy, so a workflow must declare them before a card names a branch:
+
+- `config`: a JSON list of branches, in the order their cards landed. `open` and `update` merge them
+  into the deploy branch beside the pin lines, and fail without pushing on a conflict. `merge` checks
+  that the pull request changes nothing but the pin lines and what these branches change.
+- `revert`: a commit, only with `rollback = true` and in place of `config`. `open` and `update` make
+  the deploy branch from the revert of that commit, which puts back the pins and the config together,
+  and fail without pushing on a conflict. `lines` are the pin lines the revert must leave. `merge`
+  checks that the pull request is that revert.
+
+The workflow must merge by squash: a plain revert refuses a merge commit, and config merged as one and
+reverted does not come along the next time its branch is merged.
+
+`config_free` lists path prefixes. When a deploy carries config and its pull request changes a file
+that is neither the pin file nor under one of them, the loop does not merge it. A renamed file counts
+under both names. The deploy waits with its render check green, listed as `waiting` with those files,
+until a person merges the pull request, also by squash. The loop then goes on to the live check. A
+person who closes it instead ends the deploy as failed. With no list, every config change waits. A cm
+older than `config_free` refuses settings that have it.
 
 ### Spend
 
@@ -1141,7 +1318,9 @@ Drafts carry a check ID without a launch.
   or cutoff. It does not imply the server received a report.
 
 `cm spend attempts --json` returns one row per start with the available identities,
-generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
+generation, pins and SHA-256 of the packet. `added_bytes` counts what cm sent on stdin
+after the packet: 0 when nothing, null in a record from before cm kept the count.
+Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
 turn or the only unambiguous turn. Unknown or conflicting fields stay null.
@@ -1182,8 +1361,9 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   Each loop also reports its spend limit and each account held after two failed
   gauge reads. A live override below the ceiling clears that hold. The watch
   uses these reports without checking gauges itself.
-- A loop's release or deploy that failed, or has stood still for two hours, wakes
-  once with `kind=release`, the row, the version and the step or error.
+- A loop's release or deploy that failed, has stood still for two hours, or waits for
+  a person to merge its pull request wakes once with `kind=release`, the row, the
+  version and the step, error or files.
 - Five consecutive failed API calls across epochs wake with the last error.
   The watch reports that outage once. It can report another after a successful
   poll of any epoch involved in those five failures.
@@ -1249,11 +1429,15 @@ moved, cm pushes once more. If it moved again, nothing is registered: run the co
 
 Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
 `<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
-lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
+lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`. `cm child`
+and `cm card create` both refuse a file whose first body line starting `Importance:` gives none of
+`must hold`, `should work`, `cheap guard` and `curiosity`. No such line means `should work`, and
+only the owner gives `must hold`.
 
 If the push lands and the registration doesn't, cm prints the commit. Run the command again with
 `--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
-a file on main is never edited. `--at` registers any file a commit on origin's main holds.
+a file on main is never edited. `--at` registers any file a commit on origin's main holds,
+its `Importance:` line alone checked.
 
 ### A card line refused twice
 
@@ -1319,6 +1503,12 @@ it, is working, submitted, or planned with an earlier submission; a bug, which c
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
 
+A stopped card goes on by force, with the admin token and a reason:
+
+- `cm force --card <card> resume --reason "…"` sends it back to its builder for another round.
+- `cm force --card <card> continue --reason "…"` sends its last submission in again as it
+  stands, with an accept supplied for each review that refused it.
+
 ### Traces
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
@@ -1340,7 +1530,7 @@ The headers file holds one `Name=value` header per line and its mode must be at 
 cm skips blank lines, trims whitespace around the name and value, and keeps the last value
 for each name (case insensitive). Everything after the first `=` is part of the value.
 A bad line or a wider mode stops the loop at startup. The error names the file and each
-bad line without printing values. The loop reads `[telemetry]` at startup and on reload.
+bad line without printing values. The loop reads `[telemetry]` at startup and at a handoff.
 Workers receive the endpoint and file path and read the file again. If it has become
 unusable, the worker reports the error and continues without traces.
 
@@ -1358,7 +1548,7 @@ Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set erro
 status and `error.type` without including the worker's response. A worker can fail
 with `preparation_failed` and still release the claim successfully. A failed send
 sets `report_failed` on the report span. Configured workers
-record `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
+record `cm.harness`, `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
 `cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
 Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
@@ -1632,7 +1822,10 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
 private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
+workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
+standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so
