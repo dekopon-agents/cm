@@ -13,6 +13,7 @@ use crate::api::types::{Logged, VerbWord};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::setup::{self, Alert, Outcome, Stage};
+use crate::worktree::MERGE;
 
 const HOLD: u32 = 3;
 const ALERT: u32 = 10;
@@ -282,6 +283,32 @@ impl History {
                         "cm run: cannot write {}: {error}",
                         marker.display()
                     ),
+                }
+            }
+        }
+    }
+
+    /// Logs the line each merge worker left since the last pass, and takes it, so that no
+    /// later pass or loop logs it again.
+    pub(super) fn log_merges(&self) {
+        let mut dirs = BTreeMap::new();
+        for start in (self.starts.values()).filter(|start| same(&start.lane, MERGE)) {
+            let launch = start.launch.as_str();
+            for dir in self.logs(start, &mut dirs) {
+                let path = setup::merge_line(&setup::path(dir, &start.launch));
+                let taken = setup::read::<String>(&path).and_then(|line| {
+                    let Some((_, line)) = line else {
+                        return Ok(());
+                    };
+                    tracing::info!(lane = MERGE, launch, "cm run: merge: {line}");
+                    fs::remove_file(&path).map_err(|error| Error::io(&path, error))
+                });
+                if let Err(error) = taken {
+                    super::logging::diagnostic!(
+                        lane = MERGE,
+                        launch = launch,
+                        "cm run: cannot take a merge worker's line: {error}"
+                    );
                 }
             }
         }

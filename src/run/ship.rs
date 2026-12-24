@@ -13,7 +13,8 @@ mod direct;
 mod machine;
 
 pub(crate) use direct::Directs;
-pub(super) use direct::{Merged, commit_tree, merged};
+pub(super) use direct::merged;
+pub(crate) use direct::{Merged, commit_tree, merged_with};
 pub(crate) use machine::machine_wait;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +75,7 @@ impl From<Failed> for Halt {
 
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
-const CONFLICT: &str = "conflicts with the base";
+pub(crate) const CONFLICT: &str = "conflicts with the base";
 /// Why a check gate sends back a head whose checks have not all passed: GitHub starts no
 /// `pull_request` run while the pull request conflicts.
 const UNRUNNABLE: &str = "conflicts with the base, so its checks can't run";
@@ -212,9 +213,12 @@ fn note(text: &str) -> Note<'_> {
     }
 }
 
+/// How many minutes a pass waits for a pull request's checks and the queue.
+pub(crate) const MINUTES: u32 = 120;
+
 /// How long a minute of the pass is. Only a debug build, which the tests run, reads
 /// `CM_SHIP_MINUTE_MS`, so a test reaches the end of two hours.
-fn minute() -> Duration {
+pub(crate) fn minute() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("CM_SHIP_MINUTE_MS")
         .ok()
@@ -459,7 +463,7 @@ impl<'a> Pass<'a> {
     ) -> Result<Self, Error> {
         let minute = minute();
         let start = Instant::now();
-        let deadline = start + minute * 120;
+        let deadline = start + minute * MINUTES;
         let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
         let asked: Vec<u64> = (view.history.iter())
             .filter_map(|row| match &row.event {

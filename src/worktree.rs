@@ -958,11 +958,13 @@ pub(crate) fn draft_checkout(dir: &Path, origin: &str, base: Option<&Oid>) -> Re
     Ok(commit)
 }
 
-/// Step 4: `.cm/` after the checkout, ignored through `info/exclude`, holding the
-/// packet, the result's schema and the claim, and no result from an earlier run. Every
-/// worktree of the clone reads that file, so its line is `/.cm/`, anchored: the `.cm/` an
-/// earlier cm wrote hides new files under a repository's own `.cm/` folders, and is replaced,
-/// every other line kept, by a rename, so no Git reading the file sees it part written.
+/// Step 4: `.cm/` after the checkout, holding the packet, the result's schema and the claim,
+/// and no result from an earlier run. Git ignores it through `info/exclude`, and through a
+/// `.gitignore` of its own, since a repository's outranks `info/exclude` and a merge can bring
+/// one in. Every worktree of the clone reads `info/exclude`, so its line is `/.cm/`, anchored:
+/// the `.cm/` an earlier cm wrote hides new files under a repository's own `.cm/` folders, and
+/// is replaced, every other line kept, by a rename, so no Git reading the file sees it part
+/// written.
 pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> {
     lay_out_packet(dir, file.card_kind, packet)?;
     // Last, since a claim skips the setup when this file names it.
@@ -999,17 +1001,19 @@ pub(crate) fn lay_out_packet(dir: &Path, kind: CardKind, packet: &str) -> Result
         std::fs::write(&fresh, kept).map_err(|e| Error::io(&fresh, e))?;
         std::fs::rename(&fresh, &exclude).map_err(|e| Error::io(&exclude, e))?;
     }
-    if !crate::git::ignored(dir, ".cm")? {
-        return Err(Error::Input(
-            "Git does not ignore .cm/ after info/exclude names it".to_owned(),
-        ));
-    }
     let cm = dir.join(".cm");
     std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
     let put = |name: &str, text: String| {
         let path = dir.join(name);
         std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
     };
+    // The deepest `.gitignore` decides, so none of the repository's can show these files.
+    put(".cm/.gitignore", "*\n".to_owned())?;
+    if !crate::git::ignored(dir, ".cm")? {
+        return Err(Error::Input(
+            "Git does not ignore .cm/ after its own .gitignore names all of it".to_owned(),
+        ));
+    }
     put(PACKET, packet.to_owned())?;
     put(SCHEMA, pretty(&crate::harness::schema(kind))?)?;
     let result = dir.join(RESULT);
@@ -1034,6 +1038,20 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
     git(dir, &["add", "--all"])?;
     git(dir, &["commit", "--quiet", "-m", message])?;
     Ok(true)
+}
+
+/// Before a push of `head`: no commit beyond main's `tip` holds a file cm laid out for the
+/// claim. Git ignores them, but `git add --force` takes them, and a push can't be undone.
+pub(crate) fn unleaked(dir: &Path, tip: &Oid, head: &Oid) -> Result<(), Error> {
+    let range = format!("{tip}..{head}");
+    let mut args = vec!["rev-list", "--full-history", &range, "--"];
+    args.extend([CLAIM, PACKET, SCHEMA, RESULT, UNSENT]);
+    match git(dir, &args)?.lines().next() {
+        None => Ok(()),
+        Some(commit) => Err(Error::Input(format!(
+            "commit {commit} holds the claim's own files from .cm/, which are never pushed: nothing was"
+        ))),
+    }
 }
 
 /// The one form of the diff a patch id is taken of: plumbing, so no `diff.*` display key,
@@ -1313,6 +1331,17 @@ struct Described {
     pull: Pull,
     title: String,
     body: String,
+}
+
+/// The title and body of the card's pull request, by the number it adopts or its branch.
+pub(crate) fn described(dir: &Path, target: &Target) -> Result<(String, String), Error> {
+    let repo = forge_repo(dir)?.shown;
+    let number = target.pull.map(|number| number.to_string());
+    let which = number.as_deref().unwrap_or(&target.branch);
+    let fields = format!("{PULL_FIELDS},title,body");
+    let args = ["pr", "view", which, "-R", &repo, "--json", &fields];
+    let read: Described = pulls(&gh(dir, Class::Local, &args)?, "pr view")?;
+    Ok((read.title, read.body))
 }
 
 /// After the push: the existing pull request or one opened now, accepted from one

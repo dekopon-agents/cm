@@ -1,7 +1,7 @@
 //! Merge work starts in the loop, against an existing conflicting pull request.
 use super::*;
 
-const BRANCH: &str = "card/demo/card-1";
+pub(super) const BRANCH: &str = "card/demo/card-1";
 pub(super) const FORGE: &str = r#"
 set -eu
 echo "$*" >> "$HOME/gh.log"
@@ -41,34 +41,51 @@ printf '{"summary":"Resolve the conflict"}' > .cm/result.json
 pub(super) struct Scene {
     pub(super) rig: Rig,
     pub(super) accepted: String,
-    main: String,
+    pub(super) main: String,
+    /// What the API shows of the card. With none, a card with no history.
+    pub(super) view: Option<Value>,
 }
 
-struct Attempt {
-    tree: PathBuf,
-    log: String,
-    reports: Vec<Request>,
+pub(super) struct Attempt {
+    pub(super) tree: PathBuf,
+    pub(super) log: String,
+    pub(super) reports: Vec<Request>,
+    pub(super) notes: Vec<String>,
+    /// What the loop said of the merge.
+    pub(super) said: Vec<String>,
 }
 
 impl Attempt {
-    fn report(&self, route: &str) -> Value {
+    pub(super) fn report(&self, route: &str) -> Value {
         assert_eq!(self.reports.len(), 1, "{}", self.log);
         assert!(self.reports[0].path.ends_with(route), "{}", self.log);
         self.reports[0].json()
     }
 
-    fn submitted(&self) -> Value {
+    /// What the clone's own `HEAD`, the agent's work, was submitted as.
+    pub(super) fn submitted(&self) -> Value {
+        let revision = self.revision();
+        assert_eq!(revision["head"], sh(&self.tree, &["rev-parse", "HEAD"]));
+        revision
+    }
+
+    pub(super) fn revision(&self) -> Value {
         let body = self.report("/result");
         assert_eq!(body["kind"], "submission");
         let revision = &body["revision"];
         assert_eq!(revision["pull"], "https://forge.example.invalid/o/r/pull/1");
-        assert_eq!(revision["head"], sh(&self.tree, &["rev-parse", "HEAD"]));
         revision.clone()
     }
 }
 
 impl Scene {
     pub(super) fn new() -> Self {
+        Self::of("source", ["from the origin\n", "reviewed\n", "upstream\n"])
+    }
+
+    /// A change to `file` that a reviewer accepted, and another on main since: the file before
+    /// both, and as each left it.
+    pub(super) fn of(file: &str, [before, reviewed, upstream]: [&str; 3]) -> Self {
         let rig = Rig::new();
         rig.configure(&[
             ("merge", "codex-exec", "model-a", "high"),
@@ -76,17 +93,19 @@ impl Scene {
         ]);
         tool(&rig.path("bin"), "gh", FORGE);
         let work = rig.path("work");
+        commit(&work, &[(file, before)], "before both");
         sh(&work, &["checkout", "-qb", BRANCH]);
-        fs::write(work.join("source"), "reviewed\n").unwrap();
+        fs::write(work.join(file), reviewed).unwrap();
         sh(&work, &["commit", "-qam", "reviewed change"]);
         sh(&work, &["push", "-q", "origin", BRANCH]);
         let accepted = sh(&work, &["rev-parse", "HEAD"]);
         sh(&work, &["checkout", "-q", "main"]);
-        let main = commit(&work, &[("source", "upstream\n")], "upstream change");
+        let main = commit(&work, &[(file, upstream)], "upstream change");
         Self {
             rig,
             accepted,
             main,
+            view: None,
         }
     }
 
@@ -129,6 +148,10 @@ impl Scene {
         let mut claim = repositories::reply("card-1", "work", Some(target), None);
         claim["generation"] = json!(generation);
         let root = rig.path(&format!("trees/{lane_name}"));
+        let view = (self.view.clone()).unwrap_or_else(|| mergiraf::seen(Vec::new(), &[]));
+        let merges = lane_name == "merge";
+        let unread = env.contains(&("CARD", "unread"));
+        let refuse = env.contains(&("REFUSE", "yes"));
         let no_base = env.contains(&("NO_BASE", "yes"));
         let card = no_base.then(|| repositories::filed(rig, "card-1", "o/r"));
         let api = StandIn::start(move |req, _| {
@@ -152,13 +175,24 @@ impl Scene {
                 assert!(!root.join(body["launch"].as_str().unwrap()).exists());
                 return (200, claim.to_string());
             }
+            if req.path.ends_with("/notes") {
+                let receipt = json!({"kind": "noted", "card": "card-1"});
+                let noted = json!({"repeated": false, "receipt": receipt, "opened": []});
+                return (200, noted.to_string());
+            }
+            if refuse && req.path.ends_with("/result") {
+                return (409, problem("claim_closed", "the claim is closed"));
+            }
+            if merges && !unread && req.path.ends_with("/cards/card-1") {
+                return (200, view.to_string());
+            }
             service.answer(req)
         });
         let mut command = rig.cmd(&api);
         command
             .env("ACCEPTED", &self.accepted)
             .envs(env.iter().copied());
-        let runner = rig.run_with(command, "60");
+        let runner = rig.run_with(command, if self.view.is_some() { "1" } else { "60" });
         let claims = calls(&api, "/claims", 1);
         let launch = claims[0].json()["launch"].as_str().unwrap().to_owned();
         let tree = rig.path(&format!("trees/{lane_name}/{launch}"));
@@ -170,22 +204,38 @@ impl Scene {
             Err(fs::TryLockError::WouldBlock) => None,
             Err(fs::TryLockError::Error(error)) => panic!("worker log: {error}"),
         });
-        runner.stop();
+        let line = log.with_extension("setup.merge");
+        until(|| (!line.exists()).then_some(()));
+        let (_, stderr) = text(&runner.stop());
+        let said = run_lines(&stderr)
+            .filter_map(|line| line.strip_prefix("cm run: merge: "))
+            .map(|line| line.split(" lane=").next().unwrap())
+            .map(str::to_owned)
+            .collect();
         let log = fs::read_to_string(log).unwrap();
         assert_eq!(
             requests(&api, "/claims").len(),
             1 + usize::from(no_base),
             "{log}"
         );
-        let reports = api
+        let (notes, reports): (Vec<_>, Vec<_>) = api
             .requests()
             .into_iter()
             .filter(|r| r.path.contains("/claims/"))
+            .partition(|r| r.path.ends_with("/notes"));
+        let notes = (notes.iter())
+            .map(|r| r.json()["note"].as_str().unwrap().to_owned())
             .collect();
-        Attempt { tree, log, reports }
+        Attempt {
+            tree,
+            log,
+            reports,
+            notes,
+            said,
+        }
     }
 
-    fn merge(&self, generation: u64, script: &str, env: &[(&str, &str)]) -> Attempt {
+    pub(super) fn merge(&self, generation: u64, script: &str, env: &[(&str, &str)]) -> Attempt {
         self.attempt("merge", generation, script, env)
     }
 }
