@@ -1931,7 +1931,7 @@ version, checks it and puts it on `PATH` with:
 ```yaml
 - name: Install cm-ci
   env:
-    CM_CI_VERSION: 0.1.0
+    CM_CI_VERSION: 0.2.0
   run: |
     archive="cm-ci-$CM_CI_VERSION-$(uname -m)-unknown-linux-musl"
     base="https://github.com/dekopon-agents/cm/releases/download/cm-ci-$CM_CI_VERSION"
@@ -1945,3 +1945,16 @@ version, checks it and puts it on `PATH` with:
 
 To check the provenance too, add `gh attestation verify "$archive.tar.gz" --repo
 dekopon-agents/cm` after the checksum, with `GH_TOKEN: ${{ github.token }}` in `env`.
+
+A release that publishes to crates.io runs this before it tags anything:
+
+```sh
+cm-ci crate-names .github/release-crates.txt
+```
+
+The file lists the crates, one name a line, with `#` comments. Trusted Publishing can't create a
+crate, so a new name has to be on crates.io first. The command asks crates.io for each name and
+exits 0 when all exist. It exits 1 when one is missing, and names it: its owner publishes it once
+by hand, then adds its trusted publisher. It also exits 1, and says so, when crates.io gives no
+answer after three tries, and exits 2 when the file can't be read or isn't a list of names. It
+needs no login, and can't see a crate that exists but has no trusted publisher.
