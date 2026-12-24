@@ -34,6 +34,7 @@ use crate::plan::{call, with};
 use crate::spawn::Class;
 
 mod above;
+mod condition;
 mod deploy;
 mod paths;
 mod state;
@@ -120,8 +121,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
         problems.push("Move the bare [release] table under [release.<name>].".to_owned());
         return Vec::new();
     }
+    let rows: BTreeSet<String> = table.keys().cloned().collect();
     let mut entries: Vec<Release> = Vec::new();
-    for (name, value) in table {
+    for (name, mut value) in table {
         if name.is_empty()
             || !name
                 .bytes()
@@ -130,6 +132,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
             problems.push(format!(
                 "invalid release name {name:?}: use lowercase letters, digits and '-'"
             ));
+        }
+        if let Some(deploy) = value.get_mut("deploy").and_then(toml::Value::as_table_mut) {
+            problems.extend(deploy::retired(&name, deploy));
         }
         let mut s = match value.try_into::<Release>() {
             Ok(s) => s,
@@ -141,6 +146,9 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
                 continue;
             }
         };
+        if let Some(deploy) = &s.deploy {
+            problems.extend(deploy.problems(&name, &rows));
+        }
         for other in entries
             .iter()
             .filter(|o| o.repository.eq_ignore_ascii_case(&s.repository))
@@ -802,6 +810,12 @@ enum Tags {
 }
 
 impl Tags {
+    fn core(&self) -> &str {
+        match self {
+            Self::Core([core]) | Self::WithChart([core, _]) => core,
+        }
+    }
+
     fn names(&self) -> &[String] {
         match self {
             Self::Core(tags) => tags,
@@ -1731,6 +1745,13 @@ struct Store<'a> {
     kept: Kept,
 }
 
+impl Kept {
+    /// The tags of the newest release that was ready: only a release ends with its tags.
+    fn ready(&self) -> Option<&Tags> {
+        self.ended.iter().rev().find_map(|e| e.tags.as_ref())
+    }
+}
+
 impl Store<'_> {
     fn save(&mut self) -> Result<(), Problem> {
         self.file
@@ -1949,11 +1970,20 @@ impl Releaser {
         };
         let mut deploy_report = None;
         if let Some(file) = &mut files.deploys {
-            // The newest release that was ready: only a release ends with its tags.
-            let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
-            let pass = self
-                .deployer
-                .pass(tick, epoch, settings, dir, released, file);
+            let kept = store.kept;
+            let newest = deploy::Newest {
+                released: kept.ready(),
+                client: (settings.deploy.as_ref())
+                    .and_then(deploy::Settings::client_row)
+                    .and_then(|row| files.releases.get(row))
+                    .and_then(|row| {
+                        Some(deploy::Tagged {
+                            repository: &row.repository,
+                            tag: row.ready()?.core(),
+                        })
+                    }),
+            };
+            let pass = self.deployer.pass(tick, epoch, settings, dir, newest, file);
             deploy_report = pass.await;
         }
         Row {
@@ -2643,6 +2673,7 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
         file: git::publish(&draft)?,
+        follows: None,
         lane: "owner".to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
