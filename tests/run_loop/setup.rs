@@ -879,7 +879,9 @@ esac
 
 #[test]
 fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
-    for (site, cause) in [("clone", "git clone"), ("fetch", "fixture-fetch-failure")] {
+    // The clone is the one made after the API asks for a base.
+    let clone = "could not prepare repository o/r from \"git@github.com:o/r.git\": git clone";
+    for (site, cause) in [("clone", clone), ("fetch", "fixture-fetch-failure")] {
         let rig = Rig::new();
         let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
         let mut history = state.events.clone();

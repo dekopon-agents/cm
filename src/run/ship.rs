@@ -386,8 +386,8 @@ pub(super) async fn run(
             )));
         }
     };
-    // Resolve the claim before reading notes or contacting the forge. A mapped
-    // origin can be a local mirror whose path does not end in owner/repository.
+    // Resolve the claim before reading notes or contacting the forge. An exception in the
+    // settings can be a local mirror whose path does not end in owner/repository.
     let Some(target) = &claimed.target else {
         return Ok(End::Release("the claim names no repository".into()));
     };

@@ -548,14 +548,17 @@ impl Api {
             p if p.ends_with("/faults") || p.ends_with("/stalls") => {
                 json!({"repeated": false, "receipt": {"kind": "filed", "bug": "bug-1"}, "opened": []})
             }
-            // A review of a commit reads its own card.
-            p if p.starts_with("/v1/epochs/demo/cards/") && req.method == "GET" => {
-                let card = p.rsplit('/').next().unwrap();
-                repositories::review_view(card, json!({"kind": "commit", "commit": self.base}))
-            }
             _ => return (404, problem("no_path", "no such route")),
         };
         (200, body.to_string())
+    }
+
+    /// The answer to a review of a commit reading its own card. Only a stand-in that gives such
+    /// a claim uses it: to any other, a card's read is a route it does not have.
+    fn reviewed(&self, req: &Request) -> Option<(u16, String)> {
+        let card = req.path.strip_prefix("/v1/epochs/demo/cards/")?;
+        let read = json!({"kind": "commit", "commit": self.base});
+        Some((200, repositories::review_view(card, read).to_string()))
     }
 }
 
@@ -1277,6 +1280,11 @@ printf '%s' '{answer}' > .cm/result.json
             }
             if req.path.ends_with("/claim-card-1/release") {
                 released.set(true);
+            }
+            if kind == "review"
+                && let Some(card) = api.reviewed(req)
+            {
+                return card;
             }
             if req.path.ends_with("/claim-retry/result") {
                 return (

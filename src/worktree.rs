@@ -242,7 +242,7 @@ impl Checkout {
     pub(crate) fn needs_origin(&self) -> Result<bool, Error> {
         match self {
             Self::Missing(_) | Self::Default => Ok(true),
-            // A lost reply can leave the fallback clone awaiting its target.
+            // A lost reply can leave a clone awaiting its target.
             Self::Existing(dir) => pending_checkout(dir),
         }
     }

@@ -1460,7 +1460,7 @@ async fn take(
             target: claimed.target.clone(),
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
-            // A retry can find the mapped clone before its claim file was written.
+            // A retry can find the clone before its claim file was written.
             preflight_at_tip: (claimed_before_clone || (manual && pending && claimed.repeated))
                 && claimed.card_kind == CardKind::Preflight
                 && claimed
@@ -1476,7 +1476,7 @@ async fn take(
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
         }
-        // Verify both an interrupted mapped clone and a no_base fallback
+        // Verify both an interrupted clone and one made for a client base,
         // whose claim may have reached the API before its reply was lost.
         let cloned = match mode {
             Take::ConfiguredWorker { plan, .. } if !already_laid => match &plan.clone {
