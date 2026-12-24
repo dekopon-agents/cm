@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 
 const YIELD: &str = "a~bug~1";
 
+/// The line of the card the yield is filed on.
+const LINE: &str = "/v1/epochs/demo/cards/a/line";
+
 /// The round-two verdict that filed the yield: its gate's view holds it, and so does the
 /// yield's, whose opening write it is.
 fn filing() -> Value {
@@ -126,21 +129,23 @@ const FILED: &str = r#"{"repeated":false,"receipt":{"kind":"filed","bug":"a~bug~
 /// The stand-in an adjudicator's commands read and write: the cards' views, and a move,
 /// answered with `written`.
 fn api_answering(written: &'static str) -> StandIn {
-    with_events(Vec::new(), (200, written.to_owned()))
+    with_refusals(Vec::new(), (200, written.to_owned()))
 }
 
-fn with_events(events: Vec<Value>, answer: (u16, String)) -> StandIn {
+/// As `api_answering`, `a`'s line holding `refusals`, and a move answered with `answer`.
+fn with_refusals(refusals: Vec<Value>, answer: (u16, String)) -> StandIn {
     StandIn::start(move |req: &Request, _| {
         if common::events_read(req) {
-            return (
-                200,
-                json!({"lineage":"l-1", "page":"all", "entries":events}).to_string(),
-            );
-        }
-        if common::board_read(req) {
-            return (200, common::empty_board());
+            let page = json!({"lineage": "l-1", "page": "all", "entries": []});
+            return (200, page.to_string());
         }
         let path = req.path.as_str();
+        if path == LINE {
+            let line = json!({"line": "a", "answers": [], "refusals_since": refusals,
+                "cards": [{"card": "a", "seq": 1, "version": 1, "lane": "build",
+                    "state": "planned", "refusals": refusals}]});
+            return (200, line.to_string());
+        }
         let viewed = path.strip_prefix("/v1/epochs/demo/cards/").and_then(card);
         match (req.method.as_str(), path, viewed) {
             ("GET", _, Some(view)) => (200, view.to_string()),
@@ -610,10 +615,10 @@ impl Replacement {
     }
 }
 
-fn created_subject() -> Value {
-    json!({"seq":1, "at":60, "actor":"planner", "verb":"create", "opened":[],
-        "event":{"verb":"create", "lane":"build", "file":subject_view()["detail"]["role"]["file"]},
-        "receipt":{"kind":"created", "card":"a"}})
+/// The round cap that filed the yield, as the line read gives it.
+fn capped() -> Value {
+    json!({"card": "a", "bug": YIELD, "why": "cap_rounds", "seq": 50, "at": 100,
+        "reason": "Round two said fix: no test covers the empty lane."})
 }
 
 #[test]
@@ -624,15 +629,13 @@ fn replace_sends_the_published_front_child_and_why_after_one_refusal() {
     let shipped = json!({"repeated":false, "opened":[], "receipt":{"kind":"forced",
         "card":YIELD, "generation":1, "counters":yield_view()["detail"]["counters"],
         "state":{"kind":"forced","submission":{"adopts":[],"result":"replace"}}}});
-    let api = with_events(
-        vec![created_subject(), filing()],
-        (200, shipped.to_string()),
-    );
+    let api = with_refusals(vec![capped()], (200, shipped.to_string()));
     let hash = read_hash(&api.url, &new.tokens);
     let before = api.requests().len();
     assert_eq!(json_of(&new.run(&api, &new.at, &hash)), shipped);
     let requests = api.requests();
-    assert!(common::events_read(&requests[before]));
+    let first: Vec<&str> = requests[before..].iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(first[..2], ["/v1/epochs/demo/cards/a~bug~1", LINE]);
     for read in &requests[before..requests.len() - 1] {
         assert_eq!(read.method, "GET");
         assert_eq!(bearer(read)["scope"], "read");
@@ -644,7 +647,7 @@ fn replace_sends_the_published_front_child_and_why_after_one_refusal() {
     let body = sent.json();
     assert_eq!(
         body["card"],
-        json!({"front":true, "lane":"build", "file":{
+        json!({"front":true, "follows":"a", "lane":"build", "file":{
             "commit":new.at, "path":NEW_PATH, "hash":sha256(NEW_TEXT), "text":NEW_TEXT
         }})
     );
@@ -662,21 +665,17 @@ fn replace_sends_the_published_front_child_and_why_after_one_refusal() {
 fn replace_counts_the_subject_even_when_renamed_and_never_files_a_stop() {
     let dir = tempfile::tempdir().unwrap();
     let new = Replacement::new(dir.path());
-    let pre = verdict(2, "a~pre~1", "fix", "fizzle: missing example", &[]);
-    let api = with_events(
-        vec![created_subject(), pre, filing()],
-        (200, WRITTEN.to_owned()),
-    );
+    let pre = json!({"card": "a", "bug": "a~bug~0", "why": "refusal", "seq": 2, "at": 60,
+        "reason": "fizzle: missing example"});
+    let api = with_refusals(vec![pre, capped()], (200, WRITTEN.to_owned()));
     // The line stops before even reading the why.
     std::fs::write(new.work.join("why.toml"), "move = 'drop'").unwrap();
     let out = new.run(&api, &new.at, "stale");
     assert!(!out.status.success());
     let (_, err) = text(&out);
     for part in [
-        "- a (epoch demo): registered",
-        "preflight a~pre~1 refused it: fizzle: missing example",
-        "round cap: verdict a~peer~2, bug card a~bug~1",
-        "planned; unpriced",
+        "v1 a build planned; preflight, a~bug~0: fizzle: missing example; round cap, a~bug~1: Round two said fix",
+        "refusals since the line began: 2",
         "It is the owner's",
         "cm escalate",
         "No stop card was filed",
@@ -771,7 +770,7 @@ fn replace_checks_publication_before_reads_then_the_why_and_packet_before_writin
 fn a_refused_replace_prints_the_code_and_is_not_resent() {
     let dir = tempfile::tempdir().unwrap();
     let new = Replacement::new(dir.path());
-    let api = with_events(
+    let api = with_refusals(
         vec![],
         (409, problem("not_listed", "replace is not listed now")),
     );
