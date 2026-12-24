@@ -839,10 +839,12 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
         if missing.is_empty() {
             continue;
         }
-        // Fetch without moving refs in a clone we may need to keep.
+        // Fetch without moving refs in a clone we may need to keep, and without the
+        // maintenance Git leaves running after a fetch: the clone may be deleted next.
         let fetch = [
             "fetch",
             "--quiet",
+            "--no-auto-maintenance",
             "--no-tags",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
