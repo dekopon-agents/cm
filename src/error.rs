@@ -81,6 +81,11 @@ pub enum Error {
     /// A write that changes a card was given no usable reason: nothing was sent.
     Reason(crate::reason::Problem),
     Review(crate::review::Failure),
+    /// `cm capture` was given a file it does not import: nothing was recorded.
+    Transcript {
+        path: PathBuf,
+        why: crate::harness::transcript::Refusal,
+    },
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
     /// The API made the connector and handed its secret back, and the secret is not at
@@ -250,6 +255,7 @@ impl Error {
             | Self::Io { .. }
             | Self::Reason(_)
             | Self::Review(_)
+            | Self::Transcript { .. }
             | Self::Input(_)
             | Self::Address { .. }
             | Self::SecretExists(_)
@@ -314,6 +320,7 @@ impl fmt::Display for Error {
         match self {
             Self::Reason(problem) => problem.fmt(f),
             Self::Review(why) => write!(f, "review: {why}"),
+            Self::Transcript { path, why } => write!(f, "{}: {why}", path.display()),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")

@@ -176,6 +176,30 @@ enum Command {
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
     Review(review::Args),
+    /// Record a harness run cm did not start: run a command, or read a finished Claude session
+    /// (admin token).
+    ///
+    /// Either way the run is stored in the API under the --stage and --card you name, and counts
+    /// in `cm spend` and toward a loop's spend_limit_usd with its cost, which one long session
+    /// can move noticeably.
+    ///
+    /// After `--`, the command runs in this folder with this standard input, and its standard
+    /// output passes through unchanged. cm exits as it did, even if the run could not be sent,
+    /// and says on standard error what the run lacks. Counts need JSON output: --json for `codex
+    /// exec`, --output-format json or stream-json for `claude -p`.
+    ///
+    /// With a session file, cm sums the usage of each model's replies, subagents included, and
+    /// stores one run a model. Import a session once it has ended: a later import does not
+    /// replace the first.
+    #[command(
+        after_help = "Runs go with the epoch's admin token. Without one they wait in the local outbox, and the next\n\
+cm capture or cm spend push sends them. To mint one:\n  \
+cm token mint --key <file> --scope admin --for 10m\n\n\
+For example:\n  \
+cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md\n  \
+cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl"
+    )]
+    Capture(spend::capture::Args),
     /// Check the 5-hour and weekly limits for an account (no token or API).
     /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
     /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
@@ -1015,6 +1039,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Review(args) => review::run(ctx, args).await,
+        Command::Capture(args) => return spend::capture::run(&ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -1140,6 +1165,7 @@ async fn execute(cli: Cli) -> ExitCode {
         | Command::AdjudicateWorker(_)
         | Command::Work(_)
         | Command::Review(_)
+        | Command::Capture(_)
         | Command::Claim(_)
         | Command::Answer(_)
         | Command::Submit(_)

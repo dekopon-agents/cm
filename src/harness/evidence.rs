@@ -29,6 +29,23 @@ struct Tokens {
     reasoning_output_tokens: Option<u64>,
 }
 
+/// What the harness said it ran, for a run nobody chose a kit for.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) counted: Counted,
+}
+
+/// What the counts a harness printed cover.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Counted {
+    #[default]
+    Run,
+    /// Codex printed its thread's total, and the thread has other turns than this run's.
+    Thread,
+}
+
 impl Tokens {
     fn any(&self) -> bool {
         [
@@ -242,7 +259,24 @@ impl Events {
         }
     }
 
-    pub(super) fn finish(self) -> Evidence {
+    pub(super) fn finish(self) -> (Evidence, Seen) {
+        let printed = self.early.usage.is_some()
+            || (self.first.as_ref()).is_some_and(|(_, reading)| reading.usage.is_some());
+        let evidence = self.reconciled();
+        let seen = Seen {
+            model: evidence.model.clone(),
+            effort: evidence.effort.clone(),
+            // Reconciling drops printed counts only for a resumed thread or an ambiguous turn.
+            counted: if printed && evidence.usage.is_none() {
+                Counted::Thread
+            } else {
+                Counted::Run
+            },
+        };
+        (evidence, seen)
+    }
+
+    fn reconciled(self) -> Evidence {
         let mut seen = self.early;
         if let Some((_, reading)) = self.first {
             seen.thread.merge(reading.thread);
