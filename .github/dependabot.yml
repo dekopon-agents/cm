@@ -1,0 +1,28 @@
+version: 2
+
+# Patches and minors come in a group each, so that a minor does not hold the patches back. A fix
+# for an advisory comes on its own, and does not wait for the week or for the days Dependabot lets
+# a new version settle.
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      patch:
+        patterns: ["*"]
+        update-types: [patch]
+      minor:
+        patterns: ["*"]
+        update-types: [minor]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      patch:
+        patterns: ["*"]
+        update-types: [patch]
+      minor:
+        patterns: ["*"]
+        update-types: [minor]

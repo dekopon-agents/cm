@@ -152,6 +152,18 @@ fn dropped(head: &str, id: &str) -> Value {
     )
 }
 
+/// The queue's drop with no checks shown, which gives no reason to enqueue again.
+fn unexplained(head: &str, id: &str) -> Value {
+    removed(head, id, Some("failed_checks"), QUEUE)
+}
+
+/// The note that buys `r` one more entry after removal `id`, a drop because of `checks`.
+fn again(r: &str, id: &str, checks: &str) -> String {
+    format!(
+        "one more entry for {r} after removal {id}: failed_checks, by github-merge-queue; {checks}"
+    )
+}
+
 /// One required check, `test`, as job `job` of run 123.
 fn check(state: &str, bucket: &str, job: u32) -> Value {
     named_check("test", state, bucket, job)
@@ -2324,7 +2336,7 @@ fn queue_checks_on_later_pages_must_belong_to_the_same_removal() {
         );
         let next = format!("{READ} -f cursor=next");
         let c = [
-            (READ, vec![ok(first), ok(dropped(&w.r, "M2"))]),
+            (READ, vec![ok(first), ok(unexplained(&w.r, "M2"))]),
             (next.as_str(), vec![ok(last)]),
         ];
         let s = ship(&w, &notes, &c);
@@ -2343,16 +2355,24 @@ fn queue_checks_on_later_pages_must_belong_to_the_same_removal() {
 
 #[test]
 fn a_queue_drop_without_a_known_required_failure_is_an_ask() {
-    for check in [
-        Some(group_check("test", "CANCELLED", true)),
-        Some(group_check("lint", "FAILURE", false)),
-        Some(group_check("", "FAILURE", true)),
-        None,
+    let late = || group_check("test", "TIMED_OUT", true);
+    let status = json!({"__typename": "StatusContext", "context": "ci", "state": "ERROR",
+        "isRequired": true});
+    for checks in [
+        json!([group_check("lint", "FAILURE", false)]),
+        json!([group_check("lint", "TIMED_OUT", false)]),
+        json!([group_check("", "FAILURE", true)]),
+        json!([group_check("", "TIMED_OUT", true)]),
+        json!([late(), group_check("", "FAILURE", true)]),
+        json!([late(), group_check("build", "STARTUP_FAILURE", true)]),
+        json!([late(), status]),
+        json!([]),
+        Value::Null,
     ] {
         let w = world();
-        let pull = match check {
-            Some(check) => group(&w.r, "M1", QUEUE, json!([check])),
-            None => removed(&w.r, "M1", Some("failed_checks"), QUEUE),
+        let pull = match checks.is_null() {
+            false => group(&w.r, "M1", QUEUE, checks),
+            true => unexplained(&w.r, "M1"),
         };
         let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
         let s = ship(&w, &notes, &[(READ, vec![ok(pull)])]);
@@ -2361,34 +2381,228 @@ fn a_queue_drop_without_a_known_required_failure_is_an_ask() {
     }
 }
 
+/// Words this script doesn't know buy nothing, whatever the checks show, and neither does a
+/// late check when someone else took the entry out.
 #[test]
-fn a_genuine_queue_timeout_is_one_ask_and_never_a_second_entry() {
+fn a_drop_in_other_words_or_by_someone_else_buys_no_entry() {
+    for (reason, actor) in [("queue_took_too_long", QUEUE), ("failed_checks", "someone")] {
+        let w = world();
+        let mut drop = group(
+            &w.r,
+            "M1",
+            actor,
+            json!([group_check("test", "TIMED_OUT", true)]),
+        );
+        drop["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0]["reason"] =
+            json!(reason);
+        let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+        let s = ship(&w, &notes, &[(READ, vec![ok(drop)])]);
+        s.asked(&format!("({reason}, by {actor})"));
+        assert!(writes(&w).is_empty());
+    }
+}
+
+/// The late check can be on any page of the queue's checks.
+#[test]
+fn a_timeout_on_a_later_page_buys_one_more_entry() {
     let w = world();
-    let mut c = arms(&w, 1);
+    let page = |checks| group(&w.r, "M1", QUEUE, checks);
+    let mut first = page(json!([group_check("lint", "SUCCESS", true)]));
+    let event = &mut first["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0];
+    event["beforeCommit"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+        json!({"hasNextPage": true, "endCursor": "next"});
+    let next = format!("{READ} -f cursor=next");
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(first.clone()), ok(first), ok(merged(&w.r, &w.merge))];
+    let last = page(json!([group_check("test", "TIMED_OUT", true)]));
+    c.push((next, vec![ok(last)]));
+    let s = ship(&w, &[arming(&w.r, "none"), armed(&w.r, "E1")], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(s.notes[0], again(&w.r, "M1", "test TIMED_OUT"));
+}
+
+#[test]
+fn a_queue_timeout_or_cancellation_buys_one_more_entry_and_ships() {
+    for ended in ["TIMED_OUT", "CANCELLED"] {
+        let w = world();
+        let drop = || {
+            let checks = json!([
+                group_check("lint", "SUCCESS", true),
+                group_check("optional", "FAILURE", false),
+                group_check("test", ended, true),
+            ]);
+            ok(group(&w.r, "M1", QUEUE, checks))
+        };
+        let mut c = arms(&w, 1);
+        c[0].1 = vec![
+            ok(pr(&w.r)),
+            ok(pr(&w.r)),
+            drop(),
+            drop(),
+            ok(queued(&w.r, "E2")),
+            ok(merged(&w.r, &w.merge)),
+        ];
+        c[3].1 = vec![entered("E1"), entered("E2")];
+        let s = ship(&w, &[], &calls(&c));
+        s.accepted(&w.merge);
+        let once = [status(&w.r), enqueue(&w.r)];
+        assert_eq!(writes(&w), [once.clone(), once].concat());
+        assert_eq!(
+            s.notes,
+            [
+                arming(&w.r, "none"),
+                armed(&w.r, "E1"),
+                again(&w.r, "M1", &format!("test {ended}")),
+                arming(&w.r, "M1"),
+                armed(&w.r, "E2"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_second_drop_asks_naming_both_and_buys_no_third_entry() {
+    for (second, says) in [
+        (
+            Some(json!([group_check("slow", "CANCELLED", true)])),
+            "failed_checks, by github-merge-queue; slow CANCELLED",
+        ),
+        (None, "failed_checks, by github-merge-queue"),
+    ] {
+        let w = world();
+        let last = match second {
+            Some(checks) => group(&w.r, "M2", QUEUE, checks),
+            None => unexplained(&w.r, "M2"),
+        };
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![
+            ok(pr(&w.r)),
+            ok(pr(&w.r)),
+            ok(dropped(&w.r, "M1")),
+            ok(dropped(&w.r, "M1")),
+            ok(queued(&w.r, "E2")),
+            ok(last),
+        ];
+        c[3].1 = vec![entered("E1"), entered("E2")];
+        let s = ship(&w, &[], &calls(&c));
+        s.asked(&format!(
+            "dropped the pull request ({says}) after dropping it once before (failed_checks, by github-merge-queue; test TIMED_OUT)"
+        ));
+        assert_eq!(w.count(&enqueue(&w.r)), 2);
+        let reason = s.report.1["reason"].as_str().unwrap();
+        assert_eq!(s.notes.last().unwrap(), &format!("closed: {reason}"));
+    }
+}
+
+/// A pass killed anywhere between the drop and the second entry's note is taken up by one
+/// that makes that entry if it isn't made, and never another.
+#[test]
+fn a_pass_killed_around_the_second_entry_resumes_to_exactly_one() {
+    let w = world();
+    let all = [
+        arming(&w.r, "none"),
+        armed(&w.r, "E1"),
+        again(&w.r, "M1", "test TIMED_OUT"),
+        arming(&w.r, "M1"),
+        armed(&w.r, "E2"),
+    ];
+    // How many of the notes the killed pass wrote, and whether its enqueue went through.
+    for (wrote, made) in [(2, false), (3, false), (4, false), (4, true), (5, true)] {
+        let w = world();
+        let drop = || dropped(&w.r, "M1");
+        let live = || ok(set(drop(), "mergeQueueEntry", entry("E2", "shipper", &w.r)));
+        let mut c = arms(&w, 0);
+        c[0].1 = match made {
+            true => vec![live(), live(), ok(merged(&w.r, &w.merge))],
+            false => vec![ok(drop()), ok(drop()), live(), ok(merged(&w.r, &w.merge))],
+        };
+        c[3].1 = vec![entered("E2")];
+        let s = ship(&w, &all[..wrote], &calls(&c));
+        s.accepted(&w.merge);
+        assert_eq!(w.count(&enqueue(&w.r)), usize::from(!made), "{wrote}");
+        let bought = |n: &&String| n.starts_with("one more entry for ");
+        assert_eq!(
+            s.notes.iter().filter(bought).count(),
+            usize::from(wrote < 3)
+        );
+
+        // The second entry's own drop, seen by the next pass, asks and enqueues nothing.
+        std::fs::remove_dir_all(w.path("gh")).unwrap();
+        let notes = [&all[..wrote], &s.notes[..]].concat();
+        let s = ship(&w, &notes, &[(READ, vec![ok(dropped(&w.r, "M2"))])]);
+        s.asked("after dropping it once before");
+        assert!(writes(&w).is_empty(), "{wrote}");
+    }
+}
+
+/// A read that lags, showing neither the removal bought for nor an entry, is waited out.
+#[test]
+fn a_bought_entry_waits_for_a_read_that_shows_its_removal() {
+    let w = world();
+    let notes = [arming(&w.r, "none"), again(&w.r, "M1", "test TIMED_OUT")];
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(merged(&w.r, &w.merge)),
+    ];
+    let s = ship(&w, &notes, &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(s.notes, [arming(&w.r, "M1"), armed(&w.r, "E1")]);
+}
+
+/// The head moves between the entries: seen with the drop, on the read after the checks, or
+/// only by the enqueue's own expected-head guard.
+#[test]
+fn a_head_moved_between_the_entries_is_a_fix_and_enters_nothing() {
+    for (drops, enqueues) in [(0, 0), (1, 0), (2, 1)] {
+        let w = world();
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(dropped(&w.r, "M1")); drops];
+        c[0].1.push(ok(dropped(&w.merge, "M1")));
+        c[3].1 = vec![refused(
+            1,
+            "GraphQL: Head sha didn't match expected head sha",
+        )];
+        let s = ship(&w, &[arming(&w.r, "none"), armed(&w.r, "E1")], &calls(&c));
+        s.fixed("the branch changed after review");
+        assert_eq!(w.count(&enqueue(&w.r)), enqueues);
+        assert!(!s.notes.iter().any(|n| n.starts_with("armed ")));
+    }
+}
+
+/// The second enqueue fails and nothing accounts for it: an ask, and no third call.
+#[test]
+fn a_second_enqueue_that_fails_asks() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+    let s = ship(&w, &[arming(&w.r, "none"), armed(&w.r, "E1")], &calls(&c));
+    s.asked("the enqueue failed");
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+/// A timeout drop only the pass's last read shows is named in its ask.
+#[test]
+fn a_timeout_drop_first_seen_on_the_last_read_is_asked_about_by_name() {
+    let w = world();
+    let mut c = arms(&w, 0);
     c[0].1 = vec![
         ok(pr(&w.r)),
         ok(pr(&w.r)),
+        ok(pr(&w.r)),
         ok(dropped(&w.r, "M1")),
-        ok(dropped(&w.r, "M1")),
-        ok(queued(&w.r, "E2")),
-        ok(merged(&w.r, &w.merge)),
     ];
-    c[3].1 = vec![entered("E1"), entered("E2")];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
     let s = ship(&w, &[], &calls(&c));
-    s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+    s.asked("the enqueue failed");
+    s.asked("(failed_checks, by github-merge-queue; test TIMED_OUT)");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
-    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
-    assert_eq!(
-        s.notes,
-        [
-            arming(&w.r, "none"),
-            armed(&w.r, "E1"),
-            format!("closed: {}", s.report.1["reason"].as_str().unwrap()),
-        ]
-    );
 }
 
-/// A drop after step 4's re-run is the same ask.
+/// A drop after step 4's re-run that no late check explains is the same ask.
 #[test]
 fn a_drop_after_the_rerun_is_an_ask() {
     let w = world();
@@ -2398,7 +2612,7 @@ fn a_drop_after_the_rerun_is_an_ask() {
         ok(pr(&w.r)),
         ok(pr(&w.r)),
         ok(pr(&w.r)),
-        ok(dropped(&w.r, "M1")),
+        ok(unexplained(&w.r, "M1")),
     ];
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
@@ -2778,7 +2992,7 @@ fn a_closing_note_whose_ask_never_landed_leaves_the_drop_open() {
         (1, FAILED_GROUP.to_owned()),
     ];
     let mut c = arms(&w, 1);
-    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+    c[0].1 = vec![ok(unexplained(&w.r, "M1"))];
     let s = ship_gate(&w, gate(&notes, &[]), &calls(&c));
     s.asked("dropped the pull request (failed_checks");
     assert!(writes(&w).is_empty(), "{:?}", writes(&w));
@@ -2798,7 +3012,7 @@ fn a_closing_note_counts_by_the_claim_whose_ask_was_applied() {
         (2, FAILED_GROUP.to_owned()),
     ];
     let mut c = arms(&w, 1);
-    c[0].1 = vec![ok(dropped(&w.r, "M2"))];
+    c[0].1 = vec![ok(unexplained(&w.r, "M2"))];
     let s = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
     s.asked("dropped the pull request (failed_checks");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
@@ -2928,9 +3142,9 @@ fn a_lost_enqueue_is_not_followed_by_a_second_however_the_checks_read() {
 }
 
 /// S3: a removal the read after a lost enqueue shows is evidence the enqueue landed, and it
-/// is decided as any drop: an ask, with one enqueue in all.
+/// is decided as any drop: a timeout buys the one more entry.
 #[test]
-fn a_lost_enqueue_accounted_for_by_its_removal_asks() {
+fn a_lost_enqueue_accounted_for_by_its_timeout_drop_gets_one_more_entry() {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1 = vec![
@@ -2943,8 +3157,17 @@ fn a_lost_enqueue_accounted_for_by_its_removal_asks() {
     ];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway"), entered("E2")];
     let s = ship(&w, &[], &calls(&c));
-    s.asked("dropped the pull request (failed_checks");
-    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+    s.accepted(&w.merge);
+    assert_eq!(w.count(&enqueue(&w.r)), 2);
+    assert_eq!(
+        s.notes,
+        [
+            arming(&w.r, "none"),
+            again(&w.r, "M1", "test TIMED_OUT"),
+            arming(&w.r, "M1"),
+            armed(&w.r, "E2"),
+        ]
+    );
 }
 
 /// Review 2's S4: the read after green checks decides on all it holds. A conflict, a queue
@@ -3577,7 +3800,7 @@ fn a_resumed_gate_asks_when_the_entry_a_failed_dequeue_left_is_dropped() {
         s.asked("could not take its entry E1 out of the queue");
         let notes: Vec<(u64, String)> = s.notes.into_iter().map(|n| (1, n)).collect();
         std::fs::remove_dir_all(w.path("gh")).unwrap();
-        let mut reads = vec![ok(dropped(&w.r, "M1"))];
+        let mut reads = vec![ok(unexplained(&w.r, "M1"))];
         if first {
             reads.insert(0, ok(queued(&w.r, "E1")));
         }
@@ -3690,7 +3913,7 @@ fn a_lost_enqueue_whose_entry_shows_after_the_ask_is_asked_about_when_dropped() 
         let notes: Vec<(u64, String)> = s.notes.iter().map(|n| (1, n.clone())).collect();
         std::fs::remove_dir_all(w.path("gh")).unwrap();
         let mut c = arms(&w, 0);
-        c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+        c[0].1 = vec![ok(unexplained(&w.r, "M1"))];
         if first {
             c[0].1.insert(0, ok(queued(&w.r, "E1")));
         }
@@ -3724,7 +3947,7 @@ fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
         .collect();
     std::fs::remove_dir_all(w.path("gh")).unwrap();
     let mut c = arms(&w, 0);
-    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+    c[0].1 = vec![ok(unexplained(&w.r, "M1"))];
     c[3].1 = vec![entered("E2")];
     let again = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
     again.asked("dropped the pull request (failed_checks, by github-merge-queue)");
@@ -4041,13 +4264,13 @@ fn a_named_workflow_with_no_run_passes_after_its_grace() {
 }
 
 #[test]
-fn a_red_run_lands_a_revert_and_sends_the_card_back_with_its_id() {
+fn a_red_run_lands_a_revert_and_is_a_conflict_naming_both() {
     let (w, origin, before) = direct_world();
     let red = listed(&[
         (555, "cm API", "completed", "failure"),
         (2, "cm API model", "in_progress", ""),
     ]);
-    // No rule closes the pull request: it stays open for the builder.
+    // No rule closes the pull request: it stays open for the merge.
     let s = direct(
         &w,
         &[],
@@ -4060,7 +4283,8 @@ fn a_red_run_lands_a_revert_and_sends_the_card_back_with_its_id() {
     let tree = |c: &str| sh(&origin, &["rev-parse", &format!("{c}^{{tree}}")]);
     assert_eq!(tree(&revert), tree(&before));
     let why = format!("run 555 of cm API on {landed} ended failure");
-    s.finding("fix", &format!("{why}; reverted as {revert}"));
+    let broken = format!("the merge with the base fails checks: {why}; reverted as {revert}");
+    s.finding("conflict", &broken);
     assert_eq!(
         s.notes,
         [
@@ -4071,7 +4295,7 @@ fn a_red_run_lands_a_revert_and_sends_the_card_back_with_its_id() {
     assert!(!s.requests.iter().any(|r| r.path.ends_with("/faults")));
     // A pass after a crash once the revert landed reports the same and pushes nothing.
     let again = direct(&w, &s.notes, &[(READ, vec![ok(pr(&w.r))])], |_| {});
-    again.finding("fix", &format!("{why}; reverted as {revert}"));
+    again.finding("conflict", &broken);
     assert!(again.notes.is_empty());
     assert_eq!(main_of(&origin), revert);
 }
@@ -4250,7 +4474,10 @@ fn a_noted_revert_main_never_held_is_landed_afresh() {
     let s = direct(&w, &notes, &[(READ, vec![ok(pr(&w.r))])], |_| {});
     let revert = main_of(&origin);
     assert_eq!(sh(&origin, &["rev-parse", &format!("{revert}^")]), landed);
-    s.finding("fix", &format!("{why}; reverted as {revert}"));
+    s.finding(
+        "conflict",
+        &format!("the merge with the base fails checks: {why}; reverted as {revert}"),
+    );
 }
 
 #[test]

@@ -439,7 +439,10 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
-"owner/card-files" = "/path/to/card-files.git"
+"owner/card-files" = "https://forge.example/owner/card-files.git"
+
+[references]
+"owner/card-files" = "/path/to/card-files-checkout"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -482,6 +485,9 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
+When the queue drops a pull request because a required check timed out or was cancelled,
+and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
+both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -510,9 +516,9 @@ force to origin's one URL (once more if main moved), and waits up to
 based on another branch lands nothing. A workflow with no run after five minutes counts
 as passed, since its path filters matched nothing. When the runs pass and the forge's
 own main holds the commit, the pull request is closed with a comment naming it. A red
-run lands a revert as a new commit and sends the card back with the run's id; a
-cancelled run asks instead. Each commit is noted on the ship card before its push, so a
-rerun after a crash never lands twice.
+run lands a revert as a new commit and ends the gate in `conflict`, naming the run and the
+revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
+on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
 Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
@@ -539,6 +545,15 @@ Use an absolute local path or a network address for each origin. Each model lane
 one entry per repository. With the table present, use Git's credential helpers or SSH keys
 for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
+
+If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
+on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
+loop's workers and ships clone that origin, or a preflight reads the ledger from it, they take
+the objects the copy holds from there and the rest from the origin. The new clone keeps its own
+objects, so the copy can change or go away. The commit still comes from the origin, so an old
+copy only saves less time. If the path holds no repository Git can use, such as a missing or
+shallow one, the clone is an ordinary one. Manual starts do not use these entries.
+
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
@@ -670,6 +685,11 @@ With `[repositories]`, a model worker claims without a base commit, then clones 
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target.
 
+If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
+cm removes what that try left and clones once more without `[references]`. A second failure
+gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
+those starts, with Git's error in the setup record, until you remove its `[references]` line.
+
 Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
 If `repo` maps to a different origin from the lane's, the worker clones that origin and
 sends its current `main` tip with the first claim. If the file cannot be read or verified,
@@ -799,6 +819,7 @@ floor = "semver-floor"           # default CI artifact name
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
+also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
 owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
 ```
@@ -822,17 +843,23 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
 commits down. A card counts once for its commit on that line after the source: a pull request's
-merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
-a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
-line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+merge commit when the head branch starts with `card_prefix` or a prefix in `also_counts`, or a
+direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
+commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
+ride along in the release.
 When configured, the chart takes the next patch of the newest chart tag.
+
+`also_counts` names more branches whose merged pull requests count as a card's do. With
+`every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
+released at once. Left out, only cards count.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
 With `paths`:
 
-- Only cards whose commit changes a selected path count.
+- Only cards whose commit changes a selected path count. A pull request from an `also_counts` branch
+  has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
@@ -841,7 +868,8 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` refuses settings that have it, at startup.
+A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
+loop's cm before adding either.
 
 Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
@@ -1623,7 +1651,10 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
 private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
+workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
+standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so

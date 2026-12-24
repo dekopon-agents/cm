@@ -97,9 +97,20 @@ pub struct Removal {
     pub reason: Option<String>,
     pub actor: Option<Login>,
     before_commit: Option<Group>,
-    /// Required failures across all pages of the queue's merge commit.
+    /// Each required check that ended without passing, across all pages of the queue's merge
+    /// commit, by its name and how it ended.
     #[serde(skip)]
-    pub failures: Vec<String>,
+    unpassed: Vec<(String, String)>,
+}
+
+/// What the required checks on the queue's merge say of a removal.
+pub enum Cause {
+    /// The names of those that failed.
+    Failed(Vec<String>),
+    /// None failed, and at least one timed out or was cancelled: each with how it ended.
+    Late(Vec<String>),
+    /// They don't say.
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -154,10 +165,31 @@ impl Removal {
         let group = self.before_commit.as_ref()?;
         Some(&group.status_check_rollup.as_ref()?.contexts)
     }
+
+    pub fn cause(&self) -> Cause {
+        let named = || (self.unpassed.iter()).filter(|(name, _)| !name.trim().is_empty());
+        let failed: Vec<_> = named()
+            .filter(|(_, state)| state == "FAILURE")
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !failed.is_empty() {
+            return Cause::Failed(failed);
+        }
+        let late = |(_, state): &(String, String)| state == "TIMED_OUT" || state == "CANCELLED";
+        if named().next().is_none() || !self.unpassed.iter().all(late) {
+            return Cause::Unknown;
+        }
+        Cause::Late(
+            named()
+                .map(|(name, state)| format!("{name} {state}"))
+                .collect(),
+        )
+    }
 }
 
 impl Context {
-    fn failure(&self) -> Option<String> {
+    /// A required check that ended without passing: its name and how it ended.
+    fn unpassed(&self) -> Option<(String, String)> {
         match self {
             Self::CheckRun {
                 name,
@@ -168,7 +200,10 @@ impl Context {
                 context: name,
                 state,
                 is_required: true,
-            } if state == "FAILURE" && !name.trim().is_empty() => Some(name.clone()),
+            } => match state.as_str() {
+                "SUCCESS" | "NEUTRAL" | "SKIPPED" | "PENDING" | "EXPECTED" => None,
+                _ => Some((name.clone(), state.clone())),
+            },
             _ => None,
         }
     }
@@ -564,14 +599,14 @@ impl Forge<'_> {
     /// Keep the latest pull state, but never combine checks from different removals.
     pub fn pull(&self) -> Result<Pull, Failed> {
         let mut pull = self.read_pull(None)?;
-        let mut failures = Vec::new();
+        let mut unpassed = Vec::new();
         let mut cursors = std::collections::HashSet::new();
         while let Some(removal) = pull.timeline_items.nodes.last_mut()
             && let Some(checks) = removal.queue_checks()
         {
-            failures.extend(checks.nodes.iter().flatten().filter_map(Context::failure));
+            unpassed.extend(checks.nodes.iter().flatten().filter_map(Context::unpassed));
             if !checks.page_info.has_next_page {
-                removal.failures = failures;
+                removal.unpassed = unpassed;
                 break;
             }
             let cursor = checks.page_info.end_cursor.as_deref().ok_or_else(|| {
