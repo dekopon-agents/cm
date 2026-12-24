@@ -166,12 +166,17 @@ A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none, and `cm card repin --behind` writes its own.
+the history. A swap, a model and `cm card first` take none, and `cm card repin --behind` writes
+its own.
 
 ```sh
 cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
 cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
 ```
+
+`cm card edit --card <card> --model <name>` changes which of its lane's models a waiting card names,
+and `--model default` takes the name off. It needs the admin token, and a re-pin puts back the model
+the card's file names.
 
 After pushing corrected card files, one command re-pins every planned work card whose file on
 `origin/main` differs from its pin:
@@ -277,7 +282,12 @@ profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
 
-Harnesses read the packet from stdin.
+Harnesses read the packet from stdin. For a review of a pull request, cm adds the change
+after it: the diff against `origin/main` as fetched for the claim, then the touched files at
+the head, whole and line-numbered, under the 120,000-byte limit `cm review` has. If cm cannot
+build that text, for example because the diff alone is over the limit, the review runs on the
+packet alone and one line on stderr says why. `.cm/packet.md` never holds the addition.
+
 For a `codex exec` command without an explicit last-message option, cm sets
 `--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
 does not already specify a schema. An explicit last-message option or a wrapper can continue
@@ -501,6 +511,9 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
+When the queue drops a pull request because a required check timed out or was cancelled,
+and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
+both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -529,9 +542,9 @@ force to origin's one URL (once more if main moved), and waits up to
 based on another branch lands nothing. A workflow with no run after five minutes counts
 as passed, since its path filters matched nothing. When the runs pass and the forge's
 own main holds the commit, the pull request is closed with a comment naming it. A red
-run lands a revert as a new commit and sends the card back with the run's id; a
-cancelled run asks instead. Each commit is noted on the ship card before its push, so a
-rerun after a crash never lands twice.
+run lands a revert as a new commit and ends the gate in `conflict`, naming the run and the
+revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
+on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
 Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
@@ -831,6 +844,7 @@ floor = "semver-floor"           # default CI artifact name
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
+also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
 owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
 ```
@@ -854,17 +868,23 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
 commits down. A card counts once for its commit on that line after the source: a pull request's
-merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
-a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
-line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+merge commit when the head branch starts with `card_prefix` or a prefix in `also_counts`, or a
+direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
+commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
+ride along in the release.
 When configured, the chart takes the next patch of the newest chart tag.
+
+`also_counts` names more branches whose merged pull requests count as a card's do. With
+`every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
+released at once. Left out, only cards count.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
 With `paths`:
 
-- Only cards whose commit changes a selected path count.
+- Only cards whose commit changes a selected path count. A pull request from an `also_counts` branch
+  has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
@@ -873,7 +893,8 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` refuses settings that have it, at startup.
+A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
+loop's cm before adding either.
 
 Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
@@ -1165,7 +1186,9 @@ Drafts carry a check ID without a launch.
   or cutoff. It does not imply the server received a report.
 
 `cm spend attempts --json` returns one row per start with the available identities,
-generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
+generation, pins and SHA-256 of the packet. `added_bytes` counts what cm sent on stdin
+after the packet: 0 when nothing, null in a record from before cm kept the count.
+Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
 turn or the only unambiguous turn. Unknown or conflicting fields stay null.
@@ -1341,6 +1364,12 @@ progress. A cancel is refused when the card, or with `--dependents cancel` a car
 it, is working, submitted, or planned with an earlier submission; a bug, which closes the open
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
+
+A stopped card goes on by force, with the admin token and a reason:
+
+- `cm force --card <card> resume --reason "…"` sends it back to its builder for another round.
+- `cm force --card <card> continue --reason "…"` sends its last submission in again as it
+  stands, with an accept supplied for each review that refused it.
 
 ### Traces
 
@@ -1655,7 +1684,10 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
 private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
+workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
+standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so

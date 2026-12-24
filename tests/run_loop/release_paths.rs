@@ -8,6 +8,8 @@ use super::*;
 enum Did {
     /// Merged a pull request from a card's branch.
     Merged,
+    /// Merged a pull request from this branch.
+    From(&'static str),
     /// Landed directly by ship.
     Landed,
     /// An ordinary commit whose title looks like a landing's line.
@@ -25,12 +27,13 @@ fn main_line(commits: &[(u32, Did)], below: u32) -> Vec<Value> {
     (commits.iter().enumerate())
         .map(|(i, (n, did))| {
             let parent = commits.get(i + 1).map_or(below, |(p, _)| *p);
+            let merged = |branch: &str| {
+                json!([{"number": n, "headRefName": branch, "baseRefName": "main",
+                    "mergeCommit": {"oid": sha(*n)}}])
+            };
             let (message, pulls) = match did {
-                Did::Merged => (
-                    "A card (#5)".to_owned(),
-                    json!([{"number": n, "headRefName": "card/demo/a", "baseRefName": "main",
-                        "mergeCommit": {"oid": sha(*n)}}]),
-                ),
+                Did::Merged => ("A card (#5)".to_owned(), merged("card/demo/a")),
+                Did::From(branch) => ("An update (#5)".to_owned(), merged(branch)),
                 Did::Landed => (
                     format!("A change\n\nCard: one\nPull request: {REPO}#5\nReviewed head: {head}"),
                     json!([]),
@@ -193,6 +196,58 @@ fn a_merged_card_that_was_reverted_cuts_nothing_until_the_revert_is_reverted() {
         passes(&rig, &api, 1);
         assert_eq!(writes(&rig), [dispatch(103, "0.122.1")]);
     }
+}
+
+const CARGO: Did = Did::From("dependabot/cargo/patch-0123456789");
+const ACTIONS: Did = Did::From("dependabot/github_actions/patch-0123456789");
+
+#[test]
+fn a_merge_from_a_branch_in_also_counts_cuts_a_release_as_a_cards_does() {
+    let also = "also_counts = [\"dependabot/cargo/\"]";
+    for (setting, did, cuts) in [
+        (also, CARGO, true),
+        (also, ACTIONS, false),
+        (also, Did::Merged, true),
+        ("", CARGO, false),
+        ("", ACTIONS, false),
+        ("also_counts = []", CARGO, false),
+        (
+            "also_counts = [\"deps/\", \"dependabot/cargo/\"]",
+            CARGO,
+            true,
+        ),
+    ] {
+        let (rig, forge) = row(1, setting);
+        forge.line_of(&[(101, did)]);
+        forge.tested(101, 901, Some("success"), Some("patch"));
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 1);
+        if cuts {
+            assert_eq!(writes(&rig), [dispatch(101, "0.122.1")], "{setting}: {log}");
+        } else {
+            has_line(&log, "0 of 1 card merges since v0.122.0");
+            assert!(writes(&rig).is_empty(), "{setting}: {log}");
+        }
+    }
+}
+
+#[test]
+fn a_merge_that_also_counts_is_held_to_the_rows_paths_and_to_reverts_too() {
+    let (rig, forge) = row(6, &format!("{OURS}\nalso_counts = [\"dependabot/cargo/\"]"));
+    let line = [
+        (104, Did::GitReverted(103)),
+        (103, CARGO),
+        (102, CARGO),
+        (101, CARGO),
+    ];
+    forge.line_of(&line);
+    for (n, _) in line {
+        forge.files(n, &["Cargo.lock"]);
+    }
+    forge.files(102, &["tool/Cargo.toml"]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 1);
+    has_line(&log, "1 of 6 card merges since v0.122.0");
 }
 
 #[test]

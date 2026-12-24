@@ -1087,9 +1087,15 @@ fn a_start_can_be_checked_and_writes_nothing() {
 fn an_interrupt_stops_homebrew_and_ends_the_loop() {
     let brew = Brew::new();
     brew.release(NEW, "");
+    // Short sleeps: a shell runs its trap once the command it waits for ends, and one that is
+    // just starting can miss the signal. macOS's `sh` can miss it in `wait` too.
     brew.flag(
         "on-update",
-        r#"trap 'touch "$HOME/stopped"; exit 1' TERM; touch "$HOME/updating"; sleep 20 & wait"#,
+        r#"
+        trap 'touch "$HOME/stopped"; exit 1' TERM
+        touch "$HOME/updating"
+        for i in $(seq 1 300); do sleep .05; done
+    "#,
     );
     let api = brew.serve(&[]);
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);

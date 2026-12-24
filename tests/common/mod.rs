@@ -12,7 +12,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -354,7 +354,9 @@ pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
         .collect();
     let made = MADE
         .lock()
-        .unwrap()
+        // A panic while one was made put nothing in the map: that test failed, and this one
+        // makes its own.
+        .unwrap_or_else(PoisonError::into_inner)
         .entry(key)
         .or_insert_with(|| Arc::new(Snapshot::of(|dir| make_repository(dir, files))))
         .clone();
@@ -368,6 +370,11 @@ fn make_repository(dir: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(&work).unwrap();
     sh(dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
     sh(&work, &["init", "-q", "-b", "main"]);
+    // Git's upkeep goes on after the commit or push that starts it, and its short-lived files
+    // could go away while `keep` reads the folder.
+    for repository in [&dir.join("origin.git"), &work] {
+        sh(repository, &["config", "maintenance.auto", "false"]);
+    }
     sh(&work, &["config", "user.email", "t@example.invalid"]);
     sh(&work, &["config", "user.name", "t"]);
     sh(

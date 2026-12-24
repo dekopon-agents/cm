@@ -63,7 +63,8 @@ logs = 'logs/ship'
         &format!(
             r#"
 case "$(cat)" in
-    review|preflight) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
+    # The review judges a pull request, so its change follows the packet.
+    preflight|review*"diff --git a/source b/source"*) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
     build) echo '{{"ask":"test worker finished"}}' > .cm/result.json ;;
     bug) echo '{{"result":"none"}}' > .cm/result.json ;;
     work) {} ;;
