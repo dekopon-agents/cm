@@ -1316,7 +1316,8 @@ After `--`, cm runs the command in the current folder with cm's standard input a
 standard output through unchanged. It adds nothing to the command but the options that send a
 trace, and needs no `.cm/` folder. It exits as the command did (128 plus the number for a signal),
 even if the run could not be sent or kept. On SIGINT or SIGTERM it stops the command, records the
-run and exits. Processes the command leaves behind are ended with it.
+run and exits. Another signal ends only the wait for the API: the run is in the outbox by then.
+Processes the command leaves behind are ended with it.
 
 - Counts need JSON output: `--json` for `codex exec`, `--output-format json` or `stream-json` for
   `claude -p`.
@@ -1338,8 +1339,10 @@ because the file misses compaction and Claude Code's side calls. The cost comes 
 is unknown.
 
 Import a session once it has ended. The run IDs come from the session and the model, so importing
-it again adds nothing, and one that has changed since keeps its first import. A subagent's own file
-is refused: its session's import counts it.
+it again adds nothing. One that has changed since, or is sent under another stage, card or cost,
+keeps its first import, and the import says `imported before`. When a waiting line is what meets the
+earlier import, the `cm capture` or `cm spend push` that sends it says so, and the push counts it as
+`imported_before`, not as stored. A subagent's own file is refused: its session's import counts it.
 
 A captured run goes only with its epoch's `admin` token. Without one, or with one that has ended,
 it waits in the outbox and cm says so. The loop and `cm spend` leave it there. The next `cm capture`

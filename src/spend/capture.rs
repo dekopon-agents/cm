@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::signal::unix::SignalKind;
 
-use super::outbox::{self, Captured, Delivered};
+use super::outbox::{self, Answer, Captured, Delivered};
 use super::{Counts, Delivery, Kit, Meter, Price, Record, Run, RunId, Whose};
 use crate::harness::evidence::Counted;
 use crate::harness::stop::Stops;
@@ -112,24 +112,32 @@ async fn wrap(
             signalled(kind.unwrap_or(SignalKind::terminate()).as_raw_value())
         }
     };
-    let recorded = async {
+    // Kept before a signal is listened for again: one may be waiting since the command was stopped.
+    let mut kept = || {
         let path = super::path()?;
         finished(named, prices, &command, &mut ran, &trace)?.append(&path)?;
-        let run_id = run_id(id.as_str())?;
-        outbox::deliver(&path, std::slice::from_ref(&run_id)).await
+        Ok::<_, Error>((path, run_id(id.as_str())?))
     };
-    let recorded = tokio::select! {
-        recorded = trace.in_scope(recorded) => recorded,
+    let (path, run_id) = match kept() {
+        Ok(kept) => kept,
+        Err(error) => {
+            eprintln!("cm capture: run {id} may not be recorded: {error}");
+            return Ok(code);
+        }
+    };
+    let sent = outbox::deliver(&path, std::slice::from_ref(&run_id));
+    let sent = tokio::select! {
+        sent = trace.in_scope(sent) => sent,
         _ = stops.next() => {
             eprintln!("cm capture: stopped while sending. cm spend push sends run {id}");
             return Ok(code);
         }
     };
-    match recorded {
+    match sent {
         Ok(answers) => {
             for answer in answers.into_values() {
                 match answer {
-                    Ok(Delivered::Stored | Delivered::Exists) => {}
+                    Ok(Delivered::Settled(_)) => {}
                     Ok(Delivered::NoAdmin { refused }) => {
                         let token = outbox::admin_token(named.epoch.as_str(), refused.as_ref());
                         eprintln!("cm capture: run {id} waits in the outbox for {token}");
@@ -140,7 +148,9 @@ async fn wrap(
                 }
             }
         }
-        Err(error) => eprintln!("cm capture: run {id} may not be recorded: {error}"),
+        Err(error) => {
+            eprintln!("cm capture: run {id} kept in the outbox: {error}. {RETRY}");
+        }
     }
     Ok(code)
 }
@@ -313,24 +323,31 @@ async fn import(
     for (model, replies) in &session.models {
         let record = line(named, prices, &session, model, replies)?;
         let run = record.clone().into_run(0)?;
-        let outcome = match before.iter().find(|capture| capture.run.id == run.id) {
+        let first = before.iter().find(|capture| capture.run.id == run.id);
+        rows.push(match first {
             None => {
                 record.append(&path)?;
-                None
+                (run, None)
             }
-            Some(Captured { run: first, .. }) if !same(first, &run)? => {
-                Some(Outcome::ImportedBefore)
+            Some(Captured {
+                run: first,
+                settled,
+            }) => {
+                let same = same(first, &run)?;
+                match settled {
+                    // The line that waits is what is sent, with the epoch it was made for.
+                    None => (first.clone(), (!same).then_some(Outcome::ImportedBefore)),
+                    Some(Answer::Stored) if same => (run, Some(Outcome::Stored)),
+                    Some(Answer::Stored | Answer::Exists) => (run, Some(Outcome::ImportedBefore)),
+                }
             }
-            Some(Captured { sent: true, .. }) => Some(Outcome::Stored),
-            Some(Captured { sent: false, .. }) => None,
-        };
-        rows.push((run, replies.count, outcome));
+        });
     }
     own.extend(rows.iter().map(|(run, ..)| run.id.clone()));
     let mut answers = outbox::deliver(&path, &own).await?;
     let mut waits = None;
     let mut runs = Vec::new();
-    for (run, replies, known) in rows {
+    for (run, known) in rows {
         let outcome = match (answers.remove(&run.id), known) {
             (Some(Ok(Delivered::NoAdmin { refused })), _) => {
                 waits = Some(outbox::admin_token(&run.epoch, refused.as_ref()));
@@ -343,13 +360,15 @@ async fn import(
                 );
                 Outcome::Unsent
             }
-            (Some(Ok(Delivered::Exists)), _) => Outcome::ImportedBefore,
-            (Some(Ok(Delivered::Stored)) | None, known) => known.unwrap_or(Outcome::Stored),
+            (Some(Ok(Delivered::Settled(Answer::Exists))), _) => Outcome::ImportedBefore,
+            (Some(Ok(Delivered::Settled(Answer::Stored))) | None, known) => {
+                known.unwrap_or(Outcome::Stored)
+            }
         };
         runs.push(Row {
             id: run.id.as_str().to_owned(),
             model: run.model,
-            replies,
+            replies: run.record["replies"].as_u64().unwrap_or_default(),
             input_tokens: run.input_tokens,
             output_tokens: run.output_tokens.unwrap_or_default(),
             cost_usd: run.cost_usd,

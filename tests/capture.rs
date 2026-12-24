@@ -394,6 +394,92 @@ fn a_stopped_capture_ends_its_command_and_records_the_run() {
     assert_eq!(rig.sent()[0]["session"], "thread-1");
 }
 
+/// More than one, since which came first after the command ended was once a coin toss.
+#[test]
+fn a_second_signal_while_the_command_is_stopped_does_not_lose_the_run() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codex",
+        &format!("trap '' INT TERM\necho '{COMPLETED}'\ntouch \"$1\"\nsleep 60"),
+    );
+    let runs: Vec<_> = (0..8)
+        .map(|n| {
+            let started = format!("started-{n}");
+            let mut command = rig.capture(&["--", "codex", &started]);
+            command.env("CM_TEST_GRACE_MS", "1500");
+            command.stdout(Stdio::null()).stderr(Stdio::piped());
+            (command.spawn().unwrap(), rig.path("here").join(started))
+        })
+        .collect();
+    let since = std::time::Instant::now();
+    while !runs.iter().all(|(_, started)| started.exists()) {
+        assert!(since.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..2 {
+        for (cm, _) in &runs {
+            let id = cm.id().to_string();
+            let kill = Command::new("kill").args(["-INT", &id]).status();
+            assert!(kill.unwrap().success());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    for (cm, _) in runs {
+        let out = cm.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(130), "{:?}", text(&out));
+    }
+    let lines = rig.lines();
+    assert_eq!(lines.len(), 8);
+    for line in lines {
+        assert_eq!(line["delivery"]["input_tokens"], 1_000_000);
+    }
+    assert_eq!(rig.push()["unsent"], 0);
+}
+
+/// As `2>&1 | head -n 1` leaves it.
+#[test]
+fn a_closed_standard_error_changes_neither_the_record_nor_the_exit() {
+    let result = |effort: &str| {
+        format!(
+            r#"echo '{{"type":"result","session_id":"s-1","modelUsage":{{"model-a":{{}}}},{effort}"usage":{{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":4}}}}'"#
+        )
+    };
+    let closed = |mut command: Command| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        command.stdout(writer.try_clone().unwrap()).stderr(writer);
+        command.status().unwrap().code()
+    };
+    // With no token there is a word before the run is kept, for its effort, and one after.
+    let rig = Rig::without_token();
+    tool(
+        &rig.path("bin"),
+        "claude",
+        &format!("{}\nexit 3", result("")),
+    );
+    assert_eq!(closed(rig.capture(&["--", "claude", "-p"])), Some(3));
+    assert_eq!(rig.lines().len(), 1);
+    // A run that lacks nothing has only the later word.
+    tool(
+        &rig.path("bin"),
+        "codex",
+        &format!(
+            "echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh\"}}'\necho '{COMPLETED}'\nexit 3"
+        ),
+    );
+    rig.journal("fresh", &["one"]);
+    assert_eq!(closed(rig.capture(&["--", "codex", "exec"])), Some(3));
+    assert_eq!(rig.lines().len(), 2);
+    // A cut line is told before a session is kept.
+    let file = rig.session();
+    let mut cut = std::fs::read(&file).unwrap();
+    cut.extend(b"{");
+    std::fs::write(&file, cut).unwrap();
+    closed(rig.capture(&[file.to_str().unwrap()]));
+    assert_eq!(rig.lines().len(), 4);
+}
+
 #[test]
 fn a_wrapped_command_has_a_span_of_its_own() {
     let rig = Rig::new();
@@ -567,6 +653,65 @@ fn a_session_imported_twice_without_a_token_waits_once() {
     std::fs::remove_file(rig.path("state/cm/spend.delivery")).unwrap();
     assert_eq!(rig.push(), json!({"stored":2,"unsent":0}));
     assert_eq!(rig.lines().len(), 2);
+}
+
+/// Two outboxes hold the session under different stages, and the other's was stored first.
+#[test]
+fn a_waiting_import_that_meets_an_earlier_one_says_so_whichever_command_sends_it() {
+    for push in [true, false] {
+        let rig = Rig::without_token();
+        let file = rig.session();
+        let waits = ["waits_for_admin", "waits_for_admin"];
+        assert_eq!(outcomes(&rig.import(&file)), waits);
+        token(&rig.path("tokens"), "demo", "admin", None);
+        let mut other = rig.capture(&["--json"]);
+        other.arg(&file).env("XDG_STATE_HOME", rig.path("other"));
+        assert_eq!(outcomes(&other.output().unwrap()), ["stored", "stored"]);
+        let said = if push {
+            let out = rig.cm(&["spend", "push", "--json"]).output().unwrap();
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report, json!({"stored":0,"unsent":0,"imported_before":2}));
+            text(&out).1
+        } else {
+            text(&rig.wrap("codex", &format!("echo '{COMPLETED}'"))).1
+        };
+        for model in ["model-a", "model-b"] {
+            let told = format!("session {SESSION}'s use of {model}, was imported before");
+            assert!(said.contains(&told), "{push}: {said}");
+        }
+        // Told once, and a later import of the same file still knows it.
+        assert_eq!(rig.push(), json!({"stored":0,"unsent":0}));
+        let before = ["imported_before", "imported_before"];
+        assert_eq!(outcomes(&rig.import(&file)), before);
+    }
+}
+
+#[test]
+fn a_direct_conflict_is_still_one_at_the_next_import() {
+    let rig = Rig::new();
+    let file = rig.session();
+    let mut other = rig.capture(&["--json"]);
+    other.arg(&file).env("XDG_STATE_HOME", rig.path("other"));
+    assert_eq!(outcomes(&other.output().unwrap()), ["stored", "stored"]);
+    for _ in 0..2 {
+        let before = ["imported_before", "imported_before"];
+        assert_eq!(outcomes(&rig.import(&file)), before);
+    }
+    let out = rig.cm(&["spend", "push"]).output().unwrap();
+    assert_eq!(text(&out).0, "0 stored, 0 unsent\n");
+}
+
+#[test]
+fn a_session_that_waits_asks_for_the_token_of_the_epoch_it_waits_under() {
+    let rig = Rig::without_token();
+    let file = rig.session();
+    rig.import(&file);
+    let mut later = rig.capture(&[file.to_str().unwrap()]);
+    let said = text(&later.env("CM_EPOCH", "next").output().unwrap()).1;
+    assert!(
+        said.contains("--epoch demo") && !said.contains("next "),
+        "{said}"
+    );
 }
 
 #[test]

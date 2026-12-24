@@ -250,9 +250,9 @@ impl Events {
         if let Some(kind) = terminal {
             let report = (kind, reading);
             match &self.first {
-                Some(first) if first != &report => super::diagnose(format_args!(
-                    "conflicting harness final reports, keeping the first attempt reading"
-                )),
+                Some(first) if first != &report => eprintln!(
+                    "cm: conflicting harness final reports, keeping the first attempt reading"
+                ),
                 Some(_) => {}
                 None => self.first = Some(report),
             }
@@ -323,7 +323,7 @@ impl Events {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    super::diagnose(format_args!("could not read harness attempt journal: {e}"))
+                    eprintln!("cm: could not read harness attempt journal: {e}");
                 }
             }
         }

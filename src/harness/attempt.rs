@@ -175,9 +175,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
     match write() {
         Ok(attempt) => Some(attempt),
         Err(error) => {
-            super::diagnose(format_args!(
-                "could not record harness attempt start: {error}"
-            ));
+            eprintln!("cm: could not record harness attempt start: {error}");
             None
         }
     }
@@ -218,10 +216,10 @@ impl Attempt {
             status,
         };
         if let Err(error) = self.record(&receipt) {
-            super::diagnose(format_args!(
-                "could not record harness attempt {} ending: {error}",
+            eprintln!(
+                "cm: could not record harness attempt {} ending: {error}",
                 self.id
-            ));
+            );
         }
     }
 

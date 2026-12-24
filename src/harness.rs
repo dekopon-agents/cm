@@ -41,13 +41,6 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
-// Capture is best effort even when the diagnostic pipe has closed.
-fn diagnose(message: std::fmt::Arguments<'_>) {
-    if let Err(error) = writeln!(std::io::stderr(), "cm: {message}") {
-        tracing::warn!(%error, "writing harness attempt diagnostic");
-    }
-}
-
 pub struct Run {
     pub attempt_id: Option<crate::Id>,
     pub status: Ran,
@@ -543,7 +536,7 @@ struct Session {
 
 fn json_line(line: &[u8]) -> Value {
     serde_json::from_slice(line).unwrap_or_else(|error| {
-        diagnose(format_args!("could not keep harness JSON: {error}"));
+        eprintln!("cm: could not keep harness JSON: {error}");
         Value::Null
     })
 }
