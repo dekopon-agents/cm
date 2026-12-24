@@ -8,7 +8,8 @@
 //! A repository whose main holds a direct grant needs no queue: `direct` lands it by a commit of
 //! its own.
 //! A check gate, which comes before any review, is judged here too: the same required checks at
-//! the submitted head, the same one re-run and the same wait, and nothing armed or merged.
+//! the submitted head, the same one re-run and the same wait, and nothing armed or merged. In a
+//! repository that can't have branch rules, it judges every check the head reported.
 
 mod direct;
 mod machine;
@@ -18,11 +19,13 @@ pub(super) use direct::merged;
 pub(crate) use direct::{Merged, commit_tree, merged_with};
 pub(crate) use machine::machine_wait;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::forge::{self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
+use super::forge::{
+    self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, Rules, State,
+};
 use crate::api::{self, types};
 use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{self, Oid};
@@ -901,8 +904,9 @@ impl<'a> Pass<'a> {
 
     /// Before spending the head's retry, distinguish a miss where every unsuccessful
     /// job lacked a machine. An old check can outlive the attempt that reported it.
-    async fn classify(&self, mut missing: BTreeSet<String>) -> Result<Checks, Halt> {
-        let checks = self.patient(Forge::checks).await?;
+    async fn classify(&self, rules: &Rules) -> Result<Checks, Halt> {
+        let mut missing = rules.required();
+        let checks = self.patient(|f| f.checks(rules)).await?;
         let request = self.machine();
         if let Some(ref request) = request {
             let stale = request.stale_runs(&checks);
@@ -1047,8 +1051,8 @@ impl<'a> Pass<'a> {
     /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
     /// still show one, and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let required = self.patient(|f| f.required_checks(before)).await?;
-        let checks = self.classify(required.clone()).await?;
+        let rules = self.patient(|f| f.rules(before)).await?;
+        let checks = self.classify(&rules).await?;
         if !matches!(checks, Checks::Passed)
             && let Some(end) = self.unrunnable(before)
         {
@@ -1068,13 +1072,17 @@ impl<'a> Pass<'a> {
         }
         // A retarget or a change to branch protection or rulesets can invalidate the list.
         if before.base_ref_name != pull.base_ref_name
-            || required != self.patient(|f| f.required_checks(&pull)).await?
+            || rules != self.patient(|f| f.rules(&pull)).await?
         {
             return Ok(Flow::Wait);
         }
+        let the = match rules {
+            Rules::Required(_) => "the required",
+            Rules::Unavailable => "the",
+        };
         let late = |name: &str| {
             format!(
-                "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
+                "{the} check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
                 self.reviewed
             )
         };
@@ -1144,7 +1152,7 @@ impl<'a> Pass<'a> {
             Checks::Failed(names) => {
                 let checks = if names.len() == 1 { "check" } else { "checks" };
                 let why = format!(
-                    "the required {checks} {} on {} failed",
+                    "{the} {checks} {} on {} failed",
                     names.join(", "),
                     self.reviewed
                 );

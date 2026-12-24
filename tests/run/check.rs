@@ -8,7 +8,7 @@ fn check_card(w: &World, notes: &[String], calls: &[(&str, Vec<Value>)]) -> Ship
     let s = ship_with(w, notes, calls, |api| {
         api.claim["card_kind"] = json!("check")
     });
-    let read = [RUN, JOBS, RERUN];
+    let read = [REPORTED, RUN, JOBS, RERUN];
     let others: Vec<_> = (writes(w).into_iter())
         .filter(|call| !read.contains(&call.as_str()))
         .collect();
@@ -255,4 +255,73 @@ fn a_pull_request_that_moved_closed_or_merged_is_not_judged_by_its_checks() {
         (CHECKS, vec![passed()]),
     ];
     check_card(&w, &[], &meanwhile).fixed("the branch changed after it was submitted");
+}
+
+/// Every check the head reported, required or not.
+const REPORTED: &str = "pr checks 7 -R o/r --json name,state,bucket,link";
+
+/// GitHub's refusal of the rules read in a private repository on its free plan.
+fn no_rules() -> Value {
+    let said = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)";
+    refused(1, said)
+}
+
+#[test]
+fn a_repository_that_cannot_have_rules_is_judged_by_the_checks_it_reported() {
+    let none = refused(1, "no checks reported on the 'card' branch");
+    for reported in [passed(), none] {
+        let w = world();
+        let c = [
+            (READ, vec![ok(pr(&w.r))]),
+            (RULES, vec![no_rules()]),
+            (REPORTED, vec![reported]),
+        ];
+        let s = check_card(&w, &[], &c);
+        accepted(&s);
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert_eq!(w.log("log"), [READ, RULES, REPORTED, READ, RULES]);
+    }
+}
+
+/// A pending check is waited for, and a red one gets its one re-run before the fix names it.
+#[test]
+fn a_red_check_where_there_can_be_no_rules_is_a_fix_naming_it() {
+    let w = world();
+    let red = |state, bucket, job| {
+        jobs(&[
+            ("index", "SUCCESS", "pass", 5),
+            ("checks", state, bucket, job),
+        ])
+    };
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (RULES, vec![no_rules()]),
+        (
+            REPORTED,
+            vec![
+                red("IN_PROGRESS", "pending", 9),
+                red("FAILURE", "fail", 9),
+                red("FAILURE", "fail", 10),
+            ],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = check_card(&w, &[], &c);
+    s.finding("fix", &format!("the check checks on {} failed", w.r));
+    assert_eq!(w.count(RERUN), 1);
+}
+
+/// Any other refusal says nothing of the rules, so it is tried again and then asked about.
+#[test]
+fn another_refusal_of_the_rules_read_is_a_question() {
+    for said in [
+        "gh: Resource not accessible by personal access token (HTTP 403)",
+        "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 500)",
+    ] {
+        let w = world();
+        let c = [(READ, vec![ok(pr(&w.r))]), (RULES, vec![refused(1, said)])];
+        check_card(&w, &[], &c).asked(said);
+        assert_eq!(w.count(CHECKS) + w.count(REPORTED), 0);
+    }
 }
