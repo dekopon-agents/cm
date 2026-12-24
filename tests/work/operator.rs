@@ -3299,3 +3299,43 @@ fn a_manual_worker_starts_nothing_on_a_lane_with_an_engine_that_cannot_start() {
         assert!(op.path("ran").exists());
     }
 }
+
+#[test]
+fn both_harnesses_and_a_retry_after_a_refusal_read_the_same_change() {
+    for claude in [false, true] {
+        let op = Operator::new(false, FILES);
+        if claude {
+            let profile = op.claude();
+            op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+        }
+        let head = change::branch(&op.work, &op.base, &[("src.txt", "b\n")]);
+        let refuse = if claude { "" } else { REFUSAL };
+        tool(
+            &op.path("bin"),
+            "harness",
+            &format!(
+                r#"cat >> "$HOME/seen"
+echo run >> "$HOME/runs"
+if [ -n '{refuse}' ] && [ "$(grep -c . "$HOME/runs")" = 1 ]; then echo '{refuse}'; exit 1; fi
+printf '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json"#
+            ),
+        );
+        let claim = reply("review", "claim-operator", &op.base, FAR);
+        let api = api(change::judging(claim, &head), |req, _| {
+            if req.path.ends_with("/starts") {
+                return Some(started(req));
+            }
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let out = op.work(&api).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let seen = std::fs::read_to_string(op.path("seen")).unwrap();
+        let runs = if claude { 1 } else { 2 };
+        let one = &seen[..seen.len() / runs];
+        assert!(one.contains("diff --git a/src.txt b/src.txt"), "{seen}");
+        assert_eq!(seen, one.repeat(runs));
+        assert_eq!(attempts(&op.tokens.join("state")).len(), runs);
+    }
+}

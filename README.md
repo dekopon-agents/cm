@@ -288,7 +288,12 @@ profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
 
-Harnesses read the packet from stdin.
+Harnesses read the packet from stdin. For a review of a pull request, cm adds the change
+after it: the diff against `origin/main` as fetched for the claim, then the touched files at
+the head, whole and line-numbered, under the 120,000-byte limit `cm review` has. If cm cannot
+build that text, for example because the diff alone is over the limit, the review runs on the
+packet alone and one line on stderr says why. `.cm/packet.md` never holds the addition.
+
 For a `codex exec` command without an explicit last-message option, cm sets
 `--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
 does not already specify a schema. An explicit last-message option or a wrapper can continue
@@ -1164,7 +1169,9 @@ Drafts carry a check ID without a launch.
   or cutoff. It does not imply the server received a report.
 
 `cm spend attempts --json` returns one row per start with the available identities,
-generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
+generation, pins and SHA-256 of the packet. `added_bytes` counts what cm sent on stdin
+after the packet: 0 when nothing, null in a record from before cm kept the count.
+Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
 turn or the only unambiguous turn. Unknown or conflicting fields stay null.
