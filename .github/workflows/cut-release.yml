@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   cut:
-    uses: dekopon-agents/provider-workflows/.github/workflows/cut-release.yml@2033d4c7ef345bdf640204d53a36d4108ffadeba # main, 2026-10-18
+    uses: dekopon-agents/provider-workflows/.github/workflows/cut-release.yml@669ad6b7f083a1ec929af387706ba24f1ad4a3db # main, 2026-10-18
     with:
       tags: ${{ inputs.tags }}
       sha: ${{ inputs.sha }}
