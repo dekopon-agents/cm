@@ -4,6 +4,8 @@
 
 pub(crate) mod attempt;
 pub(crate) mod evidence;
+mod reads;
+mod shape;
 pub(crate) mod stop;
 mod stream;
 pub(crate) mod transcript;
@@ -12,11 +14,11 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ChildStdin;
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
@@ -27,6 +29,7 @@ use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
+use shape::{Handed, Items, Sent, Session as Transcript, Shape, Unseen};
 use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
@@ -50,6 +53,8 @@ pub struct Run {
     pub record: Value,
     /// Codex's thread or the last session Claude printed.
     pub session_id: Option<String>,
+    /// What the run did, as counted from what its harness wrote.
+    pub(crate) shape: Map<String, Value>,
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
     pub(crate) seen: evidence::Seen,
@@ -170,7 +175,7 @@ impl<'a> Ends<'a> {
 /// period before KILL. On normal exit, remaining group members are killed. Returns how it
 /// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
 /// output before the cutoff, or before normal completion on an uncut run. The session is read
-/// from the same lines.
+/// from the same lines, and the run's shape from them and what the harness left on disk.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -234,7 +239,14 @@ pub fn ran(
         Ends::WithWrite { until, .. } => (Some(until), None),
         Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
+    let added = ends.added().to_owned();
     let harness = Harness {
+        dir,
+        profile,
+        sent: Some(Sent {
+            packet_bytes: packet.len(),
+            added_bytes: added.len(),
+        }),
         command,
         program,
         options,
@@ -248,7 +260,6 @@ pub fn ran(
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
     };
-    let added = ends.added().to_owned();
     let mut run = supervise(harness, authorize, move |mut stdin| {
         let sent = stdin
             .write_all(&packet)
@@ -279,6 +290,9 @@ pub(crate) fn wrapped(
         return Err(Error::Input("no command to run".to_owned()));
     };
     let harness = Harness {
+        dir: Path::new("."),
+        profile: None,
+        sent: None,
         command: Spec::new(program),
         program,
         options,
@@ -321,6 +335,12 @@ enum Output {
 
 /// One supervised harness command.
 struct Harness<'a> {
+    /// Where the command runs.
+    dir: &'a Path,
+    /// The login's config directory. None is the one Claude inherits from cm.
+    profile: Option<&'a Path>,
+    /// None for a wrapped command, whose input cm only passes on.
+    sent: Option<Sent>,
     /// The program with what comes before `options`.
     command: Spec,
     program: &'a str,
@@ -339,6 +359,9 @@ fn supervise(
     feed: impl FnOnce(ChildStdin) + Send + 'static,
 ) -> Result<Run, Error> {
     let Harness {
+        dir,
+        profile,
+        sent,
         mut command,
         program,
         options,
@@ -359,6 +382,7 @@ fn supervise(
     }
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
+    let since = SystemTime::now();
     let mut child = command
         .supervised(program, authorize)
         .inspect_err(|error| {
@@ -366,7 +390,9 @@ fn supervise(
                 start.not_started(error);
             }
         })?;
+    let started = Instant::now();
     let mut evidence = evidence::Events::default();
+    let mut items = Items::default();
     if let Some(stdin) = child.take_stdin() {
         std::thread::spawn(move || feed(stdin));
     }
@@ -393,6 +419,7 @@ fn supervise(
             stream.read(line);
         }
         evidence.read(line);
+        items.read(line);
         if let Ok(text) = std::str::from_utf8(line)
             && let Ok(event) = whole::<Session>(text)
         {
@@ -442,15 +469,15 @@ fn supervise(
         stream.finish();
     }
     let used_tokens = evidence.used_tokens;
-    let (evidence, seen) = evidence.finish();
+    let (evidence, seen, model_calls) = evidence.finish();
     let attempt_id = attempt.map(|start| {
         start.finish(attempt::Status::Terminal {
-            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
+            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, ..)| status)),
             evidence: Box::new(evidence),
         });
         start.id
     });
-    let (ran, drain_end) = waited?;
+    let (ran, ended, drain_end) = waited?;
     drop(relay);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
@@ -460,6 +487,31 @@ fn supervise(
         {}
     }
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
+    let handed = Handed {
+        wall_ms: ended.duration_since(started).as_millis() as u64,
+        sent,
+    };
+    let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
+    let shape = if codex {
+        Shape::new(handed, model_calls, items.tools(dir))
+    } else if launch.claude(executable) || session_id.is_some() {
+        let transcript = Transcript {
+            worktree: dir,
+            profile,
+            id: session_id.as_deref(),
+            started: since,
+        };
+        match transcript.read() {
+            Ok((replies, tools)) => Shape::new(handed, Ok(replies), Ok(tools)),
+            Err(why) => Shape::unseen(handed, &why),
+        }
+    } else {
+        Shape::unseen(handed, &Unseen::Harness)
+    };
+    let shape = shape.traced(trace).unwrap_or_else(|error| {
+        eprintln!("cm: could not keep the run's shape: {error}");
+        Map::new()
+    });
     let (meter, mut record) = last.unzip();
     if let Some((id, started)) = thread {
         session_id = Some(id);
@@ -474,6 +526,7 @@ fn supervise(
         record: record.unwrap_or_default(),
         meter,
         session_id,
+        shape,
         last_line: line,
         used_tokens,
         seen,
@@ -589,6 +642,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
             last_line: format!("{raw}\r\n").into_bytes(),
@@ -625,6 +679,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
             last_line:

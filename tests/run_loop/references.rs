@@ -1,6 +1,6 @@
 //! Clones that borrow from a repository on this machine, and the second try after a claim.
 
-use super::repositories::{card_view, clone_path, reply, target};
+use super::repositories::{clone_path, reply, target};
 use super::*;
 
 /// Keeps every clone's arguments in `$HOME/clones`, then lets `$HOME/on-clone` interfere.
@@ -220,83 +220,36 @@ fn clone_twice(first: First) {
 }
 
 #[test]
-fn a_preflight_borrows_for_the_ledger_and_for_its_clone_before_the_claim() {
-    use sha2::{Digest, Sha256};
-
-    const CARD: &str = "+++\nrepo = 'a/tools'\n+++\n";
+fn a_preflight_borrows_for_its_clone_before_the_claim() {
     let rig = Rig::new();
-    let ledger = repository(&rig.path("ledger"), &[("cards/demo/y.md", CARD)]);
-    let pin = sh(&ledger, &["rev-parse", "HEAD"]);
+    let y = repositories::filed(&rig, "y", "a/tools");
     let tools = repository(&rig.path("tools"), &[("source", "tools\n")]);
-    // A plain path is read in place, not cloned.
-    let ledger_url = format!("file://{}", rig.path("ledger/origin.git").display());
-    let tools_origin = rig.path("tools/origin.git");
+    let origin = rig.path("tools/origin.git");
     rig.configure(&[("preflight", "codex-exec", "model-a", "high")]);
     rig.settings(&format!(
-        "ledger = 'a/ledger'\n{}{}\n[repositories]\n'a/ledger' = {ledger_url:?}\n'a/tools' = {tools_origin:?}\n[references]\n'a/ledger' = {ledger:?}\n'a/tools' = {tools:?}",
+        "{}{}\n[repositories]\n'a/tools' = {origin:?}\n[references]\n'a/tools' = {tools:?}",
         default_harnesses(),
         rig.lane_settings("preflight", "")
     ));
-    tool(
-        &rig.path("bin"),
-        "harness",
-        r#"
-cat > packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
-    );
+    tool(&rig.path("bin"), "harness", repositories::ACCEPT);
     let state = rig.basic(vec![lane("preflight", &["y~pre~1"], 1, 0)]);
-    let api = StandIn::start(move |req, _| {
-        if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
-            let view = if card == "y" {
-                let hash: String = Sha256::digest(CARD.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let role = json!({
-                    "kind":"work","pin":1,"moves":0,"commits":[pin],"relies_on":[],
-                    "file":{"reference":format!("cmrn:demo:card/y@{pin}"),"hash":hash}
-                });
-                card_view(card, "build", "work", role)
-            } else {
-                let role = json!({"kind":"preflight","pin":1});
-                let mut view = card_view(card, "preflight", "preflight", role);
-                view["line"]["subject"] = json!("y");
-                view
-            };
-            return (200, view.to_string());
-        }
-        if req.path.ends_with("/claims") {
-            let mut target = target("y~pre~1", "a/tools");
-            target["base"] = json!({"from":"client","commit":req.json()["base"]});
-            let claim = reply("y~pre~1", "preflight", Some(target), None);
-            return (200, claim.to_string());
-        }
-        if req.path.ends_with("/result") {
-            let receipt = json!({"kind":"judged","card":"y~pre~1","verdict":"accept"});
-            let body = json!({"repeated":false,"receipt":receipt,"opened":[]});
-            return (200, body.to_string());
-        }
-        state.answer(req)
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/cards/y" => (200, y.clone()),
+        _ => repositories::preflights(req, |_| "a/tools").unwrap_or_else(|| state.answer(req)),
     });
     let runner = rig.run_with(rig.git_wrapper(&api, CLONES), "60");
     calls(&api, "/result", 1);
     runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 1);
-    let claim = claims[0].json();
-    assert_eq!(claim["base"], sh(&tools_origin, &["rev-parse", "main"]));
+    let claim = requests(&api, "/claims")[1].json();
+    assert_eq!(claim["base"], sh(&origin, &["rev-parse", "main"]));
     let clones = clones(&rig);
-    assert_eq!(clones.len(), 2, "{clones:?}");
-    for (args, local, origin) in [
-        (&clones[0], &ledger, ledger_url.as_str()),
-        (&clones[1], &tools, tools_origin.to_str().unwrap()),
-    ] {
-        assert!(args.contains(&borrowed(local)), "{args}");
-        assert!(args.contains(&format!("-- {origin} ")), "{args}");
-    }
-    stands_alone(
-        &clone_path(&rig.path("trees/preflight"), &claim),
-        &tools_origin,
+    let [clone] = clones.as_slice() else {
+        panic!("one clone, of the card's repository: {clones:?}");
+    };
+    assert!(clone.contains(&borrowed(&tools)), "{clone}");
+    assert!(
+        clone.contains(&format!("-- {} ", origin.display())),
+        "{clone}"
     );
+    stands_alone(&clone_path(&rig.path("trees/preflight"), &claim), &origin);
 }

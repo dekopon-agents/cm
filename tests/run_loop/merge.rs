@@ -153,7 +153,23 @@ impl Scene {
         let merges = lane_name == "merge";
         let unread = env.contains(&("CARD", "unread"));
         let refuse = env.contains(&("REFUSE", "yes"));
+        let no_base = env.contains(&("NO_BASE", "yes"));
+        let card = no_base.then(|| repositories::filed(rig, "card-1", "o/r"));
         let api = StandIn::start(move |req, _| {
+            if let Some(card) = &card {
+                if req.path == "/v1/epochs/demo/cards/card-1" {
+                    return (200, card.clone());
+                }
+                if req.path.ends_with("/claims") {
+                    return match req.json().get("base") {
+                        None => (409, problem("no_base", "need a client base")),
+                        Some(base) => {
+                            assert_eq!(*base, service.base);
+                            (200, claim.to_string())
+                        }
+                    };
+                }
+            }
             if req.path.ends_with("/claims") {
                 let body = req.json();
                 assert!(body.get("base").is_none(), "{body}");
@@ -198,7 +214,11 @@ impl Scene {
             .map(str::to_owned)
             .collect();
         let log = fs::read_to_string(log).unwrap();
-        assert_eq!(requests(&api, "/claims").len(), 1, "{log}");
+        assert_eq!(
+            requests(&api, "/claims").len(),
+            1 + usize::from(no_base),
+            "{log}"
+        );
         let (notes, reports): (Vec<_>, Vec<_>) = api
             .requests()
             .into_iter()
@@ -234,6 +254,13 @@ fn merge_settings_require_repositories_before_any_start() {
         "{stderr}"
     );
     assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn a_merge_that_needs_a_base_gets_it_as_any_other_claim_does() {
+    let scene = Scene::new();
+    let attempt = scene.merge(1, RESOLVE, &[("NO_BASE", "yes")]);
+    assert_eq!(attempt.submitted()["head"], scene.tip());
 }
 
 #[test]

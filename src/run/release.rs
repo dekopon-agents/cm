@@ -24,6 +24,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use super::forge::{self, Failed};
+use super::repeat::Interrupt;
 use super::stuck::{self, Report, Row, Stood};
 use crate::api::{self, types};
 use crate::error::Error;
@@ -890,6 +891,8 @@ enum Step {
         version: Version,
         source: String,
     },
+    /// Nothing is in flight, and a loop told to stop begins nothing.
+    Stopping,
     Unlisted(Pending),
     Running {
         kind: Kind,
@@ -965,6 +968,9 @@ impl fmt::Display for Step {
                 f,
                 "the release of {version} failed from {source}; nothing more until main moves past it"
             ),
+            Self::Stopping => {
+                f.write_str("this loop is stopping, so the next one begins a release")
+            }
             Self::Unlisted(pending) => write!(
                 f,
                 "made {} of {} from {}, and the forge does not show it yet",
@@ -1070,6 +1076,7 @@ impl Step {
     fn stood(&self) -> Stood {
         let key = match self {
             Self::Counting { .. } | Self::Blocked { .. } => return Stood::Idle,
+            Self::Stopping => return Stood::Stopping,
             // `main` moving on changes the commit it waits on, not the wait.
             Self::Checking { .. } | Self::Unfloored { .. } => "floor".to_owned(),
             // Filing its card changes the text, not the hold.
@@ -1771,9 +1778,15 @@ struct Store<'a> {
     file: &'a mut state::File<Kept>,
     name: &'a str,
     kept: Kept,
+    /// Asked just before a new release begins, since the reads that lead there are slow.
+    interrupt: &'a mut Interrupt,
 }
 
 impl Kept {
+    fn in_flight(&self) -> bool {
+        self.pending.is_some() || self.flight.is_some()
+    }
+
     /// The tags of the newest release that was ready: only a release ends with its tags.
     fn ready(&self) -> Option<&Tags> {
         self.ended.iter().rev().find_map(|e| e.tags.as_ref())
@@ -1966,10 +1979,13 @@ impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
-    /// `rows` are every release in the settings. Returns where both stand.
+    /// `rows` are every release in the settings. Returns where both stand. Once `interrupt` says
+    /// to stop, it goes on with what is in flight and begins nothing.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn pass(
         &mut self,
         tick: Tick,
+        interrupt: &mut Interrupt,
         epoch: &Id,
         settings: &Release,
         rows: &[Release],
@@ -1987,11 +2003,12 @@ impl Releaser {
             file: &mut files.releases,
             name,
             kept,
+            interrupt: &mut *interrupt,
         };
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let stood = match self.step(settings, &gh, &mut store, &mut version) {
+        let stood = match self.step(settings, &gh, &mut store, &mut version).await {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
@@ -2033,7 +2050,8 @@ impl Releaser {
                         })
                     }),
             };
-            let pass = self.deployer.pass(tick, epoch, settings, dir, newest, file);
+            let deployer = &mut self.deployer;
+            let pass = deployer.pass(tick, interrupt, epoch, settings, dir, newest, file);
             deploy_report = pass.await;
         }
         Row {
@@ -2042,14 +2060,27 @@ impl Releaser {
         }
     }
 
+    /// Whether a deploy's check was asked and has no answer yet.
+    pub(super) fn asking(&self) -> bool {
+        self.deployer.asking()
+    }
+
+    /// Whether a deploy's check was asked and no pass has kept how it ended.
+    pub(super) fn unheard(&self) -> bool {
+        self.deployer.unheard()
+    }
+
     /// `version` is set to the one the step is about, once there is one.
-    fn step(
+    async fn step(
         &mut self,
         s: &Release,
-        gh: &Gh,
+        gh: &Gh<'_>,
         store: &mut Store<'_>,
         version: &mut Option<Version>,
     ) -> Result<Step, Problem> {
+        if !store.kept.in_flight() && store.interrupt.halted().await {
+            return Ok(Step::Stopping);
+        }
         // The runs before the tags: a publish run seen finished has pushed its tags.
         let runs = gh.runs(&s.workflow)?;
         let core = gh.tags(&s.tag_prefix)?;
@@ -2103,6 +2134,8 @@ impl Releaser {
                     None => return Ok(missing(Kind::Preview)),
                 }
             }
+            // A preview of another attempt is the next loop's.
+            None if store.interrupt.halted().await => None,
             None => Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()]),
         };
         if let Some(attempt) = attempt
@@ -2114,7 +2147,7 @@ impl Releaser {
                 chart: &chart,
                 charted,
             };
-            match self.progress(s, gh, store, &attempt, &found)? {
+            match self.progress(s, gh, store, &attempt, &found).await? {
                 Progress::Step(step) => return Ok(step),
                 Progress::Done(outcome) => {
                     store.end(s, attempt.version, attempt.source, &outcome)?;
@@ -2122,6 +2155,9 @@ impl Releaser {
             }
         }
         *version = None;
+        if store.interrupt.halted().await {
+            return Ok(Step::Stopping);
+        }
         if let Some(failed) = store.failed().map(|e| e.version)
             && later_released(s, gh, failed, &core, &chart)?
             && let Some(last) = store.kept.ended.last_mut()
@@ -2216,6 +2252,9 @@ impl Releaser {
                 return Ok(Step::Held(held));
             }
         };
+        if store.interrupt.halted().await {
+            return Ok(Step::Stopping);
+        }
         *version = Some(next);
         let chart_next = charted.map(Version::next_patch);
         let pending = Pending {
@@ -2250,13 +2289,13 @@ impl Releaser {
         })
     }
 
-    fn progress(
+    async fn progress(
         &mut self,
         s: &Release,
-        gh: &Gh,
+        gh: &Gh<'_>,
         store: &mut Store<'_>,
-        attempt: &Attempt,
-        found: &Found,
+        attempt: &Attempt<'_>,
+        found: &Found<'_>,
     ) -> Result<Progress, Problem> {
         let failed = |failure| Ok(Progress::Done(Outcome::Failed(failure)));
         let version = attempt.version;
@@ -2354,6 +2393,10 @@ impl Releaser {
                     &read.commit,
                     "a 40-character commit SHA".to_owned(),
                 );
+            }
+            // Publishing a preview the loop did not make is a new release.
+            if store.flight(version, attempt.source).is_none() && store.interrupt.halted().await {
+                return Ok(Progress::Step(Step::Stopping));
             }
             let pending = Pending {
                 write: Write::Dispatch(Kind::Publish),

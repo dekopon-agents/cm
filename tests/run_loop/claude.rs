@@ -41,7 +41,7 @@ fn work(output: &str, end: &str, traced: bool) -> Ran {
     }
     let out = command
         .args(["work", "--lane", "review", "--launch", "manual"])
-        .args(["--card", "work", "--lanes", "lanes.toml"])
+        .args(["--card", "work", "--lanes", LANES])
         .args(["--settings", "settings.toml"])
         .output()
         .unwrap();
@@ -65,6 +65,10 @@ fn work(output: &str, end: &str, traced: bool) -> Ran {
     assert_eq!(run["id"], delivery["id"]);
     assert_eq!(run["record"], spend["record"]);
     assert_eq!(run["session"], spend["session_id"]);
+    assert_eq!(run["shape"], spend["shape"]);
+    // No two runs take the same time.
+    let shape = spend["shape"].as_object_mut().unwrap();
+    assert!(shape.remove("wall_ms").is_some());
     for request in otlp.requests() {
         let body = String::from_utf8(request.body).unwrap();
         for words in PRIVATE {

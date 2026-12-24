@@ -251,7 +251,7 @@ impl Working {
 }
 
 /// The file this loop's workers start from, and with `refresh` the duty that replaces it.
-/// None once interrupted.
+/// None once interrupted, or told to drain.
 pub(super) async fn start(
     dir: &Path,
     epoch: &Id,
@@ -280,7 +280,7 @@ pub(super) async fn start(
     let running = running()?;
     let (working, first) = match Working::read(&hold.home) {
         Ok(Some(working)) if working.runs(running) => {
-            if interrupt.wait(Duration::ZERO).await {
+            if interrupt.halted().await {
                 return Ok(None);
             }
             return Err(working.handoff(None).exec(epoch));
@@ -310,7 +310,8 @@ pub(super) async fn start(
         fs::rename(&part, &slot).map_err(|e| Unfit::Copy(Error::io(&slot, e)))
     })
     .await?;
-    if interrupt.wait(Duration::ZERO).await {
+    // It has started nothing yet, so a drain is over as it begins.
+    if interrupt.halted().await {
         return Ok(None);
     }
     let held = match fitted {
@@ -367,8 +368,8 @@ pub(super) fn refused_arguments(dir: &Path, epoch: &Id, refused: &str) -> Result
     }
 }
 
-/// Runs `work` off the loop's thread. An interrupt stops the tool it runs, and this returns
-/// once that is reaped.
+/// Runs `work` off the loop's thread. An interrupt or a drain stops the tool it runs, and this
+/// returns once that is reaped.
 async fn cancellable<T: Send + 'static>(
     interrupt: &mut Interrupt,
     work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
@@ -378,7 +379,7 @@ async fn cancellable<T: Send + 'static>(
     let mut work = tokio::task::spawn_blocking(move || work(&flag));
     let done = tokio::select! {
         biased;
-        _ = interrupt.wait(Duration::MAX) => {
+        _ = interrupt.rest(Duration::MAX) => {
             cancel.store(true, Ordering::Relaxed);
             work.await
         }
@@ -646,7 +647,8 @@ impl Refresh {
         }
     }
 
-    /// Refreshes if it is time, then waits out the pass. True once interrupted.
+    /// Refreshes if it is time, then waits out the pass. True once interrupted. A drain
+    /// refreshes nothing, and one that begins here ends the wait.
     pub(super) async fn between_passes(
         &mut self,
         interrupt: &mut Interrupt,
@@ -659,7 +661,7 @@ impl Refresh {
         if let Err(held) = self.record() {
             // The other slot can hold the version recorded, so nothing is copied over it.
             self.keep(&held);
-        } else if self.due() {
+        } else if self.due() && !interrupt.draining() {
             let (version, next, epoch) = (self.version, self.next(), self.hold.epoch.clone());
             let found = cancellable(interrupt, move |flag| {
                 candidate(version, &next, &epoch, flag)
@@ -678,6 +680,12 @@ impl Refresh {
                     tracing::debug!("cm run: refresh interrupted: {held}");
                 }
                 return true;
+            }
+            if interrupt.draining() {
+                if let Err(held) = found {
+                    tracing::debug!("cm run: refresh stopped by the drain: {held}");
+                }
+                return false;
             }
             let held = match found {
                 Ok(candidate) => self.hand_over(candidate),
@@ -721,7 +729,7 @@ impl fmt::Display for Refresh {
 }
 
 async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
-    let wait = interrupt.wait(duration);
+    let wait = interrupt.rest(duration);
     tokio::pin!(wait);
     // Register before draining exits, including those during exec. No
     // command is in flight here, even on cancellation of a refresh.

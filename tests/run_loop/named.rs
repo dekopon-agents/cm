@@ -16,7 +16,7 @@ pub(super) fn card(name: &str, lane: &str) -> Value {
     json!({"card":name, "lane":lane, "state":"planned", "waits_on":[], "stale":[]})
 }
 
-fn serve(answer: impl Fn(&Request) -> (u16, String) + Send + 'static) -> StandIn {
+pub(super) fn serve(answer: impl Fn(&Request) -> (u16, String) + Send + 'static) -> StandIn {
     StandIn::start(move |req, _| {
         if let Some(id @ ("A" | "B")) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
             let mut view = expired_view(&json!("past"), 1);
@@ -638,6 +638,118 @@ fn a_person_only_epoch_still_reads_the_board() {
     assert!(requests(&api, "/starts").is_empty());
 }
 
+/// Neither the words nor who calls it can be left out, and `cm run` no longer takes cards.
+#[test]
+fn a_motorcade_needs_the_owners_words_before_anything_starts() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![]).serve();
+    let loop_flags = [
+        "--every",
+        "1",
+        "--key",
+        "tokens/signing.pem",
+        "--lanes",
+        "lanes.toml",
+        "--settings",
+        "settings.toml",
+        "--card",
+        "A",
+    ];
+    for (args, why) in [
+        (&["motorcade"][..], "--word <WORDS>"),
+        (&["motorcade", "--word", ""], "give what the owner said"),
+        (
+            &["motorcade", "--word", " \n\t"],
+            "give what the owner said",
+        ),
+        (&["run", "--loop"], "cm motorcade --card <CARD> --word"),
+    ] {
+        let out = rig.cmd(&api).args(args).args(loop_flags).output().unwrap();
+        let err = text(&out).1;
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains(why), "{err}");
+        if args[0] == "run" {
+            let line = err.lines().next().unwrap();
+            assert!(
+                line.contains(why) && line.contains("only the owner calls one"),
+                "{err}"
+            );
+        }
+    }
+    assert!(api.requests().is_empty());
+    assert!(!rig.path("state").exists());
+}
+
+#[test]
+fn the_help_says_who_calls_a_motorcade_and_how_a_loop_drains() {
+    let help = |command: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+            .args([command, "--help"])
+            .output();
+        let words = text(&out.unwrap()).0;
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let motorcade = help("motorcade");
+    for said in [
+        "Only the owner calls one.",
+        "Nothing else starts until the named cards are done.",
+        "Work that is already running finishes.",
+        "cm motorcade --card topic-1 --card topic-2 --word",
+    ] {
+        assert!(motorcade.contains(said), "{said}: {motorcade}");
+    }
+    let drain = "SIGTERM: starts nothing new, sees running work through, then exits; that can \
+                 take an hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work \
+                 running with nobody renewing its tokens.";
+    for page in [motorcade, help("run")] {
+        assert!(page.contains(drain), "{page}");
+    }
+}
+
+/// The standing loop logs each motorcade it waits for, and goes on after the last.
+#[test]
+fn a_waiting_loop_quotes_each_motorcades_words_and_then_goes_on() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["A"], 0, 0)]);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "build")])),
+        _ => state.answer(req),
+    });
+    let words = "firedrill:\n  drop what you're doing";
+    let first = rig.run_with_args(rig.cmd(&api), "1", &["--card", "A", "--card", "B"]);
+    calls(&api, BOARD, 1);
+    let standing = rig.basic(vec![lane("build", &["next"], 1, 0)]).serve();
+    let runner = rig.run(&standing, "1");
+    until(|| rig.status()["waiting_at"].as_u64());
+    let refused = text(&named(&rig, &api).output()).1;
+    assert!(
+        refused.contains(&format!("called with \"{WORDS}\"")),
+        "{refused}"
+    );
+    // As one that takes the epoch between two looks of the waiting loop would write it.
+    let lock = rig.path("state/cm/demo/named.lock");
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    fs::write(
+        lock,
+        format!("the motorcade pid 2 for B, called with \"{line}\""),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(standing.requests().is_empty());
+    let own = text(&first.stop()).1;
+    let start = format!("cm run: motorcade for A, B, called with \"{WORDS}\"");
+    assert_eq!(own.matches(&start).count(), 1, "{own}");
+    calls(&standing, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    let holding = "holding starts while a named run holds demo: the motorcade pid ";
+    assert_eq!(log.matches(holding).count(), 2, "{log}");
+    for (cards, said) in [("A, B", WORDS), ("B", line.as_str())] {
+        let quoted = format!("for {cards}, called with \"{said}\"");
+        assert!(log.contains(&quoted), "{quoted}: {log}");
+    }
+}
+
 #[test]
 fn a_refresh_cannot_drop_the_epoch_lock_between_named_passes() {
     let rig = Rig::new();
@@ -646,7 +758,12 @@ fn a_refresh_cannot_drop_the_epoch_lock_between_named_passes() {
         .run_with_args(rig.cmd(&api), "1", &["--card", "A", "--refresh-from-brew"])
         .output();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
-    assert!(text(&out).1.contains("cannot be used with"), "{out:?}");
+    assert!(
+        text(&out)
+            .1
+            .contains("unexpected argument '--refresh-from-brew'"),
+        "{out:?}"
+    );
     assert!(api.requests().is_empty());
 }
 
@@ -1042,7 +1159,7 @@ fn blocked_work_waits_only_for_a_live_lease() {
 
 #[test]
 fn unreadable_configuration_recovers_on_the_next_pass() {
-    for file in ["lanes.toml", "settings.toml"] {
+    for file in [LANES, "settings.toml"] {
         let rig = Rig::new();
         let path = rig.path(file);
         let contents = fs::read(&path).unwrap();

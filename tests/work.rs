@@ -8,6 +8,8 @@ mod change;
 mod common;
 #[path = "work/operator.rs"]
 mod operator;
+#[path = "work/shape.rs"]
+mod shape;
 #[path = "work/supervision.rs"]
 mod supervision;
 

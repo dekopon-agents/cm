@@ -165,7 +165,7 @@ impl Deployer {
     /// Opens the raise when all it waits for holds, with no deploy in flight and no release left
     /// to deploy; else says what it waits for. Nothing without `line` and `branch`, or before
     /// the first deploy. The reads that cost most come last.
-    pub(super) fn raise(
+    pub(super) async fn raise(
         &mut self,
         release: &Release,
         s: &Settings,
@@ -243,7 +243,9 @@ impl Deployer {
             core: tag,
         };
         let base = main.clone();
-        dispatch(release, s, gh, store, flight, Action::Open, main, base).map(Some)
+        dispatch(release, s, gh, store, flight, Action::Open, main, base)
+            .await
+            .map(Some)
     }
 
     /// The oldest release of `row` that reads the document the release `core` serves, as does
@@ -315,7 +317,7 @@ fn opened(main: &str) -> Stage {
 /// After the live check of the raise `flight` failed as `back` says: puts back the line its
 /// merge replaced, through the same workflow with `rollback` set. Opens nothing when `main` no
 /// longer holds the raised line, or the one it replaced does not read.
-pub(super) fn lower(
+pub(super) async fn lower(
     release: &Release,
     s: &Settings,
     gh: &Gh<'_>,
@@ -357,7 +359,7 @@ pub(super) fn lower(
         ..flight
     };
     let base = main.clone();
-    dispatch(release, s, gh, store, rollback, Action::Open, main, base)
+    dispatch(release, s, gh, store, rollback, Action::Open, main, base).await
 }
 
 /// Ends the raise that failed as `back` says, `main` at `main` no longer holding its line: a

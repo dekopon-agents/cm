@@ -171,6 +171,26 @@ fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
     assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
 }
 
+/// The drain's last pass comes after its last worker, and closes the claim one left open.
+#[test]
+fn a_drain_gives_back_the_card_of_a_worker_killed_during_it() {
+    let rig = Rig::new();
+    dies_once(
+        &rig,
+        "touch worker-ready; while [ ! -f \"$HOME/let-worker-finish\" ]; do sleep .05; done",
+    );
+    let api = work_desk(&rig);
+    let runner = rig.run(&api, "1");
+    drain::held(&rig, &api);
+    drain::drain(&runner, &api);
+    assert!(requests(&api, "/release").is_empty());
+    drain::let_go(&rig);
+    let stderr = text(&runner.finish()).1;
+    assert_eq!(requests(&api, "/claim-1/release").len(), 1, "{stderr}");
+    assert_eq!(requests(&api, "/claims").len(), 1, "{stderr}");
+    assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
+}
+
 #[test]
 fn a_merge_killed_while_its_conflict_is_half_resolved_is_given_back() {
     let scene = merge::Scene::new();

@@ -1,7 +1,6 @@
 //! What a pull request's reviewer reads after its packet, and that no other claim gets it.
 
 use super::*;
-use sha2::{Digest, Sha256};
 
 const PACKET: &str = "Do the work.\n";
 const JUDGED: &str = r#"cat > "$SEEN"
@@ -88,11 +87,6 @@ pub(super) fn judging(mut claim: Value, head: &str) -> Value {
     claim
 }
 
-fn sha256(text: &str) -> String {
-    let digest = Sha256::digest(text);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[test]
 fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
     let pull = Pull::new(&[("src.txt", "a\nb\n"), ("new.txt", "new\n")]);
@@ -126,6 +120,9 @@ fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["packet_sha256"], sha256(PACKET));
     assert_eq!(rows[0]["added_bytes"], added.len());
+    let shape = &records(&pull.tokens)[0]["shape"];
+    assert_eq!(shape["packet_bytes"], PACKET.len());
+    assert_eq!(shape["added_bytes"], added.len());
 }
 
 #[test]

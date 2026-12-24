@@ -1434,7 +1434,10 @@ fn missing_codexbar_holds_instead_of_using_the_entry() {
     rig.settings(&(entry("codex", &until) + &settings(&rig)));
     let api = rig.basic(vec![lane_demand("build", 1)]).serve();
     let mut command = rig.cmd(&api);
-    // Even a Mac with a real codexbar installed cannot find it here.
+    // Even a Mac with a real codexbar installed cannot find it here. The loop still needs Git.
+    let git = Command::new("which").arg("git").output().unwrap();
+    let git = String::from_utf8(git.stdout).unwrap();
+    std::os::unix::fs::symlink(git.trim(), rig.path("bin/git")).unwrap();
     command.env("PATH", rig.path("bin"));
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
@@ -1573,7 +1576,7 @@ fn a_loop_worker_keeps_its_explicit_lane_when_operator_defaults_differ() {
     let rig = Rig::new();
     let config = rig.path("operator-config");
     create(&config.join("cm"));
-    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let table = fs::read_to_string(rig.path(LANES)).unwrap();
     assert!(table.contains("adopts = false"));
     fs::write(
         config.join("cm/lanes.toml"),

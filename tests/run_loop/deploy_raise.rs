@@ -133,9 +133,13 @@ fn stage(forge: &Forge, client: &str, number: u64, [base, head, merge]: [&str; 3
 /// v0.123.0 deployed and its live check passed, `main` at [`before`], and the raise to 0.31.0
 /// staged. The loop has run nothing yet.
 fn deployed(rig: &Rig) -> (Forge, StandIn, Scene) {
+    deployed_beside(rig, vec![])
+}
+
+fn deployed_beside(rig: &Rig, lanes: Vec<Value>) -> (Forge, StandIn, Scene) {
     let (forge, ..) = ready(rig);
     fs::remove_dir_all(forge.0.join("after")).unwrap();
-    let (api, scene) = serve_deploy(rig, live(&merge()));
+    let (api, scene) = serve_deploy_beside(rig, live(&merge()), lanes);
     declare_raise(rig, &forge);
     clients(
         rig,
@@ -232,6 +236,73 @@ fn six_hours_after_the_loop_first_ran_a_client_its_line_alone_is_raised() {
     assert_eq!(kept["ended"].as_array().unwrap().len(), 1);
     assert_eq!(kept["raised"][0]["tag"], "0.31.0");
     assert!(stuck_deploys(&rig).is_empty());
+}
+
+/// A loop that is cm 0.32.0, for seven hours by now, with a worker that runs until let go.
+fn start_with_a_worker(rig: &Rig, api: &StandIn) -> Runner {
+    ran(rig, &[("0.32.0", 7 * HOUR)]);
+    drain::hold_workers(rig);
+    let mut command = rig.cmd(api);
+    command.env("CM_RUN_VERSION", "0.32.0");
+    let runner = start_by(rig, command);
+    drain::held(rig, api);
+    runner
+}
+
+#[test]
+fn a_drain_goes_on_with_the_raise_in_flight() {
+    let rig = Rig::new();
+    let (_, api, scene) = deployed_beside(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    // Its live check asks no turn, so the drain can see it to its end.
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace(&turn_table(&api.url), ""));
+    scene.argo.lock().unwrap().parent = parent(&before());
+    let runner = start_with_a_worker(&rig, &api);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    drain::drain(&runner, &api);
+    scene.argo.lock().unwrap().parent = parent(&merge());
+    let raised = format!("{REPO}: raised the oldest client v0.123.0 accepts to 0.31.0");
+    until(|| told(&api).last()?.starts_with(&raised).then_some(()));
+    drain::let_go(&rig);
+    runner.finish();
+}
+
+#[test]
+fn a_drain_that_begins_during_a_read_opens_no_raise() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    let hold = forge.hold(&deploy_runs_path());
+    let mut command = rig.cmd(&api);
+    command.env("CM_RUN_VERSION", "0.32.0");
+    let runner = start_by(&rig, command);
+    hold.terminate(&runner);
+    let log = text(&runner.finish()).1;
+    assert!(deploy_writes(&rig).is_empty(), "{log}");
+    passes_as(&rig, &api, 1, "0.32.0");
+    assert!(!deploy_writes(&rig).is_empty());
+}
+
+#[test]
+fn a_drain_begins_no_raise_and_the_next_loop_does() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed_beside(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    forge.pins_at(&before(), &pinned(true, "0.29.0"));
+    let runner = start_with_a_worker(&rig, &api);
+    drain::more_passes(&api, 2);
+    drain::drain(&runner, &api);
+    // All it waits for holds from here on.
+    forge.pins_at(&before(), &pinned(false, "0.29.0"));
+    drain::more_passes(&api, 3);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    has(&log, "not raising the oldest accepted client: main at");
+    assert!(deploy_writes(&rig).is_empty(), "{log}");
+    passes_as(&rig, &api, 1, "0.32.0");
+    assert_eq!(
+        deploy_writes(&rig)[0],
+        raise("open", "0.31.0", &before(), false)
+    );
 }
 
 #[test]

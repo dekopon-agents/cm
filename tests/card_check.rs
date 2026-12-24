@@ -71,7 +71,6 @@ impl Draft {
             dir.join("settings.toml"),
             format!(
                 r#"
-ledger = 'o/cards'
 [repositories]
 'o/cards' = '{0}/origin.git'
 'o/r' = '{0}/target/origin.git'
@@ -888,7 +887,6 @@ fn five_hour_hold_prevents_a_draft_judge_launch() {
     let base = draft.read("settings.toml");
     for (settings, script, detail) in common::five_hour_cases() {
         let settings = settings.unwrap_or_default();
-        // Keep the top-level ledger key ahead of any tables.
         let file = base.replace("[repositories]", &format!("{settings}\n[repositories]"));
         fs::write(dir.join("settings.toml"), file).unwrap();
         tool(dir, "codexbar", &script);

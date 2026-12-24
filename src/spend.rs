@@ -138,6 +138,8 @@ pub(crate) struct Record {
     cost_usd: Option<f64>,
     #[serde(default)]
     record: serde_json::Value,
+    /// Absent on lines written before cm kept it. Its keys are read by whoever reads the runs.
+    shape: Option<serde_json::Map<String, serde_json::Value>>,
     /// Absent on lines written before cm sent runs.
     delivery: Option<Delivery>,
 }
@@ -308,6 +310,7 @@ fn ended(
         usage,
         cost_usd,
         record: run.record.take(),
+        shape: Some(std::mem::take(&mut run.shape)),
         delivery: Some(Delivery {
             id: id
                 .as_str()
@@ -499,6 +502,7 @@ mod tests {
                 effort: None,
                 session_id: None,
                 record: serde_json::Value::Null,
+                shape: None,
                 delivery: None,
                 ended_at: 10,
                 usage: None,
@@ -569,6 +573,7 @@ mod tests {
                         effort: None,
                         session_id: None,
                         record: serde_json::Value::Null,
+                        shape: None,
                         delivery: None,
                         ended_at: 77,
                         usage: Some(Counts {

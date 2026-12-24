@@ -9,6 +9,8 @@ mod claude;
 #[path = "run_loop/cleanup.rs"]
 mod cleanup;
 mod common;
+#[path = "run_loop/drain.rs"]
+mod drain;
 #[path = "run_loop/ended.rs"]
 mod ended;
 #[path = "run_loop/engines.rs"]
@@ -106,6 +108,9 @@ fi
 printf '{"ask":"test worker finished"}' > .cm/result.json
 "#;
 
+/// The lane table, in the rig's checkout of the card files' repository.
+const LANES: &str = "cards/work/lanes.toml";
+
 struct Rig {
     dir: tempfile::TempDir,
     key: PathBuf,
@@ -116,6 +121,7 @@ impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         repository(dir.path(), &[("source", "from the origin\n")]);
+        repository(&dir.path().join("cards"), &[("README", "card files\n")]);
         let rig = Self {
             key: dir.path().join("tokens/signing.pem"),
             now: SystemTime::now()
@@ -165,7 +171,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
 "#
             ));
         }
-        fs::write(self.path("lanes.toml"), text).unwrap();
+        fs::write(self.path(LANES), text).unwrap();
     }
 
     fn lane_settings(&self, lane: &str, extra: &str) -> String {
@@ -264,10 +270,16 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         settings: &str,
         extra: &[&str],
     ) -> Runner {
+        // Named cards are a motorcade's.
+        if extra.first() == Some(&"--card") {
+            command.args(["motorcade", "--word", WORDS]);
+        } else {
+            command.args(["run", "--loop"]);
+        }
         let child = command
-            .args(["run", "--loop", "--every", every, "--key"])
+            .args(["--every", every, "--key"])
             .arg(&self.key)
-            .args(["--lanes", "lanes.toml", "--settings", settings])
+            .args(["--lanes", LANES, "--settings", settings])
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -347,6 +359,9 @@ claude-model-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 claude-model-b = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 claude-model-c = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 "#;
+
+/// What a test's motorcade says the owner said.
+const WORDS: &str = "drop everything, these two first";
 
 struct Runner(Option<Child>);
 
@@ -506,6 +521,13 @@ impl Api {
                 json!({"lane": lane, "launch": launch})
             }
             p if p.ends_with("/claims") => claimed(req, &self.base),
+            p if p.ends_with("/queue") => {
+                let lanes = self.demand["lanes"].as_array().unwrap();
+                let demand = lanes.iter().find(|row| row["lane"] == lane).unwrap();
+                let cards = demand["claimable"].as_array().unwrap();
+                let cards: Vec<_> = cards.iter().map(|card| card.as_str().unwrap()).collect();
+                return (200, queue(lane, &cards));
+            }
             p if p.ends_with("/asks") => {
                 let claim = p.split('/').nth(5).unwrap();
                 let card = claim.strip_prefix("claim-").unwrap();
@@ -1780,7 +1802,7 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
 
 /// Adds `lane` to the table as a script's.
 fn script_lane(rig: &Rig, lane: &str) {
-    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let mut table = fs::read_to_string(rig.path(LANES)).unwrap();
     table.push_str(&format!(
         r#"
 [[lanes]]
@@ -1790,7 +1812,7 @@ limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
 lane = {{ name = "{lane}", asks = 0, preflight = false, after = [], adopts = false }}
 "#
     ));
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path(LANES), table).unwrap();
 }
 
 /// A check judged on a script lane the loop doesn't run is that lane's fault, saying what to
@@ -1826,7 +1848,7 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
         ("build", "codex-exec", "model-a", "high"),
     ];
     rig.configure(&kits);
-    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let table = fs::read_to_string(rig.path(LANES)).unwrap();
     let (head, second) = table.split_once("[[lanes]]").unwrap();
     let mut rows: Vec<String> = second.split("[[lanes]]").map(str::to_owned).collect();
     rows[1] = rows[1].replace(
@@ -1835,7 +1857,7 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     );
     let table = format!("{head}[[lanes]]{}", rows.join("[[lanes]]"));
     assert!(table.contains("claude-model-x"), "{table}");
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path(LANES), table).unwrap();
     create(&rig.path("home/.claude-other"));
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofile = 'other'\n"));
@@ -1970,7 +1992,7 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
         &[],
     );
     rig.settings(&(default_harnesses() + &rig.lane_settings("new", "")));
-    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let mut table = fs::read_to_string(rig.path(LANES)).unwrap();
     for (name, worker) in [
         ("ship", "script"),
         ("other", "script"),
@@ -1989,7 +2011,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
             table.push_str("limits = { capacity = 1, lease = 3600, attempts = 3 }\n");
         }
     }
-    fs::write(rig.path("lanes.toml"), &table).unwrap();
+    fs::write(rig.path(LANES), &table).unwrap();
     let api = rig.basic(vec![lane("new", &["card-1"], 1, 0)]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
@@ -2029,7 +2051,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
     let existing = fs::metadata(dir.join("new.jwt")).unwrap().ino();
     fs::remove_file(dir.join("idle.jwt")).unwrap();
     fs::remove_file(dir.join("ship.jwt")).unwrap();
-    fs::write(rig.path("lanes.toml"), table.replace("human", "SHIP")).unwrap();
+    fs::write(rig.path(LANES), table.replace("human", "SHIP")).unwrap();
     let api = rig.basic(vec![]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
@@ -2535,7 +2557,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         "--key",
         "tokens/signing.pem",
         "--lanes",
-        "lanes.toml",
+        LANES,
         "--settings",
         "settings.toml",
     ];
