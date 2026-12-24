@@ -217,6 +217,8 @@ fn interrupt_during_build_stops_the_build_without_exec() {
     let upstream = checkout(&rig);
     advance(&upstream);
     let api = rig.basic(vec![]).serve();
+    // Short sleeps: a shell runs its trap once the command it waits for ends, and one that is
+    // just starting can miss the signal. macOS's `sh` can miss it in `wait` too.
     let runner = start(
         &rig,
         &api,
@@ -224,7 +226,7 @@ fn interrupt_during_build_stops_the_build_without_exec() {
         r#"
         trap 'touch "$HOME/stopped"; exit 1' TERM
         touch "$HOME/building"
-        sleep 20
+        for i in $(seq 1 300); do sleep .05; done
     "#,
     );
     until(|| rig.path("home/building").exists().then_some(()));

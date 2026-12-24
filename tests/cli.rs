@@ -24,6 +24,43 @@ fn work_and_claim_no_longer_accept_reap() {
 }
 
 #[test]
+fn making_a_repository_starts_no_git_maintenance() {
+    const TRACED: &str = "CM_TEST_TRACED_REPOSITORY";
+    if let Some(dir) = std::env::var_os(TRACED) {
+        repository(std::path::Path::new(&dir), &[("a.txt", "a\n")]);
+        return;
+    }
+    // This test again in a child, so the trace is on for that repository's Git alone.
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "making_a_repository_starts_no_git_maintenance"])
+        .env(TRACED, dir.path().join("made"))
+        .env("GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("git commit"), "{trace}");
+    assert!(trace.contains("git push"), "{trace}");
+    assert!(!trace.contains("git maintenance"), "{trace}");
+}
+
+#[test]
+fn a_repository_that_fails_to_be_made_does_not_fail_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let failing = dir.path().join("failing");
+    // `a` is written as a file, so the folder `a` cannot be made.
+    let failed = std::thread::spawn(move || repository(&failing, &[("a", ""), ("a/b", "")])).join();
+    assert!(failed.is_err());
+    let work = repository(&dir.path().join("next"), &[("next.txt", "next\n")]);
+    assert_eq!(
+        std::fs::read_to_string(work.join("next.txt")).unwrap(),
+        "next\n"
+    );
+}
+
+#[test]
 fn version_names_the_build_commit() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let revision = if source.join(".git").exists() {
