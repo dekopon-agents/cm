@@ -874,8 +874,10 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   included, and no later version has succeeded. A later tag the loop did not cut counts
   once every job in `jobs` passed for it;
 - as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
-  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
-  has nothing to do.
+  hours. A `[release]` table the loop refuses is such an error, and so is a `release.json` that
+  does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
+  as a file that is not TOML, and a lanes file that does not read are only logged: they do not
+  start the two hours. A row still counting cards has nothing to do.
 
 Both are kept across a restart and a handoff to a newer cm.
 
