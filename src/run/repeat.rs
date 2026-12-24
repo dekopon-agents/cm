@@ -119,6 +119,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let Some((cm, mut refresh)) = started else {
         return Ok(());
     };
+    let running = image::running()?;
     let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
@@ -136,7 +137,11 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     while !interrupt.wait(Duration::ZERO).await {
         // Counts a held pass too: a release watches only from one pass to the next.
         pass += 1;
-        let tick = release::Tick { pass, every };
+        let tick = release::Tick {
+            pass,
+            every,
+            running,
+        };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
                 if !held {
@@ -173,7 +178,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
         {
             match release::prepare(&dir, release_table) {
-                Ok(prepared) => Some(prepared),
+                Ok((settings, mut files)) => {
+                    release::ran(&settings, &mut files, running);
+                    Some((settings, files))
+                }
                 Err(PrepareError::Invalid(error)) if starting => return Err(error),
                 Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
                     tracing::info!("cm run: release: {error}, trying again next pass");
@@ -295,7 +303,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                     let row = releasers
                         .entry(release.name.clone())
                         .or_default()
-                        .pass(tick, epoch, release, Path::new("."), &mut files)
+                        .pass(tick, epoch, release, &settings, Path::new("."), &mut files)
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
                     let now = tokens::now();
