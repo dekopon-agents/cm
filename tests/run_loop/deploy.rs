@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+#[path = "deploy_config.rs"]
+mod config;
+
 const DEPLOY: &str = "example-org/example-deploy";
 const BRANCH: &str = "pins/example-0.123.0";
 const BACK: &str = "pins/example-0.122.0";
@@ -586,7 +589,8 @@ fn checks(api: &StandIn) -> usize {
 /// image's digest beside a `-debug` image that shares its prefix; the deploy repository's
 /// `main` at `sha(40)`, pinning v0.122.0. The open dispatch opens pull request 7 at `sha(41)`,
 /// its render check passing; the merge dispatch merges it as `sha(42)` on `main`, its probe
-/// passing. Both releases declare store schema 3. Returns the forge as it is after the open,
+/// passing. Both releases declare store schema 3. Above v0.122.0, main landed the cards `w` of the
+/// epoch `older` and `z` of `demo`, the release's source, and `later` above it. Returns the forge as it is after the open,
 /// and the merge commit.
 fn ready(rig: &Rig) -> (Forge, Forge, String) {
     let (forge, _) = published(
@@ -611,6 +615,28 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
     forge.parent_of(&merge, &main);
     forge.schema("v0.122.0", Some("3"));
     forge.schema("v0.123.0", Some("3"));
+    for (tag, at, parent) in [
+        ("v0.122.0", sha(10), sha(9)),
+        ("v0.123.0", sha(30), sha(20)),
+    ] {
+        forge.answer(
+            &format!("repos/{REPO}/commits/tags/{tag}"),
+            json!({"sha": at, "parents": [{"sha": parent}]}),
+        );
+    }
+    let landed = [
+        (sha(21), "card/demo/later"),
+        (sha(20), "card/demo/z"),
+        (sha(19), "bump/library"),
+        (sha(18), "card/older/w"),
+        (sha(10), "card/demo/released"),
+    ];
+    forge.history(
+        &format!("-at-{}", sha(10)),
+        &sha(9),
+        line(&landed, &sha(9)),
+        None,
+    );
     let opened = forge.after();
     opened.deploy_runs(&[deploy_run(501, "open", &main, Some("success"))]);
     opened.pull(&head, None);
@@ -819,10 +845,9 @@ fn a_deployed_app_at_a_changed_pin_waits_even_if_main_has_restored_it() {
     );
 }
 
-#[test]
-fn main_moving_between_open_and_merge_updates_once_then_merges_the_new_head() {
-    let rig = Rig::new();
-    let (_, opened, merge) = ready(&rig);
+/// Main moves once the pull request of `ready` is open, so an update comes before the merge.
+/// Returns the head the update leaves.
+fn main_moves(rig: &Rig, opened: &Forge, merge: &str) -> String {
     let (moved, rebased) = (sha(43), sha(44));
     opened.main_at(&moved);
     // The merge comes after an update now.
@@ -840,7 +865,15 @@ fn main_moving_between_open_and_merge_updates_once_then_merges_the_new_head() {
         deploy_run(504, "merge", &rebased, Some("success")),
         deploy_run(503, "update", &sha(41), Some("success")),
     ]);
-    after.pull(&rebased, Some(&merge));
+    after.pull(&rebased, Some(merge));
+    rebased
+}
+
+#[test]
+fn main_moving_between_open_and_merge_updates_once_then_merges_the_new_head() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let rebased = main_moves(&rig, &opened, &merge);
     let (api, _) = serve_deploy(&rig, live(&merge));
     let log = passes(&rig, &api, 6);
     assert_eq!(
@@ -2059,7 +2092,12 @@ fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
     forge.schema("v0.123.0", Some("4"));
     let (api, scene) = serve_deploy(&rig, live(&merge));
     *scene.turn.lock().unwrap() = Turn::Failed;
-    let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
+    let files = [
+        ("cards/README", "cards\n"),
+        ("demo/z.md", "z\n"),
+        ("older/w.md", "w\n"),
+    ];
+    let ledger = repository(&rig.path("ledger"), &files);
     token(&rig.path("tokens"), "demo", "plan", None);
     let cards = ledger.join("cards");
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();

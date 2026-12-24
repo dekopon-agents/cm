@@ -846,7 +846,7 @@ jobs = ["attest", "publish-image"]
 card_prefix = "card/"
 also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
-owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
+owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards, and to read cards from
 ```
 
 Two assets in the same repository (such as `cm` and `cm-ci`) need distinct workflows,
@@ -959,15 +959,18 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   hours. A `[release]` table the loop refuses is such an error, and so is a `release.json` that
   does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
   as a file that is not TOML, and a lanes file that does not read are only logged: they do not
-  start the two hours. A row still counting cards has nothing to do.
+  start the two hours. A row still counting cards has nothing to do;
+- as `waiting`, at once, while its deploy waits for a person to merge the pull request
+  ([below](#config-a-release-needs)).
 
-Both are kept across a restart and a handoff to a newer cm.
+All are kept across a restart and a handoff to a newer cm.
 
 #### Deploying each release
 
 With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
-ready, as soon as it is, with no one approving it. It says the release is deployed only once the new
-version is the one serving; otherwise it names the step that failed and what it saw.
+ready, as soon as it is, with no one approving it, unless it carries
+[config a person must merge](#config-a-release-needs). It says the release is deployed only once
+the new version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
 [release.dekopon.deploy]
@@ -984,6 +987,7 @@ argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
 argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
 store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
+config_free = ["apps/example/policy/"]   # optional: config here merges without a person
 
 [release.dekopon.deploy.client]    # optional: wait for a client that reads this release
 row = "example-client"             # another [release.<name>] in these settings
@@ -1018,12 +1022,14 @@ form too, so take the whole `deploy` table out before moving a loop from one to 
 it back in the new form once the loop runs the new cm.
 
 The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
-or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
+or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and, for
+[config](#config-a-release-needs), `config` or `revert`. It names
 its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
 head, waits for the pull request and its `render_check` on its head, dispatches `update` first
 if `main` moved, then `merge` at the head. A run of the same dispatch already made, or any run
 queued or running for the branch, is followed instead of dispatching. A failed render check (a
-release that needs a config change in the deploy repository) stops the deploy there.
+release that needs a config change no card named) stops the deploy there. When a person merges the
+pull request first, at any head, the loop goes on to the live check of that merge.
 
 With a `client` table, a deploy opens nothing until a released client can read what it would serve.
 Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
@@ -1100,7 +1106,9 @@ once. The outcome is one line in the log, posted to the release's webhook.
 A failed live check puts the previous release back by itself, and the owner is told after: the
 release whose pin lines the deploy's merge replaced, read from the pin file at the merge's first
 parent. The loop dispatches `open` and then `merge` of it with `rollback = true`, on the branch
-its own pins name, and runs the same live check on the rollback's merge commit. It opens nothing:
+its own pins name, and runs the same live check on the rollback's merge commit. When the failed
+deploy carried config, both dispatches have `revert` set to its merge commit, and nobody is waited
+for, whatever files that changes. It opens nothing:
 
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
@@ -1118,6 +1126,45 @@ A rollback that fails, before its merge or at its live check, is not tried again
 is deployed for that release. A release that was rolled back is never deployed again; the next
 release supersedes it. The one line posted names the failed release and step, the release put back,
 the rollback's live check result and both merge commits.
+
+##### Config a release needs
+
+A card whose change needs config in the deploy repository, such as a grant for a new command, says so
+with one line in its file's body, naming a branch of that repository:
+
+```text
+Deploy config: config/new-command
+```
+
+Before it opens a deploy, the loop finds the cards that landed after the release the pin file on
+`main` names, up to the release it deploys, reverted ones left out. So a release that was never
+deployed leaves no config behind. A merge that counts only by `also_counts` is no card's. The loop
+fetches the card files' repository and reads each card's file on its `main`: `<card>.md` in the folder beside `owner_cards` named as the epoch in the card's branch
+(`<card_prefix><epoch>/<card>`), else in `owner_cards` itself. A branch that isn't there, a card file
+that cannot be read, or a pin file with no one line that names a release holds the deploy with nothing
+opened. The log line names each card it waits for, and the loop looks again next pass. After two hours
+the hold is a stalled deploy. Without `owner_cards` the loop reads no card, and logs that.
+
+The workflow takes two more inputs. Each is sent only when there is something in it, with all three
+actions of its deploy, so a workflow must declare them before a card names a branch:
+
+- `config`: a JSON list of branches, in the order their cards landed. `open` and `update` merge them
+  into the deploy branch beside the pin lines, and fail without pushing on a conflict. `merge` checks
+  that the pull request changes nothing but the pin lines and what these branches change.
+- `revert`: a commit, only with `rollback = true` and in place of `config`. `open` and `update` make
+  the deploy branch from the revert of that commit, which puts back the pins and the config together,
+  and fail without pushing on a conflict. `lines` are the pin lines the revert must leave. `merge`
+  checks that the pull request is that revert.
+
+The workflow must merge by squash: a plain revert refuses a merge commit, and config merged as one and
+reverted does not come along the next time its branch is merged.
+
+`config_free` lists path prefixes. When a deploy carries config and its pull request changes a file
+that is neither the pin file nor under one of them, the loop does not merge it. A renamed file counts
+under both names. The deploy waits with its render check green, listed as `waiting` with those files,
+until a person merges the pull request, also by squash. The loop then goes on to the live check. A
+person who closes it instead ends the deploy as failed. With no list, every config change waits. A cm
+older than `config_free` refuses settings that have it.
 
 ### Local spend
 
@@ -1229,8 +1276,9 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   Each loop also reports its spend limit and each account held after two failed
   gauge reads. A live override below the ceiling clears that hold. The watch
   uses these reports without checking gauges itself.
-- A loop's release or deploy that failed, or has stood still for two hours, wakes
-  once with `kind=release`, the row, the version and the step or error.
+- A loop's release or deploy that failed, has stood still for two hours, or waits for
+  a person to merge its pull request wakes once with `kind=release`, the row, the
+  version and the step, error or files.
 - Five consecutive failed API calls across epochs wake with the last error.
   The watch reports that outage once. It can report another after a successful
   poll of any epoch involved in those five failures.

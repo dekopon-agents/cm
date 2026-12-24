@@ -27,6 +27,8 @@ pub(crate) enum State {
     Failed,
     /// It has work to do and has not moved for [`STALL`].
     Stalled,
+    /// It goes on once a person did something, and says what.
+    Waiting,
 }
 
 /// One row's release or deploy that needs the operator.
@@ -52,9 +54,17 @@ pub(super) struct Failed {
     pub at: Option<u64>,
 }
 
+/// What a release or deploy waits for a person to do.
+pub(super) struct Waits {
+    pub what: String,
+    /// Seconds since 1970.
+    pub since: u64,
+}
+
 /// Where a pass left a release or a deploy.
 pub(super) enum Stood {
-    /// Nothing to do: it counts merges, waits for a newer commit after a failure, or is done.
+    /// Nothing to do: it counts merges, waits for a newer commit after a failure or for a
+    /// person ([`Report::waits`]), or is done.
     Idle,
     /// At a step. Two passes stood at the same one when `key` is the same.
     Step { key: String, what: String },
@@ -66,6 +76,8 @@ pub(super) enum Stood {
 /// What a pass says of one part of a row.
 pub(super) struct Report {
     pub failed: Option<Failed>,
+    /// Told at once, with no clock.
+    pub waits: Option<Waits>,
     pub stood: Stood,
     pub version: Option<String>,
 }
@@ -214,6 +226,11 @@ impl Releases {
                     .push(stuck(State::Failed, &failed.version, &what, since));
             }
             let version = report.version.as_deref().unwrap_or(UNKNOWN);
+            if let Some(Waits { what, since }) = report.waits {
+                let what = one_line(&what);
+                self.stuck
+                    .push(stuck(State::Waiting, version, &what, since));
+            }
             for ripe in clock.observe(report.stood, version, now) {
                 self.stuck
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
@@ -259,6 +276,7 @@ mod tests {
         Row {
             release: Report {
                 failed: None,
+                waits: None,
                 stood,
                 version: version.map(str::to_owned),
             },
@@ -319,6 +337,7 @@ mod tests {
         let deploy = |stood| Row {
             deploy: Some(Report {
                 failed: None,
+                waits: None,
                 stood,
                 version: Some("0.2.0".to_owned()),
             }),
