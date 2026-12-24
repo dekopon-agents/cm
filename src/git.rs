@@ -2,7 +2,6 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
@@ -718,12 +717,16 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     ];
     let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
     let mut tips = String::new();
+    let mut branches = std::collections::BTreeSet::new();
     for line in listed.lines() {
-        let (id, _) = line
+        let (id, name) = line
             .split_once('\t')
             .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
         let tip = Oid::parse(id).map_err(|why| failed(dir, &args, why))?;
         tips.push_str(&format!("{tip}\n"));
+        if name.starts_with("refs/heads/") {
+            branches.insert(tip.to_string());
+        }
     }
 
     // rev-list --reflog includes tracking logs even with --exclude. Walk
@@ -741,18 +744,27 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     // try the advertised tips already here, to avoid downloading the whole
     // pull request history into every disposable clone.
     let probe = ["cat-file", "--batch-check=%(objectname)"];
-    let mut missing = String::new();
+    let mut missing = [String::new(), String::new()];
     for line in with_input(dir, &probe, Class::Local, tips.as_bytes())?.lines() {
         if let Some(id) = line.strip_suffix(" missing") {
             let id = Oid::parse(id).map_err(Error::Input)?;
-            missing.push_str(&format!("{id}\n"));
+            let branch = branches.contains(id.as_str());
+            missing[usize::from(!branch)].push_str(&format!("{id}\n"));
         } else {
             let id = Oid::parse(line).map_err(Error::Input)?;
             revisions.push_str(&format!("^{id}\n"));
         }
     }
     let mut commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
-    if !commit.is_empty() && !missing.is_empty() {
+    // Branches first: they settle most clones, and every pull request's history is a far
+    // bigger download.
+    for missing in missing {
+        if commit.is_empty() {
+            break;
+        }
+        if missing.is_empty() {
+            continue;
+        }
         // Fetch without moving refs in a clone we may need to keep.
         let fetch = [
             "fetch",
@@ -797,16 +809,6 @@ pub fn ancestor(dir: &Path, older: &Oid, newer: &Oid) -> Result<bool, Error> {
             newer.as_str(),
         ],
     )
-}
-
-/// Whether `tip`'s history holds `commit`, which this clone may not have at all.
-pub(crate) fn reaches(dir: &Path, tip: &Oid, commit: &Oid) -> Result<bool, Error> {
-    let (tip_id, id) = (tip.as_str(), commit.as_str());
-    let known = git(
-        dir,
-        &["rev-list", "--no-walk", "--ignore-missing", tip_id, id],
-    )?;
-    Ok(known.lines().any(|line| line == id) && ancestor(dir, commit, tip)?)
 }
 
 /// The best common ancestor of two commits.
@@ -876,7 +878,8 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     let listed = literal(
         root,
         &["ls-tree", "-z", "--full-tree", commit.as_str(), "--", path],
-    )?;
+    )
+    .map_err(|_| missing())?;
     let entries: Vec<&[u8]> = listed
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
@@ -894,28 +897,10 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
         },
         _ => return Err(missing()),
     };
-    let blob = bytes(root, &["cat-file", "blob", &id])?;
+    let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
     let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
     Ok(file_body(path.to_owned(), commit, text))
-}
-
-/// The path of every regular file `commit` holds under `prefix`, a folder's path as
-/// [`folder`] gives it.
-pub(crate) fn files(root: &Path, commit: &Oid, prefix: &str) -> Result<BTreeSet<String>, Error> {
-    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit.as_str()];
-    if !prefix.is_empty() {
-        args.extend(["--", prefix]);
-    }
-    let listed = literal(root, &args)?;
-    // A path that is not UTF-8 holds no id cm could ask for.
-    let entries = listed
-        .split(|b| *b == 0)
-        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'));
-    Ok(entries
-        .filter(|(meta, _)| meta.starts_with("100644 ") || meta.starts_with("100755 "))
-        .map(|(_, path)| path.to_owned())
-        .collect())
 }
 
 pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
@@ -1009,9 +994,9 @@ fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
     Ok((mode, text))
 }
 
-/// A card file named on the command line, read once and checked, for `publish` or
-/// `publish_child`: the checkout it is in, its path from the root, and its bytes as read. The
-/// file must be a regular UTF-8 file.
+/// A card file named on the command line, read once and checked, for `publish`: the
+/// checkout it is in, its path from the root, and its bytes as read. The checkout must be on
+/// `main`, and the file a regular UTF-8 file.
 pub struct Draft {
     root: PathBuf,
     path: String,
@@ -1020,20 +1005,9 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// A draft in a checkout on `main`.
     pub fn read(file: &Path) -> Result<Self, Error> {
         let (root, path) = locate(file)?;
         on_main(&root)?;
-        Self::at(root, path, file)
-    }
-
-    /// A draft in any checkout, detached or on any branch.
-    pub fn anywhere(file: &Path) -> Result<Self, Error> {
-        let (root, path) = locate(file)?;
-        Self::at(root, path, file)
-    }
-
-    fn at(root: PathBuf, path: String, file: &Path) -> Result<Self, Error> {
         let (mode, text) = read_draft(file)?;
         Ok(Self {
             root,
@@ -1050,20 +1024,6 @@ impl Draft {
     pub fn text(&self) -> &str {
         &self.text
     }
-
-    /// Whether origin's main, fetched now, holds the folder the draft is in.
-    pub fn folder_on_main(&self) -> Result<bool, Error> {
-        holds_folder(&self.root, &main_tip(&self.root)?, &self.path)
-    }
-}
-
-/// Whether `commit` holds the folder `path` is in, as a folder. The root is none.
-fn holds_folder(root: &Path, commit: &Oid, path: &str) -> Result<bool, Error> {
-    let Some((folder, _)) = path.rsplit_once('/') else {
-        return Ok(false);
-    };
-    let args = ["ls-tree", "--full-tree", commit.as_str(), "--", folder];
-    Ok(literal(root, &args)?.starts_with(b"040000 tree "))
 }
 
 /// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
@@ -1084,19 +1044,6 @@ pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
     land(root, path, text.as_bytes(), mode, Checkout::Follows)
 }
 
-/// As [`publish`], for a child's card file, without moving the checkout, which may be detached
-/// or on any branch. Each tip it commits on must already hold the file's folder.
-pub fn publish_child(draft: &Draft) -> Result<FileBody, Error> {
-    let bytes = draft.text.as_bytes();
-    land(
-        &draft.root,
-        &draft.path,
-        bytes,
-        draft.mode,
-        Checkout::StaysInFolder,
-    )
-}
-
 /// What a commit put on origin's main does to the checkout it was made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Checkout {
@@ -1105,8 +1052,6 @@ enum Checkout {
     Follows,
     /// Nothing moves: a detached worktree, or one on another branch, can file too.
     Stays,
-    /// As `Stays`, and nothing is committed on a tip that lacks the file's folder.
-    StaysInFolder,
 }
 
 /// `text` as `path` alone on origin's main, as [`publish`] puts a card file there, without
@@ -1130,18 +1075,10 @@ fn land(
             let held = revision(root, path, &tip)?;
             return match held.hash == sha256(bytes) {
                 true => revision(root, path, &last_change(root, &tip, path)?),
-                false => Err(Error::Input(match checkout {
-                    Checkout::Follows | Checkout::Stays => "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
-                    Checkout::StaysInFolder => format!(
-                        "origin's main already holds {path} with other content, and a file on main is never edited: nothing was pushed or registered. Write this card under a new id"
-                    ),
-                })),
+                false => Err(Error::Input(
+                    "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
+                )),
             };
-        }
-        if checkout == Checkout::StaysInFolder && !holds_folder(root, &tip, path)? {
-            return Err(Error::Input(format!(
-                "origin's main no longer holds the folder of {path}: nothing was pushed or registered. Put the file in a folder main holds and run this again"
-            )));
         }
         if checkout == Checkout::Follows {
             can_follow(root, &tip)?;

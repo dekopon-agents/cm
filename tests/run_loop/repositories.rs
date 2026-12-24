@@ -253,7 +253,7 @@ case "$(cat)" in
     bug)
         "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front \
             --file "$CHILD_FILE" --at "$CHILD_COMMIT"
-        printf '{"result":"replace","reason":"split in two"}' > .cm/result.json ;;
+        printf '{"result":"replace"}' > .cm/result.json ;;
     review)
         printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json ;;
 esac
@@ -323,7 +323,6 @@ esac
     let runner = rig.run_with(command, "1");
     let result = calls(&api, "/result", 1)[0].json();
     assert_eq!(result["result"], "replace");
-    assert_eq!(result["reason"], "split in two");
     assert_eq!(result["revision"]["commit"], registered);
     let children = requests(&api, "/children/new");
     assert_eq!(children.len(), 1);

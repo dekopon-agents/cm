@@ -1376,49 +1376,6 @@ fn bare_child(rig: &Rig, tokens: &Path, on: &str) -> Output {
     rig.run(tokens, &args)
 }
 
-/// The line check pushes a stop card's file, so what a child's file lacks is refused before it.
-#[test]
-fn a_child_file_that_is_not_the_cards_own_files_no_stop_card_for_a_line_refused_twice() {
-    let rig = Rig::new();
-    twice_refused(&rig);
-    let before = rig.origin_main();
-    let child = |path: &str, text: &str| {
-        let file = rig.work.join(path);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, text).unwrap();
-        let mut args = vec!["--epoch", "demo", "child", "--lane", "triage"];
-        args.extend(["--claim", "claim-1", "--on", "lane-a", "--card", "x-9"]);
-        args.extend(["--file", file.to_str().unwrap()]);
-        rig.run(&rig.tokens, &args)
-    };
-    token(&rig.tokens, "demo", "work", Some("triage"));
-    let own = card_file("demo", "x-9");
-    for (path, file) in [
-        (".claude/settings.json", "{}\n".to_owned()),
-        ("drafts/demo/x-9.md", own.clone()),
-        ("cards/demo/x-8.md", own.clone()),
-        (
-            "cards/demo/x-9.md",
-            own.replace("name = \"cmrn:demo:card/x-9\"\n", ""),
-        ),
-    ] {
-        let out = child(path, &file);
-        let (_, stderr) = text(&out);
-        assert!(!out.status.success(), "{path}");
-        assert!(
-            stderr.contains("nothing was pushed or registered"),
-            "{path}: {stderr}"
-        );
-        assert_eq!(rig.origin_main(), before, "{path}");
-        assert!(rig.api.writes().is_empty(), "{path}");
-    }
-    // The card's own file reaches the line check: the stop card is pushed and the child is not.
-    refused(&child("cards/demo/x-9.md", &own));
-    assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
-    assert!(rig.origin_holds("cards/demo/x-stopped.md").is_some());
-    assert_eq!(rig.origin_holds("cards/demo/x-9.md"), None);
-}
-
 #[test]
 fn a_working_bug_card_whose_claim_id_is_not_given_refuses_a_bare_child() {
     let rig = Rig::new();

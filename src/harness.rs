@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
-use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
 use crate::spend::{Counts, Kit, Meter};
@@ -178,11 +177,6 @@ pub fn ran(
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str());
-    if launch.claude(executable) {
-        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
-        // outlive it and hold hundreds of megabytes.
-        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
-    }
     let options = match args {
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
@@ -581,10 +575,9 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
         CardKind::Bug => (
             serde_json::json!({
                 "result": {"type": ["string", "null"], "enum": ["resume", "replace", "none", null]},
-                "reason": text("With resume or replace, why, in one line: it is what the next reader of the card's history gets. Null with none or an ask."),
                 "ask": text("A question only a person can answer, in place of a result. Null with a result."),
             }),
-            &["result", "reason", "ask"],
+            &["result", "ask"],
         ),
         // No worker of this cm takes a check card: the claim's intake gives it back before a
         // schema is written. The arm is here only to keep the match total.
@@ -638,12 +631,11 @@ enum Word {
     None,
 }
 
-/// A bug card's result: exactly one of `result` and `ask`, and `reason` with a remedy.
+/// A bug card's result: exactly one of the two.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Remedied {
     result: Option<Word>,
-    reason: Option<String>,
     ask: Option<String>,
 }
 
@@ -663,8 +655,7 @@ pub enum Outcome {
         verdict: VerdictWord,
         findings: Vec<FindingBody>,
     },
-    /// A bug card's decision, or none for a lane's bug card.
-    Result(Option<Decision>),
+    Result(Option<RemedyWord>),
 }
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
@@ -702,27 +693,13 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         CardKind::Bug => match crate::strict::from_slice(&text) {
-            Ok(Remedied {
-                result,
-                reason,
-                ask,
-            }) => {
-                let decided = |word: RemedyWord| match reason.as_deref().and_then(Reason::reported)
-                {
-                    Some(reason) => Outcome::Result(Some(Decision { word, reason })),
-                    None => Outcome::Invalid(format!(
-                        "{RESULT} has {word} and no reason: say why in one line under \"reason\""
-                    )),
-                };
-                match (result, ask) {
-                    (Some(Word::Resume), None) => decided(RemedyWord::Resume),
-                    (Some(Word::Replace), None) => decided(RemedyWord::Replace),
-                    // The API takes no reason with these, so one given is left out.
-                    (Some(Word::None), None) => Outcome::Result(None),
-                    (None, Some(ask)) => Outcome::Ask(ask),
-                    _ => neither("result and ask"),
-                }
-            }
+            Ok(Remedied { result, ask }) => match (result, ask) {
+                (Some(Word::Resume), None) => Outcome::Result(Some(RemedyWord::Resume)),
+                (Some(Word::Replace), None) => Outcome::Result(Some(RemedyWord::Replace)),
+                (Some(Word::None), None) => Outcome::Result(None),
+                (None, Some(ask)) => Outcome::Ask(ask),
+                _ => neither("result and ask"),
+            },
             Err(e) => unmatched(e),
         },
         // Unreachable in practice: the claim's intake gives a check claim back.
