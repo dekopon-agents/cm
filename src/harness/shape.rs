@@ -6,12 +6,14 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::reads::{Counted, Reads, unwrapped};
+use super::stream::At;
+use super::transcript::{SYNTHETIC, transcripts};
 use crate::telemetry::Span;
 
 /// Why a part of a run's shape is left out.
@@ -57,7 +59,7 @@ impl fmt::Display for Unseen {
             Self::Transcript => f.write_str("the Claude session has no transcript"),
             Self::Transcripts(count) => write!(
                 f,
-                "Claude named no session, and the worktree has {count} transcripts"
+                "Claude named no session, and its folder has {count} transcripts"
             ),
             Self::TranscriptUnread(error) => {
                 write!(f, "the Claude transcript could not be read: {error}")
@@ -67,10 +69,17 @@ impl fmt::Display for Unseen {
     }
 }
 
-/// What the harness was handed and how long it took, which cm sees for any command.
+/// How long the harness took and what it was handed, which cm sees for any command.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Handed {
     pub(super) wall_ms: u64,
+    #[serde(flatten)]
+    pub(super) sent: Option<Sent>,
+}
+
+/// What cm wrote to the harness's standard input.
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Sent {
     pub(super) packet_bytes: usize,
     /// What cm sent after the packet.
     pub(super) added_bytes: usize,
@@ -251,11 +260,20 @@ impl Session<'_> {
         let mut outputs = BTreeMap::new();
         for path in self.transcripts()? {
             lines(&path, |line| {
+                // A resumed session's file holds its earlier runs. The times are in whole
+                // milliseconds.
+                let at = line["timestamp"].as_str().map(str::to_owned);
+                if at
+                    .and_then(|at| At::try_from(at).ok())
+                    .is_some_and(|at| at.0 + Duration::from_millis(1) < self.started)
+                {
+                    return;
+                }
                 let message = &line["message"];
                 let blocks = message["content"].as_array().into_iter().flatten();
                 match line["type"].as_str() {
                     Some("assistant") => {
-                        if message["model"] != "<synthetic>"
+                        if message["model"] != SYNTHETIC
                             && let Some(id) = message["id"].as_str()
                         {
                             replies.insert(id.to_owned());
@@ -333,9 +351,9 @@ impl Session<'_> {
         if !session.try_exists().map_err(Unseen::TranscriptUnread)? {
             return Err(Unseen::Transcript);
         }
-        let mut all = jsonl(&session.with_extension("").join("subagents"))
+        let mut all = vec![session.clone()];
+        transcripts(&session.with_extension("").join("subagents"), &mut all)
             .map_err(Unseen::TranscriptUnread)?;
-        all.push(session);
         Ok(all)
     }
 
@@ -353,7 +371,7 @@ impl Session<'_> {
             .and_then(|file| file.modified())
             .map_err(Unseen::TranscriptUnread)?;
         // A file's clock can run a few milliseconds behind.
-        if written + std::time::Duration::from_secs(1) < self.started {
+        if written + Duration::from_secs(1) < self.started {
             return Err(Unseen::Session);
         }
         Ok(path.clone())
@@ -411,7 +429,6 @@ fn bytes(content: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// A worktree reached through a link, and the folder Claude keeps its sessions in.
     struct Scene {

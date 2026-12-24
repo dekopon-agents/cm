@@ -737,3 +737,59 @@ fn an_interrupt_during_the_spend_read_before_stalls_reports_none() {
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
 }
+
+/// A captured run's outbox line has no launch. Only `cm spend push` and `cm capture` send it.
+#[test]
+fn a_captured_run_is_left_by_the_loop_and_cm_spend_and_sent_once_by_push() {
+    let rig = Rig::new();
+    limit(&rig, "100");
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    let captured = json!({"epoch":"demo","card":"topic","lane":"second-opinion","launch":null,
+        "ended_at":42,"cost_usd":3.,"record":{"kept":true},"delivery":{"id":format!("{:032x}", 1),
+        "client_version":"previous","input_tokens":5}});
+    fs::write(&path, format!("{captured}\n")).unwrap();
+    let api = rig.basic(vec![]).serve();
+    let sends_nothing = |why: &str| {
+        let health = requests(&api, "/health").len();
+        let mut command = rig.cmd(&api);
+        command.env("RUST_LOG", "debug");
+        let runner = rig.run_with(command, "1");
+        calls(&api, "/health", health + 2);
+        let log = text(&runner.stop()).1;
+        assert!(
+            !log.contains("kept in outbox") && !log.contains("an admin token of"),
+            "{why}: {log}"
+        );
+        let out = rig.cmd(&api).args(["spend", "--json"]).output().unwrap();
+        assert_eq!(text(&out).1, "", "{why}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["total"]["cost_usd"], 3., "{why}");
+        assert_eq!(report["sources"], json!({"api":0,"outbox":1}), "{why}");
+        assert!(posts(&api).is_empty(), "{why}");
+    };
+    fs::remove_file(rig.path("tokens/demo/admin.jwt")).ok();
+    sends_nothing("with no admin token");
+    let out = (rig.cmd(&api).args(["spend", "push", "--json"]).output()).unwrap();
+    let (said, why) = text(&out);
+    assert_eq!(said, "{\"stored\":0,\"unsent\":1}\n");
+    assert!(why.contains("--scope admin"), "{why}");
+    assert!(posts(&api).is_empty());
+    token(&rig.path("tokens"), "demo", "admin", None);
+    sends_nothing("with an admin token");
+    let push = || spend_json(&rig, &api, &["push"]);
+    assert_eq!(push(), json!({"stored":1,"unsent":0}));
+    assert_eq!(push(), json!({"stored":0,"unsent":0}));
+    let sent = posts(&api);
+    assert_eq!(sent.len(), 1);
+    let admin = fs::read_to_string(rig.path("tokens/demo/admin.jwt")).unwrap();
+    assert_eq!(
+        sent[0].header("authorization").unwrap(),
+        format!("Bearer {}", admin.trim())
+    );
+    assert_eq!(sent[0].json()["stage"], "second-opinion");
+    assert_eq!(
+        spend_json(&rig, &api, &[])["sources"],
+        json!({"api":1,"outbox":0})
+    );
+}

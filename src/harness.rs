@@ -3,13 +3,17 @@
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
 pub(crate) mod attempt;
-mod evidence;
+pub(crate) mod evidence;
 mod reads;
 mod shape;
+pub(crate) mod stop;
 mod stream;
+pub(crate) mod transcript;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::process::ChildStdin;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -25,7 +29,7 @@ use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
-use shape::{Handed, Items, Session as Transcript, Shape, Unseen};
+use shape::{Handed, Items, Sent, Session as Transcript, Shape, Unseen};
 use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
@@ -40,18 +44,12 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
-// Capture is best effort even when the diagnostic pipe has closed.
-fn diagnose(message: std::fmt::Arguments<'_>) {
-    if let Err(error) = writeln!(std::io::stderr(), "cm: {message}") {
-        tracing::warn!(%error, "writing harness attempt diagnostic");
-    }
-}
-
 pub struct Run {
     pub attempt_id: Option<crate::Id>,
     pub status: Ran,
     pub meter: Option<Meter>,
-    pub packet_hash: String,
+    /// None for a wrapped command, which has no packet.
+    pub packet_hash: Option<String>,
     pub record: Value,
     /// Codex's thread or the last session Claude printed.
     pub session_id: Option<String>,
@@ -59,6 +57,7 @@ pub struct Run {
     pub(crate) shape: Map<String, Value>,
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
+    pub(crate) seen: evidence::Seen,
 }
 
 impl Run {
@@ -198,11 +197,6 @@ pub fn ran(
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str());
-    if launch.claude(executable) {
-        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
-        // outlive it and hold hundreds of megabytes.
-        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
-    }
     let options = match args {
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
@@ -234,14 +228,162 @@ pub fn ran(
         }
         _ => args,
     };
+    command.current_dir(dir);
+    let packet_hash = crate::git::sha256(&packet);
+    let (lease_until, cancel) = match ends {
+        Ends::WithResult {
+            lease_until,
+            cancel,
+            ..
+        } => (lease_until, cancel),
+        Ends::WithWrite { until, .. } => (Some(until), None),
+        Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
+    };
+    let added = ends.added().to_owned();
+    let harness = Harness {
+        dir,
+        profile,
+        sent: Some(Sent {
+            packet_bytes: packet.len(),
+            added_bytes: added.len(),
+        }),
+        command,
+        program,
+        options,
+        trace,
+        launch,
+        attempt: attempt::begin(launch, ends, &packet_hash),
+        output: match ends {
+            Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
+            Ends::WithResult { .. } | Ends::WithWrite { .. } => Output::Passed,
+        },
+        cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
+        cancel,
+    };
+    let mut run = supervise(harness, authorize, move |mut stdin| {
+        let sent = stdin
+            .write_all(&packet)
+            .and_then(|()| stdin.write_all(added.as_bytes()));
+        // The start record counts the added bytes before they are sent.
+        if let Err(cause) = sent
+            && !added.is_empty()
+        {
+            eprintln!(
+                "cm work: the worker closed its standard input before all {} added bytes: {cause}",
+                added.len()
+            );
+        }
+    })?;
+    run.packet_hash = Some(packet_hash);
+    Ok(run)
+}
+
+/// A command cm did not choose, run as [`ran`] runs a worker's: in this folder, with cm's own
+/// standard input, no packet, no attempt record and no option of cm's but the trace's.
+pub(crate) fn wrapped(
+    command: &[String],
+    trace: &Span,
+    launch: Launch<'_>,
+    cancel: &Path,
+) -> Result<Run, Error> {
+    let [program, options @ ..] = command else {
+        return Err(Error::Input("no command to run".to_owned()));
+    };
+    let harness = Harness {
+        dir: Path::new("."),
+        profile: None,
+        sent: None,
+        command: Spec::new(program),
+        program,
+        options,
+        trace,
+        launch,
+        attempt: None,
+        output: Output::Whole,
+        cutoff: None,
+        cancel: Some(cancel),
+    };
+    if std::io::stdin().is_terminal() {
+        eprintln!("cm capture: the command also gets what you type here, until Ctrl-D");
+    }
+    // The command is in a process group of its own, where reading a terminal would stop it.
+    supervise(
+        harness,
+        || Ok(()),
+        |mut stdin| {
+            let copied = std::io::copy(&mut std::io::stdin().lock(), &mut stdin);
+            // A command need not read all it is given.
+            if let Err(cause) = copied
+                && cause.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                eprintln!("cm capture: passing on standard input: {cause}");
+            }
+        },
+    )
+}
+
+/// What becomes of the command's standard output once it is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    /// cm's own is for what cm prints.
+    Kept,
+    /// Passed to cm's, whose reader gets [`DRAIN`] to take the end of it.
+    Passed,
+    /// Passed to cm's, however slow its reader, until a cancellation.
+    Whole,
+}
+
+/// One supervised harness command.
+struct Harness<'a> {
+    /// Where the command runs.
+    dir: &'a Path,
+    /// The login's config directory. None is the one Claude inherits from cm.
+    profile: Option<&'a Path>,
+    /// None for a wrapped command, whose input cm only passes on.
+    sent: Option<Sent>,
+    /// The program with what comes before `options`.
+    command: Spec,
+    program: &'a str,
+    options: &'a [String],
+    trace: &'a Span,
+    launch: Launch<'a>,
+    attempt: Option<attempt::Attempt>,
+    output: Output,
+    cutoff: Option<u64>,
+    cancel: Option<&'a Path>,
+}
+
+fn supervise(
+    harness: Harness<'_>,
+    authorize: impl FnOnce() -> Result<(), Error>,
+    feed: impl FnOnce(ChildStdin) + Send + 'static,
+) -> Result<Run, Error> {
+    let Harness {
+        dir,
+        profile,
+        sent,
+        mut command,
+        program,
+        options,
+        trace,
+        launch,
+        attempt,
+        output,
+        cutoff,
+        cancel,
+    } = harness;
+    let executable = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str());
+    if launch.claude(executable) {
+        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
+        // outlive it and hold hundreds of megabytes.
+        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
+    }
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
-    let packet_hash = crate::git::sha256(&packet);
-    let attempt = attempt::begin(launch, ends, &packet_hash);
-    let packet_bytes = packet.len();
     let since = SystemTime::now();
     let mut child = command
-        .current_dir(dir)
         .supervised(program, authorize)
         .inspect_err(|error| {
             if let Some(start) = &attempt {
@@ -251,22 +393,8 @@ pub fn ran(
     let started = Instant::now();
     let mut evidence = evidence::Events::default();
     let mut items = Items::default();
-    if let Some(mut stdin) = child.take_stdin() {
-        let added = ends.added().to_owned();
-        std::thread::spawn(move || {
-            let sent = stdin
-                .write_all(&packet)
-                .and_then(|()| stdin.write_all(added.as_bytes()));
-            // The start record counts the added bytes before they are sent.
-            if let Err(cause) = sent
-                && !added.is_empty()
-            {
-                eprintln!(
-                    "cm work: the worker closed its standard input before all {} added bytes: {cause}",
-                    added.len()
-                );
-            }
-        });
+    if let Some(stdin) = child.take_stdin() {
+        std::thread::spawn(move || feed(stdin));
     }
     // A slow reader of cm's stdout holds up the writer alone.
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -284,16 +412,6 @@ pub fn ran(
         }
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
-    let (lease_until, cancel) = match ends {
-        Ends::WithResult {
-            lease_until,
-            cancel,
-            ..
-        } => (lease_until, cancel),
-        Ends::WithWrite { until, .. } => (Some(until), None),
-        Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
-    };
-    let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
     let mut thread = None;
     let mut read = |line: &[u8]| {
@@ -318,7 +436,7 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if !matches!(ends, Ends::Draft { .. } | Ends::Review { .. })
+            if output != Output::Kept
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -351,7 +469,7 @@ pub fn ran(
         stream.finish();
     }
     let used_tokens = evidence.used_tokens;
-    let (evidence, model_calls) = evidence.finish();
+    let (evidence, seen, model_calls) = evidence.finish();
     let attempt_id = attempt.map(|start| {
         start.finish(attempt::Status::Terminal {
             outcome: attempt::Outcome::from(waited.as_ref().map(|(status, ..)| status)),
@@ -363,11 +481,15 @@ pub fn ran(
     drop(relay);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
+    if output == Output::Whole {
+        while written.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout)
+            && !cancel.is_some_and(Path::exists)
+        {}
+    }
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
     let handed = Handed {
         wall_ms: ended.duration_since(started).as_millis() as u64,
-        packet_bytes,
-        added_bytes: ends.added().len(),
+        sent,
     };
     let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
     let shape = if codex {
@@ -387,7 +509,7 @@ pub fn ran(
         Shape::unseen(handed, &Unseen::Harness)
     };
     let shape = shape.traced(trace).unwrap_or_else(|error| {
-        diagnose(format_args!("could not keep the run's shape: {error}"));
+        eprintln!("cm: could not keep the run's shape: {error}");
         Map::new()
     });
     let (meter, mut record) = last.unzip();
@@ -400,13 +522,14 @@ pub fn ran(
     Ok(Run {
         attempt_id,
         status: ran,
-        packet_hash,
+        packet_hash: None,
         record: record.unwrap_or_default(),
         meter,
         session_id,
         shape,
         last_line: line,
         used_tokens,
+        seen,
     })
 }
 
@@ -466,7 +589,7 @@ struct Session {
 
 fn json_line(line: &[u8]) -> Value {
     serde_json::from_slice(line).unwrap_or_else(|error| {
-        diagnose(format_args!("could not keep harness JSON: {error}"));
+        eprintln!("cm: could not keep harness JSON: {error}");
         Value::Null
     })
 }
@@ -515,12 +638,13 @@ mod tests {
         let mut run = Run {
             attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(0)),
-            packet_hash: String::new(),
+            packet_hash: None,
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
             shape: serde_json::Map::new(),
             used_tokens: false,
+            seen: Default::default(),
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -551,12 +675,13 @@ mod tests {
         let mut run = Run {
             attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(256)),
-            packet_hash: String::new(),
+            packet_hash: None,
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
             shape: serde_json::Map::new(),
             used_tokens: false,
+            seen: Default::default(),
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
                     .to_string()

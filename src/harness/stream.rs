@@ -42,20 +42,20 @@ struct Reply {
 }
 
 #[derive(Deserialize)]
-struct Told {
-    content: Content,
+pub(super) struct Told {
+    pub(super) content: Content,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Content {
+pub(super) enum Content {
     Blocks(Vec<Block>),
     Text(#[allow(dead_code, reason = "only the shape matters")] String),
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Block {
+pub(super) enum Block {
     ToolUse {
         id: String,
         name: String,
@@ -70,7 +70,7 @@ enum Block {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(try_from = "String")]
-struct At(SystemTime);
+pub(super) struct At(pub(super) SystemTime);
 
 impl TryFrom<String> for At {
     type Error = time::error::Parse;

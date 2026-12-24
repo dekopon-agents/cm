@@ -3,6 +3,8 @@
 mod outbox;
 pub(crate) use outbox::{current, push, retry};
 
+pub(crate) mod capture;
+
 mod card_work;
 pub(crate) use card_work::show as card_work;
 
@@ -76,6 +78,22 @@ pub(crate) struct Counts {
     pub(crate) output_tokens: u64,
 }
 
+impl Counts {
+    pub(crate) fn add(&mut self, more: &Self) {
+        for (sum, more) in [
+            (&mut self.input_tokens, more.input_tokens),
+            (&mut self.cached_input_tokens, more.cached_input_tokens),
+            (
+                &mut self.cache_write_input_tokens,
+                more.cache_write_input_tokens,
+            ),
+            (&mut self.output_tokens, more.output_tokens),
+        ] {
+            *sum = sum.saturating_add(more);
+        }
+    }
+}
+
 pub(crate) enum Meter {
     Codex(Counts),
     Claude(Counts, Option<f64>),
@@ -108,7 +126,8 @@ pub(crate) struct Record {
     /// whole file unreadable, so `outbox` renames that one as it reads.
     card: String,
     lane: Id,
-    launch: Id,
+    /// Absent from a captured run alone, whose `lane` is the stage its caller named.
+    launch: Option<Id>,
     harness: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -131,7 +150,8 @@ struct Delivery {
     client_version: String,
     /// Absent on a standalone review, which has no claim.
     generation: Option<u64>,
-    packet_hash: String,
+    /// Absent on a captured run, which has no packet.
+    packet_hash: Option<String>,
     pins: Option<Vec<Pin>>,
     /// The reader knows the input convention even for a handwritten command.
     input_tokens: Option<u64>,
@@ -180,24 +200,28 @@ pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
     })
 }
 
-/// Who ran: the claim's epoch, card, lane and launch, an adjudicator's or a standalone review's.
+/// Who ran: the claim's epoch, card, lane and launch, an adjudicator's or a standalone review's,
+/// or what the caller of `cm capture` named.
 pub(crate) struct Whose<'a> {
     pub(crate) epoch: &'a Id,
     pub(crate) card: Id,
     pub(crate) lane: &'a Id,
-    pub(crate) launch: &'a Id,
+    pub(crate) launch: Option<&'a Id>,
     pub(crate) generation: Option<u64>,
     pub(crate) pins: Option<&'a [Pin]>,
-    pub(crate) packet_hash: &'a str,
+    pub(crate) packet_hash: Option<&'a str>,
 }
 
 impl<'a> Whose<'a> {
-    pub(crate) fn claimed(file: &'a ClaimFile, packet_hash: &'a str) -> Result<Self, Error> {
+    pub(crate) fn claimed(
+        file: &'a ClaimFile,
+        packet_hash: Option<&'a str>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             epoch: &file.epoch,
             card: file.card.parse().map_err(Error::Input)?,
             lane: &file.lane,
-            launch: &file.launch,
+            launch: Some(&file.launch),
             generation: Some(file.generation),
             pins: Some(&file.pins),
             packet_hash,
@@ -214,6 +238,17 @@ pub(crate) fn review(repo: &str, head: &str) -> Result<Id, String> {
 /// Appends the run to the outbox, then sends it. A failed send leaves it there for a later
 /// one and is no error here. Returns the line as appended.
 pub(crate) async fn record(
+    whose: Whose<'_>,
+    kit: Option<Kit>,
+    command: &[String],
+    run: &mut crate::harness::Run,
+    trace: &crate::telemetry::Span,
+) -> Result<Record, Error> {
+    ended(whose, kit, command, run, trace)?.enqueue().await
+}
+
+/// The run's line, not yet appended.
+fn ended(
     whose: Whose<'_>,
     kit: Option<Kit>,
     command: &[String],
@@ -249,7 +284,11 @@ pub(crate) async fn record(
         trace.text("cm.session_id", id);
     }
     let (harness, model, effort) = match kit {
-        Some(kit) => (Some(kit.harness), Some(kit.model), Some(kit.effort)),
+        // A captured run's can be unknown, and is then empty.
+        Some(kit) => {
+            let known = |name: String| (!name.is_empty()).then_some(name);
+            (Some(kit.harness), known(kit.model), known(kit.effort))
+        }
         None => {
             let program = command
                 .first()
@@ -258,11 +297,11 @@ pub(crate) async fn record(
             (program, None, None)
         }
     };
-    Record {
+    Ok(Record {
         epoch: whose.epoch.clone(),
         card: whose.card.into(),
         lane: whose.lane.clone(),
-        launch: whose.launch.clone(),
+        launch: whose.launch.cloned(),
         harness,
         model,
         effort,
@@ -279,13 +318,11 @@ pub(crate) async fn record(
                 .map_err(|e| Error::Input(format!("run id: {e}")))?,
             generation: whose.generation,
             pins: whose.pins.map(<[Pin]>::to_vec),
-            packet_hash: whose.packet_hash.to_owned(),
+            packet_hash: whose.packet_hash.map(str::to_owned),
             client_version: api::VERSION.into(),
             input_tokens: inclusive.map(|u| u.input_tokens),
         }),
-    }
-    .enqueue()
-    .await
+    })
 }
 
 #[derive(Default, Serialize)]
@@ -459,7 +496,7 @@ mod tests {
                 epoch: epoch.parse().unwrap(),
                 card: "item".into(),
                 lane: lane.parse().unwrap(),
-                launch: "repeated".parse().unwrap(),
+                launch: Some("repeated".parse().unwrap()),
                 harness: Some("tool".into()),
                 model: None,
                 effort: None,
@@ -530,7 +567,7 @@ mod tests {
                         epoch: "demo".parse().unwrap(),
                         card: "one".into(),
                         lane: "test".parse().unwrap(),
-                        launch: "same".parse().unwrap(),
+                        launch: Some("same".parse().unwrap()),
                         harness: None,
                         model: None,
                         effort: None,

@@ -3381,3 +3381,95 @@ printf '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json"#
         assert_eq!(attempts(&op.tokens.join("state")).len(), runs);
     }
 }
+
+/// What `cm capture` sends for a command is what `cm work` sends for a worker that ran it, but
+/// for the claim: the counts, cost, session and harness JSON are equal.
+#[test]
+fn a_captured_codex_run_counts_as_the_same_worker_does() {
+    let op = Operator::new(false, FILES);
+    op.settings(r#"["codex", "exec", "--json", "-"]"#);
+    op.settings_prefix(
+        "[prices]\nactual = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }\n\
+         test-model = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }",
+    );
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"cat > "$HOME/stdin"
+pwd -P > "$HOME/ran-in"
+if [ -d .cm ]; then printf '{"ask":"done"}\n' > .cm/result.json; fi
+mkdir -p "$CODEX_HOME/sessions/2026/03/05"
+printf '%s\n' '{"type":"session_meta","payload":{"id":"thread-1"}}' '{"type":"turn_context","payload":{"turn_id":"t","model":"actual","effort":"high"}}' > "$CODEX_HOME/sessions/2026/03/05/rollout-date-thread-1.jsonl"
+echo '{"type":"thread.started","thread_id":"thread-1"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":400000,"cache_write_input_tokens":100000,"output_tokens":50000}}'
+"#,
+    );
+    token(&op.tokens, "demo", "admin", None);
+    let api = work_api(op.claim());
+    let codex_home = op.path("journal");
+    let out = (op.work(&api).env("CODEX_HOME", &codex_home).output()).unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let folder = op.path("elsewhere");
+    std::fs::create_dir(&folder).unwrap();
+    let out = op
+        .cmd(&api)
+        .env("CODEX_HOME", &codex_home)
+        .current_dir(&folder)
+        .args(["capture", "--stage", "second-opinion", "--card", "topic"])
+        .args(["--settings", "../config/cm/settings.toml", "--"])
+        .args(["codex", "exec", "--json", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(text(&out).1, "");
+    let ran_in = std::fs::read_to_string(op.path("ran-in")).unwrap();
+    assert_eq!(
+        Path::new(ran_in.trim()),
+        folder.canonicalize().unwrap(),
+        "the command ran elsewhere"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    let runs: Vec<_> = (api.requests().into_iter())
+        .filter(|req| req.path.ends_with("/runs"))
+        .collect();
+    let [worker, captured] = &runs[..] else {
+        panic!("{runs:?}");
+    };
+    let (worker, captured) = (worker.json(), captured.json());
+    for field in [
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "output_tokens",
+        "cost_usd",
+        "session",
+        "record",
+        "harness",
+        "client_version",
+    ] {
+        assert!(!worker[field].is_null(), "{field}");
+        assert_eq!(captured[field], worker[field], "{field}");
+    }
+    assert_eq!(captured["cost_usd"], 1.9);
+    // The worker's are its kit's. A captured run has the ones the journal names.
+    assert_eq!(worker["model"], "test-model");
+    assert_eq!(captured["model"], "actual");
+    assert_eq!(captured["effort"], "high");
+    assert_eq!(captured["stage"], "second-opinion");
+    assert_eq!(captured["card"], "topic");
+    for field in ["launch", "generation", "packet_hash", "pins"] {
+        assert!(captured[field].is_null(), "{field}");
+    }
+    // The same shape, but for the packet it was not given.
+    let shape = |run: &Value| {
+        let mut shape = run["shape"].as_object().unwrap().clone();
+        assert!(shape.remove("wall_ms").unwrap().is_u64());
+        let bytes = ["packet_bytes", "added_bytes"].map(|key| shape.remove(key));
+        (shape, bytes)
+    };
+    let (of_worker, of_captured) = (shape(&worker), shape(&captured));
+    assert_eq!(of_worker.1, [Some(json!(13)), Some(json!(0))]);
+    assert_eq!(of_captured.1, [None, None]);
+    assert_eq!(of_captured.0, of_worker.0);
+    assert_eq!(attempts(&op.tokens.join("state")).len(), 1);
+}

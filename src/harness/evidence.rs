@@ -31,6 +31,23 @@ struct Tokens {
     reasoning_output_tokens: Option<u64>,
 }
 
+/// What the harness said it ran, for a run nobody chose a kit for.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) counted: Counted,
+}
+
+/// What the counts a harness printed cover.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Counted {
+    #[default]
+    Run,
+    /// Codex printed its thread's total, and the thread has other turns than this run's.
+    Thread,
+}
+
 impl Tokens {
     fn any(&self) -> bool {
         [
@@ -235,17 +252,34 @@ impl Events {
         if let Some(kind) = terminal {
             let report = (kind, reading);
             match &self.first {
-                Some(first) if first != &report => super::diagnose(format_args!(
-                    "conflicting harness final reports, keeping the first attempt reading"
-                )),
+                Some(first) if first != &report => eprintln!(
+                    "cm: conflicting harness final reports, keeping the first attempt reading"
+                ),
                 Some(_) => {}
                 None => self.first = Some(report),
             }
         }
     }
 
-    /// The evidence, and the model calls the thread's journal shows.
-    pub(super) fn finish(self) -> (Evidence, Result<u64, Unseen>) {
+    /// The evidence, what the harness said it ran, and the model calls the journal shows.
+    pub(super) fn finish(self) -> (Evidence, Seen, Result<u64, Unseen>) {
+        let printed = self.early.usage.is_some()
+            || (self.first.as_ref()).is_some_and(|(_, reading)| reading.usage.is_some());
+        let (evidence, model_calls) = self.reconciled();
+        let seen = Seen {
+            model: evidence.model.clone(),
+            effort: evidence.effort.clone(),
+            // Reconciling drops printed counts only for a resumed thread or an ambiguous turn.
+            counted: if printed && evidence.usage.is_none() {
+                Counted::Thread
+            } else {
+                Counted::Run
+            },
+        };
+        (evidence, seen, model_calls)
+    }
+
+    fn reconciled(self) -> (Evidence, Result<u64, Unseen>) {
         let mut seen = self.early;
         if let Some((_, reading)) = self.first {
             seen.thread.merge(reading.thread);
@@ -301,7 +335,7 @@ impl Events {
                 }
                 Ok(None) => Err(Unseen::Journal),
                 Err(e) => {
-                    super::diagnose(format_args!("could not read harness attempt journal: {e}"));
+                    eprintln!("cm: could not read harness attempt journal: {e}");
                     Err(Unseen::JournalUnread(e))
                 }
             };
