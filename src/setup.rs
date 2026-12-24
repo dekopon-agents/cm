@@ -22,8 +22,9 @@ pub(crate) enum Stage {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "setup", rename_all = "snake_case")]
 pub(crate) enum Outcome {
-    /// `retry_base` is in the logs of an older cm, which gave a claim back to learn its repository.
-    #[serde(alias = "retry_base")]
+    /// An older cm's logs hold the aliases. It gave a claim back to learn its repository, or
+    /// because its settings did not list the repository.
+    #[serde(alias = "retry_base", alias = "unlisted")]
     Unclaimed,
     Ready,
     Reading,
@@ -33,9 +34,6 @@ pub(crate) enum Outcome {
     /// A named ship released its gate without pausing the whole lane.
     NoQueue {
         reason: String,
-    },
-    Unlisted {
-        repository: String,
     },
     /// The claim's commit is not in the origin it was cloned from. Set up again, the claim
     /// would fetch the same commit from the same origin, so the loop pauses the lane.
@@ -244,15 +242,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_claim_an_older_cm_gave_back_for_another_base_reads_as_unclaimed() {
+    fn a_claim_an_older_cm_gave_back_over_its_repository_reads_as_unclaimed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launch.setup.json");
-        fs::write(
-            &path,
+        for record in [
             r#"{"setup":"retry_base","card":"x","repository":"a/x"}"#,
-        )
-        .unwrap();
-        let read = read::<Outcome>(&path);
-        assert!(matches!(read, Ok(Some((_, Outcome::Unclaimed)))));
+            r#"{"setup":"unlisted","repository":"a/x"}"#,
+        ] {
+            fs::write(&path, record).unwrap();
+            let read = read::<Outcome>(&path);
+            assert!(
+                matches!(read, Ok(Some((_, Outcome::Unclaimed)))),
+                "{record}"
+            );
+        }
     }
 }

@@ -1776,7 +1776,12 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
                     Some(repositories::target("work", "a/x")),
                     None,
                 ),
-                "verdict" => repositories::reply(piece, "review", None, Some(&state.base)),
+                "verdict" => repositories::reply(
+                    piece,
+                    "review",
+                    Some(repositories::target("work", "o/r")),
+                    Some(&state.base),
+                ),
                 _ => {
                     let mut reply = claimed(req, &state.base);
                     reply["card"] = json!(piece);
@@ -2010,7 +2015,8 @@ esac
             let mut claim = claimed(req, &state.base);
             let card = claim["card"].as_str().unwrap();
             if matches!(card, "blocked" | "preparation_failed") {
-                claim = repositories::reply(card, "review", None, Some(&state.base));
+                let target = repositories::target(card, "o/r");
+                claim = repositories::reply(card, "review", Some(target), Some(&state.base));
             }
             claim["packet"] = claim["card"].clone();
             return (200, claim.to_string());

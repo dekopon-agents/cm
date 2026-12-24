@@ -13,7 +13,6 @@ pub(super) fn configure(rig: &Rig, ceiling: usize) {
             + &format!(
                 r#"
 [lanes.ship]
-checkout = "work"
 logs = "logs/ship"
 ceiling = {ceiling}
 "#
@@ -62,23 +61,13 @@ pub(super) fn gate(card: &str) -> (u16, String) {
 }
 
 #[test]
-fn ships_both_repositories_past_an_unlisted_gate() {
-    ship_repositories(&["missing", "one", "two"], 1, FirstClone::Works);
-}
-
-#[test]
-fn ships_checkout_alongside_mapped_repositories() {
-    ship_repositories(&["missing", "one", "fixed", "two"], 1, FirstClone::Works);
-}
-
-#[test]
-fn ships_two_repositories_together_without_a_fixed_checkout() {
+fn ships_one_repository_by_its_name_and_another_from_where_the_settings_say_it_lives() {
     ship_repositories(&["one", "two"], 2, FirstClone::Works);
 }
 
 #[test]
 fn ships_from_a_second_clone_when_the_first_leaves_files_behind() {
-    ship_repositories(&["missing", "one", "two"], 1, FirstClone::LeavesFiles);
+    ship_repositories(&["one", "two"], 1, FirstClone::LeavesFiles);
 }
 
 #[test]
@@ -152,21 +141,15 @@ fn ship_repositories(cards: &'static [&str], capacity: u32, first: FirstClone) {
     configure(&rig, 6);
     ship_capacity(&rig, capacity);
     let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    if !cards.contains(&"missing") {
-        settings = settings.replace("checkout = \"work\"\n", "");
+    if capacity > 1 {
         fs::write(rig.path("home/wait"), "").unwrap();
     }
-    settings.push_str("\n[repositories]\n");
+    let two = rig.path("two/origin.git");
+    settings.push_str(&format!("\n[repositories]\n\"O/two\" = {two:?}\n"));
+    rig.github("o/one", "one/origin.git");
     let mut commits = BTreeMap::new();
-    for &name in cards.iter().filter(|&&name| name != "missing") {
-        let work = if name == "fixed" {
-            checkout_origin(&rig, "O/FIXED.git");
-            rig.path("work")
-        } else {
-            let origin = rig.path(&format!("{name}/origin.git"));
-            settings.push_str(&format!("\"O/{name}\" = {origin:?}\n"));
-            repository(&rig.path(name), &[("source", name)])
-        };
+    for &name in cards {
+        let work = repository(&rig.path(name), &[("source", name)]);
         sh(&work, &["checkout", "-qb", "change"]);
         fs::write(work.join("reviewed"), name).unwrap();
         sh(&work, &["add", "reviewed"]);
@@ -214,7 +197,7 @@ fn ship_repositories(cards: &'static [&str], capacity: u32, first: FirstClone) {
                 return (409, problem("nothing_claimable", "ship unavailable"));
             }
             ships.insert(card.to_owned(), ShipState::Held);
-            let head = commits.get(card).map_or(&state.base, |(head, _)| head);
+            let (head, _) = &commits[card];
             return ship_claim(card, card, &format!("o/{card}"), head);
         }
         if path.contains("/cards/") {
@@ -254,29 +237,14 @@ case " $* " in
         echo first >> "$HOME/ship-clones"
         mkdir "$dir/.git"; echo left > "$dir/.git/left"; echo left > "$dir/left"
         exit 128 ;;
-    *" clone "*one/origin.git*) echo second >> "$HOME/ship-clones" ;;
+    *" clone "*github.com:o/one.git*) echo second >> "$HOME/ship-clones" ;;
 esac
 "#,
         ),
     };
     command.env("CM_SHIP_MINUTE_MS", "200");
     let runner = rig.run_with(command, "1");
-    let releases = usize::from(cards.contains(&"missing"));
-    if releases == 1 {
-        let release = calls(&api, "/release", 1)[0].json();
-        assert_eq!(release["setup"], true);
-        assert!(
-            release["reason"].as_str().unwrap().contains("o/missing"),
-            "{release}"
-        );
-        let released = api
-            .requests()
-            .iter()
-            .position(|r| r.path.ends_with("/release"))
-            .unwrap();
-        let (_, row) = until(|| demand.try_iter().find(|(n, _)| *n > released));
-        assert_eq!(row, lane("ship", cards, capacity, 0));
-    } else {
+    if capacity > 1 {
         calls(&api, "/health", 1);
         assert_eq!(requests(&api, START).len(), 2);
         until(|| rig.path("home/one-enqueued").exists().then_some(()));
@@ -298,8 +266,7 @@ esac
     // Each repository can need its own clone and queue wait.
     for count in 1..=expected.len() {
         until(|| {
-            (requests(&api, "/result").len() >= count
-                || requests(&api, "/release").len() > releases)
+            (requests(&api, "/result").len() >= count || !requests(&api, "/release").is_empty())
                 .then_some(())
         });
     }
@@ -317,7 +284,7 @@ esac
         let tries = fs::read_to_string(rig.path("home/ship-clones")).unwrap();
         assert_eq!(tries, "first\nsecond\n");
     }
-    assert_eq!(requests(&api, "/release").len(), releases);
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
     assert_eq!(requests(&api, "/result").len(), expected.len());
     for (name, (head, merge)) in expected {
         let git_dir = fs::read_to_string(rig.path(&format!("home/{name}-git-dir"))).unwrap();
@@ -372,15 +339,10 @@ pub(super) fn checkout_origin(rig: &Rig, path: &str) {
 }
 
 #[test]
-fn checkout_ships_fill_three_slots_and_refill_the_first_to_finish() {
+fn ships_fill_three_slots_and_refill_the_first_to_finish() {
     let rig = Rig::new();
     configure(&rig, 6);
     ship_capacity(&rig, 3);
-    checkout_origin(&rig, "o/r.git");
-    sh(
-        &rig.path("work"),
-        &["remote", "set-url", "origin", "../o/r.git"],
-    );
     // Keep offering all three slots even while the workers are alive. The
     // loop must enforce its local limit independently of demand.
     let state = rig.basic(vec![lane("ship", &["one", "two", "three", "four"], 3, 0)]);
@@ -394,6 +356,7 @@ fn checkout_ships_fill_three_slots_and_refill_the_first_to_finish() {
         &rig.path("bin"),
         "gh",
         r#"
+test "$(git config remote.origin.url)" = git@github.com:o/r.git || exit 1
 git rev-parse --absolute-git-dir > "$HOME/$CM_RUN_WORKER_LAUNCH.git"
 while test -e "$HOME/closed" && ! test -e "$HOME/$CM_RUN_WORKER_LAUNCH.finish"; do
     sleep .05
@@ -689,7 +652,7 @@ fn missing_settings_and_pauses_are_distinct_notices() {
         .collect::<Vec<_>>();
     assert_eq!(held.len(), 3, "{stderr}");
     assert!(held[0].contains("paused"));
-    assert!(held[1].contains("checkout and logs"));
+    assert!(held[1].contains("set logs in [lanes.ship]"));
     assert!(held[2].contains("paused"));
     assert!(requests(&api, "/starts").is_empty());
 }
@@ -738,13 +701,10 @@ fn configured_ship_obeys_pause_fault_pending_capacity_and_hourly_ceiling() {
 }
 
 #[test]
-fn wrong_repository_releases_setup_and_holds_before_retry() {
+fn a_gate_whose_repository_cannot_be_cloned_is_released_and_held_before_retry() {
     let rig = Rig::new();
     configure(&rig, 3);
-    sh(
-        &rig.path("work"),
-        &["remote", "set-url", "origin", "/o/other.git"],
-    );
+    fs::remove_file(rig.path("github/o/r.git")).unwrap();
     tool(&rig.path("bin"), "gh", "touch \"$HOME/unexpected\"; exit 4");
     let state = rig.basic(Vec::new());
     let api = StandIn::start(move |req, _| match req.path.as_str() {
@@ -756,18 +716,16 @@ fn wrong_repository_releases_setup_and_holds_before_retry() {
         _ => state.answer(req),
     });
     let runner = rig.run(&api, "1");
+    let failed = "could not prepare repository o/r from \"git@github.com:o/r.git\"";
     let first = calls(&api, "/release", 1)[0].json();
     assert_eq!(first["setup"], true);
     let why = first["reason"].as_str().unwrap();
-    assert!(
-        why.contains("origin is o/other") && why.contains("repository o/r"),
-        "{why}"
-    );
+    assert!(why.contains(&format!("{failed}: git clone")), "{why}");
     calls(&api, "/health", 2);
     assert_eq!(requests(&api, START).len(), 1);
     calls(&api, "/release", 2);
     let stderr = text(&runner.stop()).1;
-    assert!(stderr.contains(why), "{stderr}");
+    assert!(stderr.contains(failed), "{stderr}");
     // Replay both released claims after a restart. The ceiling still has a slot,
     // so only the recorded setup failures can prevent an immediate third start.
     let mut replay = rig.basic(vec![lane("ship", &[GATE], 1, 0)]);
@@ -787,18 +745,17 @@ fn wrong_repository_releases_setup_and_holds_before_retry() {
     let restarted = rig.run(&replay, "60");
     calls(&replay, "/health", 1);
     let stderr = text(&restarted.stop()).1;
-    assert!(stderr.contains(why), "{stderr}");
+    assert!(stderr.contains(failed), "{stderr}");
     assert!(requests(&replay, START).is_empty());
     assert!(api.requests().iter().all(|r| !r.path.contains("/cards/")));
     assert!(!rig.path("home/unexpected").exists());
     assert!(!rig.path("home/gauge-calls").exists());
 }
 
-fn replay_unlisted(rig: &Rig) -> Api {
-    configure(rig, 6);
-    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    settings.push_str("\n[repositories]\n\"o/other\" = '/other.git'\n");
-    rig.settings(&settings);
+#[test]
+fn a_gate_an_older_cm_skipped_as_unlisted_starts_again() {
+    let rig = Rig::new();
+    configure(&rig, 6);
     let mut state = rig.basic(vec![lane("ship", &[GATE], 1, 0)]);
     prior_start(&mut state.events, "ship", rig.now - 120, GATE, 1);
     state.events.push(release_event(4, rig.now - 90, GATE, 1));
@@ -808,82 +765,8 @@ fn replay_unlisted(rig: &Rig) -> Api {
         r#"{"setup":"unlisted","repository":"O/R"}"#,
     )
     .unwrap();
-    state
-}
-
-#[test]
-fn a_quiet_unlisted_gate_stalls_unless_reserved() {
-    for pending in [true, false] {
-        let rig = Rig::new();
-        let mut state = replay_unlisted(&rig);
-        for event in &mut state.events {
-            event["at"] = json!(rig.now - 2 * 86400);
-        }
-        if pending {
-            state.events.push(start_event(5, "ship", rig.now));
-            state.demand["lanes"][0]["starts_pending"] = json!(1);
-            fs::write(
-                rig.path("logs/ship/old-5.setup.card"),
-                json!(GATE).to_string(),
-            )
-            .unwrap();
-        }
-        let api = StandIn::start(move |req, _| {
-            if req.path.ends_with(&format!("/cards/{GATE}")) {
-                return gate(GATE);
-            }
-            state.answer(req)
-        });
-        let runner = rig.run(&api, "60");
-        calls(&api, "/health", 1);
-        let log = text(&runner.stop()).1;
-        assert!(requests(&api, START).is_empty(), "{log}");
-        let stalls = requests(&api, "/stalls");
-        assert_eq!(stalls.len(), usize::from(!pending), "{log}");
-        if !pending {
-            assert_eq!(stalls[0].json()["card"], GATE);
-        }
-    }
-}
-
-#[test]
-fn restart_reconsiders_unlisted_gate_when_checkout_matches() {
-    let rig = Rig::new();
-    let state = replay_unlisted(&rig);
-    assert_eq!(replay_pass(&rig, &state).1, 0);
-    checkout_origin(&rig, "o/r.git");
     let (stderr, starts) = replay_pass(&rig, &state);
     assert_eq!(starts, 1, "{stderr}");
-}
-
-#[test]
-fn restart_skips_unlisted_gate_until_its_repository_is_added() {
-    let rig = Rig::new();
-    let state = replay_unlisted(&rig);
-    let (stderr, starts) = replay_pass(&rig, &state);
-    assert!(stderr.contains("O/R was not listed"), "{stderr}");
-    assert_eq!(starts, 0, "{stderr}");
-
-    // Even a matching checkout cannot override an explicit mapping.
-    checkout_origin(&rig, "o/r.git");
-    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    settings.push_str(&format!("\"o/r\" = {:?}\n", rig.path("gone.git")));
-    rig.settings(&settings);
-    let api = StandIn::start(move |req, _| {
-        if req.path.ends_with(CLAIM) {
-            return claim(&state.base);
-        }
-        state.answer(req)
-    });
-    let runner = rig.run(&api, "60");
-    let release = calls(&api, "/release", 1)[0].json();
-    runner.stop();
-    assert_eq!(release["setup"], true);
-    assert!(
-        release["reason"].as_str().unwrap().contains("git clone"),
-        "{release}"
-    );
-    assert!(!api.requests().iter().any(|r| r.path.contains("/cards/")));
 }
 
 fn replay_mismatch(rig: &Rig) -> Api {
@@ -1101,9 +984,7 @@ fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
     configure(&rig, 6);
     ship_capacity(&rig, 1);
     let origin = rig.path("one/origin.git");
-    let mut settings = fs::read_to_string(rig.path("settings.toml"))
-        .unwrap()
-        .replace("checkout = \"work\"\n", "");
+    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     settings.push_str(&format!(
         "\n[lanes.ship.repositories.\"O/one\"]\ndirect = true\nworkflows = [\"ci\"]\n\n[repositories]\n\"O/one\" = {origin:?}\n"
     ));

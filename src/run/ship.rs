@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use super::forge::{self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::git::{self, Oid, References};
+use crate::git::{self, Oid};
 use crate::id::Id;
+use crate::origins::Origins;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::work::Held;
@@ -313,20 +314,6 @@ enum Flow {
     Decide(Box<Pull>),
 }
 
-fn checkout_origin(dir: &Path) -> Result<String, Error> {
-    let origin = git::git(dir, &["remote", "get-url", "origin"])?;
-    if super::repeat::absolute_or_remote(&origin) {
-        return Ok(origin);
-    }
-    // A relative remote is relative to the checkout, not the temporary clone.
-    let path = dir.join(origin);
-    let absolute = std::path::absolute(&path).map_err(|e| Error::io(&path, e))?;
-    absolute
-        .into_os_string()
-        .into_string()
-        .map_err(|path| Error::Input(format!("ship origin is not UTF-8: {}", path.display())))
-}
-
 fn wrong_repository(url: &str, repo: &str) -> Option<String> {
     let origin = repository_of(url);
     (!origin.eq_ignore_ascii_case(repo)).then(|| format!(
@@ -348,96 +335,22 @@ pub(super) fn cancelled(status: Option<&Path>) -> Result<bool, Error> {
     Ok(cancelled)
 }
 
+/// Where the script reads a gate's commits.
 pub(super) enum Source<'a> {
+    /// A one-off pass's own checkout.
     Checkout(&'a Path),
-    Repositories {
-        origins: &'a BTreeMap<String, String>,
-        references: &'a References,
-        checkout: Option<&'a Path>,
-    },
+    /// A clone made for the gate. Detached ships need independent fetches, refs and object
+    /// databases.
+    Clone(&'a Origins),
 }
 
-impl<'a> Source<'a> {
-    pub(super) fn new(
-        repositories: Option<(&'a BTreeMap<String, String>, &'a References)>,
-        checkout: Option<&'a Path>,
-    ) -> Option<Self> {
-        match repositories {
-            Some((origins, references)) => Some(Self::Repositories {
-                origins,
-                references,
-                checkout,
-            }),
-            None => checkout.map(Self::Checkout),
-        }
-    }
-
-    /// The address ship clones `repository` from.
-    /// Only a repository table can leave a target unlisted.
-    pub(super) fn origin(&self, repository: &str) -> Result<Option<String>, Error> {
-        let origin = match self {
-            Self::Checkout(dir) => {
-                let url = checkout_origin(dir)?;
-                if let Some(reason) = wrong_repository(&url, repository) {
-                    return Err(Error::Input(reason));
-                }
-                Some(url)
-            }
-            Self::Repositories {
-                origins, checkout, ..
-            } => origins
-                .get(&repository.to_ascii_lowercase())
-                .cloned()
-                .or_else(|| fallback(*checkout)(repository)),
-        };
-        if origin
-            .as_deref()
-            .is_some_and(super::repeat::has_inline_credentials)
-        {
-            return Err(Error::Input(
-                "ship origin must not contain inline credentials".into(),
-            ));
-        }
-        Ok(origin)
-    }
-
-    /// Detached ships need independent fetches, refs and object databases.
-    fn clone_for(self, repository: &str) -> Result<Option<tempfile::TempDir>, Error> {
-        let Some(origin) = self.origin(repository)? else {
-            return Ok(None);
-        };
-        let reference = match self {
-            Self::Checkout(_) => None,
-            Self::Repositories { references, .. } => references.of(&origin),
-        };
-        ship_clone(&origin, reference).map(Some)
-    }
-}
-
-/// Read the fallback at most once per pass, only for targets missing from the table.
-pub(super) fn fallback(checkout: Option<&Path>) -> impl Fn(&str) -> Option<String> {
-    let origin = std::cell::LazyCell::new(move || {
-        checkout.and_then(|dir| match checkout_origin(dir) {
-            Ok(url) => Some(url),
-            Err(error) => {
-                tracing::info!("cm run: ship: cannot read fallback checkout: {error}");
-                None
-            }
-        })
-    });
-    move |repo| {
-        origin
-            .as_ref()
-            .filter(|url| repository_of(url).eq_ignore_ascii_case(repo))
-            .cloned()
-    }
-}
-
-fn ship_clone(origin: &str, reference: Option<&Path>) -> Result<tempfile::TempDir, Error> {
+fn ship_clone(origins: &Origins, repository: &str) -> Result<tempfile::TempDir, Error> {
+    let origin = origins.of(repository);
     let dir = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-    git::clone_twice(dir.path(), origin, reference, || {
+    git::clone_twice(dir.path(), &origin, origins.references.of(&origin), || {
         worktree::empty(dir.path())
-    })?;
+    })
+    .map_err(worktree::unprepared(repository, &origin))?;
     Ok(dir)
 }
 
@@ -477,22 +390,11 @@ pub(super) async fn run(
     let repository = &target.repository;
     let clone;
     let dir = match source {
-        Source::Checkout(dir) if status.is_none() => dir,
-        source => match source.clone_for(repository) {
-            Ok(Some(temp)) => {
+        Source::Checkout(dir) => dir,
+        Source::Clone(origins) => match ship_clone(origins, repository) {
+            Ok(temp) => {
                 clone = temp;
                 clone.path()
-            }
-            Ok(None) => {
-                setup::publish(
-                    status,
-                    &Outcome::Unlisted {
-                        repository: repository.clone(),
-                    },
-                );
-                return Ok(End::SetupFailed(format!(
-                    "the claim's repository {repository} is not listed in [repositories] and has no matching ship checkout"
-                )));
             }
             Err(error) => return Ok(setup_failed(status, error.to_string())),
         },
@@ -509,7 +411,10 @@ pub(super) async fn run(
     let pass = Pass::start(epoch, held, &claimed.card, named, dir, status, summary).await?;
     // Keep the one-off check and ordinary release after the note read.
     if status.is_none()
-        && let Some(why) = wrong_repository(&checkout_origin(dir)?, &pass.forge.repo)
+        && let Some(why) = wrong_repository(
+            &git::git(dir, &["remote", "get-url", "origin"])?,
+            &pass.forge.repo,
+        )
     {
         return Ok(End::Release(why));
     }

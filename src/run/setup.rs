@@ -18,11 +18,6 @@ const HOLD: u32 = 3;
 const ALERT: u32 = 10;
 const MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 
-pub(super) enum Launch {
-    Worker,
-    SetupFailed { at: SystemTime, outcome: Outcome },
-}
-
 struct Start {
     launch: Id,
     lane: String,
@@ -357,13 +352,6 @@ impl History {
                     );
                     self.ship_holds.insert(key.clone(), hold);
                 }
-                if let (_, Outcome::Unlisted { repository }) = &record {
-                    tracing::info!(
-                        lane,
-                        launch = key,
-                        "cm run: ship setup failed: {repository} was not listed in [repositories]"
-                    );
-                }
                 self.outcomes.insert(key.clone(), record);
             } else if !running.is_empty() {
                 self.pending
@@ -384,30 +372,15 @@ impl History {
         self.running_ships.len()
     }
 
-    /// Reconsider an unlisted gate once settings cover it. A missing queue
-    /// blocks only the gate this process tried, until this named run ends.
+    /// A missing queue blocks only the gate this process tried, until this named run ends.
     pub(super) fn blocked_ships(
         &self,
         claims: &super::history::History,
-        source: super::ship::Source<'_>,
     ) -> BTreeMap<String, String> {
-        let (origins, checkout) = match source {
-            super::ship::Source::Repositories {
-                origins, checkout, ..
-            } => (Some(origins), checkout),
-            super::ship::Source::Checkout(_) => (None, None),
-        };
-        let fallback = super::ship::fallback(checkout);
         self.outcomes
             .iter()
             .filter_map(|(launch, (_, outcome))| {
                 let reason = match outcome {
-                    Outcome::Unlisted { repository }
-                        if !origins?.contains_key(&repository.to_ascii_lowercase())
-                            && fallback(repository).is_none() =>
-                    {
-                        format!("{repository} is missing from [repositories]")
-                    }
                     Outcome::NoQueue { reason }
                         if matches!(self.starts.get(launch)?.source, Source::Confirmed { .. }) =>
                     {
@@ -453,11 +426,6 @@ impl History {
         skip
     }
 
-    pub(super) fn record(&mut self, launch: &Id, at: SystemTime, outcome: Outcome) {
-        self.outcomes
-            .insert(launch.as_str().to_ascii_lowercase(), (at, outcome));
-    }
-
     pub(super) fn completed(&self, launch: &str) -> bool {
         self.outcomes.contains_key(&launch.to_ascii_lowercase())
     }
@@ -480,9 +448,7 @@ impl History {
     pub(super) fn stopped(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
-            (at, Outcome::Unlisted { .. } | Outcome::NotInOrigin { .. }) => {
-                Some((*at, Stage::AfterClaim))
-            }
+            (at, Outcome::NotInOrigin { .. }) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
             (
                 _,
@@ -511,10 +477,7 @@ impl History {
             let key = lane.to_ascii_lowercase();
             match outcome {
                 // A commit origin lacks pauses the lane with a fault instead.
-                Outcome::Unclaimed
-                | Outcome::Reading
-                | Outcome::Unlisted { .. }
-                | Outcome::NotInOrigin { .. } => {
+                Outcome::Unclaimed | Outcome::Reading | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
                 Outcome::Ready | Outcome::NoQueue { .. } => {
@@ -689,7 +652,7 @@ struct Hold {
 
 impl Failure<'_> {
     fn threshold(&self) -> u32 {
-        // Back off immediately on checkout failures. Unlisted gates are handled separately.
+        // Back off immediately on checkout failures.
         if same(self.lane, super::SHIP) {
             1
         } else {
@@ -839,18 +802,15 @@ mod tests {
             .enumerate()
         {
             let event = event(index as u64 + 1);
-            let launch = event.launch.as_ref().unwrap().parse().unwrap();
+            let launch = event.launch.clone().unwrap();
             history.recover(&[event]);
             // A slow pass can take longer than the entire retry delay before setup fails.
             let failed_at = began + every * 3;
-            history.record(
-                &launch,
-                failed_at,
-                Outcome::Failed {
-                    stage: Stage::BeforeClaim,
-                    reason: "clone failed".into(),
-                },
-            );
+            let failed = Outcome::Failed {
+                stage: Stage::BeforeClaim,
+                reason: "clone failed".into(),
+            };
+            history.outcomes.insert(launch, (failed_at, failed));
             lanes.refresh(&history, every);
             assert!(matches!(
                 lanes.starts(&history, "review", began),
@@ -883,9 +843,9 @@ mod tests {
             began = retry;
         }
         let success = event(11);
-        let launch = success.launch.as_ref().unwrap().parse().unwrap();
+        let launch = success.launch.clone().unwrap();
         history.recover(&[success]);
-        history.record(&launch, began, Outcome::Ready);
+        history.outcomes.insert(launch, (began, Outcome::Ready));
         lanes.refresh(&history, every);
         assert!(matches!(
             lanes.starts(&history, "build", began),
@@ -1023,8 +983,7 @@ mod tests {
         history.refresh();
         assert_eq!(history.running_ships(), 1);
         let claims = super::super::history::History::default();
-        let source = super::super::ship::Source::Checkout(dir.path());
-        assert!(history.blocked_ships(&claims, source).contains_key("gate"));
+        assert!(history.blocked_ships(&claims).contains_key("gate"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
+use crate::origins::Origins;
 use crate::plan::{call, view, with};
 use crate::spawn::Class;
 use crate::tokens;
@@ -170,8 +171,7 @@ impl Ignored {
 #[derive(Default)]
 struct Loaded {
     settings: Settings,
-    /// By lowercase repository.
-    origins: BTreeMap<String, String>,
+    origins: Origins,
 }
 
 /// The settings file given, or the user's when there is one.

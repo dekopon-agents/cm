@@ -48,15 +48,7 @@ fn only_named_trees_take_slots_behind_other_heads() {
     rig.configure(&lanes.map(|name| (name, "codex-exec", "model-a", "high")));
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!(
-        "{settings}
-[repositories]
-'o/r' = {:?}
-[lanes.ship]
-logs = 'logs/ship'
-",
-        rig.path("origin.git")
-    ));
+    rig.settings(&format!("{settings}\n[lanes.ship]\nlogs = 'logs/ship'\n"));
     tool(
         &rig.path("bin"),
         "harness",

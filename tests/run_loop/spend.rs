@@ -4,7 +4,7 @@ use std::io::Write;
 pub(super) fn limit(rig: &Rig, value: &str) {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&format!(
-        "[run]\nspend_limit_usd = {value}\n{settings}\n[lanes.ship]\ncheckout = 'work'\nlogs = 'logs/ship'\n"
+        "[run]\nspend_limit_usd = {value}\n{settings}\n[lanes.ship]\nlogs = 'logs/ship'\n"
     ));
 }
 

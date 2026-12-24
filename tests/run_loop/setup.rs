@@ -139,6 +139,7 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
     let unavailable = rig.path("unavailable.git");
     let state = rig.basic(Vec::new());
     fs::rename(&origin, &unavailable).unwrap();
+    let card = repositories::filed(&rig, "card-1", "o/r");
     let starts = RefCell::new(state.events.clone());
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/starts") {
@@ -156,6 +157,17 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
         if req.path == EVENTS {
             return event_page(&starts);
         }
+        // Each worker clones for the base the API asks for, and can't.
+        if req.path.ends_with("/claims") {
+            assert!(req.json().get("base").is_none());
+            return (409, problem("no_base", "a work card needs a base"));
+        }
+        if req.path == "/v1/epochs/demo/cards/card-1" {
+            return (200, card.clone());
+        }
+        if req.path.ends_with("/queue") {
+            return (200, queue("build", &["card-1"]));
+        }
         state.answer(req)
     });
     let runner = rig.run(&api, "1");
@@ -163,7 +175,13 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
     runner.stop();
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 6);
-    assert!(requests(&api, "/claims").is_empty());
+    // The last worker outlives the loop, and its origin comes back below.
+    let last = starts[5].json()["launch"].as_str().unwrap().to_owned();
+    until(|| {
+        rig.path(&format!("logs/build/{last}.setup.json"))
+            .exists()
+            .then_some(())
+    });
     assert!(requests(&api, "/release").is_empty());
 
     // The one-off count includes all six starts. In the loop their claim windows have
@@ -426,8 +444,14 @@ fn fail_first_worker(second: SecondStart) {
     };
     let (release, held) = mpsc::channel();
     let sends = Cell::new(0);
+    let first_claimed = Cell::new(false);
     let api = StandIn::start_with(move |req, _| {
         if req.path.ends_with("/starts") {
+            // One request is answered at a time, so holding the second start's reply would hold
+            // the first worker's claim too. Cut that start off until the claim is in.
+            if pause_at == 2 && sends.get() == 1 && !first_claimed.get() {
+                return Reply::Disconnect;
+            }
             sends.set(sends.get() + 1);
             if sends.get() == 1 {
                 fs::write(&first_launch, req.json()["launch"].as_str().unwrap()).unwrap();
@@ -439,23 +463,25 @@ fn fail_first_worker(second: SecondStart) {
                 }
             }
         }
-        if req.path.ends_with("/claims") {
+        if req.path.ends_with("/claims") && req.json()["card"] != "a" {
             return (409, problem("nothing_claimable", "another worker took it")).into();
         }
+        first_claimed.set(first_claimed.get() || req.path.ends_with("/claims"));
         state.answer(req).into()
     });
     let mut command = rig.git_wrapper(
         &api,
         r#"
-if [ -f "$HOME/first-launch" ] && [ "${PWD##*/}" = "$(cat "$HOME/first-launch")" ]; then
-    i=0
-    while [ ! -f "$HOME/fail-first" ] && [ "$i" -lt 1000 ]; do
-        sleep 0.01
-        i=$((i+1))
-    done
-    echo fixture-batch-setup-failure >&2
-    exit 1
-fi
+case "$*" in
+    *clone*/"$(cat "$HOME/first-launch")")
+        i=0
+        while [ ! -f "$HOME/fail-first" ] && [ "$i" -lt 1000 ]; do
+            sleep 0.01
+            i=$((i+1))
+        done
+        echo fixture-batch-setup-failure >&2
+        exit 1 ;;
+esac
 "#,
     );
     command.env("CM_PATIENCE_SECONDS", "12");
@@ -477,17 +503,18 @@ fi
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
     let starts = requests(&api, "/starts");
-    assert_eq!(starts.len(), expected_sends, "{stderr}");
+    assert!(starts.len() >= expected_sends, "{stderr}");
+    let claims = calls(&api, "/claims", pause_at);
+    assert_eq!(claims.len(), pause_at, "{stderr}");
+    assert_eq!(claims[0].json()["card"], "a");
+    assert_eq!(claims[0].json()["launch"], launch);
     if let Some(sent) = starts.get(1) {
-        if matches!(second, SecondStart::LostReply) {
-            assert_eq!(sent.json(), starts[2].json(), "retry changed the launch");
-        }
-        let claims = calls(&api, "/claims", 1);
-        assert_eq!(claims.len(), 1, "{stderr}");
-        assert_eq!(claims[0].json()["card"], "b");
-        assert_eq!(claims[0].json()["launch"], sent.json()["launch"]);
-    } else {
-        assert!(requests(&api, "/claims").is_empty(), "{stderr}");
+        assert!(
+            starts[2..].iter().all(|start| start.json() == sent.json()),
+            "a retry changed the launch, or a third card started"
+        );
+        assert_eq!(claims[1].json()["card"], "b");
+        assert_eq!(claims[1].json()["launch"], sent.json()["launch"]);
     }
     assert!(
         run_lines(&stderr).any(|line| {
@@ -759,9 +786,8 @@ fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
             SystemTime::now() - Duration::from_secs(1),
         );
         let unavailable = rig.path("unavailable.git");
-        if outage == EVENTS {
-            fs::rename(rig.path("origin.git"), &unavailable).unwrap();
-        } else {
+        // Without the entry, the rig's GitHub has no a/x.
+        if outage == DEMAND {
             repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
         }
         let events = RefCell::new(history);
@@ -853,22 +879,15 @@ esac
 
 #[test]
 fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
-    for (site, cause) in [
-        ("runner clone", "git clone"),
-        ("worker fetch", "fixture-fetch-failure"),
-        ("no-base fallback", "git clone"),
-    ] {
+    for (site, cause) in [("clone", "git clone"), ("fetch", "fixture-fetch-failure")] {
         let rig = Rig::new();
         let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
         let mut history = state.events.clone();
         seed_failures(&rig, &mut history, 9);
         let pending = retry_file(&rig, "old-10");
         force_retry_at(&pending, 9, SystemTime::now() - Duration::from_secs(1));
-        if site != "worker fetch" {
+        if site == "clone" {
             fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
-        }
-        if site == "no-base fallback" {
-            repositories::settings(&rig, "");
         }
         let bug = repositories::filed(&rig, "bug", "o/r");
         let events = RefCell::new(history);
@@ -887,7 +906,6 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
                 return event_page(&events);
             }
             if req.path.ends_with("/claims") {
-                assert_eq!(site, "no-base fallback");
                 return (409, problem("no_base", "a work card needs a base"));
             }
             if req.path == "/v1/epochs/demo/cards/bug" {
@@ -904,7 +922,7 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
             String::from_utf8(out.stdout).unwrap()
         };
         let run = |every| {
-            if site != "worker fetch" {
+            if site == "clone" {
                 return rig.run(&api, every);
             }
             let git = r#"
@@ -1261,6 +1279,10 @@ fi > .cm/result.json
                 fs::write(&fix, "").unwrap();
             }
             return (200, reply.to_string());
+        }
+        if req.path == "/v1/epochs/demo/cards/read" {
+            let read = json!({"kind":"commit", "commit":state.base});
+            return (200, repositories::review_view("read", read).to_string());
         }
         if req.path.ends_with("/release") {
             if req.json()["setup"] != true {

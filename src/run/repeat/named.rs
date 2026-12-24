@@ -431,7 +431,7 @@ fn unavailable(config: &Config, lane: &str) -> Option<String> {
         config
             .ship()
             .is_none()
-            .then(|| "need logs and a checkout or repositories".into())
+            .then(|| "no logs in settings".into())
     } else {
         Model::lane(config, lane).err().map(|e| e.to_string())
     }

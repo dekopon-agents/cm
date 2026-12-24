@@ -384,6 +384,15 @@ impl NewClone {
     }
 }
 
+/// Says which repository a failed clone was of, and from where.
+pub(crate) fn unprepared(repository: &str, origin: &str) -> impl FnOnce(Error) -> Error {
+    move |why| Error::CloneSetup {
+        repository: repository.to_owned(),
+        origin: uncredentialed(origin),
+        why: Box::new(why),
+    }
+}
+
 /// Clone only into a new folder. Git records that it has yet to populate the checkout so
 /// a resumed launch can finish setup without mistaking the empty index for local edits.
 pub(crate) fn clone_for_work(

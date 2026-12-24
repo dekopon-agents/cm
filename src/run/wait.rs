@@ -364,11 +364,7 @@ impl Notices {
     }
 
     pub(super) fn missing_ship(&mut self, lane: &str) {
-        self.say(
-            lane,
-            Reason::MissingShip,
-            "set checkout and logs in [lanes.ship], or use [repositories] and ship logs",
-        );
+        self.say(lane, Reason::MissingShip, "set logs in [lanes.ship]");
     }
 
     pub(super) fn fault(&mut self, lane: &str, error: impl Display) {

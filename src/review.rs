@@ -513,7 +513,7 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     }
 
     uninterrupted(cancel)?;
-    git::clone_into(dir, &plan.origin, None)?;
+    git::clone_into(dir, &plan.origin, None).map_err(worktree::unprepared(repo, &plan.origin))?;
     let (base, head) = subject.commits(dir, repo)?;
     if let Some(previous) = round.previous() {
         resolve(dir, previous.as_str())?;

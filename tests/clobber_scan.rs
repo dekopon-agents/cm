@@ -160,6 +160,8 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(dir.path(), files);
         let world = Self { dir, work, day: 0 };
+        let root = world.root();
+        common::github(root, &root.join("github"), "o/r", &root.join("origin.git"));
         world.settings("");
         world.gh("[]", "exit 1");
         world
@@ -172,9 +174,7 @@ impl World {
     fn settings(&self, more: &str) {
         let config = self.root().join("config/cm");
         std::fs::create_dir_all(&config).unwrap();
-        let origin = self.root().join("origin.git");
-        let text = format!("[repositories]\n\"O/R\" = {:?}\n{more}", origin.display());
-        std::fs::write(config.join("settings.toml"), text).unwrap();
+        std::fs::write(config.join("settings.toml"), more).unwrap();
     }
 
     /// The forge: every commit's pull requests, and what a pull request's read does.
@@ -223,6 +223,7 @@ impl World {
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", self.root().join("tokens"))
             .env("CM_EPOCH", "demo")
+            .env("HOME", self.root())
             .env("XDG_CONFIG_HOME", self.root().join("config"))
             .env("XDG_STATE_HOME", self.root().join("state"))
             .env("PATH", path)
