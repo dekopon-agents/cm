@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
-use crate::error::{DIRECT_GRANT, Error, GrantProblem};
+use crate::error::{DIRECT_GRANT, EngineMismatch, Error, GrantProblem};
 use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
@@ -789,7 +789,7 @@ impl Launch {
 #[derive(Clone, Copy)]
 enum Take<'a> {
     Claim,
-    LoopWorker,
+    LoopWorker(&'a WorkerPlan),
     ExplicitWorker(&'a WorkerPlan),
     ConfiguredWorker {
         plan: &'a WorkerPlan,
@@ -869,7 +869,8 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
-    /// A manual worker's, whose account is picked only as its first request is sent.
+    /// The worker's, none for a bare claim. A manual one's account is picked only as its
+    /// first request is sent.
     plan: Option<&'a WorkerPlan>,
     trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
@@ -979,9 +980,18 @@ impl ClaimRequest<'_> {
             }
             _ => None,
         };
+        // The card's model may have changed since this worker's engine was chosen.
+        let other = match &reply {
+            Ok(Some(types::ClaimReply::Claimed(claimed))) if check.is_none() => self
+                .plan
+                .and_then(|plan| plan.other_engine(claimed.engine.as_ref()))
+                .map(|engines| (claimed, engines)),
+            _ => None,
+        };
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
             && (check.is_some()
+                || other.is_some()
                 || matches!(
                     reply,
                     Ok(None | Some(types::ClaimReply::Capped(_)))
@@ -993,7 +1003,45 @@ impl ClaimRequest<'_> {
         if let Some(claimed) = check {
             return self.refuse_check(claimed).await;
         }
+        if let Some((claimed, engines)) = other {
+            return self.refuse_engine(claimed, engines).await;
+        }
         reply
+    }
+
+    /// Gives back a claim to be started on another engine than this worker's, as a setup
+    /// failure, which spends no attempt.
+    async fn refuse_engine(
+        &self,
+        claimed: &types::ClaimReplyClaimed,
+        engines: EngineMismatch,
+    ) -> Result<Option<types::ClaimReply>, Error> {
+        let error = Error::OtherEngine {
+            card: claimed.card.clone(),
+            engines: Box::new(engines),
+            // A caller that named this card has its model read again by the same command.
+            unnamed: self
+                .card
+                .is_none_or(|card| !same(card.as_str(), &claimed.card)),
+        };
+        eprintln!("cm: claim {}: {error}", claimed.claim);
+        setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
+        let site = ReportSite {
+            dir: None,
+            launch: self.launch,
+            card: &claimed.card,
+        };
+        stopped(&self.held(claimed), error, Stop::Setup(site)).await
+    }
+
+    fn held(&self, claimed: &types::ClaimReplyClaimed) -> Held {
+        Held::Bare {
+            epoch: self.epoch.clone(),
+            lane: self.lane.clone(),
+            claim: claimed.claim.clone(),
+            launch: Some(self.launch.clone()),
+            card_kind: Some(claimed.card_kind),
+        }
     }
 
     /// Gives back a check card's claim, saying why, and fails with the refusal.
@@ -1004,14 +1052,7 @@ impl ClaimRequest<'_> {
         let error = worktree::no_check_worker();
         eprintln!("cm: claim {}: {error}", claimed.claim);
         setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
-        let held = Held::Bare {
-            epoch: self.epoch.clone(),
-            lane: self.lane.clone(),
-            claim: claimed.claim.clone(),
-            launch: Some(self.launch.clone()),
-            card_kind: Some(claimed.card_kind),
-        };
-        stopped(&held, error, Stop::Work(None)).await
+        stopped(&self.held(claimed), error, Stop::Work(None)).await
     }
 
     /// A prior claim is authoritative. For a new preflight, only change the
@@ -1021,7 +1062,7 @@ impl ClaimRequest<'_> {
         origins: &'a CloneOrigins,
         mode: Take<'_>,
     ) -> Result<Option<&'a str>, Error> {
-        let (Take::LoopWorker, Some(card), Some(ledger)) =
+        let (Take::LoopWorker(_), Some(card), Some(ledger)) =
             (mode, self.card, origins.ledger.as_deref())
         else {
             return Ok(None);
@@ -1169,13 +1210,7 @@ impl ClaimRequest<'_> {
                     _ => Setup::failed(Stage::AfterClaim, &error),
                 };
                 setup::publish(self.status, &outcome);
-                let held = Held::Bare {
-                    epoch: self.epoch.clone(),
-                    lane: self.lane.clone(),
-                    claim: claimed.claim.clone(),
-                    launch: Some(self.launch.clone()),
-                    card_kind: Some(claimed.card_kind),
-                };
+                let held = self.held(claimed);
                 let site = ReportSite {
                     dir: cloned,
                     launch: self.launch,
@@ -1366,7 +1401,7 @@ async fn take(
     // Both a printed retry and a hand claim can reach a pending clone while
     // its creator can still discard it. Lock before sending a start or claim.
     let _pending_lock = existing
-        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker))
+        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker(_)))
         .map(worktree::lock_pending)
         .transpose()?;
     let pending = worker && pending_checkout;
@@ -1388,7 +1423,7 @@ async fn take(
             return Err(error);
         }
         Some(telemetry::Start::finished(&trace))
-    } else if matches!(mode, Take::LoopWorker) {
+    } else if matches!(mode, Take::LoopWorker(_)) {
         telemetry::Start::inherited()
     } else {
         None
@@ -1397,8 +1432,10 @@ async fn take(
         tip = main_tip()?;
     }
     let plan = match mode {
-        Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan) => Some(plan),
-        Take::Claim | Take::LoopWorker => None,
+        Take::ConfiguredWorker { plan, .. }
+        | Take::ExplicitWorker(plan)
+        | Take::LoopWorker(plan) => Some(plan),
+        Take::Claim => None,
     };
     let resume = plan.filter(|_| matches!(launch, Launch::Recorded(_)));
     let launch = launch.id();
@@ -2535,7 +2572,9 @@ pub struct Worker {
     #[arg(long)]
     launch: Option<Id>,
     /// Take this card or a gate, bug or child card under it, in or out of turn.
-    /// Omit to take the lane's head.
+    /// Omit to take the lane's head. On a lane of several engines cm reads this card first and
+    /// starts the engine whose model it names, or the lane's first. Without --card it starts
+    /// the first, and gives back a head card that names another.
     #[arg(long)]
     card: Option<Id>,
     /// Lane table for manual work. Defaults to the user's cm config or lanes.toml beside it.
@@ -2550,6 +2589,9 @@ pub struct Worker {
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
     runner_kit: Option<Box<crate::spend::Kit>>,
+    /// The runner's kit is one of the lane's `also` engines, not its first.
+    #[arg(long, hide = true, requires = "runner_kit")]
+    also_engine: bool,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2616,7 +2658,7 @@ impl WorkerConfig {
     }
 }
 
-fn plan(
+async fn plan(
     ctx: &Ctx,
     worker: &Worker,
     launch: &Id,
@@ -2631,6 +2673,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.kit = worker.runner_kit.as_deref().cloned();
+        plan.also = worker.also_engine;
         return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
@@ -2659,8 +2702,19 @@ fn plan(
     } else {
         None
     };
+    let engines = table
+        .row(worker.lane.as_str())
+        .map_or_else(Vec::new, types::LaneRow::engines);
+    let engine = match &worker.card {
+        Some(card) if worker.command.is_empty() && engines.len() > 1 => {
+            let view = crate::plan::view(ctx.epoch()?, card).await?;
+            let models = engines.iter().map(|engine| engine.model.as_str());
+            crate::lanes::engine_of(models, worker.lane.as_str(), &view)
+        }
+        _ => 0,
+    };
     let mut plan = run::manual(
-        &worker.lane,
+        (&worker.lane, engine),
         launch,
         &table,
         settings.as_deref(),
@@ -2706,7 +2760,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if merge && !matches!(checkout, Checkout::Missing(_)) {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
-    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
+    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker).await?;
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?
@@ -2718,7 +2772,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             plan: &plan,
             retry: &retry,
         },
-        (None, true) => Take::LoopWorker,
+        (None, true) => Take::LoopWorker(&plan),
         (None, false) => Take::ExplicitWorker(&plan),
     };
     let claim = ClaimArgs {
@@ -2784,6 +2838,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     loop {
         let trace = Span::new("cm.worker", launch);
         if let Some(kit) = &plan.kit {
+            trace.text("cm.harness", &kit.harness);
             trace.text("gen_ai.request.model", &kit.model);
             trace.text("cm.effort", &kit.effort);
         }

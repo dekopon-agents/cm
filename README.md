@@ -252,7 +252,15 @@ cm claims first and selects the origin by repository as described below. Manual 
 reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
-under it in or out of turn. To retry a recorded launch, use the command printed when cm began
+under it in or out of turn. On a lane whose kit lists [several engines](#runner), `cm work --card A`
+reads A first and runs the engine A names. Without `--card` it runs the lane's first engine, and
+a head card that names another goes back with a message naming the card to give:
+
+```sh
+cm --epoch demo work --lane build --card A
+```
+
+To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
@@ -380,6 +388,26 @@ can change without an edit. The runner settings map each harness to its command 
 to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`.
 For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
 `.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
+
+A kit can list more engines in `also`, and a card can name one of their models:
+
+```toml
+kit = { harness = "claude-print", model = "claude-opus-5-6", effort = "high", also = [
+  { harness = "codex-exec", model = "example-model", effort = "high" },
+], recipe = { template = "worker", rules = [], skills = [] } }
+```
+
+On such a lane the loop reads each card before it starts it, which takes the `read` token, and
+starts it on the engine it names: that harness's command with that model and effort, on that
+harness's account. A card that names no model, a gate or bug card, and a model the lane doesn't
+list all run on the lane's first engine. A card whose engine's accounts are all held takes no
+slot, so the next card on the lane goes, and it starts once its own account has room, even while
+the first engine's is held. A card that can't be read waits for the next pass. Every engine needs
+its harness in `[harnesses]` and an account: a lane with one that lacks either starts nothing and
+is held as a fault that names the harness. `codex-exec` ignores `profile` and `profiles`, so a
+Claude lane needs nothing more for a Codex engine. If the card's model changes between that read
+and the claim, the worker runs nothing and gives the claim back as a setup failure, which spends
+no attempt. The next pass reads the card again.
 
 Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
 The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
@@ -527,7 +555,7 @@ Each pass starts the lane's workers on the first account with room: one below bo
 unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
 room does it use the first account a live `push_through` lets start. A later account's gauge is
 read only when every earlier one is held or needs a push-through. If the account runs out during
-a pass, the lane's starts end there and the next pass picks again. A running worker is never
+a pass, its engine's starts end there and the next pass picks again. A running worker is never
 moved. Every name in the list must be one `profile` accepts. An empty list, a name given twice,
 a missing directory, or both keys together stop that lane alone.
 
@@ -570,7 +598,7 @@ Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `ga
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
-It records pass starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
+It records pass starts and durations, each worker's PID, log path, harness, model and effort, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
@@ -582,7 +610,8 @@ resets and error wording do not. A worker launch, a pass with no claimable cards
 the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 A lane with several `profiles` is held only when every one of them is, and its one line gives
-each account's own reason. A change of window, account or cause for any of them says it again.
+each account's own reason. A lane of several engines is also reported held when a card waits for
+an engine whose accounts all are, though its other cards go on. A change of window, account or cause for any of them says it again.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
 failed read once until it succeeds. It remembers the previous lane holds across
@@ -1316,7 +1345,7 @@ Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set erro
 status and `error.type` without including the worker's response. A worker can fail
 with `preparation_failed` and still release the claim successfully. A failed send
 sets `report_failed` on the report span. Configured workers
-record `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
+record `cm.harness`, `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
 `cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
 Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
