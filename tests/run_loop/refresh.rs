@@ -108,7 +108,11 @@ impl Brew {
             create(&brew.path(dir));
         }
         let installed = brew.path("Cellar/cm/0.30.0/bin/cm");
-        copy_executable(Path::new(env!("CARGO_BIN_EXE_cm")), &installed);
+        // A link: a debug build is hundreds of megabytes on Linux, and the loop copies it again.
+        let built = Path::new(env!("CARGO_BIN_EXE_cm"));
+        if fs::hard_link(built, &installed).is_err() {
+            copy_executable(built, &installed); // The temporary folder is on another disk.
+        }
         std::os::unix::fs::symlink("../Cellar/cm/0.30.0", brew.path("opt/cm")).unwrap();
         fs::write(brew.path("released"), OLD).unwrap();
         brew
@@ -242,14 +246,21 @@ exec "$TEST_CM" "$@""#
     )
 }
 
-/// Runs one of several cases at once, on a thread of its name, which a panic gives.
-fn case<'scope>(
-    scope: &'scope thread::Scope<'scope, '_>,
-    name: &str,
-    run: impl FnOnce() + Send + 'scope,
-) {
-    let thread = thread::Builder::new().name(name.to_owned());
-    thread.spawn_scoped(scope, run).unwrap();
+/// How many cases of a test run at once. Each loop writes its own copy of cm, a debug build of
+/// hundreds of megabytes on Linux: with 16 at once a slow disk used up every case's `WAIT`.
+const AT_ONCE: usize = 4;
+
+/// Runs every case on a thread of its `name`, which a panic gives.
+fn each<T: Sync>(cases: &[T], name: fn(&T) -> &str, run: impl Fn(&T) + Sync) {
+    let run = &run;
+    for cases in cases.chunks(AT_ONCE) {
+        thread::scope(|scope| {
+            for case in cases {
+                let thread = thread::Builder::new().name(name(case).to_owned());
+                thread.spawn_scoped(scope, move || run(case)).unwrap();
+            }
+        });
+    }
 }
 
 fn count(log: &str, text: &str) -> usize {
@@ -517,38 +528,38 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
             "brew update --quiet",
         ),
     ];
-    thread::scope(|scope| {
-        for (name, set, env, why) in cases {
-            case(scope, name, move || {
-                let brew = Brew::new();
-                set(&brew);
-                let answer = brew.api(&[]);
-                let record = brew.rig.path("state/cm/demo/loops/refresh/working.json");
-                let api = StandIn::start(move |req, _| {
-                    // Once the start has read it, and before a pass ends.
-                    if *name == UNRECORDED {
-                        create(&record);
-                    }
-                    answer(req)
-                });
-                let runner = brew.start(&api, env, &["--refresh-from-brew"]);
-                calls(&api, "/health", 4);
-                let worker = brew.next_worker(&api);
-                assert!(
-                    worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
-                    "{name}: {worker}"
-                );
-                calls(&api, "/health", requests(&api, "/health").len() + 2);
-                let log = text(&runner.stop()).1;
-                assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
-                assert!(count(&log, "handing over") <= 1, "{name}: {log}");
-                logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
-                assert!(brew.lines("loops").is_empty(), "{name}: {log}");
-                assert_eq!(requests(&api, "/starts").len(), 1, "{name}");
-                assert_eq!(requests(&api, "/claims").len(), 1, "{name}");
+    each(
+        cases,
+        |case| case.0,
+        |&(name, set, env, why)| {
+            let brew = Brew::new();
+            set(&brew);
+            let answer = brew.api(&[]);
+            let record = brew.rig.path("state/cm/demo/loops/refresh/working.json");
+            let api = StandIn::start(move |req, _| {
+                // Once the start has read it, and before a pass ends.
+                if name == UNRECORDED {
+                    create(&record);
+                }
+                answer(req)
             });
-        }
-    });
+            let runner = brew.start(&api, env, &["--refresh-from-brew"]);
+            calls(&api, "/health", 4);
+            let worker = brew.next_worker(&api);
+            assert!(
+                worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
+                "{name}: {worker}"
+            );
+            calls(&api, "/health", requests(&api, "/health").len() + 2);
+            let log = text(&runner.stop()).1;
+            assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+            assert!(count(&log, "handing over") <= 1, "{name}: {log}");
+            logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
+            assert!(brew.lines("loops").is_empty(), "{name}: {log}");
+            assert_eq!(requests(&api, "/starts").len(), 1, "{name}");
+            assert_eq!(requests(&api, "/claims").len(), 1, "{name}");
+        },
+    );
 }
 
 #[test]
@@ -668,43 +679,43 @@ fn a_restart_checks_a_version_the_loop_has_not_run() {
         ),
         ("exec", unstartable, "cm 0.31.0 did not start"),
     ];
-    thread::scope(|scope| {
-        for (name, first, why) in cases {
-            case(scope, name, move || {
-                let brew = Brew::new();
-                brew.script_old();
-                let fixed = r#"[ -f "$HOME/fixed" ] || {"#;
-                brew.release(NEW, &format!("{fixed}\n{first}\n}}"));
-                let api = brew.serve(&[]);
-                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-                // The second refresh starts once the first has refused the release.
-                until(|| (brew.called("update") >= 2).then_some(()));
-                let log = text(&runner.stop()).1;
-                assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+    each(
+        &cases,
+        |case| case.0,
+        |(name, first, why)| {
+            let brew = Brew::new();
+            brew.script_old();
+            let fixed = r#"[ -f "$HOME/fixed" ] || {"#;
+            brew.release(NEW, &format!("{fixed}\n{first}\n}}"));
+            let api = brew.serve(&[]);
+            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+            // The second refresh starts once the first has refused the release.
+            until(|| (brew.called("update") >= 2).then_some(()));
+            let log = text(&runner.stop()).1;
+            assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
 
-                let updates = brew.called("update");
-                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-                until(|| (brew.called("update") >= updates + 2).then_some(()));
-                let worker = brew.next_worker(&api);
-                assert!(
-                    worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
-                    "{name}: {worker}"
-                );
-                fs::write(brew.rig.path("home/fixed"), "").unwrap();
-                until(|| {
-                    let loops = brew.lines("loops");
-                    let last = loops.last().unwrap();
-                    (last.starts_with(NEW) && last.contains("/b/cm ")).then_some(())
-                });
-                calls(&api, "/health", requests(&api, "/health").len() + 1);
-                let log = text(&runner.stop()).1;
-                logging::has(&log, &["running cm 0.30.0 (", "/loops/refresh/a/cm"]);
-                logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
-                assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
-                logging::has(&log, &["running cm 0.31.0 (", "/loops/refresh/b/cm"]);
+            let updates = brew.called("update");
+            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+            until(|| (brew.called("update") >= updates + 2).then_some(()));
+            let worker = brew.next_worker(&api);
+            assert!(
+                worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
+                "{name}: {worker}"
+            );
+            fs::write(brew.rig.path("home/fixed"), "").unwrap();
+            until(|| {
+                let loops = brew.lines("loops");
+                let last = loops.last().unwrap();
+                (last.starts_with(NEW) && last.contains("/b/cm ")).then_some(())
             });
-        }
-    });
+            calls(&api, "/health", requests(&api, "/health").len() + 1);
+            let log = text(&runner.stop()).1;
+            logging::has(&log, &["running cm 0.30.0 (", "/loops/refresh/a/cm"]);
+            logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
+            assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
+            logging::has(&log, &["running cm 0.31.0 (", "/loops/refresh/b/cm"]);
+        },
+    );
 }
 
 /// Refused by the API check.
@@ -797,13 +808,13 @@ fn a_release_of_another_version_or_without_a_commit_stays_refused() {
         ("version", script("0.30.5", "")),
         ("commit", script(NEW, uncommitted)),
     ];
-    thread::scope(|scope| {
-        for (name, release) in cases {
-            case(scope, name, move || {
-                stays_refused(&release, "expected 0.31.0 and a commit", |_, _| {});
-            });
-        }
-    });
+    each(
+        &cases,
+        |case| case.0,
+        |(_, release)| {
+            stays_refused(release, "expected 0.31.0 and a commit", |_, _| {});
+        },
+    );
 }
 
 /// Without the record nothing says which version to go back to, but one did work here, so the
@@ -819,33 +830,33 @@ fn a_refused_release_does_not_run_when_the_record_is_lost() {
             fs::remove_file(home.join("a/cm")).unwrap()
         }),
     ];
-    thread::scope(|scope| {
-        for (name, lose) in losses {
-            case(scope, name, move || {
-                let brew = Brew::new();
-                brew.script_old();
-                let api = brew.serve(&[]);
-                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-                until(|| (brew.called("update") >= 1).then_some(()));
-                runner.stop();
-                lose(&brew.rig.path("state/cm/demo/loops/refresh"));
+    each(
+        &losses,
+        |case| case.0,
+        |(_, lose)| {
+            let brew = Brew::new();
+            brew.script_old();
+            let api = brew.serve(&[]);
+            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+            until(|| (brew.called("update") >= 1).then_some(()));
+            runner.stop();
+            lose(&brew.rig.path("state/cm/demo/loops/refresh"));
 
-                brew.install(NEW, &moved());
-                let out = brew.start(&api, &[], &["--refresh-from-brew"]).output();
-                let log = text(&out).1;
-                assert_eq!(out.status.code(), Some(1), "{log}");
-                logging::has(&log, &["reading the last version that worked: "]);
-                assert!(log.contains("cm api check: it moved"), "{log}");
-                assert!(!log.contains(PASS_LINE), "{log}");
+            brew.install(NEW, &moved());
+            let out = brew.start(&api, &[], &["--refresh-from-brew"]).output();
+            let log = text(&out).1;
+            assert_eq!(out.status.code(), Some(1), "{log}");
+            logging::has(&log, &["reading the last version that worked: "]);
+            assert!(log.contains("cm api check: it moved"), "{log}");
+            assert!(!log.contains(PASS_LINE), "{log}");
 
-                brew.install(NEW, &script(NEW, ""));
-                let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-                let worker = brew.next_worker(&api);
-                assert!(worker.starts_with(NEW), "{worker}");
-                runner.stop();
-            });
-        }
-    });
+            brew.install(NEW, &script(NEW, ""));
+            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+            let worker = brew.next_worker(&api);
+            assert!(worker.starts_with(NEW), "{worker}");
+            runner.stop();
+        },
+    );
 }
 
 /// The loop's epoch is the default of the user's config, which names another one by the time a
