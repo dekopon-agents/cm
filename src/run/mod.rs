@@ -77,24 +77,23 @@ pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
     once: bool,
-    /// Repeat passes until interrupted or the named work ends.
+    /// Repeat passes until interrupted.
     /// Read each account's 5-hour and weekly usage gauge before starts.
+    ///
+    /// SIGTERM: starts nothing new, sees running work through, then exits; that can take an
+    /// hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work running with
+    /// nobody renewing its tokens.
+    ///
+    /// To put the cards the owner names before everything else, use cm motorcade --card <CARD>.
+    /// Only the owner calls one.
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
-    /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
-    /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
-    /// including by the spend limit or either account ceiling. Wait for capacity and
-    /// hourly ceilings. Incompatible with --refresh-from-brew.
-    #[arg(
-        long,
-        requires = "loop",
-        conflicts_with = "refresh_from_brew",
-        value_name = "CARD"
-    )]
-    card: Vec<Id>,
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = moved)]
+    #[expect(dead_code, reason = "every value is refused")]
+    card: Vec<Infallible>,
     /// Between passes, at most every ten minutes, update Homebrew, upgrade
     /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
     ///
@@ -109,7 +108,7 @@ pub struct RunArgs {
     refresh_from_brew: bool,
     /// Check these arguments, the key, the settings and the lanes as a start does, print what
     /// this cm refuses and exit. Starts no work and writes nothing.
-    #[arg(long, requires = "loop", conflicts_with = "card")]
+    #[arg(long, requires = "loop")]
     pub(crate) check: bool,
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
     #[expect(dead_code, reason = "every value is refused")]
@@ -197,6 +196,81 @@ fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
          it takes each new release from Homebrew and needs no checkout")
 }
 
+fn moved(_card: &str) -> Result<Infallible, &'static str> {
+    Err(
+        "--loop no longer takes --card: cm motorcade --card <CARD> --word \"<what the owner said>\" \
+         drives named cards, and only the owner calls one",
+    )
+}
+
+/// What a loop reads and how often, by either command.
+#[derive(clap::Args)]
+pub(crate) struct LoopInputs {
+    /// Seconds between pass starts.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    every: u64,
+    /// Signing key file used for token renewal before each pass.
+    #[arg(long)]
+    key: PathBuf,
+    /// Lane table file, the one the standing loop runs with.
+    #[arg(long)]
+    lanes: PathBuf,
+    /// TOML runner settings file, the one the standing loop runs with. cm run --help describes it.
+    #[arg(long)]
+    settings: PathBuf,
+}
+
+/// What a loop is for.
+enum Work {
+    /// The whole epoch, until stopped.
+    Standing { refresh_from_brew: bool },
+    /// The cards the owner named, in the owner's words.
+    Motorcade { cards: Vec<Id>, word: String },
+}
+
+#[derive(clap::Args)]
+pub(crate) struct MotorcadeArgs {
+    /// A card the owner named. Its gates, bugs and children come with it. Repeat for more.
+    #[arg(long, required = true, value_name = "CARD")]
+    card: Vec<Id>,
+    /// What the owner said to call it. The log of this run, the log of the loop it holds and
+    /// the refusal of a second motorcade quote it.
+    #[arg(long, value_name = "WORDS", value_parser = words)]
+    word: String,
+    #[command(flatten)]
+    inputs: LoopInputs,
+}
+
+/// The owner's words on one line.
+fn words(text: &str) -> Result<String, &'static str> {
+    let words = stuck::one_line(text);
+    if words.is_empty() {
+        return Err("give what the owner said to call this motorcade. Only the owner calls one");
+    }
+    Ok(words)
+}
+
+pub(crate) async fn motorcade(ctx: &Ctx, args: MotorcadeArgs) -> Result<(), Error> {
+    let MotorcadeArgs { card, word, inputs } = args;
+    let work = Work::Motorcade { cards: card, word };
+    repeating(ctx, inputs, work).await
+}
+
+async fn repeating(ctx: &Ctx, inputs: LoopInputs, work: Work) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    tracing::Span::current().record("epoch", epoch.as_str());
+    // The loop carries the worker and release passes. Keep its future off the
+    // command's stack, which also holds the tracing context in debug builds.
+    Box::pin(repeat::run(ctx, epoch, inputs, work)).await
+}
+
+/// Where a motorcade sends traces when no `OTEL_*` endpoint is set, as [`traces`] says.
+pub(crate) fn motorcade_traces(
+    args: &MotorcadeArgs,
+) -> Result<Option<telemetry::Configured>, Error> {
+    repeat::telemetry(&args.inputs.settings)
+}
+
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
 pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
     match &args.settings {
@@ -244,10 +318,21 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
         return repeat::check_start(ctx, epoch, &args);
     }
     if args.loop_mode {
-        tracing::Span::current().record("epoch", epoch.as_str());
-        // The loop carries the worker and release passes. Keep its future off the
-        // command's stack, which also holds the tracing context in debug builds.
-        return Box::pin(repeat::run(ctx, epoch, args)).await;
+        let (Some(every), Some(key), Some(lanes), Some(settings)) =
+            (args.every, args.key, args.lanes, args.settings)
+        else {
+            return Err(Error::Input(
+                "--loop requires --every, --key, --lanes and --settings".to_owned(),
+            ));
+        };
+        let inputs = LoopInputs {
+            every,
+            key,
+            lanes,
+            settings,
+        };
+        let refresh_from_brew = args.refresh_from_brew;
+        return repeating(ctx, inputs, Work::Standing { refresh_from_brew }).await;
     }
     let directs = match &args.settings {
         Some(settings) => repeat::directs(settings)?,

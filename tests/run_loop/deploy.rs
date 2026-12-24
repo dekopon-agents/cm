@@ -245,7 +245,11 @@ fn declare(rig: &Rig, after: &str) {
 }
 
 fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
-    let state = rig.basic(vec![]);
+    serve_deploy_beside(rig, argo, vec![])
+}
+
+fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Scene) {
+    let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
         turn: Arc::new(Mutex::new(Turn::Answered)),
@@ -376,9 +380,7 @@ impl Forge {
 
     fn deploy_runs(&self, runs: &[Value]) {
         self.answer(
-            &format!(
-                "repos/{DEPLOY}/actions/workflows/deploy.yml/runs?event=workflow_dispatch&per_page=50"
-            ),
+            &deploy_runs_path(),
             json!({"total_count": runs.len(), "workflow_runs": runs}),
         );
     }
@@ -462,6 +464,11 @@ impl Forge {
             json!({"total_count": 1, "workflow_runs": [run(610, "probe", Some(conclusion), 1)]}),
         );
     }
+}
+
+/// The read of the deploy workflow's runs, the last one before each dispatch.
+fn deploy_runs_path() -> String {
+    format!("repos/{DEPLOY}/actions/workflows/deploy.yml/runs?event=workflow_dispatch&per_page=50")
 }
 
 /// The read of the probe's push runs for `merge`.
@@ -710,6 +717,132 @@ fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
     assert_eq!(deploy_writes(&rig).len(), 2);
     assert_eq!(checks(&api), 1);
     assert_eq!(told(&api).len(), notices.len());
+}
+
+#[test]
+fn a_drain_goes_on_with_the_deploy_in_flight() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, scene) = serve_deploy_beside(&rig, argo, vec![build]);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    drain::drain(&runner, &api);
+    // Every check holds from here on but the turn. The drain asks none, and however long it
+    // lasts takes nothing from the minutes left.
+    let (before, since) = (spent(&rig), Instant::now());
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    drain::more_passes(&api, 20);
+    let lasted = since.elapsed();
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    has(&log, "this loop is stopping, so the next one asks the turn");
+    assert_eq!(checks(&api), 0, "{log}");
+    let counted = spent(&rig) - before;
+    assert!(counted < lasted / 2, "{counted:?} of {lasted:?}");
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 1);
+}
+
+/// SIGTERM while the notice of the release is posted, and while the reads for its deploy are
+/// made: neither opens it.
+#[test]
+fn a_drain_that_begins_on_the_way_to_a_deploy_opens_none() {
+    for posting in [true, false] {
+        let rig = Rig::new();
+        let (forge, _, merge) = ready(&rig);
+        let (api, _) = serve_deploy(&rig, live(&merge));
+        let runner;
+        if posting {
+            let hook = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = fs::read_to_string(rig.path("hook-url")).unwrap();
+            let held = format!("http://{}/hook\n", hook.local_addr().unwrap());
+            fs::write(rig.path("hook-url"), held).unwrap();
+            runner = start(&rig, &api);
+            let (post, _) = hook.accept().unwrap();
+            runner.signal("TERM");
+            fs::write(rig.path("hook-url"), url).unwrap();
+            drop(post);
+        } else {
+            let hold = forge.hold(&deploy_runs_path());
+            runner = start(&rig, &api);
+            hold.terminate(&runner);
+        }
+        let log = text(&runner.finish()).1;
+        assert!(deploy_writes(&rig).is_empty(), "{posting}: {log}");
+        passes(&rig, &api, 1);
+        assert_eq!(deploy_writes(&rig)[0], dispatch("open", &sha(40)));
+    }
+}
+
+/// The one turn is a request of the loop's own. With no worker left, the drain waits for its
+/// answer and keeps it, so the next loop does not ask again.
+#[test]
+fn a_drain_waits_for_the_answer_of_a_turn_it_asked() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let kept = hold_the_turn(&rig, &api);
+    let mut runner = start(&rig, &api);
+    until(|| (kept.lock().unwrap().len() == 1).then_some(()));
+    drain::drain(&runner, &api);
+    drain::more_passes(&api, 3);
+    assert!(runner.running());
+    answer_the_turn(&kept);
+    let log = text(&runner.finish()).1;
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert!(log.contains("cm run: drained"), "{log}");
+    let log = passes(&rig, &api, 2);
+    assert!(!log.contains(AGAIN), "{log}");
+    assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
+/// While a motorcade holds the epoch no pass can keep the answer, so the loop waits for one.
+#[test]
+fn a_drain_behind_a_motorcade_keeps_the_answer_once_it_can_pass() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let kept = hold_the_turn(&rig, &api);
+    let mut runner = start(&rig, &api);
+    until(|| (kept.lock().unwrap().len() == 1).then_some(()));
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    lock.lock().unwrap();
+    runner.signal("TERM");
+    answer_the_turn(&kept);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(runner.running());
+    drop(lock);
+    let log = text(&runner.finish()).1;
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_drain_begins_no_deploy_and_the_next_loop_does() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, _) = serve_deploy_beside(&rig, live(&merge), vec![build]);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    until(|| (!told(&api).is_empty()).then_some(()));
+    drain::drain(&runner, &api);
+    rig.settings(&settings);
+    drain::more_passes(&api, 3);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    assert!(deploy_writes(&rig).is_empty(), "{log}");
+    passes(&rig, &api, 1);
+    assert!(!deploy_writes(&rig).is_empty());
 }
 
 #[test]
@@ -1749,6 +1882,15 @@ fn hold_the_turn(rig: &Rig, api: &StandIn) -> Arc<Mutex<Vec<std::net::TcpStream>
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&text.replace(&format!("{}/webhooks/check", api.url), &url));
     kept
+}
+
+/// The transport's answer to the one request held: the turn ended well.
+fn answer_the_turn(kept: &Mutex<Vec<std::net::TcpStream>>) {
+    let body = r#"{"outcome":"answered"}"#;
+    let length = body.len();
+    let answer =
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}");
+    std::io::Write::write_all(&mut kept.lock().unwrap()[0], answer.as_bytes()).unwrap();
 }
 
 /// A deploy whose turn was cut off: the loop stopped while the transport held it open. Returns

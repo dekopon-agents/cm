@@ -943,17 +943,18 @@ pub(crate) fn alive(pid: u32) -> bool {
 }
 
 /// After exec, Tokio has forgotten the previous loop's detached children.
-/// Only call between operations, when no tool or harness owns a child status.
+/// Only call between operations, when no tool or harness owns a child status. True while
+/// another child still runs.
 #[allow(unsafe_code, reason = "reap children inherited through exec")]
-pub(crate) fn reap_detached() -> io::Result<()> {
+pub(crate) fn reap_detached() -> io::Result<bool> {
     loop {
         // SAFETY: waitpid accepts a null status pointer. WNOHANG leaves live workers alone.
         match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
-            0 => return Ok(()),
+            0 => return Ok(true),
             -1 => {
                 let cause = io::Error::last_os_error();
                 match cause.raw_os_error() {
-                    Some(libc::ECHILD) => return Ok(()),
+                    Some(libc::ECHILD) => return Ok(false),
                     Some(libc::EINTR) => continue,
                     _ => return Err(cause),
                 }

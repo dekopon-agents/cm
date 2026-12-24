@@ -1118,6 +1118,63 @@ fn an_interrupt_stops_homebrew_and_ends_the_loop() {
     assert_eq!(requests(&api, "/health").len(), 1);
 }
 
+/// The signal stops Homebrew too, and the loop sees its worker through on its own version.
+#[test]
+fn a_drain_stops_homebrew_and_hands_nothing_over() {
+    let brew = Brew::new();
+    drain::hold_workers(&brew.rig);
+    let api = brew.serve(&["card-1"]);
+    let slow = r#"
+        touch "$HOME/updating"
+        while [ ! -f "$HOME/go-on" ]; do sleep .05; done
+    "#;
+    brew.flag("on-update", slow);
+    brew.release(NEW, "");
+    let mut runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    drain::held(&brew.rig, &api);
+    until(|| brew.rig.path("home/updating").exists().then_some(()));
+    drain::drain(&runner, &api);
+    fs::write(brew.rig.path("home/go-on"), "").unwrap();
+    drain::more_passes(&api, 2);
+    assert!(runner.running());
+    drain::let_go(&brew.rig);
+    let log = text(&runner.finish()).1;
+    assert_eq!(brew.called("update"), 1, "{log}");
+    assert!(brew.lines("loops").is_empty(), "{log}");
+    assert_eq!(count(&log, "drained"), 1, "{log}");
+    assert_eq!(count(&log, "keeping cm"), 0, "{log}");
+}
+
+/// A handoff keeps the process and so its children: the version that took over waits for a
+/// worker the one before it started, and reaps it.
+#[test]
+fn a_drain_waits_for_a_worker_from_before_the_handoff() {
+    for waits in [false, true] {
+        let brew = Brew::new();
+        drain::hold_workers(&brew.rig);
+        let api = brew.serve(&["card-1"]);
+        let mut runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+        drain::held(&brew.rig, &api);
+        brew.release(NEW, "");
+        until(|| (brew.lines("loops").len() == 1).then_some(()));
+        drain::more_passes(&api, 1);
+        // Behind a motorcade the loop makes no pass, and still sees the worker end.
+        let lock = waits.then(|| {
+            let lock = fs::File::open(brew.rig.path("state/cm/demo/passes.lock")).unwrap();
+            lock.lock().unwrap();
+            lock
+        });
+        runner.signal("TERM");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(runner.running());
+        drain::let_go(&brew.rig);
+        let log = text(&runner.finish()).1;
+        drop(lock);
+        assert_eq!(count(&log, "drained"), 1, "{log}");
+        assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
+    }
+}
+
 #[test]
 fn without_the_option_the_loop_and_its_workers_keep_their_version() {
     let brew = Brew::new();

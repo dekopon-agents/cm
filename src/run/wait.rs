@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::gauge::{Account, Override, Reserve, Standing, Why, Window};
+use super::repeat::lock_file;
 use super::stamp;
 use super::stuck::Releases;
 use crate::api::types;
@@ -72,6 +74,9 @@ pub(crate) struct Status {
     pub epoch: Id,
     pub since: u64,
     pub demand_at: Option<u64>,
+    /// When the loop last said that it waits for a motorcade to end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_at: Option<u64>,
     pub running: Vec<Running>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
@@ -99,6 +104,8 @@ enum DutyHold {
 
 pub(super) struct Notices {
     pub status: Status,
+    /// The epoch's state directory, for the lock on the status file.
+    dir: PathBuf,
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     // What we last announced about the gauge_override of each account with an unread gauge.
@@ -119,17 +126,19 @@ pub(super) fn one_line(detail: impl Display) -> String {
 }
 
 impl Notices {
-    pub(super) fn new(epoch: &Id, path: &Path) -> Result<Self, Error> {
+    pub(super) fn new(epoch: &Id, dir: &Path, path: &Path) -> Result<Self, Error> {
         let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
         let (since, demand_at, releases) = match previous {
             Some((_, s)) => (s.since, s.demand_at, s.releases),
             None => (tokens::now(), None, Releases::default()),
         };
         Ok(Self {
+            dir: dir.to_owned(),
             status: Status {
                 epoch: epoch.clone(),
                 since,
                 demand_at,
+                waiting_at: None,
                 running: Vec::new(),
                 held_since_reset: None,
                 unread: BTreeSet::new(),
@@ -162,7 +171,42 @@ impl Notices {
             }
             self.status.unread.insert(name.clone());
         }
+        // A loop that waits for this one can write the same file, and only it sets the time.
+        let _alone = self.alone()?;
+        match self.written(path) {
+            Ok(written) => self.status.waiting_at = written.and_then(|s| s.waiting_at),
+            Err(error) => tracing::info!("cm run: replacing the status file: {error}"),
+        }
         setup::write(path, &self.status)
+    }
+
+    /// Says that this loop waits for a motorcade. One started with the same settings writes the
+    /// same file, so everything else in it stays.
+    pub(super) fn waiting(&mut self, path: &Path) -> Result<(), Error> {
+        let now = Some(tokens::now());
+        let _alone = self.alone()?;
+        if let Some(mut written) = self.written(path)? {
+            written.waiting_at = now;
+            return setup::write(path, &written);
+        }
+        self.status.waiting_at = now;
+        setup::write(path, &self.status)
+    }
+
+    /// Held from reading the status file to writing it, so neither loop drops what the other
+    /// wrote between.
+    fn alone(&self) -> Result<File, Error> {
+        const LOCK: &str = "status.lock";
+        let file = lock_file(&self.dir, LOCK)?;
+        file.lock()
+            .map_err(|e| Error::io(&self.dir.join(LOCK), e))?;
+        Ok(file)
+    }
+
+    /// The file as it stands, if it is this epoch's.
+    fn written(&self, path: &Path) -> Result<Option<Status>, Error> {
+        let written = setup::read::<Status>(path)?.map(|(_, status)| status);
+        Ok(written.filter(|status| status.epoch == self.status.epoch))
     }
 
     pub(super) fn read<T, E: Display>(&mut self, read: Read, result: &Result<T, E>) {
@@ -401,7 +445,30 @@ impl Idle {
 
 #[cfg(test)]
 mod tests {
-    use super::Idle;
+    use super::{Idle, Notices};
+    use crate::setup;
+
+    /// A motorcade's pass and the standing loop that waits for it, writing one file at once.
+    #[test]
+    fn two_loops_writing_one_status_file_drop_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch = "demo".parse().unwrap();
+        for round in 0..100 {
+            let path = dir.path().join(format!("{round}.json"));
+            let loops = || Notices::new(&epoch, dir.path(), &path).unwrap();
+            let (mut passing, mut waiting) = (loops(), loops());
+            passing.status.demand_at = Some(7);
+            passing.publish(&path, |_| None).unwrap();
+            passing.status.demand_at = Some(8);
+            std::thread::scope(|scope| {
+                scope.spawn(|| passing.publish(&path, |_| None).unwrap());
+                scope.spawn(|| waiting.waiting(&path).unwrap());
+            });
+            let (_, written) = setup::read::<super::Status>(&path).unwrap().unwrap();
+            assert!(written.waiting_at.is_some(), "round {round}");
+            assert_eq!(written.demand_at, Some(8), "round {round}");
+        }
+    }
 
     #[test]
     fn an_idle_lane_is_said_once_at_the_limit_and_again_only_after_work() {
