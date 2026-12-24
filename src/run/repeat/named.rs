@@ -19,7 +19,7 @@ use crate::plan::call;
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
-pub(super) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
+pub(in crate::run) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     let path = dir.join(name);
     OpenOptions::new()
@@ -65,7 +65,8 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
-    /// Logs each holder once and calls `say` each minute. Returns how long until the next call.
+    /// Logs each holder once and calls `say` each minute, waiting on if that fails. Returns how
+    /// long until the next call.
     pub(super) fn look(
         &mut self,
         dir: &Path,
@@ -87,7 +88,9 @@ impl Waiting {
         {
             return Ok(left);
         }
-        say()?;
+        if let Err(error) = say() {
+            tracing::info!("cm run: the status file does not say this loop waits: {error}");
+        }
         self.said = Some(Instant::now());
         Ok(SAY)
     }

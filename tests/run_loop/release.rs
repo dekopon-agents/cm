@@ -16,6 +16,12 @@ const REPO: &str = "example-org/example-app";
 const GH: &str = r#"
 printf '%s\n' "$*" >> "$HOME/gh-calls"
 d="$HOME/gh"
+hold() {
+    if [ -f "$1.hold" ]; then
+        touch "$1.held"
+        while [ -f "$1.hold" ]; do sleep 0.05; done
+    fi
+}
 if [ ! -f "$HOME/gh-order" ]; then
     if ls "$HOME"/../logs/build/*.log >/dev/null 2>&1; then
         echo after-start > "$HOME/gh-order"
@@ -58,6 +64,7 @@ case "$1 $2" in
         cp "$d/floor-$run.json" "$to/semver-floor.json"
         exit 0
     fi
+    hold "$d/preview"
     from="$d/preview-$run.json"
     [ -f "$from" ] || from="$d/preview.json"
     cp "$from" "$to/preview.json"
@@ -82,6 +89,7 @@ case "$1 $2" in
         exit 1
     fi
     f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
+    hold "${f%.json}"
     if [ -f "${f%.json}.slow" ]; then
         sleep "$(cat "${f%.json}.slow")"
     fi
@@ -191,6 +199,16 @@ impl Forge {
     }
 
     /// The read of `path` answers `seconds` late.
+    /// The next read of `path` waits until the hold is let go.
+    fn hold(&self, path: &str) -> Hold {
+        Hold::new(self.file(path, "hold"))
+    }
+
+    /// The next download of the preview's artifact waits until the hold is let go.
+    fn hold_preview(&self) -> Hold {
+        Hold::new(self.0.join("preview.hold"))
+    }
+
     fn slow(&self, path: &str, seconds: u64) {
         fs::write(self.file(path, "slow"), seconds.to_string()).unwrap();
     }
@@ -634,6 +652,61 @@ fn a_loop_restarted_between_preview_and_publish_publishes_once() {
     let second = passes(&rig, &api, 2);
     has_line(&second, "waiting for the publish run 802 of 0.123.0");
     assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+}
+
+/// A read of the forge held open.
+struct Hold(PathBuf);
+
+impl Hold {
+    fn new(file: PathBuf) -> Self {
+        fs::write(&file, "").unwrap();
+        Self(file)
+    }
+
+    /// SIGTERM while the read is open, which then ends.
+    fn terminate(self, runner: &Runner) {
+        let held = self.0.with_extension("held");
+        until(|| held.exists().then_some(()));
+        runner.signal("TERM");
+        fs::remove_file(self.0).unwrap();
+    }
+}
+
+/// The reads that lead to a release take a while, and a drain can begin during any of them.
+#[test]
+fn a_drain_that_begins_during_a_read_cuts_nothing() {
+    let (rig, forge, head) = counted(1, &["card/demo/a"]);
+    let api = serve(&rig, vec![]);
+    let floor = format!("repos/{REPO}/actions/runs?head_sha={head}&per_page=100");
+    let hold = forge.hold(&floor);
+    let runner = start(&rig, &api);
+    hold.terminate(&runner);
+    let log = text(&runner.finish()).1;
+    assert_eq!(writes(&rig), Vec::<String>::new(), "{log}");
+    assert!(log.contains("cm run: drained"), "{log}");
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+}
+
+/// A preview the loop did not make: whether SIGTERM comes before it is adopted or after.
+#[test]
+fn a_drain_that_begins_during_a_read_publishes_no_preview_it_found() {
+    for adopted in [false, true] {
+        let rig = Rig::new();
+        let (forge, source, commit) = previewed(&rig);
+        let api = serve(&rig, vec![]);
+        let hold = if adopted {
+            forge.hold_preview()
+        } else {
+            forge.hold(&format!("repos/{REPO}/git/matching-refs/tags/chart-"))
+        };
+        let runner = start(&rig, &api);
+        hold.terminate(&runner);
+        let log = text(&runner.finish()).1;
+        assert_eq!(writes(&rig), Vec::<String>::new(), "{adopted}: {log}");
+        passes(&rig, &api, 1);
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+    }
 }
 
 /// A drain begins no release however many cards landed, and the next loop does.

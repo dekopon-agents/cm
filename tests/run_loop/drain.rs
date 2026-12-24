@@ -247,6 +247,26 @@ fn a_loop_waiting_for_a_motorcade_with_nothing_running_exits_and_leaves_it_alone
     active.stop();
 }
 
+/// The wait is not worth ending over a status file it cannot read.
+#[test]
+fn a_loop_waiting_for_a_motorcade_waits_on_past_a_broken_status_file() {
+    let rig = Rig::new();
+    let (api, _) = offering(&rig, &[], "next");
+    let runner = rig.run_with(quick(&rig, &api), "1");
+    calls(&api, DEMAND, 2);
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(rig.path("settings.toml.status.json"), "{").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    drop(lock);
+    more_passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    once(
+        &log,
+        "cm run: the status file does not say this loop waits: ",
+    );
+}
+
 /// With a worker of its own the loop waits on, whether or not the motorcade ends meanwhile.
 #[test]
 fn a_loop_waiting_for_a_motorcade_sees_its_own_worker_through() {

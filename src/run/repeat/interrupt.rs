@@ -15,7 +15,7 @@ enum Told {
     Stop,
 }
 
-pub(super) struct Interrupt {
+pub(in crate::run) struct Interrupt {
     interrupt: Signal,
     terminate: Signal,
     told: Told,
@@ -51,8 +51,9 @@ impl Interrupt {
         self.listen_for(duration, true).await
     }
 
-    /// Whether nothing new may start: the loop is to stop now, or drains.
-    pub(super) async fn halted(&mut self) -> bool {
+    /// Whether nothing new may start: the loop is to stop now, or drains. Ask again after any
+    /// slow read, just before the start it was for.
+    pub(in crate::run) async fn halted(&mut self) -> bool {
         self.wait(Duration::ZERO).await || self.draining()
     }
 

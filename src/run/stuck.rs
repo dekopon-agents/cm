@@ -71,6 +71,8 @@ pub(super) enum Stood {
     /// On an error, which says nothing about the step it was at. Errors of one `key` are the
     /// same one, though the forge words them differently each time.
     Error { key: &'static str, what: String },
+    /// The loop was told to stop before it knew. What was told stands for the next loop.
+    Stopping,
 }
 
 /// What a pass says of one part of a row.
@@ -140,6 +142,7 @@ impl Clock {
     ) -> impl Iterator<Item = &Standing> {
         match stood {
             Stood::Idle => *self = Self::default(),
+            Stood::Stopping => {}
             Stood::Step { key, what } => {
                 self.step = Some(Standing::go_on(
                     self.step.take(),
@@ -329,6 +332,9 @@ mod tests {
             let both = [("0.2.0", "waiting at a", 0), ("unknown", "down", began)];
             assert_eq!(told(&releases), both);
         }
+        // A pass cut short by a stop looked at nothing.
+        releases.observe("app", row(Stood::Stopping, None), began + STALL + 90);
+        assert_eq!(told(&releases).len(), 2);
         releases.observe("app", step("b"), began + STALL + 120);
         assert!(told(&releases).is_empty());
     }

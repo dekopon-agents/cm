@@ -406,14 +406,16 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
 
-To stop a loop for the night or for maintenance, send its process SIGTERM. It logs
-`cm run: draining` once and starts nothing more: no worker, ship, merge or adjudicator, no
-release or deploy, and no move to a newer cm. It keeps passing while work it started still runs,
-renewing tokens and recording how each worker ended, and goes on with a release or deploy already
-under way without waiting for its end. Once nothing it started is running it logs
-`cm run: drained` and exits 0. That can take an hour or more. A second SIGTERM, or Ctrl-C at any
-time, exits at the next step and leaves the work running with nobody renewing its tokens. Workers
-that an earlier process of the loop started don't hold the exit.
+To stop a loop for the night or for maintenance, send its process SIGTERM. It logs `cm run:
+draining` once and starts nothing more: no worker, ship, merge or adjudicator, no release or
+deploy, and no move to a newer cm. It keeps passing while work it started still runs, renewing
+tokens and recording how each worker ended, and goes on with a release or deploy already under way
+without waiting for its end. A deploy's one real turn is asked by the next loop, unless it was
+already sent: then the drain waits for its answer. Behind a motorcade that wait lasts until the
+motorcade ends. A drain still files faults and makes the daily copy. Once nothing it started is
+running it logs `cm run: drained` and exits 0. That can take an hour or more. A second SIGTERM, or
+Ctrl-C at any time, exits at the next step and leaves the work running with nobody renewing its
+tokens. Workers that an earlier process of the loop started don't hold the exit.
 
 When the owner calls a motorcade, `cm motorcade` drives the cards the owner names before
 everything else, with the lane settings of the standing loop (requires cm-api 0.2.11 or newer).

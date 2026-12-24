@@ -10,8 +10,9 @@ mod interrupt;
 mod named;
 mod step_over;
 
-use interrupt::Interrupt;
+pub(super) use interrupt::Interrupt;
 use named::Scope;
+pub(super) use named::lock_file;
 
 pub(crate) use adjudicate::AdjudicateWorker;
 pub(crate) use check::CheckDraft;
@@ -121,7 +122,7 @@ pub(super) async fn run(
     let mut refusals = Refusals::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
     let status = super::Status::path(settings);
-    let mut notices = Notices::new(epoch, &status)?;
+    let mut notices = Notices::new(epoch, &dir, &status)?;
     let mut idle = Idle::default();
     let mut stepped_over = step_over::SteppedOver::default();
     let mut targets = Targets::default();
@@ -136,13 +137,14 @@ pub(super) async fn run(
         let tick = release::Tick {
             pass,
             every,
-            draining: false,
             running,
         };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
-                // No pass can record how its work ended. The motorcade's own passes do.
-                if !working() && interrupt.draining() {
+                // No pass can record how its work ended. The motorcade's own passes do, but for
+                // a deploy check's answer: that waits here for a pass of this loop.
+                let unheard = releasers.values().any(release::Releaser::unheard);
+                if !working() && !unheard && interrupt.draining() {
                     scope.drained();
                     break;
                 }
@@ -158,8 +160,10 @@ pub(super) async fn run(
             None
         };
         let draining = interrupt.draining();
-        // Nothing starts in a drain, so once all of it has ended, one more pass records how.
-        let last = draining && !working();
+        // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
+        // deploy check still unanswered is a request of this process, not a child.
+        let asking = releasers.values().any(release::Releaser::asking);
+        let last = draining && !working() && !asking;
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
@@ -302,18 +306,22 @@ pub(super) async fn run(
                     if interrupt.wait(Duration::ZERO).await {
                         break;
                     }
-                    let tick = release::Tick {
-                        draining: interrupt.draining(),
-                        ..tick
-                    };
                     // The next loop begins it. What `cm watch` was told of it stands.
-                    if tick.draining && !files.in_flight(&release.name) {
+                    if interrupt.draining() && !files.in_flight(&release.name) {
                         continue;
                     }
                     let row = releasers
                         .entry(release.name.clone())
                         .or_default()
-                        .pass(tick, epoch, release, &settings, Path::new("."), &mut files)
+                        .pass(
+                            tick,
+                            &mut interrupt,
+                            epoch,
+                            release,
+                            &settings,
+                            Path::new("."),
+                            &mut files,
+                        )
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
                     let now = tokens::now();

@@ -253,6 +253,9 @@ fn start_with_a_worker(rig: &Rig, api: &StandIn) -> Runner {
 fn a_drain_goes_on_with_the_raise_in_flight() {
     let rig = Rig::new();
     let (_, api, scene) = deployed_beside(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    // Its live check asks no turn, so the drain can see it to its end.
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace(&turn_table(&api.url), ""));
     scene.argo.lock().unwrap().parent = parent(&before());
     let runner = start_with_a_worker(&rig, &api);
     until(|| (deploy_writes(&rig).len() == 2).then_some(()));
@@ -262,6 +265,22 @@ fn a_drain_goes_on_with_the_raise_in_flight() {
     until(|| told(&api).last()?.starts_with(&raised).then_some(()));
     drain::let_go(&rig);
     runner.finish();
+}
+
+#[test]
+fn a_drain_that_begins_during_a_read_opens_no_raise() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    let hold = forge.hold(&deploy_runs_path());
+    let mut command = rig.cmd(&api);
+    command.env("CM_RUN_VERSION", "0.32.0");
+    let runner = start_by(&rig, command);
+    hold.terminate(&runner);
+    let log = text(&runner.finish()).1;
+    assert!(deploy_writes(&rig).is_empty(), "{log}");
+    passes_as(&rig, &api, 1, "0.32.0");
+    assert!(!deploy_writes(&rig).is_empty());
 }
 
 #[test]

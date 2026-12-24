@@ -60,8 +60,8 @@ use self::raise::Ran;
 use super::condition::{self, After, Condition, Kind, Read, headers, key, secret};
 use super::turn::{self, Heard};
 use super::{
-    Answer, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread, Version, now,
-    post, stuck,
+    Answer, Failed, Gh, GitRef, Interrupt, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread,
+    Version, now, post, stuck,
 };
 use crate::compat;
 use crate::error::Error;
@@ -954,6 +954,8 @@ enum Step {
         app: String,
         chart: String,
     },
+    /// All but the turn holds, and a loop told to stop does not ask it.
+    Unasked,
     Sent,
     Answering {
         seconds: u64,
@@ -968,6 +970,8 @@ enum Step {
         main: String,
         tag: String,
     },
+    /// Nothing is in flight, and a loop told to stop begins nothing.
+    Stopping,
     /// The deploy ended, and its line was logged.
     Ended,
 }
@@ -1029,6 +1033,12 @@ impl fmt::Display for Step {
                     f,
                     "terminated the operation of {app} stuck on chart {chart}"
                 )
+            }
+            Self::Unasked => f.write_str(
+                "every other check holds, and this loop is stopping, so the next one asks the turn",
+            ),
+            Self::Stopping => {
+                f.write_str("this loop is stopping, so the next one begins the deploy")
             }
             Self::Sent => f.write_str("sent the check's turn; waiting for its answer"),
             Self::Answering { seconds } => {
@@ -1101,6 +1111,9 @@ impl Step {
             Self::Person(_) => Stood::Idle,
             // A raise can wait for hours, or for a later release: nothing stands still.
             Self::Unraised(_) => Stood::Idle,
+            // The next loop goes on with it.
+            Self::Unasked => Stood::Idle,
+            Self::Stopping => Stood::Stopping,
             _ => Stood::Step {
                 key: what.clone(),
                 what,
@@ -1218,6 +1231,8 @@ struct Store<'a> {
     kept: Kept,
     /// The cm that makes the pass.
     running: Version,
+    /// Asked just before anything new begins, since the reads that lead there are slow.
+    interrupt: &'a mut Interrupt,
 }
 
 impl Store<'_> {
@@ -1976,12 +1991,24 @@ pub(super) struct Deployer {
 type Pair = [[String; 3]; 2];
 
 impl Deployer {
+    /// Whether the turn was asked and has no answer yet.
+    pub(super) fn asking(&self) -> bool {
+        matches!(&self.turn, Some((_, Turn::Open(handle))) if !handle.is_finished())
+    }
+
+    /// Whether the turn was asked and `deploy.json` does not hold how it ended.
+    pub(super) fn unheard(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// One pass of the deploy of the newest release: reads, at most one write, and a line in the
     /// log saying where it stopped. An ended deploy is logged once and posted to the webhook
     /// until it takes it. With no `[release.<name>.deploy]` enabled, nothing.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn pass(
         &mut self,
         tick: Tick,
+        interrupt: &mut Interrupt,
         epoch: &Id,
         release: &super::Release,
         dir: &Path,
@@ -1998,6 +2025,7 @@ impl Deployer {
             name,
             kept,
             running: tick.running,
+            interrupt,
         };
         let bare = |tag: &str| {
             let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
@@ -2015,12 +2043,10 @@ impl Deployer {
             Some(flight) => Some(bare(&flight.core)),
             None => newest.released.map(|tags| bare(tags.core())),
         };
-        let stopped = self
-            .step(release, s, dir, &mut store, newest, tick.draining)
-            .await;
+        let stopped = self.step(release, s, dir, &mut store, newest).await;
         let silent = matches!(
             stopped,
-            Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_))
+            Ok(Some(Step::Unanswered { .. } | Step::Unasked)) | Err(Problem::Silent(_))
         );
         let merging = store.kept.flight.as_ref().is_some_and(|flight| {
             matches!(
@@ -2078,7 +2104,6 @@ impl Deployer {
         dir: &Path,
         store: &mut Store<'_>,
         newest: Newest<'_>,
-        draining: bool,
     ) -> Result<Option<Step>, Problem> {
         let gh = Gh {
             dir,
@@ -2089,14 +2114,17 @@ impl Deployer {
             repo: &release.repository,
         };
         let Some(mut flight) = store.kept.flight.clone() else {
-            if draining {
-                return Ok(None);
+            if store.interrupt.halted().await {
+                return Ok(Some(Step::Stopping));
             }
             let ended = |tags: &super::Tags| store.kept.ended.iter().any(|e| e.tag == tags.core());
             let (core, chart) = match newest.released.filter(|tags| !ended(tags)) {
                 Some(super::Tags::Core([core])) => (core, None),
                 Some(super::Tags::WithChart([core, chart])) => (core, Some(chart.as_str())),
-                None => return self.raise(release, s, &source, &gh, store, newest.row),
+                None => {
+                    let raise = self.raise(release, s, &source, &gh, store, newest.row);
+                    return raise.await;
+                }
             };
             if let Some(why) = self.held(s, &source, store, core, newest.client)? {
                 return Ok(Some(Step::Held {
@@ -2105,7 +2133,7 @@ impl Deployer {
                 }));
             }
             return match config::collect(release, s, &source, &gh, core)? {
-                Ok(carried) => start(release, s, &source, &gh, store, core, chart, carried),
+                Ok(carried) => start(release, s, &source, &gh, store, core, chart, carried).await,
                 Err(why) => Ok(Step::Held {
                     tag: core.clone(),
                     hold: Hold::Config(why),
@@ -2256,6 +2284,7 @@ impl Deployer {
                             head,
                             main,
                         )
+                        .await
                         .map(Some);
                     }
                     let render = gh.check_run(&head, &s.render_check)?;
@@ -2299,6 +2328,7 @@ impl Deployer {
                                 head,
                                 base,
                             )
+                            .await
                             .map(Some);
                         }
                         Some(conclusion) => {
@@ -2333,9 +2363,9 @@ impl Deployer {
                         how: How::Rollback,
                     };
                     return if flight.raise.is_some() {
-                        raise::lower(release, s, &gh, store, flight, back)
+                        raise::lower(release, s, &gh, store, flight, back).await
                     } else {
-                        roll_back(release, s, &gh, &source, store, flight, back)
+                        roll_back(release, s, &gh, &source, store, flight, back).await
                     }
                     .map(Some);
                 }
@@ -2543,6 +2573,7 @@ impl Deployer {
             }
             Err(Unheld::State(problem)) => Some(problem),
         };
+        let before = live.spent;
         // The minutes are read after the checks, so a slow read carries nothing past them, and
         // stay as they were when Argo CD or the forge did not answer.
         if !looks
@@ -2605,6 +2636,13 @@ impl Deployer {
         let Some(((check, turn), key)) = s.turn().zip(key) else {
             return passed(release, store, flight, &live.merge);
         };
+        if store.interrupt.halted().await {
+            // A drain can last longer than the minutes, so a wait for the next loop takes none.
+            live.spent = before;
+            flight.stage = Stage::Live(live);
+            store.keep(flight)?;
+            return Ok(Step::Unasked);
+        }
         let sent = now();
         live.asked = match live.asked {
             Asked::Cut => Asked::Again { sent },
@@ -2897,11 +2935,11 @@ fn keep(store: &mut Store<'_>, flight: &mut Flight, live: &Live) -> Result<(), U
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
 /// dispatches `open` at `main`'s head, with `carried`.
 #[allow(clippy::too_many_arguments)]
-fn start(
+async fn start(
     release: &super::Release,
     s: &Settings,
-    source: &Gh,
-    gh: &Gh,
+    source: &Gh<'_>,
+    gh: &Gh<'_>,
     store: &mut Store<'_>,
     core: &str,
     chart: Option<&str>,
@@ -2955,6 +2993,7 @@ fn start(
         head.clone(),
         head,
     )
+    .await
 }
 
 /// After the live check of `flight` failed as `back` says: puts back the release whose pin
@@ -2964,7 +3003,7 @@ fn start(
 /// instead; nor when the two releases do not declare the same store schema, or the replaced
 /// lines do not read as a release, and the failed release stays up. Reads only until the one
 /// write, so a pass cut short decides again.
-fn roll_back(
+async fn roll_back(
     release: &super::Release,
     s: &Settings,
     gh: &Gh<'_>,
@@ -3045,6 +3084,7 @@ fn roll_back(
         main.clone(),
         main,
     )
+    .await
 }
 
 /// `main`, at `main` and pinning `pinned`, no longer pins the release that failed as `back`
@@ -3156,12 +3196,12 @@ async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>)
 /// Dispatches `action` with `head` as `expected_head`, unless a run for the branch is queued or
 /// running. The write is kept before it is made; one not made is taken back. A raise not put back
 /// yet waits here while the loop has not run its client long enough: a restart on an older cm can
-/// find one open.
+/// find one open. With no deploy in flight this begins one, which a loop told to stop does not.
 #[allow(clippy::too_many_arguments)]
-fn dispatch(
+async fn dispatch(
     release: &super::Release,
     s: &Settings,
-    gh: &Gh,
+    gh: &Gh<'_>,
     store: &mut Store<'_>,
     mut flight: Flight,
     action: Action,
@@ -3174,6 +3214,9 @@ fn dispatch(
         return Ok(Step::Unsettled { client });
     }
     let runs = gh.runs(&s.workflow)?;
+    if store.kept.flight.is_none() && store.interrupt.halted().await {
+        return Ok(Step::Stopping);
+    }
     // A run queued or running for the branch, else one already made for this dispatch, is
     // followed instead: its stage is kept, and the next pass reads it. A running run comes
     // first: one made earlier and ended may be behind it.
@@ -3350,7 +3393,6 @@ mod tests {
         Tick {
             pass,
             every: EVERY,
-            draining: false,
             running: Version::new(0, 1, 0),
         }
     }
