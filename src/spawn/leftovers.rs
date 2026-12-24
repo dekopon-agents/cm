@@ -1,0 +1,560 @@
+//! What a harness run started and left running, in whatever process group.
+//!
+//! cm marks the harness's environment, which every process under it inherits. macOS hides the
+//! environment of the programs in `/bin` and `/usr/bin`, so while the harness runs cm also looks
+//! at what descends from it and remembers their process groups: a process whose parent has ended
+//! keeps its group.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::time::{Duration, Instant};
+
+use super::{CleanupError, ProcessGroup, Spec};
+
+/// The runs a process is under, outermost first and separated by `/`, each `<launch>:<random>`.
+/// The random part keeps apart two runs that were given one launch id by hand.
+const RUNS: &str = "CM_HARNESS_RUN";
+
+/// What a worker starts and others share, by program and first arguments. These stay, with
+/// what they started.
+const SHARED: [(&str, &[&str]); 2] = [
+    ("kache-engine", &["daemon", "run"]),
+    ("git", &["fsmonitor--daemon"]),
+];
+
+/// How often a running harness's descendants are looked at. Reading 700 processes takes about
+/// half a millisecond on a Mac.
+const EVERY: Duration = Duration::from_millis(250);
+
+/// How long killed processes may take to be gone.
+const GONE: Duration = Duration::from_secs(10);
+
+/// One harness run's mark, and whom to name when it left something.
+pub(crate) struct Run {
+    mark: String,
+    who: String,
+}
+
+impl Run {
+    pub(crate) fn new(launch: Option<&str>, card: Option<&str>) -> Result<Self, getrandom::Error> {
+        let named = [("launch", launch), ("card", card)];
+        let who: Vec<String> = (named.iter())
+            .filter_map(|(what, name)| name.map(|name| format!("{what} {name}")))
+            .collect();
+        Ok(Self {
+            mark: format!("{}:{}", launch.unwrap_or("none"), crate::Id::random()?),
+            who: if who.is_empty() {
+                "a run with no launch".to_owned()
+            } else {
+                who.join(", ")
+            },
+        })
+    }
+
+    pub(super) fn mark(&self, command: &mut Spec) {
+        let mut runs = std::env::var_os(RUNS).map_or_else(OsString::new, |mut outer| {
+            outer.push("/");
+            outer
+        });
+        runs.push(&self.mark);
+        command.env(RUNS, runs);
+    }
+}
+
+/// Ends what the runs of a launch left, once the `cm` that ran them is gone.
+pub(crate) fn end_launch(launch: &str) -> Ended {
+    let mut family = Family {
+        mark: format!("{launch}:"),
+        groups: BTreeMap::new(),
+        ended: BTreeMap::new(),
+    };
+    family.end()
+}
+
+/// The processes that came from a run.
+struct Family {
+    /// How the run's own part of [`RUNS`] starts.
+    mark: String,
+    /// The groups its live processes are in, each with its leader's start if the leader was
+    /// there when the group was first seen.
+    groups: BTreeMap<libc::pid_t, Option<u64>>,
+    ended: BTreeMap<(libc::pid_t, u64), String>,
+}
+
+/// Follows one running harness.
+pub(super) struct Watch {
+    who: String,
+    family: Family,
+    next: Instant,
+}
+
+impl Watch {
+    /// `group` is the harness's own, whose leader cm holds.
+    pub(super) fn new(run: Run, group: ProcessGroup) -> Self {
+        let leader = Process::read(group.0).unwrap_or_else(|cause| {
+            eprintln!("cm work: {}: {}", run.who, CleanupError::Looking(cause));
+            None
+        });
+        Self {
+            who: run.who,
+            family: Family {
+                mark: run.mark,
+                groups: BTreeMap::from([(group.0, leader.map(|leader| leader.started))]),
+                ended: BTreeMap::new(),
+            },
+            next: Instant::now(),
+        }
+    }
+
+    /// Remember the groups in use now, at most once every [`EVERY`].
+    pub(super) fn look(&mut self) {
+        if Instant::now() >= self.next {
+            self.look_now();
+        }
+    }
+
+    /// Ending a parent orphans its children, so this comes before any signal.
+    pub(super) fn look_now(&mut self) -> Vec<Process> {
+        let looked = self.family.look(false);
+        self.next = Instant::now() + EVERY;
+        looked.unwrap_or_else(|cause| {
+            eprintln!("cm work: {}: {}", self.who, CleanupError::Looking(cause));
+            // Said once an hour, not four times a second.
+            self.next += Duration::from_secs(3600);
+            Vec::new()
+        })
+    }
+
+    /// Count what is about to be ended with the harness's group, but for `own`: the harness
+    /// and the group's leader, which the worker did not start.
+    pub(super) fn count(&mut self, own: [libc::pid_t; 2]) {
+        for process in self.look_now() {
+            if !own.contains(&process.pid) {
+                self.family.ended.insert(process.key(), process.name);
+            }
+        }
+    }
+
+    /// Once the harness's group is gone: end the rest, and say so if there was any.
+    pub(super) fn end(mut self) {
+        let ended = self.family.end();
+        if ended.any() {
+            eprintln!("cm work: {}: {ended}", self.who);
+        }
+    }
+}
+
+impl Family {
+    /// The run's live processes, without what is [`SHARED`]. Reading every process's
+    /// environment for the mark costs several times the rest, so only `marked` does it.
+    fn look(&mut self, marked: bool) -> io::Result<Vec<Process>> {
+        // One that cannot be read is another user's, which cm could not end either.
+        let all: Vec<Process> = (pids()?.into_iter())
+            .filter_map(|pid| Process::read(pid).ok().flatten())
+            .collect();
+        let starts: HashMap<_, _> = all.iter().map(|p| (p.pid, p.started)).collect();
+        // An id is given out again only once its group is empty, and these are looked at too
+        // often for that to go unseen. A leader that is not the one first seen says it did.
+        let mut groups: BTreeSet<_> = (self.groups.iter())
+            .filter(|(group, first)| starts.get(group).is_none_or(|now| Some(*now) == **first))
+            .map(|(group, _)| *group)
+            .collect();
+        let mut found: HashSet<_> = (all.iter())
+            .filter(|p| marked && p.carries(&self.mark))
+            .map(|p| p.pid)
+            .collect();
+        groups.extend(
+            all.iter()
+                .filter(|p| found.contains(&p.pid))
+                .map(|p| p.group),
+        );
+        loop {
+            let before = found.len();
+            for p in &all {
+                if found.contains(&p.parent) || groups.contains(&p.group) {
+                    found.insert(p.pid);
+                    groups.insert(p.group);
+                }
+            }
+            if found.len() == before {
+                break;
+            }
+        }
+        let mut shared: HashSet<_> = (all.iter())
+            .filter(|p| found.contains(&p.pid) && p.is_shared())
+            .map(|p| p.pid)
+            .collect();
+        loop {
+            let before = shared.len();
+            for p in &all {
+                if shared.contains(&p.parent) || shared.contains(&p.group) {
+                    shared.insert(p.pid);
+                }
+            }
+            if shared.len() == before {
+                break;
+            }
+        }
+        let mut left = all;
+        left.retain(|p| found.contains(&p.pid) && !shared.contains(&p.pid));
+        // This also forgets the groups that are empty, or only a shared program's.
+        self.groups = (left.iter())
+            .map(|p| {
+                let first = self.groups.get(&p.group).copied();
+                (p.group, first.unwrap_or(starts.get(&p.group).copied()))
+            })
+            .collect();
+        Ok(left)
+    }
+
+    /// Kill until a look finds none: a process can fork while it is being killed.
+    fn end(&mut self) -> Ended {
+        let until = Instant::now() + GONE;
+        let mut refused = None;
+        let trouble = loop {
+            let left = match self.look(true) {
+                Ok(left) if left.is_empty() => break None,
+                Ok(left) => left,
+                Err(cause) => break Some(CleanupError::Looking(cause)),
+            };
+            if Instant::now() >= until {
+                for process in &left {
+                    self.ended.remove(&process.key());
+                }
+                break Some(CleanupError::StillRunning {
+                    left: left.len(),
+                    cause: refused,
+                });
+            }
+            for process in left {
+                if let Err(cause) = process.kill() {
+                    refused = Some(cause);
+                }
+                self.ended.insert(process.key(), process.name);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Ended {
+            count: self.ended.len(),
+            names: std::mem::take(&mut self.ended).into_values().collect(),
+            trouble,
+        }
+    }
+}
+
+/// What was ended, by program name only: arguments can be private.
+pub(crate) struct Ended {
+    count: usize,
+    names: BTreeSet<String>,
+    trouble: Option<CleanupError>,
+}
+
+impl Ended {
+    pub(crate) fn any(&self) -> bool {
+        self.count > 0 || self.trouble.is_some()
+    }
+}
+
+impl fmt::Display for Ended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.count > 0 {
+            let processes = if self.count == 1 {
+                "process"
+            } else {
+                "processes"
+            };
+            let names: Vec<_> = self.names.iter().map(String::as_str).collect();
+            write!(
+                f,
+                "ended {} {processes} the worker left running: {}",
+                self.count,
+                names.join(", ").escape_debug()
+            )?;
+        }
+        match &self.trouble {
+            Some(trouble) if self.count > 0 => write!(f, "; {trouble}"),
+            Some(trouble) => trouble.fmt(f),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A live process: one that has exited and waits for its parent is none.
+pub(super) struct Process {
+    pid: libc::pid_t,
+    parent: libc::pid_t,
+    pub(super) group: libc::pid_t,
+    /// In the system's own unit. With the id it names one process.
+    started: u64,
+    name: String,
+}
+
+/// What a process was started with.
+struct Start {
+    args: Vec<Vec<u8>>,
+    /// Empty where the system hides it.
+    env: Vec<Vec<u8>>,
+}
+
+impl Process {
+    fn key(&self) -> (libc::pid_t, u64) {
+        (self.pid, self.started)
+    }
+
+    fn carries(&self, mark: &str) -> bool {
+        let Some(start) = Start::read(self.pid) else {
+            return false;
+        };
+        (start.env.iter())
+            .filter_map(|entry| entry.strip_prefix(RUNS.as_bytes())?.strip_prefix(b"="))
+            .flat_map(|runs| runs.split(|byte| *byte == b'/'))
+            .any(|run| run.starts_with(mark.as_bytes()))
+    }
+
+    fn is_shared(&self) -> bool {
+        let Some(Start { args, .. }) = Start::read(self.pid) else {
+            return false;
+        };
+        let Some((program, rest)) = args.split_first() else {
+            return false;
+        };
+        let program = program.rsplit(|byte| *byte == b'/').next();
+        SHARED.iter().any(|(name, first)| {
+            program == Some(name.as_bytes())
+                && rest.len() >= first.len()
+                && rest
+                    .iter()
+                    .zip(*first)
+                    .all(|(arg, first)| arg == first.as_bytes())
+        })
+    }
+
+    #[allow(unsafe_code, reason = "end one process shown to come from the run")]
+    fn kill(&self) -> io::Result<()> {
+        // The id may have gone to another process since the look.
+        if Self::read(self.pid)?.is_none_or(|now| now.started != self.started) {
+            return Ok(());
+        }
+        // SAFETY: The id is positive, so this signals one process.
+        if unsafe { libc::kill(self.pid, libc::SIGKILL) } == -1 {
+            let cause = io::Error::last_os_error();
+            if cause.raw_os_error() != Some(libc::ESRCH) {
+                return Err(cause);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "macOS lists processes through libproc and sysctl"
+)]
+mod system {
+    use std::mem::MaybeUninit;
+
+    use super::{Process, Start, io};
+
+    /// The most a process's arguments and environment can take: `kern.argmax`.
+    const ARGUMENTS: usize = 1024 * 1024;
+
+    pub(in crate::spawn) fn pids() -> io::Result<Vec<libc::pid_t>> {
+        // SAFETY: The buffer holds `size` bytes.
+        listed(2048, |buffer, size| unsafe {
+            libc::proc_listallpids(buffer, size)
+        })
+    }
+
+    /// Calls `list` with a buffer and its size in bytes until what it lists leaves room.
+    pub(in crate::spawn) fn listed(
+        mut capacity: usize,
+        list: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+    ) -> io::Result<Vec<libc::pid_t>> {
+        loop {
+            let size = libc::c_int::try_from(capacity * size_of::<libc::pid_t>())
+                .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
+            let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+            let count = list(pids.as_mut_ptr().cast(), size);
+            if count <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (count as usize) < capacity {
+                pids.truncate(count as usize);
+                return Ok(pids);
+            }
+            capacity *= 2;
+        }
+    }
+
+    impl Process {
+        /// None if no live process has the id.
+        pub(in crate::spawn) fn read(pid: libc::pid_t) -> io::Result<Option<Self>> {
+            let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            // SAFETY: The buffer can hold one proc_bsdinfo. A zero arg asks
+            // for live processes only. A full return initializes the buffer.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if read != size {
+                let cause = io::Error::last_os_error();
+                return match cause.raw_os_error() {
+                    Some(libc::ESRCH) => Ok(None),
+                    _ => Err(cause),
+                };
+            }
+            // SAFETY: proc_pidinfo wrote the full record.
+            let info = unsafe { info.assume_init() };
+            let name = info.pbi_comm.iter().map(|byte| *byte as u8);
+            let name: Vec<u8> = name.take_while(|byte| *byte != 0).collect();
+            Ok(Some(Self {
+                pid,
+                parent: info.pbi_ppid as libc::pid_t,
+                group: info.pbi_pgid as libc::pid_t,
+                started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                name: String::from_utf8_lossy(&name).into_owned(),
+            }))
+        }
+    }
+
+    impl Start {
+        /// None for a process that is gone or another user's.
+        pub(super) fn read(pid: libc::pid_t) -> Option<Self> {
+            let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+            let mut bytes = vec![0_u8; ARGUMENTS];
+            let mut size = bytes.len();
+            // SAFETY: `name` has three entries, and the buffer holds `size` bytes, which the
+            // call sets to how many it wrote.
+            let read = unsafe {
+                libc::sysctl(
+                    name.as_mut_ptr(),
+                    3,
+                    bytes.as_mut_ptr().cast(),
+                    &raw mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if read == -1 {
+                return None;
+            }
+            // The number of arguments, the program's path, a run of zeros, then the arguments
+            // and the environment, each ended by a zero.
+            let (count, rest) = bytes.get(..size)?.split_first_chunk::<4>()?;
+            let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+            let rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+            let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+            let mut parts = rest.split(|byte| *byte == 0).map(<[u8]>::to_vec);
+            Some(Self {
+                args: parts.by_ref().take(count).collect(),
+                env: parts.take_while(|entry| !entry.is_empty()).collect(),
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use super::{Process, Start, io};
+    use crate::spawn::ended;
+
+    pub(in crate::spawn) fn pids() -> io::Result<Vec<libc::pid_t>> {
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            pids.extend(
+                name.to_str()
+                    .and_then(|name| name.parse::<libc::pid_t>().ok()),
+            );
+        }
+        Ok(pids)
+    }
+
+    impl Process {
+        /// None if no live process has the id.
+        pub(in crate::spawn) fn read(pid: libc::pid_t) -> io::Result<Option<Self>> {
+            let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(cause) if ended(&cause) => return Ok(None),
+                Err(cause) => return Err(cause),
+            };
+            Ok(Self::parse(pid, &String::from_utf8_lossy(&stat)))
+        }
+
+        /// The name may contain spaces or parentheses. After its last closing parenthesis come
+        /// the state, the parent, the group and, 17 fields on, the start.
+        fn parse(pid: libc::pid_t, stat: &str) -> Option<Self> {
+            let (name, fields) = stat.rsplit_once(')')?;
+            let mut fields = fields.split_whitespace();
+            if matches!(fields.next()?, "Z" | "X") {
+                return None;
+            }
+            Some(Self {
+                pid,
+                parent: fields.next()?.parse().ok()?,
+                group: fields.next()?.parse().ok()?,
+                started: fields.nth(16)?.parse().ok()?,
+                name: name.split_once('(')?.1.to_owned(),
+            })
+        }
+    }
+
+    impl Start {
+        /// None for a process that is gone or another user's.
+        pub(super) fn read(pid: libc::pid_t) -> Option<Self> {
+            let parts = |file: &str| -> Option<Vec<Vec<u8>>> {
+                let bytes = std::fs::read(format!("/proc/{pid}/{file}")).ok()?;
+                Some(bytes.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
+            };
+            Some(Self {
+                args: parts("cmdline")?,
+                env: parts("environ")?,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) use system::listed;
+pub(super) use system::pids;
+
+#[cfg(test)]
+mod tests {
+    use super::super::reap_before;
+    use super::*;
+
+    /// A group's id can go to someone else's processes once the run's own have ended.
+    #[test]
+    fn a_group_led_by_another_process_than_first_seen_is_not_the_runs() {
+        use std::os::unix::process::CommandExt;
+
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = other.id() as libc::pid_t;
+        let now = Process::read(group).unwrap().unwrap().started;
+        let mut found = Vec::new();
+        for first in [Some(now), Some(now - 1), None] {
+            let mut family = Family {
+                mark: "launch-1:".to_owned(),
+                groups: BTreeMap::from([(group, first)]),
+                ended: BTreeMap::new(),
+            };
+            found.push(family.look(false).unwrap().len());
+        }
+        other.kill().unwrap();
+        reap_before(&mut other, Instant::now() + super::super::REAP).unwrap();
+        assert_eq!(found, [1, 0, 0]);
+    }
+}

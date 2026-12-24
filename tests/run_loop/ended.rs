@@ -171,6 +171,43 @@ fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
     assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
 }
 
+/// The worker's watcher ends its harness's group alone, so the loop ends what left it.
+#[test]
+fn what_a_killed_worker_left_running_ends_when_the_loop_finds_it_gone() {
+    let rig = Rig::new();
+    let left = rig.path("left");
+    let leave = format!(
+        r#"perl -MPOSIX -e 'POSIX::setsid(); open my $f, ">", shift; print $f $$; close $f; exec @ARGV' \
+        '{}' '{}' --exact ended::stands_in --ignored </dev/null >/dev/null 2>&1 &
+    until [ -s '{0}' ]; do sleep .05; done"#,
+        left.display(),
+        std::env::current_exe().unwrap().display(),
+    );
+    dies_once(&rig, &leave);
+    let api = work_desk(&rig);
+    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    let pid = fs::read_to_string(&left).unwrap();
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &pid]).output().unwrap();
+        sent.status.success()
+    };
+    let lived = signal("-0");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    let gone = !signal("-KILL");
+    assert!(lived && gone, "lived {lived}, gone {gone}: {stderr}");
+    let line = "card card-1: ended 1 process the worker left running: ";
+    assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+}
+
+/// A Mac hides the environment of the programs in `/bin`, by which the loop finds this.
+#[test]
+#[ignore = "the test above runs it as a process a worker left"]
+fn stands_in() {
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
 /// The drain's last pass comes after its last worker, and closes the claim one left open.
 #[test]
 fn a_drain_gives_back_the_card_of_a_worker_killed_during_it() {

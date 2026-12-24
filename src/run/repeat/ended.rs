@@ -8,6 +8,7 @@ use super::{Config, History, Lane, Pass, SHIP, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::spawn::leftovers;
 use crate::work::Held;
 use crate::work::ended::{self, Closed};
 
@@ -71,6 +72,11 @@ async fn close(
     let locks = history.lock_logs(lane, launch)?;
     if locks.is_empty() {
         return Ok(None);
+    }
+    // Its watcher ends only its harness's group.
+    let left = leftovers::end_launch(launch.as_str());
+    if left.any() {
+        tracing::info!(lane, card, %launch, "cm run: launch {launch}, card {card}: {left}");
     }
     // The worker may have reported since the events were read, and they give no claim id.
     let view = history::standing(epoch, card).await?;
