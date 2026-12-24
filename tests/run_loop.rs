@@ -1789,7 +1789,7 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
 
 /// Adds `lane` to the table as a script's.
 fn script_lane(rig: &Rig, lane: &str) {
-    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let mut table = fs::read_to_string(rig.path(LANES)).unwrap();
     table.push_str(&format!(
         r#"
 [[lanes]]
@@ -1799,7 +1799,7 @@ limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
 lane = {{ name = "{lane}", asks = 0, preflight = false, after = [], adopts = false }}
 "#
     ));
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path(LANES), table).unwrap();
 }
 
 /// A check judged on a script lane the loop doesn't run is that lane's fault, saying what to
