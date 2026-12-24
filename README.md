@@ -1732,8 +1732,8 @@ sets `report_failed` on the report span. Configured workers
 record `cm.harness`, `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
 `cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
-The counts of the line's `shape` are under `cm.shape.*` on the span of the run, such as `cm.shape.model_calls` and
-`cm.shape.tool_calls.<name>`, without the paths or the reasons.
+The counts of the line's `shape` are under `cm.shape.*` on the span of the run, such as
+`cm.shape.model_calls` and `cm.shape.tool_calls.<name>`, without the paths or the reasons.
 Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original worker account for `cm work --resend`.
