@@ -619,6 +619,46 @@ fn a_pull_request_head_proves_publication_after_squash_and_branch_deletion() {
 }
 
 #[test]
+fn a_fetch_to_prove_publication_starts_no_maintenance_in_the_clone() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    sh(&tree, &["checkout", "-qb", "topic"]);
+    sh(&tree, &["commit", "--allow-empty", "-qm", "topic"]);
+    let pull = "HEAD:refs/pull/1/head";
+    sh(&tree, &["push", "-q", "origin", pull]);
+    // Another push moves the pull request on, so its tip has to be fetched.
+    let work = rig.path("work");
+    sh(&work, &["fetch", "-q", "origin", "refs/pull/1/head"]);
+    sh(&work, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    sh(&work, &["commit", "--allow-empty", "-qm", "more"]);
+    sh(&work, &["push", "-q", "origin", pull]);
+    // A negative limit makes the task due at every automatic run.
+    for (key, value) in [
+        ("maintenance.auto", "true"),
+        ("maintenance.loose-objects.enabled", "true"),
+        ("maintenance.loose-objects.auto", "-1"),
+    ] {
+        sh(&tree, &["config", key, value]);
+    }
+    let api = serve(service);
+    let trace = rig.path("trace");
+    let mut command = rig.cmd(&api);
+    command.env("GIT_TRACE", &trace);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("--no-write-fetch-head"), "no fetch: {trace}");
+    assert!(!trace.contains("git maintenance"), "{trace}");
+    let left: Vec<_> = fs::read_dir(&tree)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [".cm"], "{stderr}");
+}
+
+#[test]
 fn a_branch_tip_settles_a_clone_without_fetching_pull_requests() {
     let rig = scene();
     let mut service = rig.basic(vec![]);

@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
-use crate::error::{DIRECT_GRANT, Error, GrantProblem};
-use crate::git::{Oid, git};
+use crate::error::{DIRECT_GRANT, EngineMismatch, Error, GrantProblem};
+use crate::git::{Oid, References, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
+use crate::reason::{Decision, Flag, Reason, one_line};
+use crate::review::trunk;
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
@@ -788,7 +790,7 @@ impl Launch {
 #[derive(Clone, Copy)]
 enum Take<'a> {
     Claim,
-    LoopWorker,
+    LoopWorker(&'a WorkerPlan),
     ExplicitWorker(&'a WorkerPlan),
     ConfiguredWorker {
         plan: &'a WorkerPlan,
@@ -804,12 +806,17 @@ impl Take<'_> {
         )
     }
 
-    fn clone_into(self, dir: &Path, origin: &str) -> Result<Option<worktree::NewClone>, Error> {
+    fn clone_into(
+        self,
+        dir: &Path,
+        origin: &str,
+        reference: Option<&Path>,
+    ) -> Result<Option<worktree::NewClone>, Error> {
         if self.manual() {
             // Leave the checkout empty until direct work has verified its grant.
-            worktree::clone_for_work(dir, origin).map(Some)
+            worktree::clone_for_work(dir, origin, None).map(Some)
         } else {
-            crate::git::clone_into(dir, origin).map(|()| None)
+            crate::git::clone_into(dir, origin, reference).map(|()| None)
         }
     }
 }
@@ -829,6 +836,8 @@ pub(crate) struct CloneOrigins {
     /// The repository holding the card files, named by the settings' `ledger`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger: Option<String>,
+    #[serde(default, skip_serializing_if = "References::is_empty")]
+    pub(crate) references: References,
 }
 
 impl CloneOrigins {
@@ -868,7 +877,8 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
-    /// A manual worker's, whose account is picked only as its first request is sent.
+    /// The worker's, none for a bare claim. A manual one's account is picked only as its
+    /// first request is sent.
     plan: Option<&'a WorkerPlan>,
     trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
@@ -979,9 +989,18 @@ impl ClaimRequest<'_> {
             }
             _ => None,
         };
+        // The card's model may have changed since this worker's engine was chosen.
+        let other = match &reply {
+            Ok(Some(types::ClaimReply::Claimed(claimed))) if check.is_none() => self
+                .plan
+                .and_then(|plan| plan.other_engine(claimed.engine.as_ref()))
+                .map(|engines| (claimed, engines)),
+            _ => None,
+        };
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
             && (check.is_some()
+                || other.is_some()
                 || matches!(
                     reply,
                     Ok(None | Some(types::ClaimReply::Capped(_)))
@@ -993,7 +1012,45 @@ impl ClaimRequest<'_> {
         if let Some(claimed) = check {
             return self.refuse_check(claimed).await;
         }
+        if let Some((claimed, engines)) = other {
+            return self.refuse_engine(claimed, engines).await;
+        }
         reply
+    }
+
+    /// Gives back a claim to be started on another engine than this worker's, as a setup
+    /// failure, which spends no attempt.
+    async fn refuse_engine(
+        &self,
+        claimed: &types::ClaimReplyClaimed,
+        engines: EngineMismatch,
+    ) -> Result<Option<types::ClaimReply>, Error> {
+        let error = Error::OtherEngine {
+            card: claimed.card.clone(),
+            engines: Box::new(engines),
+            // A caller that named this card has its model read again by the same command.
+            unnamed: self
+                .card
+                .is_none_or(|card| !same(card.as_str(), &claimed.card)),
+        };
+        eprintln!("cm: claim {}: {error}", claimed.claim);
+        setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
+        let site = ReportSite {
+            dir: None,
+            launch: self.launch,
+            card: &claimed.card,
+        };
+        stopped(&self.held(claimed), error, Stop::Setup(site)).await
+    }
+
+    fn held(&self, claimed: &types::ClaimReplyClaimed) -> Held {
+        Held::Bare {
+            epoch: self.epoch.clone(),
+            lane: self.lane.clone(),
+            claim: claimed.claim.clone(),
+            launch: Some(self.launch.clone()),
+            card_kind: Some(claimed.card_kind),
+        }
     }
 
     /// Gives back a check card's claim, saying why, and fails with the refusal.
@@ -1004,14 +1061,7 @@ impl ClaimRequest<'_> {
         let error = worktree::no_check_worker();
         eprintln!("cm: claim {}: {error}", claimed.claim);
         setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
-        let held = Held::Bare {
-            epoch: self.epoch.clone(),
-            lane: self.lane.clone(),
-            claim: claimed.claim.clone(),
-            launch: Some(self.launch.clone()),
-            card_kind: Some(claimed.card_kind),
-        };
-        stopped(&held, error, Stop::Work(None)).await
+        stopped(&self.held(claimed), error, Stop::Work(None)).await
     }
 
     /// A prior claim is authoritative. For a new preflight, only change the
@@ -1021,7 +1071,7 @@ impl ClaimRequest<'_> {
         origins: &'a CloneOrigins,
         mode: Take<'_>,
     ) -> Result<Option<&'a str>, Error> {
-        let (Take::LoopWorker, Some(card), Some(ledger)) =
+        let (Take::LoopWorker(_), Some(card), Some(ledger)) =
             (mode, self.card, origins.ledger.as_deref())
         else {
             return Ok(None);
@@ -1054,8 +1104,9 @@ impl ClaimRequest<'_> {
         if work.pin != preflight.pin {
             return Ok(None);
         }
+        let ledger = origins.origin(Some(ledger));
         let repo = pinned_repository(
-            origins.origin(Some(ledger)),
+            (ledger, origins.references.of(ledger)),
             self.epoch,
             &subject,
             &work.file,
@@ -1101,7 +1152,7 @@ impl ClaimRequest<'_> {
             },
         };
         let (main, fresh) = mode
-            .clone_into(dir, origin)
+            .clone_into(dir, origin, origins.references.of(origin))
             .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
             .inspect_err(|error| {
                 setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
@@ -1146,7 +1197,7 @@ impl ClaimRequest<'_> {
                         .check_base(repository, base_origin)
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
-                    None => match clone_after_claim(dir, origin, mode) {
+                    None => match clone_after_claim(dir, origins, origin, mode) {
                         Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
                             .map_err(|why| (clone_setup(why), Some(dir))),
@@ -1169,13 +1220,7 @@ impl ClaimRequest<'_> {
                     _ => Setup::failed(Stage::AfterClaim, &error),
                 };
                 setup::publish(self.status, &outcome);
-                let held = Held::Bare {
-                    epoch: self.epoch.clone(),
-                    lane: self.lane.clone(),
-                    claim: claimed.claim.clone(),
-                    launch: Some(self.launch.clone()),
-                    card_kind: Some(claimed.card_kind),
-                };
+                let held = self.held(claimed);
                 let site = ReportSite {
                     dir: cloned,
                     launch: self.launch,
@@ -1190,7 +1235,7 @@ impl ClaimRequest<'_> {
 /// The ledger setting names an origin, not the cards directory. Find the
 /// subject in the pinned tree and only trust the bytes the API registered.
 fn pinned_repository(
-    ledger: &str,
+    (ledger, reference): (&str, Option<&Path>),
     epoch: &Id,
     subject: &Id,
     pin: &types::Pin,
@@ -1209,7 +1254,7 @@ fn pinned_repository(
     } else {
         scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
         let dir = scratch.path().join("ledger");
-        worktree::clone_for_work(&dir, ledger)?;
+        worktree::clone_for_work(&dir, ledger, reference)?;
         dir
     };
     let names = crate::git::bytes(
@@ -1268,9 +1313,15 @@ async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Resu
 /// that appeared at this launch's path during the clone, without following links.
 fn clone_after_claim<'a>(
     dir: &'a Path,
+    origins: &CloneOrigins,
     origin: &str,
     mode: Take<'_>,
 ) -> Result<(), (Error, Option<&'a Path>)> {
+    if let Take::LoopWorker(_) = mode {
+        let reference = origins.references.of(origin);
+        return worktree::clone_claimed(dir, origin, reference)
+            .map_err(|(error, kept)| (error, kept.then_some(dir)));
+    }
     let metadata = || {
         match dir.symlink_metadata() {
             Ok(meta) => Ok(Some(meta)),
@@ -1280,7 +1331,8 @@ fn clone_after_claim<'a>(
         .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
     };
     let fresh = matches!(metadata(), Ok(None));
-    mode.clone_into(dir, origin).map(drop).map_err(|error| {
+    let cloned = mode.clone_into(dir, origin, None);
+    cloned.map(drop).map_err(|error| {
         let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
         (error, safe.then_some(dir))
     })
@@ -1345,9 +1397,10 @@ async fn take(
     let manual = mode.manual();
     let (origins, fresh) = match mode {
         Take::ConfiguredWorker { plan, .. } => match &plan.clone {
-            Some(WorkerClone::BeforeClaim(origin)) => {
-                (None, Some(worktree::clone_for_work(&plan.dir, origin)?))
-            }
+            Some(WorkerClone::BeforeClaim(origin)) => (
+                None,
+                Some(worktree::clone_for_work(&plan.dir, origin, None)?),
+            ),
             Some(WorkerClone::AfterClaim(origins)) => (Some(origins), None),
             Some(WorkerClone::Pending(_)) => (None, None),
             None => (origins, None),
@@ -1366,7 +1419,7 @@ async fn take(
     // Both a printed retry and a hand claim can reach a pending clone while
     // its creator can still discard it. Lock before sending a start or claim.
     let _pending_lock = existing
-        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker))
+        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker(_)))
         .map(worktree::lock_pending)
         .transpose()?;
     let pending = worker && pending_checkout;
@@ -1388,7 +1441,7 @@ async fn take(
             return Err(error);
         }
         Some(telemetry::Start::finished(&trace))
-    } else if matches!(mode, Take::LoopWorker) {
+    } else if matches!(mode, Take::LoopWorker(_)) {
         telemetry::Start::inherited()
     } else {
         None
@@ -1397,8 +1450,10 @@ async fn take(
         tip = main_tip()?;
     }
     let plan = match mode {
-        Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan) => Some(plan),
-        Take::Claim | Take::LoopWorker => None,
+        Take::ConfiguredWorker { plan, .. }
+        | Take::ExplicitWorker(plan)
+        | Take::LoopWorker(plan) => Some(plan),
+        Take::Claim => None,
     };
     let resume = plan.filter(|_| matches!(launch, Launch::Recorded(_)));
     let launch = launch.id();
@@ -2239,6 +2294,9 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
+    /// Why, in one line. Required with resume or replace, and kept in the card's history.
+    #[arg(long, requires = "result")]
+    reason: Option<String>,
     /// For replace, optional and must match the newest front child's registered commit.
     /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
@@ -2252,6 +2310,7 @@ async fn replacement(
     epoch: &Id,
     bug: &str,
     supplied: Option<&str>,
+    reason: Reason,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
     let commit = crate::line::front_commit(epoch, bug).await?;
@@ -2262,8 +2321,9 @@ async fn replacement(
             "--commit {given} differs from the newest front child's registered commit {commit}"
         )));
     }
+    let word = types::RemedyWord::Replace;
     Ok(bug_report(
-        Some(types::RemedyWord::Replace),
+        Some(Decision { word, reason }),
         commit.into(),
         usage,
     ))
@@ -2271,11 +2331,15 @@ async fn replacement(
 
 async fn remedied(
     held: &Held,
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
-    if result == Some(types::RemedyWord::Replace) {
+    if let Some(Decision {
+        word: types::RemedyWord::Replace,
+        reason,
+    }) = decision
+    {
         let bug = held.claimed_bug().await?.ok_or_else(|| {
             Error::Input(format!(
                 "no working bug card on {} holds claim {}",
@@ -2283,7 +2347,7 @@ async fn remedied(
                 held.claim()
             ))
         })?;
-        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+        return replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await;
     }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
@@ -2296,17 +2360,21 @@ async fn remedied(
             ));
         }
     };
-    Ok(bug_report(result, commit, usage))
+    Ok(bug_report(decision, commit, usage))
 }
 
 fn bug_report(
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: String,
     usage: Option<types::Usage>,
 ) -> types::ResultBody {
+    let (result, reason) = decision
+        .map(|decision| (decision.word, decision.reason.into_text()))
+        .unzip();
     types::ResultBody::BugResult(types::ResultBodyBugResult {
         adopts: Vec::new(),
         kind: types::ResultBodyBugResultKind::Result,
+        reason,
         result,
         revision: commit_revision(commit),
         usage,
@@ -2314,9 +2382,16 @@ fn bug_report(
 }
 
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
+    let decision = match args.result {
+        Some(word) => Some(Decision {
+            word: word.into(),
+            reason: Reason::given(Flag::Reason, args.reason)?,
+        }),
+        None => None,
+    };
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
+    let body = remedied(&held, decision, args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2398,48 +2473,97 @@ pub struct ChildArgs {
     /// The child's lane.
     #[arg(long)]
     on: Id,
+    /// The child's card file. Without `--at`, `<cards folder>/<epoch>/<id>.md` in any checkout.
     #[arg(long)]
     file: PathBuf,
+    /// A commit origin's main holds the file at. Without it, cm puts the file on main itself.
     #[arg(long)]
-    at: String,
+    at: Option<String>,
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
+    #[command(flatten)]
+    said: crate::line::Said,
 }
 
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
+    let follows = args.said.follows(&args.on)?;
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
-    // A child on a person's lane is no version of any line: nothing more is read for it.
-    if !crate::board::PEOPLE
-        .iter()
-        .any(|p| same(p, args.on.as_str()))
-    {
-        // The card it is written under: a bug card's subject's line is the child's too.
-        let under = held.claimed_bug().await?;
-        crate::line::check(crate::line::New {
-            card: &card,
-            lane: &args.on,
-            file: &args.file,
-            epoch: held.epoch(),
-            under: under.as_deref(),
-        })
-        .await?;
+    // First, since the line check can push a stop card.
+    let source = match args.at {
+        Some(at) => ChildFile::Registered(at),
+        None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
+    };
+    if let Some(follows) = &follows {
+        crate::line::check(held.epoch(), follows, &args.file).await?;
     }
+    // The client next: without the lane's token, nothing is pushed.
+    let client = held.client(Signer::Lane)?;
+    let (file, published) = match source {
+        ChildFile::Registered(at) => (crate::git::registered(&args.file, &at)?, None),
+        ChildFile::Draft(draft) => {
+            let file = crate::git::publish_child(&draft)?;
+            let published = (file.path.clone(), file.commit.clone());
+            (file, Some(published))
+        }
+    };
     let body = types::ChildBody {
-        file: crate::git::registered(&args.file, &args.at)?,
+        file,
+        follows: follows.map(Id::into),
         front: args.front,
         lane: args.on.to_string(),
     };
-    let client = held.client(Signer::Lane)?;
-    ctx.answer(&call!(
+    let created = call!(
         client,
         create_child,
         held.epoch().as_str(),
         held.claim(),
         card.as_str(),
         &body
-    )?)
+    );
+    match (created, published) {
+        (Ok(created), _) => ctx.answer(&created),
+        (Err(why), Some((path, commit))) => Err(Error::ChildUnregistered {
+            path,
+            commit,
+            why: Box::new(why),
+        }),
+        (Err(why), None) => Err(why),
+    }
+}
+
+/// Where a child's file comes from: a commit main holds (`--at`), or the checkout.
+enum ChildFile {
+    Registered(String),
+    Draft(crate::git::Draft),
+}
+
+/// The child's file, read once, and refused with every reason it is not `card`'s: its path,
+/// its folder on origin's main, and its header. Once pushed it could not be corrected.
+fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, Error> {
+    let draft = crate::git::Draft::anywhere(file)?;
+    let path = draft.path();
+    let own = format!("{epoch}/{card}.md");
+    let mut whys = Vec::new();
+    if path != own && !path.ends_with(&format!("/{own}")) {
+        whys.push(format!("this card's file is <cards folder>/{own}"));
+    } else if !draft.folder_on_main()? {
+        whys.push(format!(
+            "origin's main holds no such folder: a card goes in the {epoch}/ folder main already has"
+        ));
+    }
+    whys.extend(crate::plan::unfit(
+        draft.text(),
+        &format!("cmrn:{epoch}:card/{card}"),
+    ));
+    match whys.is_empty() {
+        true => Ok(draft),
+        false => Err(Error::Input(format!(
+            "{path}: {}: nothing was pushed or registered. Correct the file and run this again",
+            whys.join("; ")
+        ))),
+    }
 }
 
 #[derive(clap::Args)]
@@ -2466,7 +2590,9 @@ pub struct Worker {
     #[arg(long)]
     launch: Option<Id>,
     /// Take this card or a gate, bug or child card under it, in or out of turn.
-    /// Omit to take the lane's head.
+    /// Omit to take the lane's head. On a lane of several engines cm reads this card first and
+    /// starts the engine whose model it names, or the lane's first. Without --card it starts
+    /// the first, and gives back a head card that names another.
     #[arg(long)]
     card: Option<Id>,
     /// Lane table for manual work. Defaults to the user's cm config or lanes.toml beside it.
@@ -2481,6 +2607,9 @@ pub struct Worker {
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
     runner_kit: Option<Box<crate::spend::Kit>>,
+    /// The runner's kit is one of the lane's `also` engines, not its first.
+    #[arg(long, hide = true, requires = "runner_kit")]
+    also_engine: bool,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2547,7 +2676,7 @@ impl WorkerConfig {
     }
 }
 
-fn plan(
+async fn plan(
     ctx: &Ctx,
     worker: &Worker,
     launch: &Id,
@@ -2562,6 +2691,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.kit = worker.runner_kit.as_deref().cloned();
+        plan.also = worker.also_engine;
         return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
@@ -2590,8 +2720,19 @@ fn plan(
     } else {
         None
     };
+    let engines = table
+        .row(worker.lane.as_str())
+        .map_or_else(Vec::new, types::LaneRow::engines);
+    let engine = match &worker.card {
+        Some(card) if worker.command.is_empty() && engines.len() > 1 => {
+            let view = crate::plan::view(ctx.epoch()?, card).await?;
+            let models = engines.iter().map(|engine| engine.model.as_str());
+            crate::lanes::engine_of(models, worker.lane.as_str(), &view)
+        }
+        _ => 0,
+    };
     let mut plan = run::manual(
-        &worker.lane,
+        (&worker.lane, engine),
         launch,
         &table,
         settings.as_deref(),
@@ -2637,7 +2778,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if merge && !matches!(checkout, Checkout::Missing(_)) {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
-    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
+    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker).await?;
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?
@@ -2649,7 +2790,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             plan: &plan,
             retry: &retry,
         },
-        (None, true) => Take::LoopWorker,
+        (None, true) => Take::LoopWorker(&plan),
         (None, false) => Take::ExplicitWorker(&plan),
     };
     let claim = ClaimArgs {
@@ -2686,6 +2827,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
         merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
     });
+    // Built once, so a retry after a refusal reads the same text.
+    let change = change(dir, &file);
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -2715,6 +2858,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     loop {
         let trace = Span::new("cm.worker", launch);
         if let Some(kit) = &plan.kit {
+            trace.text("cm.harness", &kit.harness);
             trace.text("gen_ai.request.model", &kit.model);
             trace.text("cm.effort", &kit.effort);
         }
@@ -2745,6 +2889,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     OnRefusal::Retry => None,
                     OnRefusal::Ask(previous) => previous.as_ref(),
                 },
+                added: change.as_deref(),
             },
             || Ok(()),
         )
@@ -2875,6 +3020,30 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     }
 }
 
+/// What a pull request's reviewer reads after the packet: the change against main's tip as
+/// fetched for the claim. A review whose text cannot be built goes on without it.
+fn change(dir: &Path, file: &ClaimFile) -> Option<String> {
+    let (CardKind::Review, Some(types::RevisionBody::PullBody(pull))) =
+        (file.card_kind, &file.judges)
+    else {
+        return None;
+    };
+    match worktree::replied(&pull.head, "judged commit")
+        .and_then(|head| trunk::build(dir, &file.tip, &head, None, trunk::CAP))
+    {
+        // A packet need not end with a line break.
+        Ok(text) => Some(format!("\n\n{text}")),
+        Err(error) => {
+            eprintln!(
+                "cm work: {}: the reviewer gets the packet without the change's diff and files: {}",
+                file.card,
+                one_line(&error.to_string())
+            );
+            None
+        }
+    }
+}
+
 fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
     let clone = std::path::absolute(dir).unwrap_or_else(|error| {
         eprintln!("cm work: resolving the clone path: {error}");
@@ -2932,7 +3101,7 @@ async fn report_worker(
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+        Outcome::Result(decision) => remedied(held, decision, None, usage.clone())
             .await
             .map(Report::result),
     };

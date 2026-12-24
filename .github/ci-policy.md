@@ -8,7 +8,7 @@ No live policy, landed commit, external consumer inventory or cache logs were in
 | --- | --- | --- |
 | Must every change to main use the queue? | Intent in AGENTS.md. Effective rules and bypasses unknown. | Keep main |
 | Did the queue validate the exact landed or tagged commit? | No run or attempt records for a real SHA. | Run CI |
-| Who needs the main run? | No local workflow listens for CI completion. Both releases use the callable workflow. External dependencies unknown. | Keep main |
+| Who needs the main run? | One local workflow listens for CI completion: [Dependabot's patches](workflows/queue-dependabot.yml). It acts on `pull_request` runs only, so it doesn't need the main run. Both releases use the callable workflow. External dependencies unknown. | Keep main |
 | Can another job supply the host cache? | The opt-in warmer has matching inputs. No attributed upload and later exact restores observed. | Keep the main writer |
 
 ## Replay one decision
@@ -20,6 +20,7 @@ The script reads JSON and checkout files. It cannot dispatch, cancel, publish or
 actionlint .github/workflows/*.yml
 ruby .github/scripts/check-rust-warmer.rb
 ruby .github/scripts/check-ci-policy.rb
+ruby .github/scripts/check-queue-dependabot.rb
 ruby .github/scripts/ci-policy.rb .github/scripts/fixtures/queue-ci.json 2026-01-15T12:00:00Z
 ```
 

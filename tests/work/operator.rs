@@ -3138,3 +3138,204 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
     }
     assert!(api.requests().is_empty());
 }
+
+/// The lane's first engine is Codex, and it lists a Claude one after it.
+fn two_engines() -> Operator {
+    let op = Operator::new(false, FILES);
+    token(&op.tokens, "demo", "read", None);
+    std::fs::create_dir(op.path(".claude-testing")).unwrap();
+    let lanes = op.path("config/cm/lanes.toml");
+    let table = std::fs::read_to_string(&lanes).unwrap();
+    let also = r#"effort = "low", also = [{ harness = "claude-print", model = "claude-second", effort = "high" }], "#;
+    std::fs::write(lanes, table.replace(r#"effort = "low", "#, also)).unwrap();
+    let settings = op.path("config/cm/settings.toml");
+    let text = std::fs::read_to_string(&settings).unwrap().replace(
+        "[harnesses]\n",
+        "[harnesses]\nclaude-print = ['harness', '{model}', '{effort}']\n",
+    );
+    std::fs::write(settings, format!("{text}profile = 'testing'\n")).unwrap();
+    tool(
+        &op.path("bin"),
+        "codexbar",
+        r#"printf '[{"usage":{"secondary":{"usedPercent":0}}}]\n'"#,
+    );
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("printf '%s' \"$* ${{CLAUDE_CONFIG_DIR##*/}}\" > \"$HOME/ran\"\n{ASK}"),
+    );
+    op
+}
+
+/// The API's side of `card-1`, a work card that names the lane's second engine.
+fn names_the_second(op: &Operator) -> StandIn {
+    card_1(op, true)
+}
+
+fn card_1(op: &Operator, names_the_second: bool) -> StandIn {
+    let mut claim = op.claim();
+    let mut view = json!({
+        "detail": {
+            "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+            "edits": 0, "generation": 0, "notes": [], "submissions": 0,
+            "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/card-1@0", "hash": "00"},
+                "pin": 1, "moves": 0, "commits": [], "relies_on": []},
+            "seat": {"band": "gate", "position": 1},
+            "standing": {"kind": "planned"}
+        },
+        "line": {"card": "card-1", "lane": "lane-a", "stale": [], "state": "planned", "waits_on": []},
+        "history": [], "lineage": "l-1"
+    });
+    if names_the_second {
+        claim["engine"] =
+            json!({"harness": "claude-print", "model": "claude-second", "effort": "high"});
+        view["detail"]["role"]["model"] = json!("claude-second");
+    }
+    api(claim, move |req, _| {
+        if req.path.ends_with("/cards/card-1") {
+            return Some((200, view.to_string()));
+        }
+        req.path.ends_with("/starts").then(|| started(req))
+    })
+}
+
+#[test]
+fn a_named_manual_card_runs_on_the_engine_it_names() {
+    let op = two_engines();
+    let api = names_the_second(&op);
+    let out = op.work(&api).args(["--card", "card-1"]).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let ran = std::fs::read_to_string(op.path("ran")).unwrap();
+    assert_eq!(ran, "claude-second high .claude-testing");
+    let row = records(&op.tokens).pop().unwrap();
+    assert_eq!(
+        (&row["harness"], &row["model"], &row["effort"]),
+        (
+            &json!("claude-print"),
+            &json!("claude-second"),
+            &json!("high")
+        )
+    );
+}
+
+#[test]
+fn an_unnamed_manual_claim_for_another_engine_goes_back_and_a_given_command_runs() {
+    let op = two_engines();
+    let api = names_the_second(&op);
+    let out = op.work(&api).output().unwrap();
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    assert!(!op.path("ran").exists(), "{err}");
+    let seen = api.requests();
+    let claim = seen.iter().find(|r| r.path.ends_with("/claims")).unwrap();
+    assert!(!op.clone_of(claim).exists(), "the new clone is left: {err}");
+    let release = seen.last().unwrap();
+    assert!(release.path.ends_with("/release"), "{}", release.path);
+    assert_eq!(release.json()["setup"], true);
+    assert_eq!(
+        release.json()["reason"],
+        "card-1 is to run on claude-print claude-second at high, and this worker was started on \
+         codex-exec test-model at low. It ran nothing. To start card-1 on its own engine, give \
+         --card card-1"
+    );
+
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--", "harness", "by-hand"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let ran = std::fs::read_to_string(op.path("ran")).unwrap();
+    assert!(ran.starts_with("by-hand"), "{ran}");
+}
+
+/// Whichever engine the card runs on, as the loop has it.
+#[test]
+fn a_manual_worker_starts_nothing_on_a_lane_with_an_engine_that_cannot_start() {
+    let claude = "claude-print = ['harness', '{model}', '{effort}']\n";
+    let codex = "codex-exec = [\"harness\"]\n";
+    let card: &[&str] = &["--card", "card-1"];
+    for (removed, names_the_second, args, said) in [
+        (
+            claude,
+            false,
+            card,
+            "harness claude-print has no command in settings",
+        ),
+        (
+            "profile = 'testing'\n",
+            false,
+            &[],
+            "harness claude-print: no Claude profile in settings",
+        ),
+        (
+            codex,
+            true,
+            card,
+            "harness codex-exec has no command in settings",
+        ),
+    ] {
+        let op = two_engines();
+        let settings = op.path("config/cm/settings.toml");
+        let text_of = std::fs::read_to_string(&settings).unwrap();
+        assert!(text_of.contains(removed), "{text_of}");
+        std::fs::write(&settings, text_of.replace(removed, "")).unwrap();
+        let api = card_1(&op, names_the_second);
+        let out = op.work(&api).args(args).output().unwrap();
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains(said), "{err}");
+        assert!(!op.path("ran").exists(), "{err}");
+        let sent = api.requests();
+        assert!(sent.iter().all(|req| req.method == "GET"), "{err}");
+
+        // A command given by hand needs none of them.
+        let out = op
+            .work(&api)
+            .args(["--launch", "recorded", "--", "harness", "by-hand"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(op.path("ran").exists());
+    }
+}
+
+#[test]
+fn both_harnesses_and_a_retry_after_a_refusal_read_the_same_change() {
+    for claude in [false, true] {
+        let op = Operator::new(false, FILES);
+        if claude {
+            let profile = op.claude();
+            op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+        }
+        let head = change::branch(&op.work, &op.base, &[("src.txt", "b\n")]);
+        let refuse = if claude { "" } else { REFUSAL };
+        tool(
+            &op.path("bin"),
+            "harness",
+            &format!(
+                r#"cat >> "$HOME/seen"
+echo run >> "$HOME/runs"
+if [ -n '{refuse}' ] && [ "$(grep -c . "$HOME/runs")" = 1 ]; then echo '{refuse}'; exit 1; fi
+printf '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json"#
+            ),
+        );
+        let claim = reply("review", "claim-operator", &op.base, FAR);
+        let api = api(change::judging(claim, &head), |req, _| {
+            if req.path.ends_with("/starts") {
+                return Some(started(req));
+            }
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let out = op.work(&api).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let seen = std::fs::read_to_string(op.path("seen")).unwrap();
+        let runs = if claude { 1 } else { 2 };
+        let one = &seen[..seen.len() / runs];
+        assert!(one.contains("diff --git a/src.txt b/src.txt"), "{seen}");
+        assert_eq!(seen, one.repeat(runs));
+        assert_eq!(attempts(&op.tokens.join("state")).len(), runs);
+    }
+}

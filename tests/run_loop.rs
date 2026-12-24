@@ -11,6 +11,8 @@ mod cleanup;
 mod common;
 #[path = "run_loop/ended.rs"]
 mod ended;
+#[path = "run_loop/engines.rs"]
+mod engines;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/idle.rs"]
@@ -23,6 +25,8 @@ mod merge;
 mod named;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/references.rs"]
+mod references;
 #[path = "run_loop/refusals.rs"]
 mod refusals;
 #[path = "run_loop/release.rs"]
@@ -85,6 +89,7 @@ if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
     exit 1
 fi
 printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}"
+printf '%s' "${CLAUDE_CODE_BASH_EDIT_DIFF:-none}" > edit-diff-seen
 printf 'stderr from harness\n' >&2
 if [ -f "$HOME/hold-worker" ]; then
     touch worker-ready
@@ -1640,7 +1645,9 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
         ])
         .serve();
     let mut command = rig.cmd(&api);
-    command.env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"));
+    command
+        .env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"))
+        .env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
     let runner = rig.run_with(command, "60");
     calls(&api, "/asks", 3);
     let out = runner.stop();
@@ -1695,6 +1702,11 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
                 .to_owned()
         };
         rig.assert_worker(&req, lane, card, kit, &profile);
+        // Claude runs without its file-diff watcher; Codex keeps the environment it was given.
+        let launch = req.json()["launch"].as_str().unwrap().to_owned();
+        let seen = rig.path(&format!("trees/{lane}/{launch}/edit-diff-seen"));
+        let edit_diff = fs::read_to_string(seen).unwrap();
+        assert_eq!(edit_diff, if lane == "build" { "1" } else { "0" }, "{lane}");
     }
 }
 
@@ -1807,13 +1819,21 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     let table = format!("{head}[[lanes]]{}", rows.join("[[lanes]]"));
     assert!(table.contains("claude-model-x"), "{table}");
     fs::write(rig.path("lanes.toml"), table).unwrap();
-    let api = rig
-        .basic(vec![
-            lane("first", &["first-card"], 1, 0),
-            lane("second", &["second-card"], 1, 0),
-            lane("build", &["card-1"], 1, 0),
-        ])
-        .serve();
+    create(&rig.path("home/.claude-other"));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofile = 'other'\n"));
+    let state = rig.basic(vec![
+        lane("first", &["first-card"], 1, 0),
+        lane("second", &["second-card"], 1, 0),
+        lane("build", &["card-1"], 1, 0),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        // Only the lane of several engines has its card read.
+        if req.path.ends_with("/cards/second-card") {
+            return engines::view("second-card", None);
+        }
+        state.answer(req)
+    });
     let runner = rig.run(&api, "1");
     calls(&api, "/build/starts", 1);
     calls(&api, "/health", 2);

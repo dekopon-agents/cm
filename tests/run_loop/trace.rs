@@ -1937,6 +1937,7 @@ fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
             "model-a"
         );
         assert_eq!(attribute(worker, "cm.effort")["stringValue"], "high");
+        assert_eq!(attribute(worker, "cm.harness")["stringValue"], "codex-exec");
         assert_eq!(attribute(worker, "cm.cost_usd")["doubleValue"], 0.000062);
         let ending = if kind == "work" { "submit" } else { "verdict" };
         assert_eq!(

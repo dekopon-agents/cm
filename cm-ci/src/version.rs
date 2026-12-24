@@ -15,6 +15,14 @@ const TAG: &str = "cm-";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(u64, u64, u64);
 
+impl Version {
+    /// Whether only the patch number went up since `older`. A 0.0.z has no patches: each may
+    /// break what the one before it did.
+    pub fn is_patch_of(self, older: Self) -> bool {
+        (self.0, self.1) == (older.0, older.1) && (self.0, self.1) != (0, 0) && self.2 > older.2
+    }
+}
+
 impl std::str::FromStr for Version {
     type Err = String;
 

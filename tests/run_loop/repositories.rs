@@ -30,7 +30,7 @@ pub(super) fn reply(card: &str, kind: &str, target: Option<Value>, judged: Optio
     reply
 }
 
-fn clone_path(trees: &Path, request: &Value) -> PathBuf {
+pub(super) fn clone_path(trees: &Path, request: &Value) -> PathBuf {
     trees.join(request["launch"].as_str().unwrap())
 }
 
@@ -218,7 +218,7 @@ fn review_view(card: &str, read: Value) -> Value {
     card_view(card, "build", "gate", role)
 }
 
-fn card_view(card: &str, lane: &str, band: &str, role: Value) -> Value {
+pub(super) fn card_view(card: &str, lane: &str, band: &str, role: Value) -> Value {
     json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
             "edits":0,"generation":1,"notes":[],"submissions":0,
@@ -251,9 +251,9 @@ fn a_replace_posts_the_registered_child_commit_for_review_in_the_ledger() {
 set -e
 case "$(cat)" in
     bug)
-        "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front \
+        "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front --new-line \
             --file "$CHILD_FILE" --at "$CHILD_COMMIT"
-        printf '{"result":"replace"}' > .cm/result.json ;;
+        printf '{"result":"replace","reason":"split in two"}' > .cm/result.json ;;
     review)
         printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json ;;
 esac
@@ -323,6 +323,7 @@ esac
     let runner = rig.run_with(command, "1");
     let result = calls(&api, "/result", 1)[0].json();
     assert_eq!(result["result"], "replace");
+    assert_eq!(result["reason"], "split in two");
     assert_eq!(result["revision"]["commit"], registered);
     let children = requests(&api, "/children/new");
     assert_eq!(children.len(), 1);
@@ -1246,6 +1247,15 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
         (
             "\"a/one\" = '/one'\n\"a/one\" = '/two'",
             &["a/one", "duplicate key"],
+        ),
+        (
+            "\"a/one\" = '/one'\n\"a/two\" = 'relative'\n[references]\n\"A/one\" = 'copy'\n\"a/three\" = '/three'\n\"a/two\" = 5",
+            &[
+                "repositories entry \"a/two\"",
+                "references entry \"A/one\": must be an absolute path",
+                "references entry \"a/three\" has no [repositories] entry",
+                "references entry \"a/two\": must be an absolute path",
+            ],
         ),
     ] {
         let rig = Rig::new();

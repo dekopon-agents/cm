@@ -34,6 +34,7 @@ use tracing::Instrument;
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
+use crate::git::References;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::Stage;
@@ -127,6 +128,10 @@ pub struct RunArgs {
     /// checks pass, fix naming those that fail again after one re-run. It merges nothing. A
     /// check holds one of the lane's slots while CI runs. The loop runs no other script lane.
     ///
+    /// If a repository is slow to clone, name a copy of it on this machine:
+    /// [references] "owner/name" = "/path/to/checkout". It needs a [repositories] entry too.
+    /// Clones take what they can from the copy and keep their own objects.
+    ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
     /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
     /// workflow names whose runs on that commit to wait for]; direct_wait_minutes under
@@ -137,7 +142,8 @@ pub struct RunArgs {
     /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
     /// for a chart and [release.<name>.deploy] to configure deployment. Set paths, such as
     /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
-    /// a leading ! excludes one.
+    /// a leading ! excludes one. Set also_counts, such as ["dependabot/cargo/"], to count pull
+    /// requests merged from branches that start with those too, as the cards' are.
     ///
     /// Under [reserve], set percentages per account, for example
     /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at
@@ -469,7 +475,7 @@ fn pending_cards<'a>(
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        let (_, reserved, _) = history.candidates(
+        let found = history.candidates(
             row,
             (events, demand),
             count,
@@ -477,7 +483,7 @@ fn pending_cards<'a>(
             |_| false,
             |id| demand.stopped_before_claim(setups.and_then(|s| s.stopped(id))),
         );
-        in_flight.extend(reserved);
+        in_flight.extend(found.in_flight);
     }
     in_flight
 }
@@ -504,7 +510,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let (mut cards, _, _) = history::History::read(events).candidates(
+    let mut found = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,
@@ -512,8 +518,9 @@ fn wanted<'a>(
         |_| true,
         |id| demand.stopped_before_claim(stopped(id)),
     );
-    cards.truncate(ceiling.saturating_sub(hour));
-    Some(cards)
+    let slots = found.room.min(ceiling.saturating_sub(hour));
+    found.cards.truncate(slots);
+    Some(found.cards)
 }
 
 fn starts(
@@ -840,6 +847,8 @@ pub(crate) struct ShipWorker {
     checkout: Option<PathBuf>,
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
     repositories: Option<BTreeMap<String, String>>,
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<References>(arg))]
+    references: Option<References>,
     #[arg(long)]
     setup_status: PathBuf,
     /// Direct landings and queue summaries from [lanes.ship], in JSON.
@@ -854,7 +863,9 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let source = ship::Source::new(self.repositories.as_ref(), self.checkout.as_deref())
+        let references = self.references.clone().unwrap_or_default();
+        let repositories = self.repositories.as_ref().map(|r| (r, &references));
+        let source = ship::Source::new(repositories, self.checkout.as_deref())
             .ok_or_else(|| Error::Input("missing ship checkout or repositories".into()))?;
         let directs = self.direct.clone().unwrap_or_default();
         let worker = claim_ship(

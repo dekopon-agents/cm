@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::api::DOCUMENT;
 use crate::api::types::{
-    LaneHead, LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane, LanesBody,
-    RecipeKind,
+    CardView, EngineRow, LaneHead, LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane,
+    LanesBody, RecipeKind, RoleView,
 };
 use crate::error::Error;
 use crate::strict::{resolve, variant};
@@ -51,24 +51,46 @@ impl LaneRow {
         }
     }
 
-    /// The harness and model of each engine its kit names: the first, then those in `also`.
-    fn engines(&self) -> Vec<(&str, &str)> {
-        let (harness, model, also) = match self {
-            Self::ModelLane(LaneRowModelLane { kit, .. }) => (&kit.harness, &kit.model, &kit.also),
+    /// Each engine its kit names: the lane's first, then those in `also`.
+    pub(crate) fn engines(&self) -> Vec<EngineRow> {
+        // The document gives each kind of row a kit type of its own.
+        let (harness, model, effort, also) = match self {
+            Self::ModelLane(LaneRowModelLane { kit, .. }) => {
+                (&kit.harness, &kit.model, &kit.effort, &kit.also)
+            }
             Self::ScriptLane(LaneRowScriptLane { kit: Some(kit), .. }) => {
-                (&kit.harness, &kit.model, &kit.also)
+                (&kit.harness, &kit.model, &kit.effort, &kit.also)
             }
             Self::PersonLane(LaneRowPersonLane { kit: Some(kit), .. }) => {
-                (&kit.harness, &kit.model, &kit.also)
+                (&kit.harness, &kit.model, &kit.effort, &kit.also)
             }
             Self::ScriptLane(_) | Self::PersonLane(_) => return Vec::new(),
         };
-        let also = also.iter().map(|engine| (&engine.harness, &engine.model));
-        std::iter::once((harness, model))
-            .chain(also)
-            .map(|(harness, model)| (harness.as_str(), model.as_str()))
-            .collect()
+        let first = EngineRow {
+            harness: harness.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
+        };
+        std::iter::once(first).chain(also.iter().cloned()).collect()
     }
+}
+
+/// Which of `lane`'s engines the API starts a card on: the one whose model the card names. A
+/// card that names none, a gate or bug card, a card on another lane and a model the lane
+/// doesn't list all give the lane's first.
+pub(crate) fn engine_of<'a>(
+    mut models: impl Iterator<Item = &'a str>,
+    lane: &str,
+    view: &CardView,
+) -> usize {
+    let RoleView::WorkView(work) = &view.detail.role else {
+        return 0;
+    };
+    work.model
+        .as_deref()
+        .filter(|_| crate::id::same(&view.line.lane, lane))
+        .and_then(|named| models.position(|model| model == named))
+        .unwrap_or(0)
 }
 
 impl Lanes {
@@ -170,7 +192,7 @@ fn aliases(lanes: &[LaneRow]) -> Vec<String> {
             let lane = &row.head().name;
             row.engines()
                 .into_iter()
-                .filter_map(|(harness, model)| alias(harness, model))
+                .filter_map(|engine| alias(&engine.harness, &engine.model))
                 .map(move |why| format!("lane row {} ({lane}): {why}", n + 1))
         })
         .collect()
@@ -224,7 +246,7 @@ pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::{Lanes, parse};
+    use super::{CardView, Lanes, engine_of, parse};
 
     fn read(text: &str) -> Result<Lanes, crate::error::Error> {
         parse(text, "lanes.toml")
@@ -311,6 +333,50 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
             ),
         ] {
             read(&table).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_work_card_on_the_lane_picks_an_engine_after_the_first() {
+        let view = |lane: &str, role: serde_json::Value| -> CardView {
+            serde_json::from_value(serde_json::json!({
+                "detail": {
+                    "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+                    "edits": 0, "generation": 0, "notes": [], "submissions": 0, "role": role,
+                    "seat": {"band": "gate", "position": 1}, "standing": {"kind": "planned"}
+                },
+                "line": {"card": "a", "lane": lane, "stale": [], "state": "planned",
+                    "waits_on": []},
+                "history": [], "lineage": "l-1"
+            }))
+            .unwrap()
+        };
+        let work = |model: Option<&str>| {
+            let mut role = serde_json::json!({"kind": "work", "pin": 1, "moves": 0,
+                "file": {"reference": "cmrn:demo:card/a@0", "hash": "00"},
+                "commits": [], "relies_on": []});
+            if let Some(model) = model {
+                role["model"] = model.into();
+            }
+            role
+        };
+        let gate = serde_json::json!({"kind": "preflight", "pin": 1});
+        for (lane, role, expected) in [
+            ("Build", work(Some("second")), 1),
+            ("build", work(Some("first")), 0),
+            ("build", work(Some("unlisted")), 0),
+            ("build", work(None), 0),
+            ("build", gate, 0),
+            ("elsewhere", work(Some("second")), 0),
+        ] {
+            // The third runs the second's model at another effort, and is never reached.
+            let models = ["first", "second", "second"].into_iter();
+            let said = format!("{lane} {role}");
+            assert_eq!(
+                engine_of(models, "build", &view(lane, role)),
+                expected,
+                "{said}"
+            );
         }
     }
 
