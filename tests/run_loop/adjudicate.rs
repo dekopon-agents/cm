@@ -369,6 +369,32 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     );
 }
 
+/// An adjudicator has no claim, so its yield record is what leads the loop to its log.
+#[test]
+fn what_a_killed_adjudicator_left_running_ends_before_the_next_session() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 2");
+    let left = ended::Left::new(&rig);
+    let script = format!(
+        r#"
+[ -f "$HOME/died" ] && exit 0
+touch "$HOME/died"
+{}
+kill -KILL "$PPID"
+"#,
+        left.script()
+    );
+    tool(&rig.path("bin"), "adjudicator", &script);
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    until(|| (rig.sessions().len() == 2).then_some(()));
+    let log = text(&runner.stop()).1;
+    assert!(!left.signal("-KILL"), "{log}");
+    let launch = &rig.sessions()[0].0;
+    let line = format!("launch {launch}, card {YIELD}: ended 1 process the worker left running: ");
+    assert_eq!(log.matches(&line).count(), 1, "{log}");
+}
+
 #[test]
 fn a_yield_its_session_decided_is_not_started_again() {
     let rig = Rig::new();

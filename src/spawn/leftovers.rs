@@ -63,6 +63,20 @@ impl Run {
     }
 }
 
+/// The launches that live processes came from, whether or not their `cm` still runs.
+pub(crate) fn launches() -> io::Result<BTreeSet<String>> {
+    let starts = pids()?.into_iter().filter_map(Start::read);
+    Ok(starts
+        .flat_map(|start| {
+            let launch = |run: &[u8]| {
+                let (launch, _) = std::str::from_utf8(run).ok()?.rsplit_once(':')?;
+                Some(launch.to_owned())
+            };
+            start.runs().filter_map(launch).collect::<Vec<_>>()
+        })
+        .collect())
+}
+
 /// Ends what the runs of a launch left, once the `cm` that ran them is gone.
 pub(crate) fn end_launch(launch: &str) -> Ended {
     let mut family = Family {
@@ -298,19 +312,23 @@ struct Start {
     env: Vec<Vec<u8>>,
 }
 
+impl Start {
+    /// The runs in its [`RUNS`].
+    fn runs(&self) -> impl Iterator<Item = &[u8]> {
+        (self.env.iter())
+            .filter_map(|entry| entry.strip_prefix(RUNS.as_bytes())?.strip_prefix(b"="))
+            .flat_map(|runs| runs.split(|byte| *byte == b'/'))
+    }
+}
+
 impl Process {
     fn key(&self) -> (libc::pid_t, u64) {
         (self.pid, self.started)
     }
 
     fn carries(&self, mark: &str) -> bool {
-        let Some(start) = Start::read(self.pid) else {
-            return false;
-        };
-        (start.env.iter())
-            .filter_map(|entry| entry.strip_prefix(RUNS.as_bytes())?.strip_prefix(b"="))
-            .flat_map(|runs| runs.split(|byte| *byte == b'/'))
-            .any(|run| run.starts_with(mark.as_bytes()))
+        Start::read(self.pid)
+            .is_some_and(|start| start.runs().any(|run| run.starts_with(mark.as_bytes())))
     }
 
     fn is_shared(&self) -> bool {

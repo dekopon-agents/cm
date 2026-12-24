@@ -1,5 +1,7 @@
-//! A worker that dies or loses the API leaves its claim open. Close it on the next pass.
+//! A worker that dies leaves processes running, and one that dies or loses the API leaves its
+//! claim open. The next pass ends the processes and closes the claim.
 
+use std::fs::File;
 use std::time::Duration;
 
 use tracing::Instrument;
@@ -13,6 +15,50 @@ use crate::work::Held;
 use crate::work::ended::{self, Closed};
 
 impl Pass<'_> {
+    /// A dead worker's watcher ends only its harness's group. This ends the rest, whatever
+    /// became of its claim.
+    pub(in crate::run) fn end_leftovers(&self) {
+        let launches = leftovers::launches().unwrap_or_else(|error| {
+            tracing::info!("cm run: cannot look for what ended workers left running: {error}");
+            Default::default()
+        });
+        for launch in launches {
+            match self.ended(&launch) {
+                Ok(Some((card, _locks))) => {
+                    let left = leftovers::end_launch(&launch);
+                    if left.any() {
+                        tracing::info!(
+                            card, %launch,
+                            "cm run: launch {launch}, card {card}: {left}"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::info!(
+                    %launch,
+                    "cm run: cannot tell whether the worker of launch {launch} has ended: {error}"
+                ),
+            }
+        }
+    }
+
+    /// The card of a launch whose worker has ended here, and its logs' locks, which keep other
+    /// loops off it. A launch with no log here may still run on another machine.
+    fn ended(&self, launch: &str) -> Result<Option<(String, Vec<File>)>, Error> {
+        if let Some((lane, id)) = self.history.started(launch) {
+            let locks = self.history.lock_logs(lane, id)?;
+            let card = self.history.target(&launch.to_ascii_lowercase());
+            return Ok((!locks.is_empty())
+                .then(|| (card.unwrap_or_else(|| "not recorded".to_owned()), locks)));
+        }
+        let Some(table) = (self.config.ok()).and_then(|config| config.runner.adjudicate.as_ref())
+        else {
+            return Ok(None);
+        };
+        let ended = table.ended(launch)?;
+        Ok(ended.map(|(card, lock)| (card, vec![lock])))
+    }
+
     pub(super) async fn close_ended(
         &mut self,
         epoch: &Id,
@@ -72,11 +118,6 @@ async fn close(
     let locks = history.lock_logs(lane, launch)?;
     if locks.is_empty() {
         return Ok(None);
-    }
-    // Its watcher ends only its harness's group.
-    let left = leftovers::end_launch(launch.as_str());
-    if left.any() {
-        tracing::info!(lane, card, %launch, "cm run: launch {launch}, card {card}: {left}");
     }
     // The worker may have reported since the events were read, and they give no claim id.
     let view = history::standing(epoch, card).await?;

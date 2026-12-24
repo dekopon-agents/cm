@@ -249,6 +249,12 @@ impl History {
         })
     }
 
+    /// The lane and the id of a launch the events or this loop name.
+    pub(super) fn started(&self, launch: &str) -> Option<(&str, &Id)> {
+        let start = self.starts.get(&launch.to_ascii_lowercase())?;
+        Some((&start.lane, &start.launch))
+    }
+
     // After a restart there may be copies in several registered log directories.
     // Require at least one log, and hold every copy through cleanup.
     pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<fs::File>, Error> {

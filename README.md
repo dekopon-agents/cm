@@ -895,8 +895,9 @@ When a worker's harness ends, on its own, at the lease cutoff or on a cancellati
 every process the harness started that is still running, in other process groups too. If there
 were any, the launch's log says so in one line, with the launch, the card, how many and the
 programs' names. Two programs that others share stay: the compiler cache's
-`kache-engine daemon run` and Git's `git fsmonitor--daemon`. If `cm work` itself was killed, the loop does
-this when it finds the worker ended, and says so in its own log. `cm` finds the processes by
+`kache-engine daemon run` and Git's `git fsmonitor--daemon`. If the
+worker itself was killed, the loop does this on its next pass, whatever became of the worker's
+claim, and says so in its own log. That goes for an adjudicator too. `cm` finds the processes by
 `CM_HARNESS_RUN` in their environment, and while the harness runs by their parents and process groups.
 A service a worker is meant to leave behind has to be started by something else, such as `launchctl`.
 
