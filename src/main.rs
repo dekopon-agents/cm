@@ -188,9 +188,13 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
-    /// Show local list-price USD totals across all epochs since the last reset.
+    /// Show list-price USD totals across all epochs since the last reset.
     #[command(
-        after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+        after_help = r#"Retries pending sends, then reads every page of runs for each epoch with a token folder,
+all with the read token of --epoch. Without any token folder it reads the outbox alone.
+Includes unsent lines from the local outbox. Use cm spend push to import old lines.
+
+Example: cm spend --json
 
 Example settings.toml prices in USD per million tokens
 [prices]
@@ -396,6 +400,15 @@ enum ApiCommand {
 
 #[derive(Subcommand)]
 enum SpendCommand {
+    /// Import old spend lines and retry outstanding sends.
+    #[command(
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+    )]
+    Push {
+        /// Runner settings for pricing old runs with unknown cost.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
     /// Reconcile all local harness starts and endings, including draft checks.
     Attempts,
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
@@ -702,7 +715,7 @@ enum CardCommand {
         #[arg(long)]
         line: bool,
     },
-    /// Local agent work by kind for one card, or by shipped card with medians (read, gh).
+    /// Agent work by kind for one card, or by shipped card with medians (read, gh).
     Work {
         #[arg(long)]
         card: Option<Id>,
@@ -990,7 +1003,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
-        Command::Spend { command: None } => spend::show(&ctx),
+        Command::Spend { command: None } => spend::show(&ctx).await,
+        Command::Spend {
+            command: Some(SpendCommand::Push { settings }),
+        } => spend::push(&ctx, settings.as_deref()).await,
         Command::Spend {
             command: Some(SpendCommand::Attempts),
         } => harness::attempt::show(&ctx),

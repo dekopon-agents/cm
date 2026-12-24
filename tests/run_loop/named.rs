@@ -204,10 +204,14 @@ esac
         .env("ACCEPTED", &scene.accepted)
         .env("CM_SHIP_MINUTE_MS", "200");
     let runner = rig.run_with_args(command, "1", &["--card", "A", "--card", "B"]);
-    until(|| {
-        (requests(&api, "/result").len() == 5 || !requests(&api, "/release").is_empty())
-            .then_some(())
-    });
+    // Each worker now delivers its run before reporting. Bound the wait for
+    // each step, including the build's ask, across the six sequential starts.
+    for completed in 1..=steps.len() {
+        until(|| {
+            let reports = requests(&api, "/result").len() + requests(&api, "/asks").len();
+            (reports >= completed || !requests(&api, "/release").is_empty()).then_some(())
+        });
+    }
     let releases = requests(&api, "/release");
     assert!(
         releases.is_empty(),
@@ -553,7 +557,11 @@ card_prefix = "card/"
     assert_eq!(requests(&api, "/asks").len(), 1, "{:?}", text(&out));
     assert_ne!(fs::read(token).unwrap(), before);
     assert!(!rig.path("home/gh-called").exists());
-    for req in api.requests() {
+    let sent = requests(&api, "/runs");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].json()["card"], "A");
+    for req in api.workflow() {
         assert!(
             matches!(
                 req.path.as_str(),

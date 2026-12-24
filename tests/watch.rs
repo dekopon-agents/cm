@@ -426,10 +426,8 @@ fn an_unreadable_snapshot_or_state_stops_without_overwriting_it() {
 #[test]
 fn a_refused_address_ends_the_watch_at_once_and_is_no_outage() {
     let dir = rig();
-    let api = StandIn {
-        url: "http://cm.example.test".to_owned(),
-        seen: Default::default(),
-    };
+    let mut api = StandIn::start(|_, _| (500, ""));
+    api.url = "http://cm.example.test".to_owned();
     for _ in 0..2 {
         let out = watch(dir.path(), &api, &[]);
         let (line, err) = text(&out);

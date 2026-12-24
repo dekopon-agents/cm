@@ -2902,27 +2902,43 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 added: change.as_deref(),
             },
             || Ok(()),
-        )
-        .map(|mut run| {
-            let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
-            if let Held::Worktree { file, .. } = &held
-                && let Err(error) = crate::spend::record(
-                    crate::spend::Whose::from(&**file),
-                    plan.kit.clone(),
-                    &plan.command,
-                    run.meter.take(),
-                    run.session_id.take(),
-                    &trace,
-                )
-            {
-                eprintln!("cm work: could not record spend: {error}");
+        );
+        let ran = match ran {
+            Ok(mut run) => {
+                let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
+                // The final event can refuse the account even after a valid result was written.
+                // Save that before the run is sent: the loop must not start another worker on
+                // the account while the API is slow to answer.
+                let refusal = if let Some(account) = account.as_deref()
+                    && let Some(message) = run.usage_refusal(account)
+                {
+                    if loop_worker && let Some(watch) = &worker.refusal {
+                        watch.refused(run.used_tokens);
+                    }
+                    (!run.used_tokens).then(|| format!("{account}: {message}"))
+                } else {
+                    None
+                };
+                let hash = run.packet_hash.clone();
+                if let Held::Worktree { file, .. } = &held {
+                    let recorded = async {
+                        let whose = crate::spend::Whose::claimed(file, &hash)?;
+                        let kit = plan.kit.clone();
+                        crate::spend::record(whose, kit, &plan.command, &mut run, &trace).await
+                    };
+                    if let Err(error) = recorded.await {
+                        eprintln!("cm work: could not record spend: {error}");
+                    }
+                }
+                Ok((run, usage, refusal))
             }
-            (run, usage)
-        });
+            Err(error) => Err(error),
+        };
         // A cancellation during lease grace or output draining also rules
         // out a retry or report, including a release after a command failure.
         let cancelled = cancelled()?;
-        let (mut run, usage) = match ran {
+        // Only a missing or invalid result needs the refusal as a release reason in report_worker.
+        let (mut run, usage, refusal) = match ran {
             Ok(ran) => ran,
             Err(error) if cancelled => {
                 trace.outcome("cancelled");
@@ -2952,18 +2968,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ran::Exited(status) => format!("the worker's command ended with {status}"),
         };
         let mut outcome = harness::said(dir, kind);
-        // The final event can refuse the account even after a valid result was written.
-        // Only a missing or invalid result needs a release reason in report_worker.
-        let refusal = if let Some(account) = account.as_deref()
-            && let Some(message) = run.usage_refusal(account)
-        {
-            if loop_worker && let Some(watch) = &worker.refusal {
-                watch.refused(run.used_tokens);
-            }
-            (!run.used_tokens).then(|| format!("{account}: {message}"))
-        } else {
-            None
-        };
         let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
             && let Some(kit) = &plan.kit
             && kit.harness == "codex-exec"

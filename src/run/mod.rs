@@ -18,7 +18,8 @@ pub(crate) use gauge::Account;
 pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{
-    AdjudicateWorker, CheckDraft, WorkerPlan, clobbers, manual, read_lanes, review_plan, usage,
+    AdjudicateWorker, CheckDraft, WorkerPlan, clobbers, manual, prices, read_lanes, review_plan,
+    usage,
 };
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;

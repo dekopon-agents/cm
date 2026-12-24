@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 use std::process::Command;
 
-use common::{cm_command, commit, repository, sh, text, tool};
+use common::{RunStore, StandIn, cm_command, commit, problem, repository, sh, text, token, tool};
 use serde_json::{Value, json};
 
 struct Review {
@@ -215,7 +215,7 @@ esac
         let last: Value = serde_json::from_str(spend.lines().last().unwrap()).unwrap();
         assert_eq!(receipt["spend"], last);
         assert_eq!(last["epoch"], "example");
-        assert_eq!(last["card"], format!("review:o/r@{}", &self.head[..12]));
+        assert_eq!(last["card"], format!("review.o.r.{}", &self.head[..12]));
         let model = if last["harness"] == "claude-print" {
             "claude-sample"
         } else {
@@ -326,6 +326,70 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
     let retry = r.command("range").args(["--pull", "7"]).output().unwrap();
     assert!(!retry.status.success());
     assert_eq!(r.json("range/receipt.json"), range);
+}
+
+#[test]
+fn each_review_reaches_the_api_once_under_a_name_that_is_an_id() {
+    use std::io::Write;
+    let r = Review::new();
+    let root = r.home.path();
+    let tokens = root.join("tokens");
+    token(&tokens, "example", "work", Some("review-gpt"));
+    let store = RunStore::default();
+    let api = StandIn::start(move |req, n| match n {
+        // The second review's own send fails.
+        1 => (503, problem("store", "offline")),
+        _ => store.answer(req),
+    });
+    let with_api = |mut command: Command| {
+        command.env("CM_API", &api.url).env("CM_TOKEN_DIR", &tokens);
+        command
+    };
+    let args = ["--range", "main~3..main~1"];
+    let sent = r.receipt("sent", with_api(r.command("sent")).args(args));
+    let kept = r.receipt("kept", with_api(r.command("kept")).args(args));
+
+    // As cm wrote a review before it sent runs.
+    let old = json!({"epoch":"example","card":"review:o/r@abc","lane":"review-gpt",
+        "launch":"old","harness":"codex-exec","model":"sample","effort":"high",
+        "session_id":null,"ended_at":42,"usage":null,"cost_usd":null});
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("cm/spend.jsonl"))
+        .unwrap();
+    writeln!(file, "{old}").unwrap();
+    for stored in [2, 0] {
+        let mut push = with_api(cm_command());
+        let out = push
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_STATE_HOME", root)
+            .args(["spend", "push", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"stored":stored,"unsent":0})
+        );
+    }
+
+    let posts: Vec<Value> = api.requests().iter().map(|req| req.json()).collect();
+    assert_eq!(posts.len(), 4);
+    assert_eq!(posts[1], posts[2]);
+    let name = format!("review.o.r.{}", &r.head[..12]);
+    for (run, receipt) in [(&posts[0], &sent), (&posts[1], &kept)] {
+        assert_eq!(run["id"], receipt["spend"]["delivery"]["id"]);
+        assert_eq!(run["card"], name);
+        assert_eq!(run["stage"], "review-gpt");
+        assert_eq!(run["session"], "sample-thread");
+        assert_eq!(run["record"][1]["usage"]["input_tokens"], 20);
+        for absent in ["generation", "pins"] {
+            assert_eq!(run.get(absent), None);
+            assert_eq!(receipt["spend"]["delivery"][absent], Value::Null);
+        }
+    }
+    assert_eq!(posts[3]["card"], "review.o.r.abc");
 }
 
 #[test]

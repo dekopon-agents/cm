@@ -282,6 +282,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             base,
             copy_age: Some(0),
             starts: RefCell::default(),
+            runs: RunStore::default(),
         }
     }
 
@@ -452,6 +453,7 @@ struct Api {
     base: String,
     copy_age: Option<u64>,
     starts: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    runs: RunStore,
 }
 
 impl Api {
@@ -463,6 +465,7 @@ impl Api {
         let path = req.path.split('?').next().unwrap();
         let lane = path.split('/').nth(5).unwrap_or_default();
         let body = match path {
+            "/v1/epochs/demo/runs" => return self.runs.answer(req),
             DEMAND => {
                 let mut demand = self.demand.clone();
                 let starts = self.starts.borrow();
