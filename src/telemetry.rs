@@ -18,7 +18,7 @@ use opentelemetry::trace::{
     FutureExt, Span as _, SpanBuilder, SpanContext, SpanId, Status, TraceContextExt, TraceId,
     Tracer, TracerProvider,
 };
-use opentelemetry::{Context, KeyValue};
+use opentelemetry::{Context, Key, KeyValue};
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{
     ExporterBuildError, OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT,
@@ -1104,7 +1104,7 @@ impl Span {
         }
     }
 
-    fn count(&self, key: &'static str, count: u64) {
+    pub fn count(&self, key: impl Into<Key>, count: u64) {
         if let Some(context) = &self.0
             && let Ok(count) = i64::try_from(count)
         {

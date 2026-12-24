@@ -4,15 +4,17 @@
 
 pub(crate) mod attempt;
 mod evidence;
+mod reads;
+mod shape;
 mod stream;
 
 use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
@@ -23,6 +25,7 @@ use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
+use shape::{Handed, Items, Session as Transcript, Shape, Unseen};
 use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
@@ -52,6 +55,8 @@ pub struct Run {
     pub record: Value,
     /// Codex's thread or the last session Claude printed.
     pub session_id: Option<String>,
+    /// What the run did, as counted from what its harness wrote.
+    pub(crate) shape: Map<String, Value>,
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
 }
@@ -171,7 +176,7 @@ impl<'a> Ends<'a> {
 /// period before KILL. On normal exit, remaining group members are killed. Returns how it
 /// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
 /// output before the cutoff, or before normal completion on an uncut run. The session is read
-/// from the same lines.
+/// from the same lines, and the run's shape from them and what the harness left on disk.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -233,6 +238,8 @@ pub fn ran(
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let packet_hash = crate::git::sha256(&packet);
     let attempt = attempt::begin(launch, ends, &packet_hash);
+    let packet_bytes = packet.len();
+    let since = SystemTime::now();
     let mut child = command
         .current_dir(dir)
         .supervised(program, authorize)
@@ -241,7 +248,9 @@ pub fn ran(
                 start.not_started(error);
             }
         })?;
+    let started = Instant::now();
     let mut evidence = evidence::Events::default();
+    let mut items = Items::default();
     if let Some(mut stdin) = child.take_stdin() {
         let added = ends.added().to_owned();
         std::thread::spawn(move || {
@@ -292,6 +301,7 @@ pub fn ran(
             stream.read(line);
         }
         evidence.read(line);
+        items.read(line);
         if let Ok(text) = std::str::from_utf8(line)
             && let Ok(event) = whole::<Session>(text)
         {
@@ -341,18 +351,45 @@ pub fn ran(
         stream.finish();
     }
     let used_tokens = evidence.used_tokens;
+    let (evidence, model_calls) = evidence.finish();
     let attempt_id = attempt.map(|start| {
         start.finish(attempt::Status::Terminal {
-            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
-            evidence: Box::new(evidence.finish()),
+            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, ..)| status)),
+            evidence: Box::new(evidence),
         });
         start.id
     });
-    let (ran, drain_end) = waited?;
+    let (ran, ended, drain_end) = waited?;
     drop(relay);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
+    let handed = Handed {
+        wall_ms: ended.duration_since(started).as_millis() as u64,
+        packet_bytes,
+        added_bytes: ends.added().len(),
+    };
+    let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
+    let shape = if codex {
+        Shape::new(handed, model_calls, items.tools(dir))
+    } else if launch.claude(executable) || session_id.is_some() {
+        let transcript = Transcript {
+            worktree: dir,
+            profile,
+            id: session_id.as_deref(),
+            started: since,
+        };
+        match transcript.read() {
+            Ok((replies, tools)) => Shape::new(handed, Ok(replies), Ok(tools)),
+            Err(why) => Shape::unseen(handed, &why),
+        }
+    } else {
+        Shape::unseen(handed, &Unseen::Harness)
+    };
+    let shape = shape.traced(trace).unwrap_or_else(|error| {
+        diagnose(format_args!("could not keep the run's shape: {error}"));
+        Map::new()
+    });
     let (meter, mut record) = last.unzip();
     if let Some((id, started)) = thread {
         session_id = Some(id);
@@ -367,6 +404,7 @@ pub fn ran(
         record: record.unwrap_or_default(),
         meter,
         session_id,
+        shape,
         last_line: line,
         used_tokens,
     })
@@ -481,6 +519,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            shape: serde_json::Map::new(),
             used_tokens: false,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
@@ -516,6 +555,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            shape: serde_json::Map::new(),
             used_tokens: false,
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})

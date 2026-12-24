@@ -562,7 +562,7 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
     }
     assert!(matches!(
         supervised.wait("fixture shell", Some(0), None, SHORT, |_| {}).unwrap(),
-        (Ran::Exited(status), _) if status.code() == Some(37)
+        (Ran::Exited(status), ..) if status.code() == Some(37)
     ));
 }
 
@@ -579,7 +579,7 @@ fn a_running_harness_is_cut_when_the_clock_reaches_the_cutoff() {
     // Observe the real clock at TERM, before wait spends the grace period cleaning up.
     let cutoff = crate::tokens::now() + 2;
     let mut signalled = None;
-    let (ran, _) = supervised
+    let (ran, ..) = supervised
         .wait("fixture shell", Some(cutoff), None, SHORT, |event| {
             if let HarnessOutput::Cutoff = event {
                 signalled = Some(crate::tokens::now());
@@ -608,7 +608,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     tree.wait_ready(&supervised.child);
     let mut passed = Vec::new();
     let mut cutoff_at = None;
-    let (ran, _) = supervised
+    let (ran, ..) = supervised
         .wait("fixture shell", Some(0), None, SHORT, |event| match event {
             HarnessOutput::Bytes(bytes) => passed.extend_from_slice(bytes),
             HarnessOutput::Cutoff => cutoff_at = Some(passed.len()),
@@ -644,7 +644,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     let watcher = supervised.watch.child.id().to_string();
     tree.wait_ready(&supervised.child);
     assert!(signal_fixture("STOP", &watcher));
-    let (ran, _) = supervised
+    let (ran, ..) = supervised
         .wait("fixture shell", Some(0), None, SHORT, |_| {})
         .unwrap();
     assert!(matches!(ran, Ran::Cut { cutoff: 0, .. }));

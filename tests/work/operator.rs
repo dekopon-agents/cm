@@ -8,7 +8,7 @@ cat > .cm/packet-seen
 printf '{"ask":"Human decision needed"}\n' > .cm/result.json
 "#;
 
-struct Operator {
+pub(super) struct Operator {
     dir: tempfile::TempDir,
     work: PathBuf,
     tokens: PathBuf,
@@ -16,7 +16,7 @@ struct Operator {
 }
 
 impl Operator {
-    fn new(adopts: bool, files: &[(&str, &str)]) -> Self {
+    pub(super) fn new(adopts: bool, files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", files);
         let fixture = Self {
@@ -53,7 +53,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         fixture
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
@@ -90,7 +90,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         ).unwrap();
     }
 
-    fn claude(&self) -> PathBuf {
+    pub(super) fn claude(&self) -> PathBuf {
         let profile = self.path(".claude-testing");
         std::fs::create_dir(&profile).unwrap();
         for file in ["lanes.toml", "settings.toml"] {
@@ -107,7 +107,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         profile
     }
 
-    fn gauge(&self, account: &str, profile: Option<&Path>, read: &str) {
+    pub(super) fn gauge(&self, account: &str, profile: Option<&Path>, read: &str) {
         let args = match profile {
             None => format!("usage --provider {account} --json"),
             Some(_) => "usage --provider claude --source cli --json".to_owned(),
@@ -166,13 +166,13 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
         cmd
     }
 
-    fn work(&self, api: &StandIn) -> Command {
+    pub(super) fn work(&self, api: &StandIn) -> Command {
         let mut cmd = self.cmd(api);
         cmd.args(["work", "--lane", "lane-a"]);
         cmd
     }
 
-    fn claim(&self) -> Value {
+    pub(super) fn claim(&self) -> Value {
         reply("work", "claim-operator", &self.base, FAR)
     }
 
@@ -198,7 +198,7 @@ fn started(req: &Request) -> (u16, String) {
     )
 }
 
-fn work_api(claim: Value) -> StandIn {
+pub(super) fn work_api(claim: Value) -> StandIn {
     api(claim, |req, _| {
         req.path.ends_with("/starts").then(|| started(req))
     })
@@ -210,7 +210,7 @@ fn demand(cards: &[&str]) -> String {
     .to_string()
 }
 
-fn weekly(used: u64, reset: Option<&str>) -> String {
+pub(super) fn weekly(used: u64, reset: Option<&str>) -> String {
     let reading = json!([{"usage": {"secondary": {"usedPercent": used, "resetsAt": reset}}}]);
     format!("printf '%s\\n' '{reading}'")
 }

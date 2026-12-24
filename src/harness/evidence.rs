@@ -1,13 +1,15 @@
 //! Keep only measured fields. Provider totals belong to the attempt once,
 //! even when Claude attributes parts of the work to several model keys.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use super::shape::Unseen;
 
 #[derive(Default, Deserialize, Serialize, PartialEq)]
 pub(super) struct Evidence {
@@ -242,7 +244,8 @@ impl Events {
         }
     }
 
-    pub(super) fn finish(self) -> Evidence {
+    /// The evidence, and the model calls the thread's journal shows.
+    pub(super) fn finish(self) -> (Evidence, Result<u64, Unseen>) {
         let mut seen = self.early;
         if let Some((_, reading)) = self.first {
             seen.thread.merge(reading.thread);
@@ -256,44 +259,54 @@ impl Events {
             }
         }
         if matches!(seen.thread, Observed::Ambiguous) {
-            return Evidence::default();
+            return (Evidence::default(), Err(Unseen::Thread));
         }
         let thread_id = seen.thread.value();
         if matches!(seen.turn, Observed::Ambiguous) {
-            return Evidence {
+            let evidence = Evidence {
                 thread_id,
                 ..Evidence::default()
             };
+            return (evidence, Err(Unseen::EarlierTurn));
         }
+        let mut calls = Err(Unseen::Thread);
         let mut turn_id = seen.turn.value();
         if let Some(thread) = &thread_id {
-            match journal(thread, turn_id.as_deref()) {
+            calls = match journal(thread, turn_id.as_deref()) {
                 Ok(Some(Context::Matched {
                     turn,
                     model,
                     effort,
                     resumed,
+                    calls,
                 })) => {
                     turn_id = Some(turn);
                     seen.model.merge(model);
                     seen.effort.merge(effort);
-                    if resumed {
-                        seen.usage = None;
+                    match calls {
+                        _ if resumed => {
+                            seen.usage = None;
+                            Err(Unseen::EarlierTurn)
+                        }
+                        0 => Err(Unseen::Totals),
+                        calls => Ok(calls),
                     }
                 }
                 Ok(Some(Context::Ambiguous)) => {
-                    return Evidence {
+                    let evidence = Evidence {
                         thread_id,
                         ..Evidence::default()
                     };
+                    return (evidence, Err(Unseen::EarlierTurn));
                 }
-                Ok(None) => {}
+                Ok(None) => Err(Unseen::Journal),
                 Err(e) => {
-                    super::diagnose(format_args!("could not read harness attempt journal: {e}"))
+                    super::diagnose(format_args!("could not read harness attempt journal: {e}"));
+                    Err(Unseen::JournalUnread(e))
                 }
-            }
+            };
         }
-        Evidence {
+        let evidence = Evidence {
             thread_id,
             turn_id,
             model: seen.model.value(),
@@ -301,7 +314,8 @@ impl Events {
             usage: seen.usage,
             total_cost_usd: seen.total_cost_usd,
             model_usage: seen.model_usage,
-        }
+        };
+        (evidence, calls)
     }
 }
 
@@ -312,6 +326,9 @@ enum Context {
         model: Observed,
         effort: Observed,
         resumed: bool,
+        /// The different running totals. Each model call moves the total once, and Codex can
+        /// write the same one again.
+        calls: u64,
     },
 }
 
@@ -363,6 +380,7 @@ fn context(
     let mut multiple = false;
     let mut model = Observed::default();
     let mut effort = Observed::default();
+    let mut totals = HashSet::new();
     let mut found = false;
     let mut verified = false;
     let mut bytes = Vec::new();
@@ -384,6 +402,12 @@ fn context(
         }
         let event: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let payload = &event["payload"];
+        if event["type"] == "event_msg" && payload["type"] == "token_count" {
+            let total = &payload["info"]["total_token_usage"];
+            if total.is_object() {
+                totals.insert(total.clone());
+            }
+        }
         let id = match event["type"].as_str() {
             Some("session_meta") => {
                 if payload["id"] != thread {
@@ -435,5 +459,6 @@ fn context(
         turn: turn.map_or(first, str::to_owned),
         model,
         effort,
+        calls: totals.len() as u64,
     }))
 }
