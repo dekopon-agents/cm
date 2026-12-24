@@ -4,8 +4,10 @@
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`, else
-`api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
-key (`cm key new`, `cm token mint`, `cm token renew`) and read
+`api = "<url>"` in the user's `config.toml` (below). It must be `https://`: `http://` is taken only
+to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`, and such an
+address is never reached through a proxy, whatever `HTTP_PROXY` or `ALL_PROXY` says. Tokens are
+minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file. It reads
 only `min_client` from `/health`, so an API whose answer this binary cannot otherwise read still
@@ -901,8 +903,10 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   included, and no later version has succeeded. A later tag the loop did not cut counts
   once every job in `jobs` passed for it;
 - as `stalled` when it has work to do and has stood at the same step, or on the same error, for two
-  hours. Settings or a journal the loop cannot read are such an error. A row still counting cards
-  has nothing to do.
+  hours. A `[release]` table the loop refuses is such an error, and so is a `release.json` that
+  does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
+  as a file that is not TOML, and a lanes file that does not read are only logged: they do not
+  start the two hours. A row still counting cards has nothing to do.
 
 Both are kept across a restart and a handoff to a newer cm.
 

@@ -72,7 +72,8 @@ pub fn hex(bytes: &[u8]) -> String {
 )]
 #[command(
     after_help = "The API's address is CM_API, else api in the user's cm config \
-(~/.config/cm/config.toml). A token is read, on every call, from \
+(~/.config/cm/config.toml): https://, or http:// to a loopback IP address such as 127.0.0.1. \
+A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
 the lane for a work command, --as for `cm card note` (default plan, admin with --answer), and otherwise \
 the scope \
