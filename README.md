@@ -857,6 +857,9 @@ cm run: merge: card-1 merged by cm as 1f0c…, with no agent: main's 9ab3… wit
 cm run: merge: card-2 goes to an agent: mergiraf 0.20.0 merged src/lib.rs and left a conflict in src/main.rs
 ```
 
+The log says `merged by cm` once the API has taken the submission. The card's note is written
+just before, so on a card that has both notes the last one holds.
+
 The Homebrew formula installs Mergiraf. Without `mergiraf` on the loop's `PATH`, the agent
 starts at once and the log says so.
 

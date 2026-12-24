@@ -26,6 +26,7 @@ const CHECKS: &str = r#"
 case "$*" in
 "api graphql "*)
     head=$(git ls-remote origin refs/heads/card/demo/card-1 | cut -f1)
+    if [ "${STALE:-}" ] && ! [ -e "$HOME/reads" ]; then MERGEABLE=CONFLICTING; fi
     printf '{"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":{"id":"P","state":"OPEN","mergeable":"%s","baseRefName":"main","headRefOid":"%s","isMergeQueueEnabled":true,"mergeCommit":null,"mergeQueueEntry":null,"timelineItems":{"nodes":[]}}}}}' "${MERGEABLE:-MERGEABLE}" "$head"
     exit 0 ;;
 "api repos/o/r/rules/branches/main --paginate --slurp")
@@ -42,12 +43,15 @@ case "$*" in
     if [ "$CHECKS" = none ]; then echo 'no checks reported on the branch' >&2; exit 1; fi
     echo "$CHECKS"
     exit 0 ;;
+"pr view "*title,body*) if [ "${UNREAD:-}" ] && ! [ -e "$HOME/told" ]; then echo 'not logged in' >&2; exit 1; fi ;;
 "pr edit "*) printf '%s\n' "$*" > "$HOME/edited"; exit 0 ;;
 esac
 "#;
 
 const PASSED: &str = r#"[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]"#;
 const FAILED: &str = r#"[{"name":"test","state":"FAILURE","bucket":"fail","link":"https://forge.example.invalid/o/r/actions/runs/5/job/6"}]"#;
+/// Two required jobs of one name, of which one has passed.
+const TWINS: &str = r#"[{"name":"test","state":"IN_PROGRESS","bucket":"pending","link":""},{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]"#;
 const RUNNING: &str = r#"[{"name":"test","state":"IN_PROGRESS","bucket":"pending","link":""}]"#;
 
 /// The agent: it starts from the accepted head with nothing of a try, and keeps both changes.
@@ -85,7 +89,7 @@ fn conflict() -> Vec<Value> {
 }
 
 /// The card with `history`, and claim notes an earlier claim left.
-fn seen(history: Vec<Value>, notes: &[String]) -> Option<Value> {
+pub(super) fn seen(history: Vec<Value>, notes: &[String]) -> Value {
     let role = json!({"kind": "work", "commits": [], "moves": 0, "pin": 1, "relies_on": [],
         "file": {"reference": "cmrn:demo:card/card-1@0", "hash": "00"}});
     let mut view = repositories::card_view("card-1", "merge", "work", role);
@@ -94,7 +98,7 @@ fn seen(history: Vec<Value>, notes: &[String]) -> Option<Value> {
         .iter()
         .map(|note| json!({"generation": 1, "note": note}))
         .collect();
-    Some(view)
+    view
 }
 
 fn scene(reviewed: &str, upstream: &str) -> Scene {
@@ -102,7 +106,7 @@ fn scene(reviewed: &str, upstream: &str) -> Scene {
     let bin = scene.rig.path("bin");
     tool(&bin, "mergiraf", MERGIRAF);
     tool(&bin, "gh", &format!("{CHECKS}\n{FORGE}"));
-    scene.view = seen(conflict(), &[]);
+    scene.view = Some(seen(conflict(), &[]));
     let out = Command::new("git")
         .current_dir(scene.rig.path("work"))
         .args(["merge-tree", "--write-tree", BRANCH, "main"])
@@ -147,7 +151,8 @@ fn cm_merges_two_functions_at_one_place_without_an_agent_even_while_main_moves()
         fs::write(work.join("lib.rs"), "fn rewritten() {}\n").unwrap();
         sh(&work, &["commit", "-qam", "rewrite"]);
         let on_checks = r#"git -C "$HOME/../work" push -q origin next:main"#;
-        let mut env = vec![];
+        // GitHub can still show the old conflict on the first read after the push.
+        let mut env = vec![("STALE", "yes")];
         if moves {
             env = vec![
                 ("ON_CHECKS", on_checks),
@@ -156,16 +161,17 @@ fn cm_merges_two_functions_at_one_place_without_an_agent_even_while_main_moves()
             ];
         }
         let attempt = merge(&scene, 1, "exit 1", &env);
-        let head = attempt.submitted()["head"].as_str().unwrap().to_owned();
+        let head = attempt.revision()["head"].as_str().unwrap().to_owned();
         assert_eq!(home(&scene, "ran"), None, "no agent starts");
         assert_eq!(scene.tip(), head);
         assert_eq!(
             show(&scene, &head),
             format!("{} {}", scene.accepted, scene.main)
         );
-        let merged = sh(&attempt.tree, &["show", "HEAD:lib.rs"]);
+        let origin = scene.rig.path("origin.git");
+        let merged = sh(&origin, &["show", &format!("{head}:lib.rs")]);
         assert_eq!(merged, "fn first() {}\nfn ours() {}\nfn theirs() {}");
-        let message = sh(&attempt.tree, &["show", "-s", "--format=%B", "HEAD"]);
+        let message = sh(&origin, &["show", "-s", "--format=%B", &head]);
         assert_eq!(message, "Merge main into this branch");
         let config = sh(&attempt.tree, &["config", "--list", "--show-origin"]);
         assert!(!config.contains("mergiraf"), "{config}");
@@ -229,6 +235,10 @@ fn a_merge_whose_checks_do_not_pass_goes_to_an_agent_in_the_same_claim() {
             "its required checks did not finish: waiting for test",
         ),
         (
+            vec![("CHECKS", TWINS), ("CM_SHIP_MINUTE_MS", "5")],
+            "its required checks did not finish: waiting for test",
+        ),
+        (
             vec![("CHECKS", "none"), ("MERGEABLE", "CONFLICTING")],
             "it conflicts with main again, so no check can run",
         ),
@@ -279,7 +289,7 @@ fn a_claim_after_an_unproved_merge_of_cms_starts_its_agent_from_the_accepted_hea
     let own = pushed(&first);
     assert_eq!(scene.tip(), own);
     let unproved = scene.view.clone();
-    scene.view = seen(conflict(), &first.notes);
+    scene.view = Some(seen(conflict(), &first.notes));
     let second = merge(&scene, 2, AGENT, &[]);
     submits_over(&scene, &second, &own);
     told_apart(
@@ -301,11 +311,11 @@ printf '{"summary":"Resolve the conflict"}' > .cm/result.json
 fn a_review_fix_of_cms_submitted_merge_goes_on_from_it() {
     let mut scene = scene(OURS, THEIRS);
     let first = merge(&scene, 1, "exit 1", &[]);
-    let own = first.submitted()["head"].as_str().unwrap().to_owned();
+    let own = first.revision()["head"].as_str().unwrap().to_owned();
     let mut history = conflict();
     history.push(submission(6, &own));
     history.push(verdict(7, "review", "fix", "a finding"));
-    scene.view = seen(history, &first.notes);
+    scene.view = Some(seen(history, &first.notes));
     let script = r#"
 set -eu
 test "$(git rev-parse HEAD)" = "$PREVIOUS"
@@ -323,7 +333,7 @@ fn only_a_conflict_is_tried() {
     let mut scene = scene(OURS, THEIRS);
     let mut history = conflict();
     history.push(verdict(9, "ship", "conflict", broken));
-    scene.view = seen(history, &[]);
+    scene.view = Some(seen(history, &[]));
     let attempt = merge(&scene, 1, AGENT, &[]);
     attempt.submitted();
     assert_eq!(home(&scene, "mergiraf.log"), None);
@@ -367,4 +377,101 @@ fn a_card_cancelled_while_its_checks_run_starts_no_agent_and_reports_nothing() {
     assert!(attempt.reports.is_empty(), "{}", attempt.log);
     assert_eq!(home(&scene, "ran"), None);
     assert!(attempt.said.is_empty(), "{:?}", attempt.said);
+}
+
+/// Every commit origin holds that has a file at its root's `.cm/`.
+fn leaked(scene: &Scene) -> String {
+    let origin = scene.rig.path("origin.git");
+    sh(
+        &origin,
+        &["log", "--all", "--full-history", "--format=%H", "--", ".cm"],
+    )
+}
+
+/// A `.gitignore` on main that shows every folder, which outranks `info/exclude`.
+fn shows_every_folder(scene: &mut Scene) {
+    let work = scene.rig.path("work");
+    scene.main = commit(&work, &[(".gitignore", "!*/\n!.cm\n!.cm/**\n")], "show all");
+}
+
+#[test]
+fn no_push_takes_the_claims_own_files_when_mains_gitignore_shows_them() {
+    let adds_all = AGENT.replace("git add lib.rs", "git add --all\ntouch left");
+    for (ours, theirs, checks, agent) in [
+        (OURS, THEIRS, PASSED, false),
+        (OURS, THEIRS, FAILED, true),
+        ("fn mine() {}\n", "fn yours() {}\n", PASSED, true),
+    ] {
+        let mut scene = scene(ours, theirs);
+        shows_every_folder(&mut scene);
+        let attempt = merge(&scene, 1, &adds_all, &[("CHECKS", checks)]);
+        let head = attempt.revision()["head"].as_str().unwrap().to_owned();
+        assert_eq!(scene.tip(), head);
+        assert_eq!(leaked(&scene), "", "{}", attempt.log);
+        assert_eq!(home(&scene, "ran").is_some(), agent, "{}", attempt.log);
+        if !agent {
+            assert_eq!(head, pushed(&attempt), "cm's merge and nothing on top");
+        }
+    }
+}
+
+#[test]
+fn a_commit_that_forces_the_claims_own_files_in_is_never_pushed() {
+    let scene = scene("fn mine() {}\n", "fn yours() {}\n");
+    let forces = AGENT.replace("git add lib.rs", "git add --force lib.rs .cm/claim.json");
+    let attempt = merge(&scene, 1, &forces, &[]);
+    let reason = attempt.report("/release")["reason"].to_string();
+    assert!(reason.contains("holds the claim's own files"), "{reason}");
+    assert_eq!(scene.tip(), scene.accepted);
+}
+
+/// The checks are read by the pull request's number: another head's say nothing of cm's.
+#[test]
+fn checks_that_pass_on_another_head_do_not_submit_cms_merge() {
+    let scene = scene(OURS, THEIRS);
+    let moves = r#"
+if [ $(wc -l < "$HOME/reads") -ge 3 ]; then
+    cd "$HOME/../work"
+    git fetch -q origin card/demo/card-1
+    git push -q origin "$(git commit-tree -p FETCH_HEAD -m other 'FETCH_HEAD^{tree}'):refs/heads/card/demo/card-1"
+fi"#;
+    let attempt = merge(&scene, 1, AGENT, &[("ON_CHECKS", moves)]);
+    let own = pushed(&attempt);
+    let said = told_apart(&attempt, &format!("goes to an agent: cm's merge {own} of "));
+    assert!(said.contains("the branch moved: "), "{said}");
+    // The other commit is someone's, so the agent's merge is not pushed over it.
+    attempt.report("/release");
+    assert_eq!(show(&scene, &scene.tip()), own);
+}
+
+#[test]
+fn a_card_that_cannot_be_read_is_given_back_when_its_branch_may_hold_cms_merge() {
+    let scene = scene(OURS, THEIRS);
+    let kills = [("ON_CHECKS", r#"kill -KILL "$PPID""#)];
+    let own = pushed(&merge(&scene, 1, "exit 1", &kills));
+    let second = merge(&scene, 2, AGENT, &[("CARD", "unread")]);
+    second.report("/release");
+    assert_eq!(home(&scene, "ran"), None, "no agent goes on from {own}");
+    assert_eq!(scene.tip(), own);
+}
+
+#[test]
+fn a_refused_submission_is_not_logged_as_merged_by_cm() {
+    let scene = scene(OURS, THEIRS);
+    let attempt = merge(&scene, 1, "exit 1", &[("REFUSE", "yes")]);
+    attempt.report("/result");
+    assert!(attempt.said.is_empty(), "{:?}", attempt.said);
+}
+
+#[test]
+fn a_pull_request_that_cannot_be_read_goes_to_an_agent_before_any_push() {
+    let scene = scene(OURS, THEIRS);
+    let attempt = merge(&scene, 1, AGENT, &[("UNREAD", "yes")]);
+    let head = attempt.submitted()["head"].as_str().unwrap().to_owned();
+    assert_eq!(
+        show(&scene, &head),
+        format!("{} {}", scene.accepted, scene.main)
+    );
+    let said = told_apart(&attempt, "goes to an agent: cm could not try mergiraf: ");
+    assert!(said.contains("not logged in"), "{said}");
 }

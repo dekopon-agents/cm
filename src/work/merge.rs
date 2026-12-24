@@ -22,6 +22,7 @@ use crate::run::{CONFLICT, MINUTES, Merged, commit_tree, merged_with, minute};
 use crate::setup;
 use crate::spawn::{Class, Mode, Spec};
 use crate::worktree::{self, ClaimFile, Place};
+use std::collections::BTreeSet;
 
 const MERGIRAF: &str = "mergiraf";
 const DRIVER: &str =
@@ -32,10 +33,21 @@ const MESSAGE: &str = "Merge main into this branch";
 /// with no submission of it knows that no agent made it.
 const PUSHING: &str = "pushing cm's merge ";
 const SECTION: &str = "## Merge with main";
+/// How many minutes the reads before the push are tried again: the agent needs the rest.
+const READS: u32 = 2;
+
+/// What a push does with cm's own merge.
+#[derive(Clone, Copy)]
+pub(super) enum Own<'a> {
+    /// Submits that commit itself, whatever the checkout holds.
+    Submits(&'a Oid),
+    /// The agent's merge is submitted, over this one if the branch holds it.
+    Behind(&'a Oid),
+}
 
 pub(super) enum Tried {
-    /// cm's merge passed its checks: what to submit.
-    Submits(Box<Ready>, SubmitArgs),
+    /// cm's merge passed its checks: what to submit, and the loop's line once that is sent.
+    Submits(Box<Ready>, SubmitArgs, String),
     Agent(Agent),
     Cancelled,
 }
@@ -184,8 +196,8 @@ fn failed(merge: Option<Merge>) -> impl FnOnce(Pushing) -> Ended {
     }
 }
 
-/// Tries a merge claim's conflict before its agent starts. Only a checkout that could not be
-/// put back at the accepted head is an error.
+/// Tries a merge claim's conflict before its agent starts. An error leaves the checkout at a
+/// merge nobody could say is the agent's to go on from, so the claim is given back.
 pub(super) async fn tried(
     held: &Held,
     bounds: Bounds<'_>,
@@ -211,11 +223,13 @@ pub(super) async fn tried(
         Ok(_) => match own(held, (dir, file), target, &accepted, bounds).await {
             Ok((merge, ready, args)) => {
                 let line = format!("merged by cm as {}, with no agent: {merge}", merge.commit);
-                said(held, file, status, &line, true).await;
-                return Ok(Tried::Submits(Box::new(ready), args));
+                noted(held, file, &line).await;
+                return Ok(Tried::Submits(Box::new(ready), args, line));
             }
             Err(ended) => ended,
         },
+        // The branch's tip may be cm's own unproved merge.
+        Err(error) if *tip != accepted => return Err(error),
         Err(error) => {
             eprintln!(
                 "cm work: {}: cannot read why it conflicts: {error}",
@@ -228,26 +242,23 @@ pub(super) async fn tried(
         Ended::Cancelled => return Ok(Tried::Cancelled),
         Ended::Left(left) => left,
     };
-    worktree::put_back(dir, &target.branch, &accepted)?;
+    if let Left::Earlier(_) = *left {
+        let to = ["checkout", "--quiet", "-B", &target.branch];
+        git(dir, &[&to[..], &[accepted.as_str()]].concat())?;
+    }
     let line = format!("goes to an agent: {left}");
-    said(
-        held,
-        file,
-        status,
-        &line,
-        !matches!(*left, Left::Missing(_)),
-    )
-    .await;
+    logged(&file.card, status, &line);
+    if !matches!(*left, Left::Missing(_)) {
+        noted(held, file, &line).await;
+    }
     Ok(Tried::Agent(Agent {
         merge: left.merge().cloned(),
         told: left.told(),
     }))
 }
 
-/// One line on who merges the card, for the loop's log, and with `noted` for the card's
-/// history. Neither can stop the merge.
-async fn said(held: &Held, file: &ClaimFile, status: Option<&Path>, line: &str, noted: bool) {
-    let card = &file.card;
+/// One line on who merges the card, for the loop's log. It cannot stop the merge.
+pub(super) fn logged(card: &str, status: Option<&Path>, line: &str) {
     eprintln!("cm work: {card} {line}");
     if let Some(status) = status {
         let path = setup::merge_line(status);
@@ -255,7 +266,12 @@ async fn said(held: &Held, file: &ClaimFile, status: Option<&Path>, line: &str, 
             eprintln!("cm work: {card}: cannot leave the loop its line: {error}");
         }
     }
-    if noted && let Err(error) = held.add_note(line.to_owned()).await {
+}
+
+/// The same line for the card's history, which cannot stop the merge either.
+async fn noted(held: &Held, file: &ClaimFile, line: &str) {
+    if let Err(error) = held.add_note(line.to_owned()).await {
+        let card = &file.card;
         eprintln!("cm work: {card}: could not leave the merge's note: {error}");
     }
 }
@@ -288,7 +304,8 @@ fn unsubmitted(view: &CardView, tip: &Oid) -> bool {
         })
 }
 
-/// cm's own merge: made, pushed, and passed by the pull request's required checks.
+/// cm's own merge: made, pushed, and passed by the pull request's required checks. The
+/// checkout stays at the accepted head.
 async fn own(
     held: &Held,
     (dir, file): (&Path, &ClaimFile),
@@ -303,7 +320,12 @@ async fn own(
         let merged = alone.into_iter().filter(|f| !left.contains(f)).collect();
         return Err(Left::Conflict { by, merged, left }.into());
     }
-    let (title, body) = bounds
+    let soon = crate::tokens::now() + (minute() * READS).as_secs();
+    let brief = Bounds {
+        until: Some(bounds.until.map_or(soon, |end| end.min(soon))),
+        ..bounds
+    };
+    let (title, body) = brief
         .reread(|| worktree::described(dir, target))
         .await
         .map_err(failed(None))?;
@@ -326,12 +348,11 @@ async fn own(
     if let Err(error) = held.add_note(note).await {
         return Err(unmade(error));
     }
-    let onto = ["merge", "--quiet", "--ff-only", merge.commit.as_str()];
-    let pushed = match git(dir, &onto) {
-        Ok(_) => prepared(held, &args, None, bounds).await,
-        Err(error) => Err(error.into()),
+    let brief = Bounds {
+        own: Some(Own::Submits(&merge.commit)),
+        ..brief
     };
-    let ready = match pushed {
+    let ready = match prepared(held, &args, None, brief).await {
         Ok(ready) => ready,
         Err(stopped) => return Err(failed(Some(merge))(stopped)),
     };
@@ -407,13 +428,21 @@ async fn checked(
     };
     let minute = minute();
     let deadline = Instant::now() + minute * MINUTES;
+    let mut stuck = false;
     loop {
         let look = look(&forge, head);
         bounds.uncancelled()?;
+        // Just after the push, GitHub can still show the conflict the push ended.
+        let again = std::mem::replace(&mut stuck, matches!(look, Ok(Look::Unrunnable)));
         let waiting = match look {
+            Ok(Look::Unrunnable) if again => return Ok(Some(Unpassed::Unrunnable)),
+            Ok(Look::Unrunnable) => Unpassed::Unrunnable.to_string(),
             Ok(Look::Passed) => return Ok(None),
             Ok(Look::Unpassed(why)) => return Ok(Some(why)),
-            Ok(Look::Waiting(names)) => format!("waiting for {}", names.join(", ")),
+            Ok(Look::Waiting(names)) => {
+                let names: Vec<_> = names.into_iter().collect();
+                format!("waiting for {}", names.join(", "))
+            }
             Err(Failed::Other(why)) => why,
             Err(auth @ Failed::Auth(_)) => return Err(Error::Input(auth.to_string()).into()),
         };
@@ -429,44 +458,69 @@ async fn checked(
 enum Look {
     Passed,
     /// The required checks that are running or have yet to report.
-    Waiting(Vec<String>),
+    Waiting(BTreeSet<String>),
+    /// It conflicts, and GitHub has started nothing on it.
+    Unrunnable,
     Unpassed(Unpassed),
 }
 
-/// One read of the pull request and its required checks.
+/// One read of the pull request and its required checks. The checks are read by the pull
+/// request's number, so what they decide counts only if it is still at `head` after them.
 fn look(forge: &Forge<'_>, head: &Oid) -> Result<Look, Failed> {
-    let pull = forge.pull()?;
-    if pull.state != State::Open || pull.head_ref_oid != head.as_str() {
-        return Ok(Look::Unpassed(Unpassed::Moved(pull.described())));
-    }
-    // The rules name a check before it reports: a head just pushed shows none.
-    let mut waiting = forge.required_checks(&pull)?;
-    let checks = forge.checks()?;
-    let failed: Vec<String> = (checks.iter())
-        .filter(|c| matches!(c.bucket.as_str(), "fail" | "cancel"))
-        .map(|c| match c.link.as_str() {
-            "" => format!("{} {}", c.name, c.state),
-            link => format!("{} {} at {link}", c.name, c.state),
+    let at_head = || {
+        let pull = forge.pull()?;
+        let moved = pull.state != State::Open || pull.head_ref_oid != head.as_str();
+        Ok::<_, Failed>(match moved {
+            true => Err(Look::Unpassed(Unpassed::Moved(pull.described()))),
+            false => Ok(pull),
         })
-        .collect();
+    };
+    let pull = match at_head()? {
+        Ok(pull) => pull,
+        Err(moved) => return Ok(moved),
+    };
+    // The rules name a check before it reports: a head just pushed shows none.
+    let required = forge.required_checks(&pull)?;
+    let checks = forge.checks()?;
+    let unreported = checks.is_empty();
+    let mut missing = required.clone();
+    // Two jobs can share a name, so one that passed says nothing of one still running.
+    let mut pending = BTreeSet::new();
+    let mut failed = Vec::new();
+    for check in checks {
+        missing.remove(&check.name);
+        match check.bucket.as_str() {
+            "pending" => {
+                pending.insert(check.name);
+            }
+            "fail" | "cancel" => failed.push(match check.link.as_str() {
+                "" => format!("{} {}", check.name, check.state),
+                link => format!("{} {} at {link}", check.name, check.state),
+            }),
+            _ => {}
+        }
+    }
+    missing.append(&mut pending);
+    if failed.is_empty() && !missing.is_empty() {
+        // GitHub starts no run on a pull request that conflicts. One already started goes on.
+        let stuck = unreported && pull.mergeable == Mergeable::Conflicting;
+        return Ok(match stuck && forge.runs(head)?.is_empty() {
+            true => Look::Unrunnable,
+            false => Look::Waiting(missing),
+        });
+    }
+    let pull = match at_head()? {
+        Ok(pull) => pull,
+        Err(moved) => return Ok(moved),
+    };
     if !failed.is_empty() {
         return Ok(Look::Unpassed(Unpassed::Failed(failed)));
     }
-    let unreported = checks.is_empty();
-    for check in checks {
-        match check.bucket.as_str() {
-            "pending" => waiting.insert(check.name),
-            _ => waiting.remove(&check.name),
-        };
-    }
-    if waiting.is_empty() {
-        return Ok(Look::Passed);
-    }
-    // GitHub starts no run on a pull request that conflicts. One already started goes on.
-    if unreported && pull.mergeable == Mergeable::Conflicting && forge.runs(head)?.is_empty() {
-        return Ok(Look::Unpassed(Unpassed::Unrunnable));
-    }
-    Ok(Look::Waiting(waiting.into_iter().collect()))
+    let now = forge.required_checks(&pull)?;
+    Ok(match now == required {
+        true => Look::Passed,
+        false => Look::Waiting(now),
+    })
 }
 
 /// The agent's merge at `HEAD` with cm's own behind it as a second parent, its files unchanged,

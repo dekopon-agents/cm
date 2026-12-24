@@ -1795,8 +1795,8 @@ type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 struct Bounds<'a> {
     /// Where a merge card's branch stood when its clone was made.
     merge_tip: Option<&'a Oid>,
-    /// cm's own merge, which the branch may hold though its agent merges the card after all.
-    tried: Option<&'a Oid>,
+    /// cm's own merge of a merge card, once it has made one.
+    own: Option<merge::Own<'a>>,
     /// When the reads before the push are no longer tried again. With none they are made once.
     until: Option<u64>,
     /// The file the loop makes once the card is cancelled.
@@ -1890,8 +1890,13 @@ async fn worked(
             if merge.is_some() {
                 repo.confirm_merge_on_origin(dir)?;
             }
-            worktree::commit_all(dir, summary)?;
-            let head = file.head(dir)?;
+            let mut head = match bounds.own {
+                Some(merge::Own::Submits(own)) => own.clone(),
+                Some(merge::Own::Behind(_)) | None => {
+                    worktree::commit_all(dir, summary)?;
+                    file.head(dir)?
+                }
+            };
             let tip = bounds.reread(|| crate::git::main_tip(dir)).await?;
             if let Some((accepted, _)) = merge
                 && !worktree::merge_history(dir, accepted, &head, &tip)?
@@ -1902,8 +1907,7 @@ async fn worked(
                 .into());
             }
             let mut start = merge.map(|(_, start)| start);
-            let mut head = head;
-            if let Some(tried) = bounds.tried.filter(|_| merge.is_some())
+            if let Some(merge::Own::Behind(tried)) = bounds.own
                 && bounds.reread(|| crate::git::remote_tip(dir, name)).await? == *tried
             {
                 head = merge::joined(dir, &head, tried)?;
@@ -1923,6 +1927,7 @@ async fn worked(
                 ))
                 .into());
             }
+            worktree::unleaked(dir, &tip, &head)?;
             // `reread` has just looked for a cancellation, so the push needs no look of its own.
             worktree::push_to(dir, &repo, name, &head, start)?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
@@ -2059,6 +2064,7 @@ fn push_to_main(
                 ))
             })?;
         }
+        worktree::unleaked(dir, &tip, &head)?;
         bounds.uncancelled()?;
         match crate::git::push_main(dir, &head) {
             Ok(crate::git::Pushed::Landed) => return Ok(head),
@@ -2868,7 +2874,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
     let mut bounds = Bounds {
         merge_tip: merge_tip.as_ref(),
-        tried: None,
+        own: None,
         // The harness is cut at the same time, so what is left is for the report.
         until: lease_until.map(|end| end.saturating_sub(harness::LEFT)),
         cancellation: cancellation.as_deref(),
@@ -2878,14 +2884,17 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let tried;
     if merging {
         match merge::tried(&held, bounds, worker.setup_status.as_deref()).await {
-            Ok(merge::Tried::Submits(ready, args)) => {
+            Ok(merge::Tried::Submits(ready, args, line)) => {
                 let written = sent(&held, *ready, &args, Error::unfinal).await?;
+                if let Held::Worktree { file, .. } = &held {
+                    merge::logged(&file.card, worker.setup_status.as_deref(), &line);
+                }
                 return ctx.answer(&written);
             }
             Ok(merge::Tried::Agent(agent)) => {
                 change = agent.told;
                 tried = agent.merge;
-                bounds.tried = tried.as_ref();
+                bounds.own = tried.as_ref().map(merge::Own::Behind);
             }
             Ok(merge::Tried::Cancelled) => {
                 left_alone();

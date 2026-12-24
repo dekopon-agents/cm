@@ -41,7 +41,7 @@ pub(super) struct Scene {
     pub(super) rig: Rig,
     pub(super) accepted: String,
     pub(super) main: String,
-    /// What the API shows of the card. With none, it has no such route.
+    /// What the API shows of the card. With none, a card with no history.
     pub(super) view: Option<Value>,
 }
 
@@ -61,12 +61,18 @@ impl Attempt {
         self.reports[0].json()
     }
 
+    /// What the clone's own `HEAD`, the agent's work, was submitted as.
     pub(super) fn submitted(&self) -> Value {
+        let revision = self.revision();
+        assert_eq!(revision["head"], sh(&self.tree, &["rev-parse", "HEAD"]));
+        revision
+    }
+
+    pub(super) fn revision(&self) -> Value {
         let body = self.report("/result");
         assert_eq!(body["kind"], "submission");
         let revision = &body["revision"];
         assert_eq!(revision["pull"], "https://forge.example.invalid/o/r/pull/1");
-        assert_eq!(revision["head"], sh(&self.tree, &["rev-parse", "HEAD"]));
         revision.clone()
     }
 }
@@ -143,7 +149,10 @@ impl Scene {
         let mut claim = repositories::reply("card-1", "work", Some(target), None);
         claim["generation"] = json!(generation);
         let root = rig.path(&format!("trees/{lane_name}"));
-        let view = self.view.clone();
+        let view = (self.view.clone()).unwrap_or_else(|| mergiraf::seen(Vec::new(), &[]));
+        let merges = lane_name == "merge";
+        let unread = env.contains(&("CARD", "unread"));
+        let refuse = env.contains(&("REFUSE", "yes"));
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/claims") {
                 let body = req.json();
@@ -156,9 +165,10 @@ impl Scene {
                 let noted = json!({"repeated": false, "receipt": receipt, "opened": []});
                 return (200, noted.to_string());
             }
-            if let Some(view) = &view
-                && req.path.ends_with("/cards/card-1")
-            {
+            if refuse && req.path.ends_with("/result") {
+                return (409, problem("claim_closed", "the claim is closed"));
+            }
+            if merges && !unread && req.path.ends_with("/cards/card-1") {
                 return (200, view.to_string());
             }
             service.answer(req)
