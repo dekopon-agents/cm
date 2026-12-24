@@ -554,9 +554,10 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
-When the queue drops a pull request because a required check timed out or was cancelled,
-and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
-both.
+When the queue drops a pull request because a required check failed, timed out or was
+cancelled, and it doesn't conflict with its base, ship puts the same reviewed head in once
+more, and the card's note names the checks and where they ran. If a check fails after that,
+ship ends in a conflict that names it. Any other second drop asks, naming both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
