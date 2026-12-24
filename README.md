@@ -161,30 +161,6 @@ and sends the table all the same. The API refuses to drop a lane that still hold
 (`lane_holds_cards`): move its planned cards with `cm card edit --lane` and let the others finish.
 A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 
-## Why a card changed
-
-`cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none.
-
-```sh
-cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
-cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
-```
-
-`cm card show --card <card>` prints each write that changed the card, oldest first: when, who,
-the states on each side, the counters it moved and why. Then it prints each lane the card went
-down and why. The heading names the event the record starts from. Earlier writes are only in
-the `history` that `--json` prints. From a longer list:
-
-```text
-transitions, recorded from event 2 (earlier writes are only in the history):
-2026-12-01 09:05 UTC review verdict by card-9~review~1: submitted → planned, rounds 0→1: review fix (card-9~review~1) [edges] An empty list panics.
-2026-12-01 10:40 UTC ship verdict by card-9~ship~2: submitted → shipped: ship accept (card-9~ship~2)
-lanes:
-2026-12-01 08:00 UTC plan docs: create
-2026-12-01 08:10 UTC plan build: it needs the build lane's model
-```
-
 ## What a card still needs
 
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
@@ -347,10 +323,12 @@ script in the table. New and renewed tokens last 24 hours. The loop skips `owner
 script. IDs are compared without regard to ASCII case.
 
 The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
-model and effort. The runner settings map each harness to its command and each lane to its fallback
-origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
-`adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
-on the origin's `main` grants direct commits for the claim's target repository.
+model and effort. A `claude-print` kit, its `also` engines included, names each model by its
+full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
+can change without an edit. The runner settings map each harness to its command and each lane
+to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`.
+For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
+`.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
 Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
 The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
@@ -375,6 +353,9 @@ ceiling = 6
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
 "owner/card-files" = "/path/to/card-files.git"
@@ -389,6 +370,11 @@ ceiling = 2
 checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
+
+`[prices]` needs a row for every model a model lane's kit names, `also` engines and Claude
+models included, in US dollars per million tokens. The loop reports a lane without one as a
+fault, `model example-model has no [prices] row`, and starts nothing on it until a pass finds
+the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
 Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, a
 `[repositories]` table or both. In the example, the checkout serves `owner/repository`
@@ -483,9 +469,7 @@ for authentication. Mapped origins and lane fallbacks must omit inline credentia
 `worktrees` and `logs` directories can be relative to the runner's working directory.
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
-that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
-starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
-watcher, a `git fsmonitor--daemon` that can outlive its session.
+that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
 To give a Claude lane more than one account, list them in `profiles`, first choice first, in
 place of `profile`:
@@ -634,11 +618,6 @@ the child's create event because the review needs the successor's card file in t
 it must match the registered commit. A `resume` or a lane bug's result still defaults to
 the worktree's `HEAD`.
 
-A `resume` or `replace` says why in one line: `reason` in a worker's `.cm/result.json`,
-`--reason` with `cm bug-result`, or `--summary` with `cm answer`, which also keeps it as a
-claim note. A worker's `resume` or `replace` without one gives the claim back. A lane bug's
-result has none.
-
 For a `replace` review the worker clones the repository the top-level `ledger` setting names.
 `ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
 origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
@@ -698,8 +677,9 @@ tags and pull request heads, so a squash merge can leave proof of publication
 even after the branch is deleted. Remote-tracking refs alone prove nothing.
 The same cleanup applies to individual clones in an adjudicator session. Session
 notes and records stay. Ship clones and hand-launched workers are exempt.
-Cleanup stops between clones once it has taken 30 seconds of a pass, and the next pass goes on
-with the clones it did not reach, so old clones or a slow origin don't hold up starts.
+A pass clears every clone's scratch before it removes the first clone. Cleanup stops between
+clones once it has taken 30 seconds of a pass, and the next pass goes on with the clones it did
+not reach, so old clones or a slow origin don't hold up starts.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
@@ -999,7 +979,8 @@ Codex includes cache hits and writes in its input count. cm subtracts both befor
 applying the input rate and prices hits, writes and output at their own rates.
 If hits and writes together exceed input, or usage or a price is missing, the cost
 is unknown. Claude reports uncached input separately. The file keeps each harness's
-original input count. Changing prices affects future launches only.
+original input count. Changing prices affects future launches only. The loop starts no lane
+whose kit names a model without a row, but a Claude run's cost is still the one Claude reports.
 
 ### Reconciling harness attempts
 
@@ -1108,28 +1089,6 @@ the pull request's merge, including waiting. Lines changed are additions plus
 deletions. Review returns count review verdicts requesting a fix. If another
 card submitted the same pull request first, its name appears beside the total
 so you can look up its work separately.
-
-### A child card's file
-
-`cm child` registers a card under a bug or carding card's claim. Without `--at` it publishes the
-card's file itself, so the worker commits and pushes nothing:
-
-```sh
-cm child --worktree . --launch "$launch" --on build --file cards/rain/topic-2.md --front
-```
-
-cm reads the file once, commits those bytes alone on the fetched tip of origin's main, pushes
-without force, and registers the child at that commit. The checkout the file is in may be
-detached or a second clone. It does not move, and nothing else changed in it is published. If main
-moved, cm pushes once more. If it moved again, nothing is registered: run the command again.
-
-Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
-`<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
-lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
-
-If the push lands and the registration doesn't, cm prints the commit. Run the command again with
-`--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
-a file on main is never edited. `--at` registers any file a commit on origin's main holds.
 
 ### A card line refused twice
 
@@ -1327,13 +1286,15 @@ sessions = "/path/to/adjudicate"
 
 [adjudicate.epochs.example]
 harness = "claude-print"
-model = "opus"
+model = "claude-opus-5-6"
 effort = "high"
 profile = "example"
 ```
 
 A `claude-print` kit takes `profiles`, in order of preference, in place of `profile`, as a lane
-does.
+does. As in a lane table, it names its model by full ID, and every kit's model needs a
+`[prices]` row. Otherwise the loop says what is wrong and starts no adjudicator for the epoch,
+while the lanes go on.
 
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.

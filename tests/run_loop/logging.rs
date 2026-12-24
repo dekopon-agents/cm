@@ -14,7 +14,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
         rig.lane_table(
             &[
                 ("build", "codex-exec", "model-a", "high"),
-                ("review", "claude-print", "model-b", "low"),
+                ("review", "claude-print", "claude-model-b", "low"),
                 ("full", "codex-exec", "model-a", "high"),
             ],
             &[],
@@ -187,7 +187,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
 fn trace_leaves_the_packet_and_harness_output_in_the_launch_log() {
     let rig = Rig::new();
     rig.settings(&format!(
-        "[harnesses]\ncodex-exec = ['harness', 'private-prompt']\n{}",
+        "[harnesses]\ncodex-exec = ['harness', 'private-prompt']\n{PRICES}{}",
         rig.lane_settings("build", "")
     ));
     tool(

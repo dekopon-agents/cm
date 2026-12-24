@@ -22,12 +22,20 @@ enum Stage {
     Finished,
 }
 
+/// Every clone's scratch goes before the first clone is deleted. Deleting asks origin, so a
+/// backlog of finished clones would otherwise hold back the space that new exits leave.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Scratch,
+    Delete,
+}
+
 /// What the loop remembers between passes.
 #[derive(Default)]
 pub(super) struct Progress {
     stages: BTreeMap<PathBuf, Stage>,
     /// Clones already visited in a round that ran out of time. The next pass starts with the others.
-    visited: BTreeSet<PathBuf>,
+    visited: BTreeSet<(Step, PathBuf)>,
 }
 
 enum Owner<'a> {
@@ -42,6 +50,7 @@ struct Sweep<'a> {
     interrupt: &'a mut Interrupt,
     progress: &'a mut Progress,
     began: Instant,
+    step: Step,
 }
 
 impl Pass<'_> {
@@ -59,42 +68,46 @@ impl Pass<'_> {
             interrupt: self.interrupt,
             progress: self.cleanup,
             began: Instant::now(),
+            step: Step::Scratch,
         };
-        for (lane, launch, card) in self.history.claimed_starts(claims) {
-            if sweep.over() {
-                return;
-            }
-            let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
-                continue;
-            };
-            let dir = root.join(launch.as_str());
-            if same(lane, SHIP) || sweep.skips(&dir) {
-                continue;
-            }
-            let locks = match self.history.lock_logs(lane, launch) {
-                Ok(locks) => locks,
-                Err(error) => {
-                    tracing::info!(%launch, "cm run: cannot lock launch logs: {error}");
+        for step in [Step::Scratch, Step::Delete] {
+            sweep.step = step;
+            for (lane, launch, card) in self.history.claimed_starts(claims) {
+                if sweep.over() {
+                    return;
+                }
+                let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
+                    continue;
+                };
+                let dir = root.join(launch.as_str());
+                if same(lane, SHIP) || sweep.skips(&dir) {
                     continue;
                 }
+                let locks = match self.history.lock_logs(lane, launch) {
+                    Ok(locks) => locks,
+                    Err(error) => {
+                        tracing::info!(%launch, "cm run: cannot lock launch logs: {error}");
+                        continue;
+                    }
+                };
+                if !locks.is_empty() {
+                    sweep
+                        .visit(&dir, card, Owner::Worker { lane, launch })
+                        .await;
+                }
+            }
+            let table = config.runner.adjudicate.as_ref();
+            let sessions = match table.map_or(Ok(Vec::new()), |table| table.sessions(epoch)) {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    tracing::info!("cm run: cannot find adjudicator sessions: {error}");
+                    Vec::new()
+                }
             };
-            if !locks.is_empty() {
-                sweep
-                    .visit(&dir, card, Owner::Worker { lane, launch })
-                    .await;
-            }
-        }
-        let table = config.runner.adjudicate.as_ref();
-        let sessions = match table.map_or(Ok(Vec::new()), |table| table.sessions(epoch)) {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                tracing::info!("cm run: cannot find adjudicator sessions: {error}");
-                Vec::new()
-            }
-        };
-        for (dir, log, card) in sessions {
-            if let Err(error) = sweep.session(&dir, &log, &card).await {
-                tracing::info!("cm run: keeping session {}: {error}", dir.display());
+            for (dir, log, card) in sessions {
+                if let Err(error) = sweep.session(&dir, &log, &card).await {
+                    tracing::info!("cm run: keeping session {}: {error}", dir.display());
+                }
             }
         }
         if !sweep.over() {
@@ -109,8 +122,13 @@ impl Sweep<'_> {
     }
 
     fn skips(&self, dir: &Path) -> bool {
-        matches!(self.progress.stages.get(dir), Some(Stage::Finished))
-            || self.progress.visited.contains(dir)
+        let done = match self.progress.stages.get(dir) {
+            Some(Stage::Finished) => true,
+            Some(Stage::WaitingForCard) => self.step == Step::Scratch,
+            // Scratch comes first: a clone it could not clear is not deleted either.
+            None => self.step == Step::Delete,
+        };
+        done || self.progress.visited.contains(&(self.step, dir.to_owned()))
     }
 
     async fn session(&mut self, dir: &Path, log: &Path, card: &str) -> Result<(), Error> {
@@ -144,7 +162,7 @@ impl Sweep<'_> {
         if self.skips(dir) {
             return;
         }
-        self.progress.visited.insert(dir.to_owned());
+        self.progress.visited.insert((self.step, dir.to_owned()));
         if let Err(error) = self.clear(dir, card, owner).await {
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
         }
@@ -177,7 +195,7 @@ impl Sweep<'_> {
         if !owned()? || self.interrupt.wait(Duration::ZERO).await {
             return Ok(());
         }
-        if !self.progress.stages.contains_key(dir) {
+        if self.step == Step::Scratch {
             git::top(dir)?;
             let kept = kept(dir)?;
             if self.interrupt.wait(Duration::ZERO).await || !owned()? {
@@ -186,6 +204,7 @@ impl Sweep<'_> {
             git::clean_ignored(dir, &kept.checkouts, &kept.rules)?;
             let stages = &mut self.progress.stages;
             stages.insert(dir.to_owned(), Stage::WaitingForCard);
+            return Ok(());
         }
         let finished = match self.finished.entry(card.to_ascii_lowercase()) {
             Entry::Occupied(entry) => *entry.get(),

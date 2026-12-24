@@ -523,6 +523,11 @@ sessions = "sessions"
 harness = "codex-exec"
 model = "model-j"
 effort = "medium"
+[prices.model-j]
+input = 2
+cached_input = 0
+cache_write = 0
+output = 0
 [release]
 repository = "o/r"
 every = 1

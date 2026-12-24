@@ -1180,6 +1180,11 @@ impl Settings {
         }
     }
 
+    /// What to say when `model` has no `[prices]` row.
+    fn unpriced(&self, model: &str) -> Option<String> {
+        (!self.prices.contains_key(model)).then(|| format!("model {model} has no [prices] row"))
+    }
+
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
         let Some(entries) = &self.repositories else {
             return match &self.ledger {
@@ -2474,30 +2479,43 @@ impl<'a> Model<'a> {
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
         let logins = logins(&kit.harness, settings.named(lane));
+        // Two engines may share a model at different efforts.
+        let models: BTreeSet<&str> = std::iter::once(&kit.model)
+            .chain(kit.also.iter().map(|engine| &engine.model))
+            .map(String::as_str)
+            .collect();
+        let unpriced: Vec<_> = models
+            .into_iter()
+            .filter_map(|model| settings.unpriced(model))
+            .collect();
         match (command, origin, worktrees, logs, logins) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins)) => Ok(Self {
-                origin,
-                repositories,
-                ledger: settings.ledger.as_deref(),
-                worktrees,
-                attempt_roots: settings
-                    .lanes
-                    .iter()
-                    .filter(|(name, _)| !same(name, MERGE))
-                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
-                    .filter(|root| !root.as_os_str().is_empty())
-                    .collect(),
-                logs,
-                logins,
-                command: args,
-                runner_kit: serde_json::to_string(&settings.kit(
-                    &kit.harness,
-                    &kit.model,
-                    &kit.effort,
-                ))
-                .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
-                direct: row.lane.adopts,
-            }),
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins))
+                if unpriced.is_empty() =>
+            {
+                Ok(Self {
+                    origin,
+                    repositories,
+                    ledger: settings.ledger.as_deref(),
+                    worktrees,
+                    attempt_roots: settings
+                        .lanes
+                        .iter()
+                        .filter(|(name, _)| !same(name, MERGE))
+                        .filter_map(|(_, lane)| lane.worktrees.as_deref())
+                        .filter(|root| !root.as_os_str().is_empty())
+                        .collect(),
+                    logs,
+                    logins,
+                    command: args,
+                    runner_kit: serde_json::to_string(&settings.kit(
+                        &kit.harness,
+                        &kit.model,
+                        &kit.effort,
+                    ))
+                    .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
+                    direct: row.lane.adopts,
+                })
+            }
             (command, origin, worktrees, logs, logins) => {
                 let problems = [
                     command
@@ -2514,6 +2532,7 @@ impl<'a> Model<'a> {
                         .into_iter()
                         .flatten()
                         .chain(logins.err().into_iter().flatten())
+                        .chain(unpriced)
                         .collect::<Vec<_>>()
                         .join(", "),
                 ))

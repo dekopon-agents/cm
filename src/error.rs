@@ -64,8 +64,6 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
-    /// A write that changes a card was given no usable reason: nothing was sent.
-    Reason(crate::reason::Problem),
     Review(crate::review::Failure),
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
@@ -87,12 +85,6 @@ pub enum Error {
     IdeaRegistration {
         path: String,
         registered: Vec<String>,
-        why: Box<Error>,
-    },
-    /// A child's file is on origin's main at `commit`, and its registration there failed.
-    ChildUnregistered {
-        path: String,
-        commit: String,
         why: Box<Error>,
     },
     /// `card first` was given a card that is not a waiting work card.
@@ -216,14 +208,12 @@ impl Error {
             | Self::BadReply { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
-            | Self::Reason(_)
             | Self::Review(_)
             | Self::Input(_)
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
-            | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -274,7 +264,6 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Reason(problem) => problem.fmt(f),
             Self::Review(why) => write!(f, "review: {why}"),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
@@ -493,12 +482,6 @@ impl fmt::Display for Error {
                     f.write_str(&registered.join(", "))
                 }
             }
-            Self::ChildUnregistered { path, commit, why } => write!(
-                f,
-                "{why}\norigin's main holds {path} at {commit}, but the child's registration did not finish. \
-                 If the file is right, run this again with --at {commit}. If it isn't, write the \
-                 corrected card under a new id: a file on main is never edited"
-            ),
             Self::Promises(problems) => {
                 f.write_str("invalid promise declaration")?;
                 for problem in problems {
