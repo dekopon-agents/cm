@@ -23,6 +23,8 @@ mod idle;
 mod logging;
 #[path = "run_loop/merge.rs"]
 mod merge;
+#[path = "run_loop/mergiraf.rs"]
+mod mergiraf;
 #[path = "run_loop/named.rs"]
 mod named;
 #[path = "run_loop/recovery.rs"]

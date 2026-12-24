@@ -79,6 +79,11 @@ pub(crate) fn cancellation(status: &Path) -> PathBuf {
     status.with_extension("cancelled")
 }
 
+/// The line a merge worker leaves the loop's log: who merges the card. The loop takes it once.
+pub(crate) fn merge_line(status: &Path) -> PathBuf {
+    status.with_extension("merge")
+}
+
 pub(crate) fn state_dir(epoch: &Id) -> Result<PathBuf, Error> {
     Ok(state_root()?.join(epoch.as_str().to_ascii_lowercase()))
 }

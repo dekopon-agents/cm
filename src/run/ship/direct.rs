@@ -85,7 +85,7 @@ fn broken(why: &str, revert: &Oid) -> End {
 }
 
 /// A merge made in memory.
-pub(in crate::run) struct Merged {
+pub(crate) struct Merged {
     /// On a conflict, the files in it hold their conflict markers.
     pub tree: String,
     /// The files in conflict, or `None` for a clean merge. Git can report a conflict that is
@@ -95,7 +95,17 @@ pub(in crate::run) struct Merged {
 
 /// `git merge-tree --write-tree` with `args`.
 pub(in crate::run) fn merged(dir: &std::path::Path, args: &[&str]) -> Result<Merged, Error> {
-    let mut all = vec!["merge-tree", "--write-tree", "--name-only", "--no-messages"];
+    merged_with(dir, &[], args)
+}
+
+/// [`merged`] with `config`, Git's own `-c` options, for this one command.
+pub(crate) fn merged_with(
+    dir: &std::path::Path,
+    config: &[&str],
+    args: &[&str],
+) -> Result<Merged, Error> {
+    let mut all = config.to_vec();
+    all.extend(["merge-tree", "--write-tree", "--name-only", "--no-messages"]);
     all.extend_from_slice(args);
     let out = git::run(dir, &all)?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -133,7 +143,7 @@ fn holds(dir: &std::path::Path, commit: &Oid, tip: &Oid) -> Result<bool, Error> 
 }
 
 /// One commit of `tree` on `parents`.
-pub(in crate::run) fn commit_tree(
+pub(crate) fn commit_tree(
     dir: &std::path::Path,
     tree: &str,
     parents: &[&Oid],

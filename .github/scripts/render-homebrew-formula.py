@@ -20,6 +20,8 @@ class Cm < Formula
   homepage "https://github.com/{repository}"
   license any_of: ["Apache-2.0", "MIT"]
 
+  depends_on "mergiraf"
+
 {platforms}
   def install
     bin.install "cm"

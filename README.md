@@ -861,6 +861,29 @@ first-parent line merges main into it. The worker submits to the existing pull r
 only if the branch still points to its starting tip. Merge clones never supply or
 inherit work from other attempts.
 
+When ship's reason is `conflicts with the base`, `cm` first tries the merge itself, with
+[Mergiraf](https://mergiraf.org) as Git's merge driver for that one command. No Git settings
+change. If no conflict is left, it pushes the merge, waits for the pull request's required
+checks for up to two hours, and submits it once they pass. No agent starts. If a conflict is
+left, or a check fails or doesn't finish, the lane's agent starts in the same claim, from the
+accepted head, and reads what was tried and why it wasn't enough. `cm` never forces a push: when
+its own merge is already on the branch, it submits the agent's with one commit on top that ties
+the two together, with the agent's files.
+
+The loop's log and `cm card show` say which it was, with the Mergiraf version and the files Git
+alone leaves in conflict:
+
+```text
+cm run: merge: card-1 merged by cm as 1f0c…, with no agent: main's 9ab3… with mergiraf 0.20.0; Git alone conflicts in src/lib.rs
+cm run: merge: card-2 goes to an agent: mergiraf 0.20.0 merged src/lib.rs and left a conflict in src/main.rs
+```
+
+The log says `merged by cm` once the API has taken the submission. The card's note is written
+just before, so on a card that has both notes the last one holds.
+
+The Homebrew formula installs Mergiraf. Without `mergiraf` on the loop's `PATH`, the agent
+starts at once and the log says so.
+
 The loop steps over a waiting merge while another card's change to the same repository is
 about to land and would leave it with a conflict it doesn't have with `main` now. It starts
 the next card in line instead, and this one once that change has landed or left ship, or after
