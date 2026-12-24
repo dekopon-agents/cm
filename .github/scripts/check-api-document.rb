@@ -10,14 +10,10 @@ require "yaml"
 class TestApiDocument < Minitest::Test
   parallelize_me!
 
-  HEAD = "a" * 40
-  APP = { "login" => "release-app[bot]" }
-  PULL = { "node_id" => "PR_1", "state" => "open", "user" => APP, "base" => { "ref" => "main" },
-           "head" => { "sha" => HEAD, "ref" => "api-document/next", "repo" => { "full_name" => "o/r" } } }
-  COMMIT = { "author" => APP, "commit" => { "verification" => { "verified" => true } } }
-
   # The world: `docs` and `log` are the API's documents and commits at each ref, newest first; `main`
-  # and `next` are this repository's documents; `pull` is the open pull request.
+  # and `next` are this repository's documents; `pull` is the open pull request, and `head` and
+  # `runs` its commit and CI's runs there, newest first. Whatever of the API's no log may show has
+  # "private" in it.
   GH = <<~'RUBY'
     require "json"
     require "open3"
@@ -41,24 +37,45 @@ class TestApiDocument < Minitest::Test
     token = ENV.fetch("GH_TOKEN")
     world["calls"] << [method, url, token]
     File.write(ENV.fetch("WORLD"), JSON.dump(world))
-    if url.include?(world["fail"] || "\0")
-      puts '{"message":"private words"}' if url.include?("campaign-trail")
-      abort "gh: Server Error (HTTP 500)"
+    query = fields["query"].to_s[/enqueuePullRequest|timelineItems|associatedPullRequests/]
+    if [url, query].compact.any? { |text| text.include?(world["fail"] || "\0") }
+      puts '{"message":"private words"}' if url.include?("private")
+      abort world["offline"] ? "Get \"https://api.github.com/#{url}\": dial tcp: no route to host" : "gh: No commit found for #{url} (HTTP 500)"
     end
     pull = world["pull"]
-    trail = "repos/dekopon-agents/campaign-trail"
+    api = "repos/o/private-repo"
     commits = ->(ref) { JSON.dump(world["log"].fetch(ref).map { |sha| { sha: sha, commit: { message: "private words" } } }) }
-    abort "the wrong token" unless token == (url.start_with?(trail) ? "api" : method == "GET" || url == "graphql" ? "read" : "cm")
+    abort "the wrong token" unless token == (url.start_with?(api) ? "api" : method == "GET" || %w[timelineItems associatedPullRequests].include?(query) ? "read" : "cm")
     answer =
       case "#{method} #{url}"
       when "POST graphql"
-        nodes = pull ? [pull.slice("number", "mergeable", "isInMergeQueue")] : []
-        JSON.dump(data: { repository: { main: { target: { oid: "main-sha", tree: { oid: "main-tree" } } },
-                                        next: world["next"] && { associatedPullRequests: { nodes: nodes } } } })
-      when "GET #{trail}/git/matching-refs/tags/cm-api-?per_page=100"
+        case query
+        when "associatedPullRequests"
+          nodes = pull ? [pull.slice("number", "mergeable", "isInMergeQueue")] : []
+          JSON.dump(data: { repository: { main: { target: { oid: "main-sha", tree: { oid: "main-tree" } } },
+                                          next: world["next"] && { associatedPullRequests: { nodes: nodes } } } })
+        when "timelineItems"
+          abort "number" unless fields["number"] == "7"
+          added = world["added"] ? [{ createdAt: world["added"] }] : []
+          JSON.dump(data: { repository: { pullRequest: { timelineItems: { nodes: added } } } })
+        when "enqueuePullRequest"
+          abort "expectedHeadOid" unless fields["query"].include?("{pullRequestId: $pull, expectedHeadOid: $head}")
+          abort "the head" unless fields.values_at("pull", "head") == ["PR_7", world["head"]]
+          pull["isInMergeQueue"] = true
+          world["added"] = "2026-01-01T00:20:00Z"
+          "{}"
+        end
+      when "GET repos/o/r/pulls?state=open&base=main&head=o:api-document/next"
+        JSON.dump([pull && { number: 7, node_id: "PR_7", user: { login: world["author"] },
+                             head: { sha: world["head"], repo: world["fork"] ? nil : { full_name: "o/r" } } }].compact)
+      when "GET repos/o/r/commits/#{world['head']}"
+        JSON.dump(author: world["committer"] && { login: world["committer"] }, commit: { verification: { verified: world["signed"] } })
+      when "GET repos/o/r/actions/workflows/ci.yml/runs?head_sha=#{world['head']}&event=pull_request"
+        JSON.dump(workflow_runs: world["runs"])
+      when "GET #{api}/git/matching-refs/tags/cm-api-?per_page=100"
         world["tags"].map { |tag| JSON.dump([{ ref: "refs/tags/#{tag}" }]) }.join # a page each
-      when %r{\AGET #{trail}/contents/campaign-api/openapi/cm-api.json\?ref=(.+)\z} then world["docs"].fetch($1)
-      when %r{\AGET #{trail}/commits\?sha=([^&]+)&path=campaign-api/openapi/cm-api.json&per_page=\d+\z} then commits[$1]
+      when %r{\AGET #{api}/contents/private-path/api.json\?ref=(.+)\z} then world["docs"].fetch($1)
+      when %r{\AGET #{api}/commits\?sha=([^&]+)&path=private-path/api.json&per_page=100\z} then commits[$1]
       when "GET repos/o/r/contents/openapi/cm-api.json?ref=main-sha" then world["main"]
       when "GET repos/o/r/contents/openapi/cm-api.json?ref=api-document/next" then world["next"]
       when "POST repos/o/r/git/trees"
@@ -73,6 +90,8 @@ class TestApiDocument < Minitest::Test
         abort "ref" if method == "POST" && fields["ref"] != "refs/heads/api-document/next"
         abort "sha" unless fields["sha"] == "new-commit"
         world["next"] = world["tree"]["tree"][0]["content"]
+        world["head"] = "new-commit"
+        world["runs"] = []
         pull["mergeable"] = "MERGEABLE" if pull
         "{}"
       when "POST repos/o/r/pulls"
@@ -93,6 +112,10 @@ class TestApiDocument < Minitest::Test
     print answer unless silent
   RUBY
 
+  APP = "release-app[bot]"
+  GREEN = { "conclusion" => "success", "run_started_at" => "2026-01-01T00:10:00Z" }.freeze
+  RED = GREEN.merge("conclusion" => "failure").freeze
+
   def setup
     @workflow = YAML.safe_load_file(".github/workflows/api-document.yml")
     @propose, @queue = @workflow["jobs"].values_at("propose", "queue")
@@ -106,10 +129,11 @@ class TestApiDocument < Minitest::Test
   # two, each with its version. This main has the first.
   def world(**changes)
     { "tags" => %w[cm-api-0.2.9 cm-api-0.2.16 cm-api-0.2.17-rc1 cm-api-0.2.2],
-      "docs" => { "cm-api-0.2.16" => document("0.2.16", "one", "two"), "one" => document("0.1.0", "one"),
-                  "two" => document("0.1.0", "one", "two"), "three" => document("0.1.0", "one", "two", "three") },
-      "log" => { "cm-api-0.2.16" => %w[release-0.2.16 two one], "main" => %w[three two one] },
-      "main" => document("0.2.9", "one"), "next" => nil, "pull" => nil, "calls" => [] }
+      "docs" => { "cm-api-0.2.16" => document("0.2.16", "one", "two"), "private-1" => document("0.1.0", "one"),
+                  "private-2" => document("0.1.0", "one", "two"), "private-3" => document("0.1.0", "one", "two", "three") },
+      "log" => { "cm-api-0.2.16" => %w[private-0.2.16 private-2 private-1], "main" => %w[private-3 private-2 private-1] },
+      "main" => document("0.2.9", "one"), "next" => nil, "pull" => nil, "calls" => [], "author" => APP,
+      "committer" => APP, "signed" => true, "head" => "old-commit", "runs" => [] }
       .merge(changes.transform_keys(&:to_s))
   end
 
@@ -125,28 +149,51 @@ class TestApiDocument < Minitest::Test
     [out, result.success?]
   end
 
-  # One run of `propose` on `world`, which it changes. Gives the log.
-  def propose(world, ok: true)
+  # Runs the block with the stand-in on `world`, which it changes, and gives the log.
+  def run_on(world, ok)
     Dir.mktmpdir do |dir|
       Dir.mkdir("#{dir}/bin")
       File.write("#{dir}/bin/gh.rb", GH)
       File.write("#{dir}/bin/gh", "#!/bin/sh\nexec '#{RbConfig.ruby}' --disable=gems '#{dir}/bin/gh.rb' \"$@\"\n", perm: 0o755)
       File.write("#{dir}/world", JSON.dump(world.merge("calls" => [])))
       File.write("#{dir}/output", "")
-      compare, act = @propose["steps"].select { |step| step["run"] }
+      log, passed = yield dir
+      assert_equal ok, passed, log
+      refute_includes log, "private"
+      world.replace(JSON.parse(File.read("#{dir}/world")))
+      log
+    end
+  end
+
+  # One run of `propose`. Leaves the job's output in @waiting.
+  def propose(world, ok: true)
+    run_on(world, ok) do |dir|
+      _, compare, act = @propose["steps"].select { |step| step["run"] }
       env = { "WORLD" => "#{dir}/world" }
-      log, passed = script(dir, compare, env.merge("GH_TOKEN" => "read", "API_TOKEN" => "api"))
+      log, passed = script(dir, compare, env.merge("GH_TOKEN" => "read", "API_TOKEN" => "api",
+                                                   "API_REPOSITORY" => "private-repo", "API_PATH" => "private-path/api.json"))
       outputs = File.readlines("#{dir}/output", chomp: true).to_h { |line| line.split("=", 2) }
+      @waiting = outputs["waiting"].to_s
       if passed && !outputs["todo"].to_s.empty?
         more, passed = script(dir, act, env.merge("GH_TOKEN" => "cm", "TODO" => outputs["todo"],
                                                   "PULL" => outputs["pull"], "VERSION" => outputs["version"]))
         log += more
       end
-      assert_equal ok, passed, log
-      refute_includes log, "private words"
-      world.replace(JSON.parse(File.read("#{dir}/world")))
-      log
+      [log, passed]
     end
+  end
+
+  # One run of `queue`.
+  def queue(world, ok: true)
+    run_on(world, ok) do |dir|
+      script(dir, @queue["steps"][1], "WORLD" => "#{dir}/world", "GH_TOKEN" => "read", "QUEUE_TOKEN" => "cm", "APP" => APP)
+    end
+  end
+
+  # One scheduled run: `queue` follows `propose` when that says so.
+  def scheduled(world)
+    log = propose(world)
+    @waiting == "true" ? log + queue(world) : log
   end
 
   def writes(world) = world["calls"].select { |_, _, token| token == "cm" }
@@ -184,7 +231,7 @@ class TestApiDocument < Minitest::Test
     propose(newer)
     newer["tags"] << "cm-api-0.3.0"
     newer["docs"]["cm-api-0.3.0"] = document("0.3.0", "one", "two", "three")
-    newer["log"]["cm-api-0.3.0"] = %w[release-0.3.0 three two one]
+    newer["log"]["cm-api-0.3.0"] = %w[private-0.3.0 private-3 private-2 private-1]
     propose(newer)
     assert_equal newer["docs"]["cm-api-0.3.0"], newer["next"]
     assert_equal "Take the API document of release 0.3.0", newer["pull"]["title"]
@@ -214,6 +261,14 @@ class TestApiDocument < Minitest::Test
     assert_empty writes(ahead)
   end
 
+  def test_a_list_that_ends_before_the_release_stops_the_run
+    long = world(main: document("0.1.0", "one", "two", "three"))
+    long["log"]["main"] = %w[private-3]
+    long["docs"]["private-3"] = document("0.1.0", "another")
+    propose(long, ok: false)
+    assert_empty writes(long)
+  end
+
   def test_it_closes_the_pull_request_main_no_longer_needs
     [%w[one two], %w[one two three]].each do |routes|
       landed = world(main: document("0.1.0", *routes), next: document("0.2.16", "one", "two"), pull: pull)
@@ -224,15 +279,18 @@ class TestApiDocument < Minitest::Test
   end
 
   def test_an_error_or_a_document_that_does_not_read_changes_nothing
-    ["graphql", "matching-refs", "contents/campaign-api", "contents/openapi", "commits?sha=main"].each do |url|
-      failed = world(fail: url)
-      propose(failed, ok: false)
-      assert_empty writes(failed), url
+    ["graphql", "matching-refs", "contents/private-path", "contents/openapi", "commits?sha=main", "ref=private-3"].each do |url|
+      [true, false].each do |offline|
+        failed = world(fail: url, offline: offline)
+        log = propose(failed, ok: false)
+        assert_match(/^::error::line \d+ of this script failed \(#{offline ? 'no HTTP status' : 'HTTP 500'}\)$/, log)
+        assert_empty writes(failed), url
+      end
     end
     ["", "{"].each do |text|
       broken = world
       broken["docs"]["cm-api-0.2.16"] = text
-      propose(broken, ok: false)
+      assert_includes propose(broken, ok: false), "::error::line"
       assert_empty writes(broken)
     end
     propose(world(tags: []), ok: false)
@@ -256,66 +314,82 @@ class TestApiDocument < Minitest::Test
     assert on.key?("workflow_dispatch")
     assert_equal({ "workflows" => ["CI"], "types" => ["completed"], "branches" => ["api-document/next"] }, on["workflow_run"])
     assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml")["name"]
-    assert_equal({ "contents" => "read", "pull-requests" => "read" }, @workflow["permissions"])
+    assert_equal({ "contents" => "read", "pull-requests" => "read", "actions" => "read" }, @workflow["permissions"])
+    assert_equal({ "group" => "api-document", "cancel-in-progress" => false }, @workflow["concurrency"])
 
-    read, _, write, act = @propose["steps"]
+    _, read, _, write, act = @propose["steps"]
     tokens = [read, write, @queue["steps"][0]].map do |step|
       step["with"].select { |key, _| key == "repositories" || key.start_with?("permission-") }
     end
     writer = { "repositories" => "cm", "permission-contents" => "write", "permission-pull-requests" => "write" }
-    assert_equal [{ "repositories" => "campaign-trail", "permission-contents" => "read" }, writer, writer], tokens
+    assert_equal [{ "repositories" => "${{ secrets.API_DOCUMENT_REPOSITORY }}", "permission-contents" => "read" }, writer, writer], tokens
     assert_equal ["steps.compare.outputs.todo != ''"] * 2, [write["if"], act["if"]]
     (@propose["steps"] + @queue["steps"]).each { |step| refute_includes step["run"].to_s, "${{" }
   end
 
-  def test_only_a_green_pull_request_run_of_this_repository_is_queued
-    run = "github.event.workflow_run"
-    assert_equal ["github.event_name == 'workflow_run'", "#{run}.conclusion == 'success'", "#{run}.event == 'pull_request'",
-                  "#{run}.head_repository.full_name == github.repository"], @queue["if"].split(" && ")
-    assert_equal "github.event_name != 'workflow_run'", @propose["if"]
-  end
-
-  # One run of `queue` at HEAD. Gives its log, whether it passed and the calls it made.
-  def queue(pulls: [PULL], commit: COMMIT, status: 0)
-    Dir.mktmpdir do |dir|
-      Dir.mkdir("#{dir}/bin")
-      { "pulls" => JSON.dump(pulls), "commit" => JSON.dump(commit), "calls" => "" }
-        .each { |name, text| File.write("#{dir}/#{name}", text) }
-      File.write("#{dir}/bin/gh", <<~SH, perm: 0o755)
-        #!/bin/sh
-        printf '%s\\n' "$*" >> '#{dir}/calls'
-        case "$2" in
-          repos/o/r/commits/#{HEAD}/pulls) cat '#{dir}/pulls' ;;
-          repos/o/r/commits/#{HEAD}) cat '#{dir}/commit' ;;
-        esac
-        exit #{status}
-      SH
-      log, passed = script(dir, @queue["steps"][1], "HEAD" => HEAD, "APP" => APP["login"])
-      [log, passed, File.read("#{dir}/calls")]
+  def test_where_the_document_is_comes_from_secrets_and_without_them_no_token_is_made
+    assert_equal({ "API_REPOSITORY" => "${{ secrets.API_DOCUMENT_REPOSITORY }}", "API_PATH" => "${{ secrets.API_DOCUMENT_PATH }}" },
+                 @propose["env"])
+    look = @propose["steps"][0]
+    [["", ""], ["", "path"], ["repo", ""], %w[repo path]].each do |repository, path|
+      log, passed = script(Dir.tmpdir, look, "API_REPOSITORY" => repository, "API_PATH" => path)
+      assert_equal [repository, path] == %w[repo path], passed
+      assert_includes log, "API_DOCUMENT_REPOSITORY and API_DOCUMENT_PATH" unless passed
     end
   end
 
-  def test_the_apps_pull_request_is_queued_at_the_commit_ci_passed_on
-    log, passed, calls = queue(pulls: [PULL.merge("state" => "closed", "node_id" => "PR_0"), PULL])
-    assert passed, log
-    assert_includes calls, "api graphql -f pull=PR_1 -f head=#{HEAD} -f query="
-    assert_includes calls, "enqueuePullRequest(input: {pullRequestId: $pull, expectedHeadOid: $head})"
+  def test_when_each_job_runs
+    run = "github.event.workflow_run"
+    assert_equal "github.event_name != 'workflow_run'", @propose["if"]
+    assert_equal({ "waiting" => "${{ steps.compare.outputs.waiting }}" }, @propose["outputs"])
+    assert_equal "propose", @queue["needs"]
+    assert_equal "!cancelled() && (needs.propose.outputs.waiting == 'true' || github.event_name == 'workflow_run' && " \
+                 "#{run}.conclusion == 'success' && #{run}.event == 'pull_request' && " \
+                 "#{run}.head_repository.full_name == github.repository)", @queue["if"]
+  end
+
+  def waiting(**changes) = world(next: document("0.2.16", "one", "two"), pull: pull, runs: [GREEN], **changes)
+
+  def test_a_green_pull_request_is_queued_once
+    green = waiting
+    assert_includes queue(green), "#7 is in the merge queue"
+    assert green["pull"]["isInMergeQueue"]
+
+    green["pull"]["isInMergeQueue"] = false # the queue dropped it
+    assert_includes scheduled(green), "if it was dropped, run CI on it again"
+    assert_empty writes(green)
+
+    green["runs"] = [GREEN.merge("run_started_at" => "2026-01-01T00:30:00Z")]
+    scheduled(green)
+    assert green["pull"]["isInMergeQueue"]
+  end
+
+  def test_a_queue_job_that_failed_is_made_good_by_the_next_scheduled_run
+    ["r/pulls", "commits/old-commit", "ci.yml/runs", "timelineItems", "enqueuePullRequest"].each do |url|
+      missed = waiting(fail: url)
+      queue(missed, ok: false)
+      refute missed["pull"]["isInMergeQueue"]
+      missed.delete("fail")
+      scheduled(missed)
+      assert missed["pull"]["isInMergeQueue"], url
+    end
+  end
+
+  def test_from_a_new_document_to_the_queue_by_scheduled_runs_alone
+    new = world
+    scheduled(new)
+    assert_includes scheduled(new), "CI has not passed on #7 at new-commit"
+    new["runs"] = [GREEN]
+    scheduled(new)
+    assert new["pull"]["isInMergeQueue"]
   end
 
   def test_any_other_pull_request_or_commit_waits
-    head = PULL["head"]
-    others = [{ "state" => "closed" }, { "user" => { "login" => "someone" } }, { "base" => { "ref" => "topic" } },
-              { "head" => head.merge("sha" => "b" * 40) }, { "head" => head.merge("ref" => "topic") },
-              { "head" => head.merge("repo" => { "full_name" => "fork/r" }) }, { "head" => head.merge("repo" => nil) }]
-             .map { |change| { pulls: [PULL.merge(change)] } }
-    commits = [COMMIT.merge("author" => { "login" => "someone" }), COMMIT.merge("author" => nil),
-               { "author" => APP, "commit" => { "verification" => { "verified" => false } } }].map { |commit| { commit: commit } }
-    [{ pulls: [] }, *others, *commits].each do |other|
-      log, passed, calls = queue(**other)
-      assert passed, log
-      assert_includes log, "::notice::"
-      refute_includes calls, "graphql", other
+    [{ pull: nil }, { author: "someone" }, { fork: true }, { committer: "someone" }, { committer: nil }, { signed: false },
+     { runs: [] }, { runs: [RED] }, { runs: [RED, GREEN] }, { runs: [GREEN.merge("conclusion" => nil)] }].each do |change|
+      other = waiting(**change)
+      assert_includes queue(other), "::notice::"
+      assert_empty writes(other), change
     end
-    refute queue(status: 1)[1]
   end
 end
