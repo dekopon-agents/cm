@@ -977,20 +977,55 @@ fn a_pass_during_release_cannot_spend_the_ship_skip() {
     assert_eq!(starts, [3], "{stderr}");
 }
 
-/// The loop hands `[lanes.ship]`'s direct repositories to its ship worker, which lands the
-/// reviewed head as one commit on main and waits for the named workflow, with no queue.
+/// The settings name no direct repository: the ship worker reads the grant on main, lands the
+/// reviewed head as one commit there and waits for the named workflow, with no queue.
 #[test]
 fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
+    let (rig, result, head, before) = loop_lands("");
+    let origin = rig.path("one/origin.git");
+    let landed = sh(&origin, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(result["verdict"], "accept", "{result}");
+    assert_eq!(result["merge_commit"], landed.as_str());
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{landed}^")]), before);
+    assert_eq!(
+        sh(&origin, &["rev-parse", &format!("{landed}^{{tree}}")]),
+        sh(&origin, &["rev-parse", &format!("{head}^{{tree}}")])
+    );
+    let closed = fs::read_to_string(rig.path("home/one-closed")).unwrap();
+    assert!(closed.contains(&landed), "{closed}");
+}
+
+/// The loop hands its ship worker `direct_wait_minutes`, with no other ship setting beside it.
+#[test]
+fn the_loop_bounds_a_direct_landings_wait_by_the_settings() {
+    let (rig, result, ..) = loop_lands("direct_wait_minutes = 2\n");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("the runs of ci on it did not finish in 2 minutes"),
+        "{reason}"
+    );
+    assert!(!rig.path("home/one-closed").exists());
+}
+
+/// A loop's one ship to a repository that grants direct commits: what it reported, the
+/// reviewed head, and main before it. Its run is in progress at the first read, and passes at
+/// the second unless `setting`, a line for `[lanes.ship]`, is given.
+fn loop_lands(setting: &str) -> (Rig, Value, String, String) {
     let rig = Rig::new();
     configure(&rig, 6);
     ship_capacity(&rig, 1);
     let origin = rig.path("one/origin.git");
     let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     settings.push_str(&format!(
-        "\n[lanes.ship.repositories.\"O/one\"]\ndirect = true\nworkflows = [\"ci\"]\n\n[repositories]\n\"O/one\" = {origin:?}\n"
+        "{setting}\n[repositories]\n\"O/one\" = {origin:?}\n"
     ));
     rig.settings(&settings);
-    let work = repository(&rig.path("one"), &[("source", "one")]);
+    if !setting.is_empty() {
+        fs::write(rig.path("home/stuck"), "").unwrap();
+    }
+    let grant = "repository = 'O/one'\nworkflows = ['ci']\n";
+    let files = [("source", "one"), (DIRECT_GRANT.0, grant)];
+    let work = repository(&rig.path("one"), &files);
     sh(&work, &["push", "-q", "origin", "main"]);
     let before = sh(&work, &["rev-parse", "HEAD"]);
     sh(&work, &["checkout", "-qb", "change"]);
@@ -1011,7 +1046,12 @@ fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
 case "$*" in
   *"query Pull"*) cat "$HOME/one-open" ;;
   "run list -R O/one --commit "*)
-    echo '[{"databaseId":1,"workflowName":"ci","status":"completed","conclusion":"success"}]' ;;
+    if test -e "$HOME/stuck" || ! test -e "$HOME/listed"; then
+      touch "$HOME/listed"
+      echo '[{"databaseId":1,"workflowName":"ci","status":"in_progress","conclusion":""}]'
+    else
+      echo '[{"databaseId":1,"workflowName":"ci","status":"completed","conclusion":"success"}]'
+    fi ;;
   "api repos/O/one/compare/"*"...main --jq .status") echo ahead ;;
   "pr close 7 -R O/one --comment "*) echo "$*" > "$HOME/one-closed" ;;
   *) exit 4 ;;
@@ -1034,17 +1074,16 @@ esac
         if path.contains("/cards/") {
             return gate(path.rsplit('/').next().unwrap());
         }
-        if path.ends_with("/notes") || path.ends_with("/result") {
-            let receipt = match path.ends_with("/notes") {
-                true => json!({"kind":"noted","card":"one"}),
-                false => json!({"kind":"judged","card":"one","verdict":"accept"}),
-            };
-            return (
-                200,
-                json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
-            );
-        }
-        state.answer(req)
+        let receipt = match path.rsplit('/').next() {
+            Some("notes") => json!({"kind":"noted","card":"one"}),
+            Some("result") => json!({"kind":"judged","card":"one","verdict":"accept"}),
+            Some("asks") => json!({"kind":"asked","card":"one","bug":"bug-1"}),
+            _ => return state.answer(req),
+        };
+        (
+            200,
+            json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+        )
     });
     let mut command = rig.cmd(&api);
     command
@@ -1054,17 +1093,14 @@ esac
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
     let runner = rig.run_with(command, "1");
-    until(|| (!requests(&api, "/result").is_empty()).then_some(()));
-    let stderr = text(&runner.stop()).1;
-    let landed = sh(&origin, &["rev-parse", "refs/heads/main"]);
-    let result = requests(&api, "claim-one/result")[0].json();
-    assert_eq!(result["verdict"], "accept", "{stderr}");
-    assert_eq!(result["merge_commit"], landed.as_str());
-    assert_eq!(sh(&origin, &["rev-parse", &format!("{landed}^")]), before);
-    assert_eq!(
-        sh(&origin, &["rev-parse", &format!("{landed}^{{tree}}")]),
-        sh(&origin, &["rev-parse", &format!("{head}^{{tree}}")])
-    );
-    let closed = fs::read_to_string(rig.path("home/one-closed")).unwrap();
-    assert!(closed.contains(&landed), "{closed}");
+    let reported = || {
+        let sent = [
+            requests(&api, "claim-one/result"),
+            requests(&api, "claim-one/asks"),
+        ];
+        sent.concat().first().map(|report| report.json())
+    };
+    let result = until(reported);
+    runner.stop();
+    (rig, result, head, before)
 }

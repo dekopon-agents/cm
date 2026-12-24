@@ -166,10 +166,11 @@ pub struct RunArgs {
     /// Clones take what they can from the copy and keep their own objects.
     ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
-    /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
-    /// workflow names whose runs on that commit to wait for]; direct_wait_minutes under
-    /// [lanes.ship] bounds the wait (default: 45). For a queued repository, set summary to
-    /// the check whose failure reports other jobs. With --once, only ship settings apply.
+    /// queue, commit .cm-direct.toml to its main, with repository = "owner/name" and, to wait for
+    /// runs on that commit, workflows = ["CI"]; direct_wait_minutes under [lanes.ship] bounds the
+    /// wait (default: 45). For a queued repository, set summary under
+    /// [lanes.ship.repositories."owner/name"] to the check whose failure reports other jobs.
+    /// With --once, only ship settings apply.
     ///
     /// Give each asset its own [release.<name>] with repository, every, workflow, tag_prefix,
     /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
@@ -349,16 +350,16 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
         let refresh_from_brew = args.refresh_from_brew;
         return repeating(ctx, inputs, Work::Standing { refresh_from_brew }).await;
     }
-    let directs = match &args.settings {
-        Some(settings) => repeat::directs(settings)?,
-        None => ship::Directs::default(),
+    let landings = match &args.settings {
+        Some(settings) => repeat::landings(settings)?,
+        None => ship::Landings::default(),
     };
     pass(
         ctx,
         epoch,
         Mode::Once {
             checkout: args.worktree.as_deref().or(args.checkout.as_deref()),
-            directs: &directs,
+            landings: &landings,
             no_ship: args.no_ship,
             setups: setup::History::open(epoch)
                 .inspect_err(|error| eprintln!("cm run: {error}"))
@@ -371,7 +372,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
 enum Mode<'a> {
     Once {
         checkout: Option<&'a Path>,
-        directs: &'a ship::Directs,
+        landings: &'a ship::Landings,
         no_ship: bool,
         setups: Option<setup::History>,
     },
@@ -553,7 +554,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     }
     if let Mode::Once {
         checkout,
-        directs,
+        landings,
         no_ship,
         ..
     } = mode
@@ -573,7 +574,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             (false, Some(dir), Some(_), Some(lane)) => {
                 if lane.claimable.is_empty() {
                     println!("{SHIP}: nothing claimable");
-                } else if let Err(error) = shipped(ctx, epoch, dir, directs).await {
+                } else if let Err(error) = shipped(ctx, epoch, dir, landings).await {
                     fail("ship", error);
                 }
             }
@@ -971,7 +972,12 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
 }
 
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
-async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, directs: &ship::Directs) -> Result<(), Error> {
+async fn shipped(
+    ctx: &Ctx,
+    epoch: &Id,
+    dir: &Path,
+    landings: &ship::Landings,
+) -> Result<(), Error> {
     let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     // The start is sent with the claim's patience, under the one launch the claim carries.
     let body = types::StartBody {
@@ -990,7 +996,7 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, directs: &ship::Directs) -> 
         ship::Source::Checkout(dir),
         launch,
         ShipStart::Once(Start::finished(&start)),
-        directs,
+        landings,
     )
     .await
 }
@@ -1009,9 +1015,9 @@ pub(crate) struct ShipWorker {
     origins: Origins,
     #[arg(long)]
     setup_status: PathBuf,
-    /// Direct landings and queue summaries from [lanes.ship], in JSON.
-    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<ship::Directs>(arg))]
-    direct: Option<ship::Directs>,
+    /// The direct wait and queue summaries from [lanes.ship], in JSON.
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<ship::Landings>(arg))]
+    landings: ship::Landings,
 }
 
 impl ShipWorker {
@@ -1021,7 +1027,6 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let directs = self.direct.clone().unwrap_or_default();
         let worker = claim_ship(
             ctx,
             ctx.epoch()?,
@@ -1032,7 +1037,7 @@ impl ShipWorker {
                 named: self.named,
                 status: &self.setup_status,
             },
-            &directs,
+            &self.landings,
         );
         // A queue wait lasts a minute and API retries can last longer.
         // Keep polling the same worker until it finishes or is cancelled.
@@ -1065,7 +1070,7 @@ async fn claim_ship(
     source: ship::Source<'_>,
     launch: Id,
     start: ShipStart<'_>,
-    directs: &ship::Directs,
+    landings: &ship::Landings,
 ) -> Result<(), Error> {
     let lane: Id = SHIP.parse().map_err(Error::Input)?;
     let body = types::ClaimBody {
@@ -1124,7 +1129,7 @@ async fn claim_ship(
         launch: Some(launch),
         card_kind: Some(claimed.card_kind),
     };
-    let end = ship::run(epoch, &held, &claimed, source, status, directs)
+    let end = ship::run(epoch, &held, &claimed, source, status, landings)
         .await
         .unwrap_or_else(|error| End::Release(format!("the ship script failed: {error}")));
     let verdict = |verdict, findings, merge: Option<String>| {

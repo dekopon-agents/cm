@@ -4,24 +4,16 @@
 use super::*;
 
 /// A pass whose claim is a check card's. The forge writes a check may make are re-runs alone.
-fn judge(w: &World, notes: &[String], calls: &[(&str, Vec<Value>)], extra: &[&str]) -> Shipped {
-    let s = ship_args(
-        w,
-        notes,
-        calls,
-        |api| api.claim["card_kind"] = json!("check"),
-        extra,
-    );
+fn check_card(w: &World, notes: &[String], calls: &[(&str, Vec<Value>)]) -> Shipped {
+    let s = ship_with(w, notes, calls, |api| {
+        api.claim["card_kind"] = json!("check")
+    });
     let read = [RUN, JOBS, RERUN];
     let others: Vec<_> = (writes(w).into_iter())
         .filter(|call| !read.contains(&call.as_str()))
         .collect();
     assert!(others.is_empty(), "{others:?}");
     s
-}
-
-fn check_card(w: &World, notes: &[String], calls: &[(&str, Vec<Value>)]) -> Shipped {
-    judge(w, notes, calls, &[])
 }
 
 /// An accept that names no merge commit, which the API takes only from a ship gate.
@@ -45,23 +37,20 @@ fn jobs(checks: &[(&str, &str, &str, u32)]) -> Value {
     ok(json!(checks))
 }
 
-/// Whatever way the head would ship: through a queue, on a base with none, or directly.
+/// Whatever way the head would ship: through a queue, on a base with none, directly, or not
+/// at all for a grant that names another repository.
 #[test]
 fn a_green_head_is_accepted_and_nothing_is_enqueued() {
-    for way in ["queue", "no queue", "direct"] {
+    for way in ["queue", "no queue", "direct", "wrong grant"] {
         let w = world();
+        match way {
+            "direct" => drop(grant_on(&w, &w.merge, GRANT)),
+            "wrong grant" => drop(grant_on(&w, &w.merge, "repository = 'o/other'\n")),
+            _ => {}
+        }
         let pull = set(pr(&w.r), "isMergeQueueEnabled", json!(way == "queue"));
-        let settings = direct_settings(&w, "o/r");
-        let extra: &[&str] = match way {
-            "direct" => &["--settings", &settings],
-            _ => &[],
-        };
-        let s = judge(
-            &w,
-            &[],
-            &[(READ, vec![ok(pull)]), (CHECKS, vec![passed()])],
-            extra,
-        );
+        let calls = [(READ, vec![ok(pull)]), (CHECKS, vec![passed()])];
+        let s = check_card(&w, &[], &calls);
         accepted(&s);
         assert!(s.notes.is_empty(), "{way}: {:?}", s.notes);
         assert_eq!(w.log("log"), [READ, RULES, CHECKS, READ, RULES], "{way}");

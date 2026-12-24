@@ -34,7 +34,7 @@ use super::gauge::{
 use super::history::{self, Budget, Targets};
 use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Starts, log_path};
-use super::ship::Directs;
+use super::ship::Landings;
 use super::wait::{Idle, Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
@@ -44,7 +44,7 @@ use super::{
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::card_files::CardFiles;
-use crate::error::{EngineMismatch, Error};
+use crate::error::{DIRECT_GRANT, EngineMismatch, Error};
 use crate::git::{self, References};
 use crate::id::{Id, same};
 use crate::lanes;
@@ -474,7 +474,7 @@ struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
     folders: Folders,
-    directs: Directs,
+    landings: Landings,
     origins: Origins,
     accounts: AccountEntries,
 }
@@ -548,7 +548,7 @@ impl Config {
         Ok(Ship {
             origins: &self.origins,
             logs: self.folders.logs(SHIP),
-            directs: &self.directs,
+            landings: &self.landings,
             capacity: row.limits.capacity as usize,
         })
     }
@@ -561,12 +561,12 @@ impl Config {
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let origins = runner.origins().map_err(invalid)?;
         let accounts = runner.account_entries(&table).map_err(invalid)?;
-        let directs = runner.directs().map_err(invalid)?;
+        let landings = runner.landings().map_err(invalid)?;
         Ok(Self {
             lanes: lanes.to_owned(),
             table,
             folders: Folders::beside(settings),
-            directs,
+            landings,
             runner,
             origins,
             accounts,
@@ -1653,9 +1653,36 @@ impl Settings {
         (!said.is_empty()).then(|| said.join(". "))
     }
 
-    /// Queue summaries and direct repositories from `[lanes.ship]`. Two
-    /// entries naming one repository, and either key on another lane, are reported together.
-    fn directs(&self) -> Result<Directs, Error> {
+    /// The keys an earlier cm read under a ship repository, which its own main now says, each
+    /// with its table, in one sentence.
+    fn retired_direct(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        for (lane, settings) in &self.lanes {
+            for (name, repository) in &settings.repositories {
+                let keys = [
+                    ("direct", &repository.direct),
+                    ("workflows", &repository.workflows),
+                ];
+                lines.extend(
+                    (keys.into_iter())
+                        .filter(|(_, value)| value.is_some())
+                        .map(|(key, _)| {
+                            format!("`{key}` under [lanes.{lane}.repositories.{name:?}]")
+                        }),
+                );
+            }
+        }
+        (!lines.is_empty()).then(|| {
+            format!(
+                "ship lands a repository directly when its main holds {DIRECT_GRANT}, which names the repository and the `workflows` to wait for, so the settings have no `direct` or `workflows`. Delete these lines: {}",
+                lines.join(", ")
+            )
+        })
+    }
+
+    /// The direct wait and queue summaries from `[lanes.ship]`. Two entries
+    /// naming one repository, and either key on another lane, are reported together.
+    fn landings(&self) -> Result<Landings, Error> {
         let mut problems = Vec::new();
         for (lane, settings) in &self.lanes {
             if !same(lane, SHIP)
@@ -1666,12 +1693,11 @@ impl Settings {
                 ));
             }
         }
-        let mut directs = Directs {
-            wait_minutes: DIRECT_WAIT_MINUTES,
-            ..Directs::default()
-        };
+        let mut landings = Landings::default();
         if let Some(ship) = self.lane(SHIP) {
-            directs.wait_minutes = ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES);
+            if let Some(minutes) = ship.direct_wait_minutes {
+                landings.wait_minutes = minutes;
+            }
             let mut seen = BTreeMap::new();
             for (name, repository) in &ship.repositories {
                 let key = name.to_ascii_lowercase();
@@ -1681,17 +1707,12 @@ impl Settings {
                     ));
                 }
                 if let Some(summary) = &repository.summary {
-                    directs.summaries.insert(key.clone(), summary.clone());
-                }
-                if repository.direct {
-                    directs
-                        .repositories
-                        .insert(key, repository.workflows.clone());
+                    landings.summaries.insert(key, summary.clone());
                 }
             }
         }
         if problems.is_empty() {
-            Ok(directs)
+            Ok(landings)
         } else {
             Err(Error::Input(problems.join(". ")))
         }
@@ -1995,32 +2016,29 @@ struct Lane {
     /// The profiles this Claude lane may start on, in place of `[run]`'s.
     profiles: Option<Vec<String>>,
     ceiling: Option<toml::Value>,
-    /// Queue summaries and direct landings configured for ship.
+    /// Queue summaries configured for ship.
     #[serde(default)]
     repositories: BTreeMap<String, ShipRepository>,
     /// Ship's: how long a direct landing waits for its runs.
     direct_wait_minutes: Option<u32>,
 }
 
-/// A repository's queue summary or direct landing settings.
+/// A repository's queue summary.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShipRepository {
     summary: Option<String>,
-    #[serde(default)]
-    direct: bool,
-    #[serde(default)]
-    workflows: Vec<String>,
+    /// Retired, and refused by [`Settings::retired_direct`].
+    direct: Option<toml::Value>,
+    /// Retired too.
+    workflows: Option<toml::Value>,
 }
 
-/// How many minutes a direct landing waits for its runs when the settings do not say.
-const DIRECT_WAIT_MINUTES: u32 = 45;
-
 /// Ship settings for a one-off pass.
-pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
+pub(crate) fn landings(path: &Path) -> Result<Landings, Error> {
     read_settings(path)
         .map_err(|error| Error::Input(format!("settings: {error}")))?
-        .directs()
+        .landings()
         .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
 }
 
@@ -2125,6 +2143,7 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         .iter()
         .flat_map(|(name, p)| p.problems(name))
         .chain(settings.retired())
+        .chain(settings.retired_direct())
         .collect();
     if settings
         .run
@@ -2838,7 +2857,7 @@ pub(crate) fn manual(
 struct Ship<'a> {
     origins: &'a Origins,
     logs: PathBuf,
-    directs: &'a Directs,
+    landings: &'a Landings,
     /// How many ships the lane may run at once.
     capacity: usize,
 }
@@ -3250,7 +3269,7 @@ fn launch_worker(
         Worker::Ship(Ship {
             origins,
             logs,
-            directs,
+            landings,
             ..
         }) => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
@@ -3262,11 +3281,9 @@ fn launch_worker(
             if matches!(scope, Scope::Named(_)) {
                 command.arg("--named");
             }
-            if !directs.is_empty() {
-                let arg = serde_json::to_string(directs)
-                    .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
-                command.arg("--direct").arg(arg);
-            }
+            let arg = serde_json::to_string(landings)
+                .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
+            command.arg("--landings").arg(arg);
             let arg = serde_json::to_string(origins)
                 .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
             command.arg("--origins").arg(arg);
@@ -3384,26 +3401,21 @@ mod tests {
     }
 
     #[test]
-    fn the_ship_lane_names_its_direct_repositories() {
-        let text = "[lanes.ship]\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/queued']\ndirect = false\nworkflows = ['ci']\n";
-        let Ok(settings) = parse_settings(text.to_owned()) else {
-            panic!("the settings do not read");
-        };
-        let Ok(directs) = settings.directs() else {
-            panic!("the direct repositories do not read");
-        };
-        assert_eq!(directs.wait_minutes, DIRECT_WAIT_MINUTES);
-        let named: Vec<_> = directs.repositories.into_iter().collect();
-        assert_eq!(named, [("o/trail".to_owned(), vec!["cm API".to_owned()])]);
+    fn the_ship_lane_says_how_long_a_direct_landing_waits() {
+        for (line, minutes) in [("", 45), ("direct_wait_minutes = 10\n", 10)] {
+            let text = format!("[lanes.ship]\n{line}");
+            let settings = parse_settings(text).unwrap_or_else(|(_, error)| panic!("{error}"));
+            assert_eq!(settings.landings().unwrap().wait_minutes, minutes);
+        }
     }
 
     #[test]
-    fn direct_repositories_that_clash_are_reported_together() {
-        let text = "[lanes.ship]\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/trail']\ndirect = false\n[lanes.build]\ndirect_wait_minutes = 3\n";
+    fn ship_repositories_that_clash_are_reported_together() {
+        let text = "[lanes.ship]\n[lanes.ship.repositories.'O/Trail']\nsummary = 'CI'\n[lanes.ship.repositories.'o/trail']\nsummary = 'ci'\n[lanes.build]\ndirect_wait_minutes = 3\n";
         let Ok(settings) = parse_settings(text.to_owned()) else {
             panic!("the settings do not read");
         };
-        let Err(error) = settings.directs() else {
+        let Err(error) = settings.landings() else {
             panic!("two entries for one repository read as one");
         };
         let said = error.to_string();
@@ -3491,6 +3503,27 @@ mod settings_tests {
                 "{said}"
             );
             assert_eq!(said.matches("these lines").count(), 1, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_ship_repositorys_direct_and_workflows_are_refused_together_whatever_they_hold() {
+        const WHY: &str = "ship lands a repository directly when its main holds .cm-direct.toml, which names the repository and the `workflows` to wait for, so the settings have no `direct` or `workflows`. Delete these lines:";
+        for (text, lines) in [
+            (
+                "[lanes.ship.repositories.'o/r']\ndirect = false",
+                r#"`direct` under [lanes.ship.repositories."o/r"]"#,
+            ),
+            (
+                "[lanes.ship.repositories.'o/r']\nsummary = 'CI'\nworkflows = []",
+                r#"`workflows` under [lanes.ship.repositories."o/r"]"#,
+            ),
+            (
+                "[lanes.ship.repositories.'o/a']\ndirect = true\nworkflows = ['CI']\n[lanes.ship.repositories.'o/b']\ndirect = 1",
+                r#"`direct` under [lanes.ship.repositories."o/a"], `workflows` under [lanes.ship.repositories."o/a"], `direct` under [lanes.ship.repositories."o/b"]"#,
+            ),
+        ] {
+            assert_settings_error(text, &format!("{WHY} {lines}"));
         }
     }
 

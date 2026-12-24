@@ -1,7 +1,8 @@
-//! A direct landing, for a repository the settings name direct: the reviewed head's changes put
+//! A direct landing, for a repository whose main grants it: the reviewed head's changes put
 //! on main as one commit and pushed without force, then the named workflows' runs on that
 //! commit waited for. A red run lands a revert as a new commit and ends in a conflict, as a
 //! queue's failed checks do: the card goes to its merge worker, and no review round is spent.
+//! Each push goes on a main that grants it: the file is read again on the commit's own parent.
 //! Before each push a note names the commit, so a pass after a crash finds what landed and
 //! never lands it twice. The pull request only carried the review: it is closed once the runs
 //! pass, and stays open after a revert for the merge that follows.
@@ -12,29 +13,28 @@ use serde::{Deserialize, Serialize};
 
 use super::forge::{Forge, Pull, State};
 use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Pass};
-use crate::error::Error;
+use crate::error::{DIRECT_GRANT, Error};
 use crate::git::{self, Oid, Pushed};
+use crate::work::direct_grant;
 
-/// The repositories ship lands directly, by `owner/name` in lowercase, each with the names of
-/// the workflows whose runs it waits for, and how many minutes it waits.
-#[derive(Clone, Default, Deserialize, Serialize)]
+/// What `[lanes.ship]` says of a landing. Whether a repository is landed directly, and which
+/// runs that waits for, its own main says.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Directs {
+pub(crate) struct Landings {
+    /// How many minutes a direct landing waits for its runs.
     pub wait_minutes: u32,
-    pub repositories: BTreeMap<String, Vec<String>>,
-    /// Failed checks whose underlying jobs ship inspects on the queue.
-    #[serde(default)]
+    /// Failed checks whose underlying jobs ship inspects on the queue, by `owner/name` in
+    /// lowercase.
     pub summaries: BTreeMap<String, String>,
 }
 
-impl Directs {
-    pub fn is_empty(&self) -> bool {
-        self.repositories.is_empty() && self.summaries.is_empty()
-    }
-
-    /// The workflows to wait for, when `repo` is landed directly.
-    pub(super) fn workflows(&self, repo: &str) -> Option<&[String]> {
-        (self.repositories.get(&repo.to_ascii_lowercase())).map(Vec::as_slice)
+impl Default for Landings {
+    fn default() -> Self {
+        Self {
+            wait_minutes: 45,
+            summaries: BTreeMap::new(),
+        }
     }
 }
 
@@ -192,7 +192,7 @@ enum Runs {
 
 impl Pass<'_> {
     /// The direct landing's pass, ended as the queue's is.
-    pub(super) async fn direct(mut self, workflows: &[String], wait: u32) -> Result<End, Error> {
+    pub(super) async fn direct(mut self, workflows: Vec<String>, wait: u32) -> Result<End, Error> {
         let end = self.land(workflows, wait).await;
         Self::ended(end)
     }
@@ -231,13 +231,15 @@ impl Pass<'_> {
         Ok(())
     }
 
-    async fn land(&mut self, workflows: &[String], wait: u32) -> Result<End, Halt> {
+    /// `workflows` are for a landing an earlier pass made: a new one waits for those its parent
+    /// names.
+    async fn land(&mut self, workflows: Vec<String>, wait: u32) -> Result<End, Halt> {
         let pull = self.patient(Forge::pull).await?;
         let tip = git::remote_tip(self.forge.dir, MAIN)?;
-        let landing = match self.landed(&tip)? {
-            Some(landing) => landing,
+        let (landing, workflows) = match self.landed(&tip)? {
+            Some(landing) => (landing, workflows),
             None => match self.put(&pull).await? {
-                Ok(landing) => landing,
+                Ok(put) => put,
                 Err(end) => return Ok(end),
             },
         };
@@ -248,7 +250,7 @@ impl Pass<'_> {
             }
             return self.revert(&landing, why).await;
         }
-        match self.runs(&landing.landed, workflows, wait).await? {
+        match self.runs(&landing.landed, &workflows, wait).await? {
             Runs::Red {
                 workflow,
                 run,
@@ -270,8 +272,8 @@ impl Pass<'_> {
     }
 
     /// The reviewed head's changes on main's tip as one commit, noted, then pushed without
-    /// force; once more if main moved.
-    async fn put(&mut self, pull: &Pull) -> Result<Result<Landing, End>, Halt> {
+    /// force; once more if main moved. With it, the workflows its parent names.
+    async fn put(&mut self, pull: &Pull) -> Result<Result<(Landing, Vec<String>), End>, Halt> {
         match pull.state {
             State::Merged => {
                 return Ok(Err(End::Ask(format!(
@@ -306,6 +308,11 @@ impl Pass<'_> {
         );
         for _ in 0..2 {
             let tip = git::remote_tip(dir, MAIN)?;
+            let Some(workflows) = self.grant(&tip)? else {
+                return Ok(Err(End::Release(format!(
+                    "{MAIN} at {tip} no longer holds {DIRECT_GRANT}, so nothing landed: given back to ship through the merge queue"
+                ))));
+            };
             let Some(tree) = merge_tree(dir, &[tip.as_str(), self.head()])? else {
                 return Ok(Err(End::Conflict(CONFLICT.to_owned())));
             };
@@ -322,12 +329,13 @@ impl Pass<'_> {
             ))
             .await?;
             if self.push(&landed, &tip)? {
-                return Ok(Ok(Landing {
+                let landing = Landing {
                     head: self.head().to_owned(),
                     branch: MAIN.to_owned(),
                     landed,
                     after: tip,
-                }));
+                };
+                return Ok(Ok((landing, workflows)));
             }
         }
         Ok(Err(End::Release(format!(
@@ -364,8 +372,13 @@ impl Pass<'_> {
 
     /// Each named workflow's newest run on `landed`, read each minute until all passed, one is
     /// red, or `wait` minutes run out; the forge's patience ends with them. A workflow with no
-    /// run after the grace minutes passed.
+    /// run after the grace minutes passed. With none named, nothing is read.
     async fn runs(&mut self, landed: &Oid, workflows: &[String], wait: u32) -> Result<Runs, Halt> {
+        if workflows.is_empty() {
+            return Ok(Runs::Passed(vec![
+                "no workflow named to wait for".to_owned(),
+            ]));
+        }
         let start = self.now();
         self.deadline = start + self.minute.saturating_mul(wait);
         let grace = self.minute.saturating_mul(GRACE);
@@ -426,6 +439,13 @@ impl Pass<'_> {
         let message = format!("Revert {landed}\n\nThis reverts commit {landed}: {why}.");
         for _ in 0..2 {
             let tip = git::remote_tip(dir, MAIN)?;
+            // A pass started again without the grant would take the queue and leave main broken,
+            // so a person decides.
+            direct_grant(dir, &self.forge.repo, &tip).map_err(|error| {
+                Halt::Out(format!(
+                    "{why}, and nothing was reverted: {error}. Revert {landed} through a pull request, or put a {DIRECT_GRANT} that grants it back on {MAIN} and ship reverts it"
+                ))
+            })?;
             let args = [
                 "--merge-base",
                 landed.as_str(),
@@ -512,16 +532,5 @@ mod tests {
         let (of, revert, why) = super::reverting(&note).unwrap();
         assert_eq!((of, revert.as_str()), (c.as_str(), m.as_str()));
         assert_eq!(why, format!("run 9 of cm API on {c} ended failure"));
-    }
-
-    #[test]
-    fn only_a_named_repository_is_direct() {
-        let directs = super::Directs {
-            wait_minutes: 45,
-            summaries: Default::default(),
-            repositories: [("o/r".to_owned(), vec!["cm API".to_owned()])].into(),
-        };
-        assert_eq!(directs.workflows("O/R"), Some(&["cm API".to_owned()][..]));
-        assert_eq!(directs.workflows("o/other"), None);
     }
 }

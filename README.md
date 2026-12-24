@@ -648,7 +648,8 @@ The loop fills the ship capacity in the lane table as demand allows. Each ship
 uses the ship token and the target repository's merge queue, writes to
 `logs/ship/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
-Enable the merge queue on every target branch. A missing queue pauses all shipping.
+Enable the merge queue on every target branch, except in a repository that takes direct
+commits (below). A missing queue pauses all shipping.
 
 When a lane's first stage is a check, the ship lane judges that too, before any review reads
 the change. It reads the required checks at the submitted head and gives `accept` once all
@@ -678,27 +679,32 @@ ship has asked. If GitHub keeps refusing the re-run, ship asks for help.
 summary = "quality (stable)"
 ```
 
-A repository that takes direct commits instead ships without a queue:
+A repository that takes direct commits ships without a queue. It says so itself, in a
+`.cm-direct.toml` at the root of its `main`, the file `cm work --direct` checks too:
 
 ```toml
-[lanes.ship]
-direct_wait_minutes = 45
-
-[lanes.ship.repositories."owner/repository"]
-direct = true
-workflows = ["CI"]
+repository = "owner/repository"
+workflows = ["CI"]   # optional: the runs a landing waits for
 ```
 
 Ship then puts the reviewed head's changes on main as one commit, pushes it without
-force to origin's one URL (once more if main moved), and waits up to
-`direct_wait_minutes` for the named workflows' runs on that commit. A pull request
-based on another branch lands nothing. A workflow with no run after five minutes counts
-as passed, since its path filters matched nothing. When the runs pass and the forge's
-own main holds the commit, the pull request is closed with a comment naming it. A red
-run lands a revert as a new commit and ends the gate in `conflict`, naming the run and the
-revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
-on the ship card before its push, so a rerun after a crash never lands twice.
-`cm run --once --settings <file>` reads these too.
+force to origin's one URL (once more if main moved), and waits for the named workflows'
+runs on that commit, up to `direct_wait_minutes` under `[lanes.ship]` (default 45). With
+no `workflows` it waits for none. Without the file, ship uses the merge queue. A file
+that cm can't parse, or that names another repository, stops the ship with a question
+that says which. Ship reads the file again before each push, on the commit it pushes
+onto, and waits for the workflows named there: if the file has gone, nothing lands and
+the next pass takes the queue, and a revert whose main no longer grants it asks instead.
+cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
+An older cm refuses a `.cm-direct.toml` with `workflows`, so upgrade cm before adding
+it. A pull request based on another branch lands nothing. A workflow with no run after
+five minutes counts as passed, since its path filters matched nothing. When the runs
+pass and the forge's own main holds the commit, the pull request is closed with a
+comment naming it. A red run lands a revert as a new commit and ends the gate in
+`conflict`, naming the run and the revert, as a queue's failed checks do; a cancelled
+run asks instead. Each commit is noted on the ship card before its push, so a rerun
+after a crash never lands twice.
+`cm run --once --settings <file>` reads `[lanes.ship]` too.
 Ships use no model or usage gauge.
 
 Each model or ship lane has a rolling hourly ceiling of six wasted starts by default. Set
