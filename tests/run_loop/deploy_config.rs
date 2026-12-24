@@ -180,6 +180,35 @@ fn every_card_since_the_pinned_release_brings_its_config_and_an_update_sends_it_
 }
 
 #[test]
+fn a_card_ship_landed_directly_brings_the_config_its_own_file_names() {
+    let config = naming("config/z");
+    for (text, open) in [
+        (
+            config.as_str(),
+            with_config("open", &sha(40), &["config/z"]),
+        ),
+        (NOTHING, dispatch("open", &sha(40))),
+    ] {
+        let rig = Rig::new();
+        let (forge, _, merge) = ready(&rig);
+        forge.branch("config/z");
+        // The commit ship makes names its gate on the card, and merges no pull request.
+        let mut landed = line(&[(sha(20), "")], &sha(9));
+        landed[0]["message"] = json!(format!(
+            "A change\n\nCard: z~ship~1\nPull request: {REPO}#5\nReviewed head: {}",
+            sha(7)
+        ));
+        landed[0]["associatedPullRequests"] = json!({"nodes": []});
+        forge.history(&format!("-at-{}", sha(10)), &sha(9), landed, None);
+        let (api, _) = serve_deploy(&rig, live(&merge));
+        card_files(&rig, Some(text), None);
+        let log = passes(&rig, &api, 1);
+        assert!(!log.contains("holding the deploy"), "{log}");
+        assert_eq!(deploy_writes(&rig)[0], open);
+    }
+}
+
+#[test]
 fn a_branch_or_a_card_file_that_is_not_there_holds_the_deploy_until_it_is() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);

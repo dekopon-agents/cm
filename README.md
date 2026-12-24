@@ -911,8 +911,9 @@ All are kept across a restart and a handoff to a newer cm.
 #### Deploying each release
 
 With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
-ready, as soon as it is, with no one approving it. It says the release is deployed only once the new
-version is the one serving; otherwise it names the step that failed and what it saw.
+ready, as soon as it is, with no one approving it, unless it carries
+[config a person must merge](#config-a-release-needs). It says the release is deployed only once
+the new version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
 [release.dekopon.deploy]

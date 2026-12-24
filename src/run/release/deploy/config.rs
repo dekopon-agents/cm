@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn the_cards_of_a_line_are_its_card_branches_and_direct_landings_less_the_reverted() {
         let ids = ["a", "b", "c", "d", "e", "f"].map(|c| c.repeat(40));
-        let direct = format!("Land\n\nCard: direct\nReviewed head: {}", ids[0]);
+        let direct = format!("Land\n\nCard: direct~ship~1\nReviewed head: {}", ids[0]);
         let revert = |oid: &str| format!("Revert it\n\nThis reverts commit {oid}.");
         // Newest first: c is reverted, and e is back, its revert reverted.
         let nodes = [

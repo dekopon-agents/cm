@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{Commit, Failed, Gh};
+use crate::line;
 
 /// `paths` in the settings: path prefixes, each with a leading `!` to exclude it. A file is
 /// selected when a prefix has it, or there are only exclusions, and no exclusion has it.
@@ -154,16 +155,18 @@ fn id(text: &str) -> Option<&str> {
         .then_some(id)
 }
 
-/// The card ship landed with this commit directly: it names the card and the reviewed head on
-/// lines of its body. None for any other commit.
+/// The card ship landed with this commit directly: it names its gate on the card, as
+/// `<card>~ship~N`, and the reviewed head on lines of its body. None for any other commit.
 pub(super) fn landed(message: &str) -> Option<&str> {
     let reviewed = body(message).any(|line| {
         line.strip_prefix("Reviewed head: ")
             .is_some_and(|head| head.len() == 40 && id(head).is_some())
     });
-    body(message)
+    let gate = body(message)
         .filter_map(|line| line.strip_prefix("Card: "))
-        .find(|card| reviewed && !card.is_empty())
+        .find(|card| reviewed && !card.is_empty())?;
+    // The card as the line spells it: `subject` lowers its case, and a file's name keeps it.
+    Some(line::subject(gate, "ship").map_or(gate, |card| &gate[..card.len()]))
 }
 
 /// The commits this one reverts, as ship and Git both write it.
@@ -206,9 +209,17 @@ mod tests {
     #[test]
     fn a_landing_names_its_card_and_head_in_its_body_and_a_revert_its_commit() {
         let (head, other) = ("a".repeat(40), "b".repeat(40));
-        let ship =
-            format!("Title\n\nCard: one\nPull request: example-org/app#7\nReviewed head: {head}");
-        assert_eq!(landed(&ship), Some("one"));
+        for (named, card) in [
+            ("one~ship~1", "one"),
+            ("One-2~ship~12", "One-2"),
+            ("one~ship~x", "one~ship~x"),
+            ("one", "one"),
+        ] {
+            let ship = format!(
+                "Title\n\nCard: {named}\nPull request: example-org/app#7\nReviewed head: {head}"
+            );
+            assert_eq!(landed(&ship), Some(card));
+        }
         for ordinary in [
             format!("Card: one\n\nReviewed head: {head}"),
             "Title\n\nCard: one".to_owned(),
