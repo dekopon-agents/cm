@@ -54,6 +54,7 @@ impl Rig {
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CODEX_HOME", self.path("codex"))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::null())
             .args(args);
         command
@@ -329,6 +330,59 @@ fn a_resumed_threads_total_is_not_counted() {
 }
 
 #[test]
+fn a_wrapped_command_keeps_the_shape_of_its_own_run() {
+    let rig = Rig::new();
+    std::fs::write(rig.path("here/a.rs"), "a\n").unwrap();
+    rig.journal("thread-1", &["one"]);
+    let read = json!({"type":"item.completed","item":{"id":"item_1","type":"command_execution",
+        "command":"/bin/zsh -lc 'cat a.rs'","aggregated_output":"a\n"}});
+    rig.wrap(
+        "codex",
+        &format!(
+            "echo '{{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}}'\ncat <<'END'\n{read}\nEND"
+        ),
+    );
+    // A resumed session's file holds the run before, whose replies are not this one's.
+    let line = |at: &str, id: &str| {
+        json!({"type":"assistant","timestamp":at,"message":{"id":id,"model":"model-a",
+            "content":[{"type":"tool_use","id":format!("call-{id}"),"name":"Read",
+                "input":{"file_path":"a.rs"}}]}})
+    };
+    let (before, own) = (
+        line("2026-03-05T10:00:00.250Z", "msg-1"),
+        line("2999-03-05T10:00:00.250Z", "msg-2"),
+    );
+    let deeper = line("2999-03-05T10:00:01.250Z", "msg-3");
+    let script = format!(
+        r#"folder=$HOME/.claude/projects/$(pwd -P | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')
+mkdir -p "$folder/session-1/subagents/group"
+printf '%s\n' '{before}' '{own}' > "$folder/session-1.jsonl"
+echo '{deeper}' > "$folder/session-1/subagents/group/agent-1.jsonl"
+echo '{{"type":"result","session_id":"session-1"}}'"#
+    );
+    rig.wrap("claude", &script);
+    let shapes: Vec<_> = (rig.sent().iter_mut())
+        .map(|run| {
+            let mut shape = run["shape"].take();
+            assert!(shape["wall_ms"].take().is_u64(), "{run}");
+            shape
+        })
+        .collect();
+    let read = "a read has no recorded output";
+    assert_eq!(
+        shapes,
+        [
+            json!({"wall_ms":null,"tool_calls":{"command_execution":1},"read_commands":1,
+                "read_commands_output_bytes":2,"files_read":1,"read_paths":["a.rs"],
+                "left_out":{"model_calls":"the Codex journal holds no token totals"}}),
+            json!({"wall_ms":null,"model_calls":2,"tool_calls":{"Read":2},"read_commands":0,
+                "read_commands_output_bytes":0,"read_calls":2,"files_read":1,
+                "read_paths":["a.rs"],"left_out":{"read_calls_output_bytes":read}}),
+        ]
+    );
+}
+
+#[test]
 fn a_run_without_a_good_admin_token_waits_and_the_next_capture_sends_it() {
     let rig = Rig::without_token();
     // Tokens a worker's run would go with. A captured run never does.
@@ -576,6 +630,7 @@ fn a_recorded_session_counts_its_repeated_reply_once_and_its_subagent() {
         .map(|run| {
             assert_eq!(run["session"], session);
             assert_eq!(run["record"]["turns"], 1);
+            assert!(run["shape"].is_null());
             assert!(!run.to_string().contains("scrubbed"));
             json!([
                 run["model"],

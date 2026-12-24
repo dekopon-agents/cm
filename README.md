@@ -1380,6 +1380,33 @@ stops before the result. For Codex, when `thread.started` is
 present, `record` is an array with that event followed by the last usage event
 if any, and `session_id` is the thread ID.
 
+The line's `shape` says what the run did, counted when it ended from what the harness
+had already written. The API stores it with the run:
+
+- `wall_ms` is how long the command ran, with the seconds of grace if cm stopped it.
+  `packet_bytes` is the size of the packet and `added_bytes` what cm sent after it, such as a
+  pull request's diff and files.
+- `model_calls` counts Claude's different reply IDs, or the different running token totals in
+  the Codex thread's journal.
+- `tool_calls` counts calls by tool name for Claude and by item type for Codex, which needs
+  `exec --json`.
+- `read_commands` counts shell commands in which `cat`, `sed`, `head`, `tail`, `nl`, `rg` or
+  `grep` was given a file of the worktree. A file is one that is there when the run ends.
+  Names only a shell can work out, such as `*.rs` or `$file`, are passed over.
+  `read_commands_output_bytes` is all those commands printed, not the size of the files.
+- `read_calls` and `read_calls_output_bytes` are the same for every call of Claude's `Read`
+  tool. Codex has none.
+- `files_read` counts the different files of the worktree both kinds of read named, and
+  `read_paths` lists the first 500 of them.
+- `left_out` gives the reason for each of `model_calls`, `tool_calls` and `reads` that cm
+  could not see. If a read has no recorded output, as when the run was cut during it, the
+  total that would hold it is left out too. A missing count is never written as 0.
+
+Claude's counts come from the session's transcript and those of its subagents, in
+`<session_id>/subagents/` beside it. If a run was cut before it named its session, cm takes the
+worktree's only transcript, if it was written during the run. Lines a resumed session wrote
+before the run are not counted. Lines from an older cm have no `shape`.
+
 cm sends the run to the API after appending it. `spend.delivery` beside the outbox
 keeps acknowledgements. A failed send leaves the run for the next loop pass or
 `cm spend`, which retry outstanding sends in file order. A request over the API's
@@ -1441,6 +1468,8 @@ Processes the command leaves behind are ended with it.
 - Claude prints its cost. Codex's comes from `[prices]` in the runner settings, chosen as `cm spend
   push` chooses them.
 - A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
+- Its `shape` is as a worker's, with the current folder in place of the worktree and without
+  `packet_bytes` and `added_bytes`, since cm gave it no packet. An imported session has none.
 
 What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
 row.
@@ -1495,7 +1524,7 @@ Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
 turn or the only unambiguous turn. Unknown or conflicting fields stay null.
-CM ignores cumulative journal counters. If the journal shows an earlier turn
+CM never takes tokens from the journal's cumulative counters. If the journal shows an earlier turn
 or the turn is ambiguous, CM also leaves the terminal token total unresolved.
 Claude's `usage.reasoning_output_tokens` is the reported aggregate thinking count.
 The separate `model_usage` map breaks down contributions.
@@ -1725,6 +1754,8 @@ sets `report_failed` on the report span. Configured workers
 record `cm.harness`, `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
 `cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
+The counts of the line's `shape` are under `cm.shape.*` on the span of the run, such as
+`cm.shape.model_calls` and `cm.shape.tool_calls.<name>`, without the paths or the reasons.
 Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original worker account for `cm work --resend`.

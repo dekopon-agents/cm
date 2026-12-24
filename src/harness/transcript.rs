@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -16,7 +16,7 @@ use crate::spend::Counts;
 use crate::{Error, Id};
 
 /// The model Claude Code names on a reply it wrote itself, which no model was asked for.
-const SYNTHETIC: &str = "<synthetic>";
+pub(super) const SYNTHETIC: &str = "<synthetic>";
 
 #[derive(Debug)]
 pub enum Refusal {
@@ -202,10 +202,8 @@ pub(crate) fn read(file: &Path) -> Result<Session, Error> {
         return Err(refused(Refusal::Subagent { session }));
     }
     let mut files = Vec::new();
-    transcripts(
-        &path.with_file_name(id.as_str()).join("subagents"),
-        &mut files,
-    )?;
+    let subagents = path.with_file_name(id.as_str()).join("subagents");
+    transcripts(&subagents, &mut files).map_err(|e| Error::io(&subagents, e))?;
     files.sort();
     let mut under = Read::default();
     for file in &files {
@@ -251,15 +249,15 @@ pub(crate) fn read(file: &Path) -> Result<Session, Error> {
 }
 
 /// Every `.jsonl` file under `dir`, which need not be there.
-fn transcripts(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Error> {
+pub(super) fn transcripts(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        entries => entries.map_err(|e| Error::io(dir, e))?,
+        entries => entries?,
     };
     for entry in entries {
-        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let entry = entry?;
         let path = entry.path();
-        if entry.file_type().map_err(|e| Error::io(&path, e))?.is_dir() {
+        if entry.file_type()?.is_dir() {
             transcripts(&path, files)?;
         } else if path.extension().is_some_and(|ext| ext == "jsonl") {
             files.push(path);
