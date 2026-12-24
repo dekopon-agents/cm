@@ -1366,7 +1366,7 @@ keeps acknowledgements. A failed send leaves the run for the next loop pass or
 1 MiB limit stays whole and counted locally. Later runs can still go through. A run
 whose epoch has no token folder here stays unsent, and only its count says so.
 A worker or standalone review sends with its lane's work token and an adjudicator
-with its session token.
+with its session token. A captured run goes with an admin token ([below](#runs-cm-does-not-start)).
 For retries cm looks for the same grant and falls back to the run token.
 A loop configured to adjudicate can sign a short-lived retry for its own epoch
 after session cleanup, without keeping another token file.
@@ -1396,6 +1396,61 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only. The loop starts no lane
 whose kit names a model without a row, but a Claude run's cost is still the one Claude reports.
+
+### Runs cm does not start
+
+`cm capture` records a harness run that no claim, review or loop started, under a stage and a
+card you name. The card need not exist. It has two forms:
+
+```sh
+cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md
+cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl
+```
+
+After `--`, cm runs the command in the current folder with cm's standard input and passes its
+standard output through unchanged. It adds nothing to the command but the options that send a
+trace, and needs no `.cm/` folder. It exits as the command did (128 plus the number for a signal),
+even if the run could not be sent or kept. On SIGINT or SIGTERM it stops the command, records the
+run and exits. Another signal ends only the wait for the API: the run is in the outbox by then.
+Processes the command leaves behind are ended with it.
+
+- Counts need JSON output: `--json` for `codex exec`, `--output-format json` or `stream-json` for
+  `claude -p`.
+- The model and effort are those the harness reported: Codex's from its journal, Claude's from its
+  output, which names no effort, and no single model when a second one ran beside it.
+- Claude prints its cost. Codex's comes from `[prices]` in the runner settings, chosen as `cm spend
+  push` chooses them.
+- A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
+
+What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
+row.
+
+With a file, cm imports a finished Claude Code session: the usage of its replies and its subagents'
+(`<session-id>/subagents` beside the file), each reply counted once, as one run for each model. Its
+harness is `claude` and its effort is empty. The run ends at that model's last reply. `record` is a
+summary with no text: `partial`, the model's `replies` and `usage`, and the session's `turns`
+(messages it was given, tool results aside), `first` and `last` in Unix seconds. `partial` is true
+because the file misses compaction and Claude Code's side calls. The cost comes from `[prices]`, or
+is unknown.
+
+Import a session once it has ended. The run IDs come from the session and the model, so importing
+it again adds nothing. One that has changed since, or is sent under another stage, card or cost,
+keeps its first import, and the import says `imported before`. When a waiting line is what meets the
+earlier import, the `cm capture` or `cm spend push` that sends it says so, and the push counts it as
+`imported_before`, not as stored. A subagent's own file is refused: its session's import counts it.
+
+A captured run goes only with its epoch's `admin` token. Without one, or with one that has ended,
+it waits in the outbox and cm says so. The loop and `cm spend` leave it there. The next `cm capture`
+or `cm spend push` with the token sends it:
+
+```sh
+cm token mint --key <file> --scope admin --for 10m
+```
+
+A captured run counts in `cm spend` and, with its cost, toward `spend_limit_usd`, which one long
+session can move noticeably. A cm older than `cm capture` cannot read an outbox line without a
+launch, and a loop with a spend limit then holds every start. So first use `cm capture` once every
+loop on the machine runs a release that has it.
 
 ### Reconciling harness attempts
 
@@ -1640,6 +1695,7 @@ once the API identifies the piece. Idle passes and starts without a known claim
 send nothing. The resource names the sender as `cm`, `cm-worker-codex` or
 `cm-worker-claude`. Its `service.version` identifies the cm build sending the spans.
 
+A command run by `cm capture` has a `cm.capture` span, whose `cm.launch_id` is its run's ID.
 Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set error
 status and `error.type` without including the worker's response. A worker can fail
 with `preparation_failed` and still release the claim successfully. A failed send

@@ -8,11 +8,10 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::types::{CardKind, VerdictWord};
 use crate::git::{self, Oid};
-use crate::harness::{self, Judged, Ran};
+use crate::harness::{self, Judged, Ran, stop::Stops};
 use crate::spawn::Class;
 use crate::telemetry::{Launch, Span};
 use crate::{Ctx, Error, Id, setup, spend, strict, worktree};
@@ -462,36 +461,14 @@ fn keep(
 }
 
 pub(crate) async fn run(ctx: Ctx, args: Args) -> Result<(), Error> {
-    let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
-    let mut terminate = signal(SignalKind::terminate())
-        .map_err(|e| Error::Input(format!("cannot listen for SIGTERM: {e}")))?;
+    let mut stops = Stops::listen()?;
     let temp = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
     let dir = temp.path().join("checkout");
-    let cancel = temp.path().join("cancel");
-    let context = opentelemetry::Context::current();
-    let mut task = tokio::task::spawn_blocking({
-        let cancel = cancel.clone();
-        move || {
-            let _guard = context.attach();
-            review(&ctx, args, &dir, &cancel)
-        }
-    });
-    // Keep the checkout until the supervisor has reaped the reviewer and
-    // accounted for the usage emitted before the signal.
-    tokio::select! {
-        done = &mut task => done,
-        _ = async { tokio::select! {
-            _ = interrupt.recv() => (),
-            _ = terminate.recv() => (),
-        }} => {
-            if let Err(error) = fs::write(&cancel, []) {
-                eprintln!("cm review: cannot stop reviewer: {}", Error::io(&cancel, error));
-            }
-            task.await
-        }
-    }
-    .map_err(|error| Error::Input(format!("review task: {error}")))?
+    // The checkout is kept until the supervisor has reaped the reviewer and accounted for the
+    // usage emitted before a signal.
+    let work = move |cancel: PathBuf| review(&ctx, args, &dir, &cancel);
+    let (reviewed, _) = (stops.during("cm review", &temp.path().join("cancel"), work)).await?;
+    reviewed
 }
 
 fn uninterrupted(cancel: &Path) -> Result<(), Error> {
@@ -581,10 +558,10 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
         epoch,
         card,
         lane: &args.lane,
-        launch: &id,
+        launch: Some(&id),
         generation: None,
         pins: None,
-        packet_hash: &packet_hash,
+        packet_hash: packet_hash.as_deref(),
     };
     // This runs on a blocking thread, so waiting for the send holds up no other task.
     let spend = tokio::runtime::Handle::current().block_on(spend::record(

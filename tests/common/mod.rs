@@ -208,7 +208,7 @@ fn is_id(text: &str) -> bool {
 }
 
 /// One epoch's run store. Totals cover the selection before pagination. A run whose card or
-/// stage is no id is refused.
+/// stage is no id is refused, and so is another body under a stored run's id.
 #[derive(Default)]
 pub struct RunStore(std::cell::RefCell<std::collections::BTreeMap<String, serde_json::Value>>);
 
@@ -225,8 +225,9 @@ impl RunStore {
                 }
             }
             let id = run["id"].as_str().unwrap().to_owned();
-            if let Some(previous) = self.0.borrow_mut().insert(id.clone(), run.clone()) {
-                assert_eq!(previous, run);
+            let mut runs = self.0.borrow_mut();
+            if *runs.entry(id.clone()).or_insert_with(|| run.clone()) != run {
+                return (409, problem("run_exists", "another run has this id"));
             }
             return (200, json!({"id":id}).to_string());
         }

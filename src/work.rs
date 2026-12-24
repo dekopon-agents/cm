@@ -2923,7 +2923,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 let hash = run.packet_hash.clone();
                 if let Held::Worktree { file, .. } = &held {
                     let recorded = async {
-                        let whose = crate::spend::Whose::claimed(file, &hash)?;
+                        let whose = crate::spend::Whose::claimed(file, hash.as_deref())?;
                         let kit = plan.kit.clone();
                         crate::spend::record(whose, kit, &plan.command, &mut run, &trace).await
                     };

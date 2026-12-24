@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Counts, Price, Record, Reset, Run, RunId};
-use crate::api::types::RunPage;
+use crate::api::types::{Problem, ProblemPlainCode, RunPage};
 use crate::line::no_such_epoch;
 use crate::plan::{call, with};
 use crate::run::logging::diagnostic;
@@ -26,7 +26,27 @@ enum Entry {
     },
     Sent {
         id: RunId,
+        /// Left out when stored. A cm that doesn't know the field reads the line as sent.
+        #[serde(default, skip_serializing_if = "Answer::stored")]
+        answer: Answer,
     },
+}
+
+/// How the API settled a run.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Answer {
+    #[default]
+    Stored,
+    /// A session imported before, with something in it or sent with it changed since. The API
+    /// keeps what it has.
+    Exists,
+}
+
+impl Answer {
+    fn stored(&self) -> bool {
+        *self == Self::Stored
+    }
 }
 
 fn append(path: &Path, value: &impl Serialize) -> Result<(), Error> {
@@ -42,6 +62,25 @@ fn append(path: &Path, value: &impl Serialize) -> Result<(), Error> {
     file.lock()
         .and_then(|()| file.write_all(&bytes))
         .map_err(|e| Error::io(path, e))
+}
+
+/// The latest journal entry of each run.
+fn entries(path: &Path) -> Result<BTreeMap<RunId, Entry>, Error> {
+    let journal = path.with_extension("delivery");
+    let mut entries = BTreeMap::new();
+    match File::open(&journal) {
+        Ok(log) => {
+            log.lock_shared().map_err(|e| Error::io(&journal, e))?;
+            lines(&journal, log, |_, entry| {
+                let (Entry::Sent { id, .. } | Entry::Import { id, .. }) = &entry;
+                entries.insert(id.clone(), entry);
+                Ok(())
+            })?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(&journal, e)),
+    }
+    Ok(entries)
 }
 
 impl Record {
@@ -62,7 +101,7 @@ impl Record {
         Ok(self)
     }
 
-    fn into_run(self, offset: u64) -> Result<Run, Error> {
+    pub(super) fn into_run(self, offset: u64) -> Result<Run, Error> {
         let counts = self.usage.as_ref();
         let (id, client_version, generation, packet_hash, pins, input_tokens) = match self.delivery
         {
@@ -70,15 +109,18 @@ impl Record {
                 d.id,
                 d.client_version,
                 d.generation,
-                Some(d.packet_hash),
+                d.packet_hash,
                 d.pins,
                 d.input_tokens,
             ),
             None => {
+                let Some(launch) = &self.launch else {
+                    return Err(Error::Input(format!("no launch at byte {offset}")));
+                };
                 // The offset distinguishes two finishes of one launch in the same second.
                 let key = format!(
                     "{}\n{}\n{}\n{}\n{offset}",
-                    self.epoch, self.card, self.launch, self.ended_at
+                    self.epoch, self.card, launch, self.ended_at
                 );
                 let id = git::sha256(key.as_bytes())[..32]
                     .try_into()
@@ -115,7 +157,7 @@ impl Record {
             epoch: self.epoch.into(),
             card,
             stage: self.lane.into(),
-            launch: Some(self.launch.into()),
+            launch: self.launch.map(String::from),
             session: self.session_id,
             harness: self.harness.unwrap_or_default(),
             model: self.model.unwrap_or_default(),
@@ -193,19 +235,7 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     }
     .map_err(|e| Error::io(path, e))?;
     let journal = path.with_extension("delivery");
-    let mut entries = BTreeMap::new();
-    match File::open(&journal) {
-        Ok(log) => {
-            log.lock_shared().map_err(|e| Error::io(&journal, e))?;
-            lines(&journal, log, |_, entry| {
-                let (Entry::Sent { id } | Entry::Import { id, .. }) = &entry;
-                entries.insert(id.clone(), entry);
-                Ok(())
-            })?;
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io(&journal, e)),
-    }
+    let entries = entries(path)?;
     let length = lines(path, file, |offset, row: Record| {
         let old = row.delivery.is_none();
         let mut run = row.into_run(offset)?;
@@ -251,6 +281,8 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
                     )?;
                 }
             },
+            // It waits for an admin token, which the loop and `cm spend` go without.
+            None if captured(&run) && matches!(scan, Scan::Retry) => return Ok(()),
             None => {}
         }
         if matches!(scan, Scan::Read | Scan::Counter) {
@@ -281,6 +313,84 @@ enum Posted {
     NoFolder,
 }
 
+/// What came of sending a captured run.
+pub(super) enum Delivered {
+    Settled(Answer),
+    /// There is no admin token here, or the API turned down the one there is.
+    NoAdmin {
+        refused: Option<Error>,
+    },
+}
+
+/// Whether `cm capture` made the run. Every other has the launch it ran for.
+fn captured(run: &Run) -> bool {
+    run.launch.is_none()
+}
+
+/// A captured run in the outbox.
+pub(super) struct Captured {
+    pub(super) run: Run,
+    /// The API's answer, once it has given one.
+    pub(super) settled: Option<Answer>,
+}
+
+pub(super) fn captures(path: &Path) -> Result<Vec<Captured>, Error> {
+    let mut captures = Vec::new();
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(captures),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    file.lock_shared().map_err(|e| Error::io(path, e))?;
+    let entries = entries(path)?;
+    lines(path, file, |offset, row: Record| {
+        let run = row.into_run(offset)?;
+        if captured(&run) {
+            let settled = match entries.get(&run.id) {
+                Some(Entry::Sent { answer, .. }) => Some(*answer),
+                Some(Entry::Import { .. }) | None => None,
+            };
+            captures.push(Captured { run, settled });
+        }
+        Ok(())
+    })?;
+    Ok(captures)
+}
+
+/// Sends the captured runs the API doesn't have, `own` first, and returns what came of those.
+/// The rest are earlier ones, whose failures were told when they were made. That an earlier import
+/// stands is told here.
+pub(super) async fn deliver(
+    path: &Path,
+    own: &[RunId],
+) -> Result<BTreeMap<RunId, Result<Delivered, Error>>, Error> {
+    let pending = (captures(path)?.into_iter()).filter(|capture| capture.settled.is_none());
+    let (first, rest): (Vec<_>, Vec<_>) = pending
+        .map(|capture| capture.run)
+        .partition(|run| own.contains(&run.id));
+    let mut answers = BTreeMap::new();
+    let mut unanswered = false;
+    for run in first {
+        let answer = post_captured(path, &run).await;
+        unanswered |= answer.as_ref().is_err_and(Error::retried);
+        answers.insert(run.id, answer);
+    }
+    for run in rest {
+        if unanswered {
+            break;
+        }
+        match post_captured(path, &run).await {
+            Ok(Delivered::Settled(Answer::Exists)) => eprintln!("cm capture: {}", stands(&run)),
+            Ok(Delivered::Settled(Answer::Stored) | Delivered::NoAdmin { .. }) => {}
+            Err(error) => {
+                tracing::debug!("cm: run {} kept in outbox: {error}", run.id.as_str());
+                unanswered = error.retried();
+            }
+        }
+    }
+    Ok(answers)
+}
+
 async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Result<Posted, Error> {
     let epoch: Id = run.epoch.parse().map_err(Error::Input)?;
     let folder = tokens::folder(&epoch)?;
@@ -301,6 +411,12 @@ async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Resu
         }
         result => result?,
     };
+    store(client, &epoch, run).await?;
+    acknowledge(path, run, Answer::Stored)?;
+    Ok(Posted::Stored)
+}
+
+async fn store(client: api::Client, epoch: &Id, run: &Run) -> Result<(), Error> {
     let stored = call!(client, record_run, epoch.as_str(), run)?;
     if stored.id != run.id.as_str() {
         return Err(Error::BadReply {
@@ -308,26 +424,108 @@ async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Resu
             why: format!("stored {}, expected {}", stored.id, run.id.as_str()),
         });
     }
+    Ok(())
+}
+
+fn acknowledge(path: &Path, run: &Run, answer: Answer) -> Result<(), Error> {
+    let id = run.id.clone();
     append(
         &path.with_extension("delivery"),
-        &Entry::Sent { id: run.id.clone() },
-    )?;
-    Ok(Posted::Stored)
+        &Entry::Sent { id, answer },
+    )
+}
+
+/// What `run_exists` means for a captured run.
+fn stands(run: &Run) -> String {
+    format!(
+        "run {}, session {}'s use of {}, was imported before, and that import stands",
+        run.id.as_str(),
+        run.session.as_deref().unwrap_or("unknown"),
+        run.model
+    )
+}
+
+/// Its stage is no lane, so only an admin token may store it.
+async fn post_captured(path: &Path, run: &Run) -> Result<Delivered, Error> {
+    let epoch: Id = run.epoch.parse().map_err(Error::Input)?;
+    let client = match with(&epoch, "admin") {
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => {
+            return Ok(Delivered::NoAdmin { refused: None });
+        }
+        result => result?,
+    };
+    let answer = match store(client, &epoch, run).await {
+        Ok(()) => Answer::Stored,
+        Err(Error::Refused(Problem::Plain(p))) if p.code == ProblemPlainCode::RunExists => {
+            Answer::Exists
+        }
+        Err(refused @ Error::Token(_)) => {
+            return Ok(Delivered::NoAdmin {
+                refused: Some(refused),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    acknowledge(path, run, answer)?;
+    Ok(Delivered::Settled(answer))
+}
+
+/// What a captured run of `epoch` waits for, and how to end the wait.
+pub(super) fn admin_token(epoch: &str, refused: Option<&Error>) -> String {
+    let refused = refused.map_or_else(String::new, |why| format!(" ({why})"));
+    format!(
+        "an admin token of epoch {epoch}{refused}: run cm --epoch {epoch} \
+         token mint --key <file> --scope admin --for 10m, then cm spend push"
+    )
 }
 
 #[derive(Default, Serialize)]
 struct Pushed {
     stored: usize,
     unsent: usize,
+    /// Captured sessions' runs the API turned down for an earlier import. Left out when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_before: Option<usize>,
+}
+
+impl Pushed {
+    fn plain(&self) -> String {
+        let before = (self.imported_before)
+            .map_or_else(String::new, |count| format!(", {count} imported before"));
+        format!("{} stored, {} unsent{before}", self.stored, self.unsent)
+    }
 }
 
 async fn send(path: &Path, pending: Vec<Run>, adjudicator: Option<(&Id, &Path)>) -> Pushed {
     let mut result = Pushed::default();
     let mut said = false;
+    let mut waiting = BTreeSet::new();
     for run in pending {
-        match post(path, &run, adjudicator).await {
-            Ok(Posted::Stored) => result.stored += 1,
-            Ok(Posted::NoFolder) => result.unsent += 1,
+        let posted = if captured(&run) {
+            (post_captured(path, &run).await).map(|delivered| match delivered {
+                Delivered::Settled(answer) => Some(answer),
+                Delivered::NoAdmin { refused } => {
+                    if waiting.insert(run.epoch.clone()) {
+                        let token = admin_token(&run.epoch, refused.as_ref());
+                        diagnostic!("cm: captured runs wait in the outbox for {token}");
+                    }
+                    None
+                }
+            })
+        } else {
+            (post(path, &run, adjudicator).await).map(|posted| match posted {
+                Posted::Stored => Some(Answer::Stored),
+                Posted::NoFolder => None,
+            })
+        };
+        match posted {
+            Ok(Some(Answer::Stored)) => result.stored += 1,
+            Ok(Some(Answer::Exists)) => {
+                let stands = stands(&run);
+                diagnostic!("cm: {stands}");
+                *result.imported_before.get_or_insert_default() += 1;
+            }
+            Ok(None) => result.unsent += 1,
             Err(error) => {
                 if said {
                     tracing::debug!("cm: run {} kept in outbox: {error}", run.id.as_str());
@@ -352,9 +550,7 @@ pub(crate) async fn push(ctx: &Ctx, settings: Option<&Path>) -> Result<(), Error
     let path = super::path()?;
     let prices = crate::run::prices(settings)?;
     let result = send(&path, scan(&path, Scan::Push(&prices))?.runs, None).await;
-    ctx.show(&result, || {
-        format!("{} stored, {} unsent", result.stored, result.unsent)
-    })
+    ctx.show(&result, || result.plain())
 }
 
 #[derive(Clone, Copy)]

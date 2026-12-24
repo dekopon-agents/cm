@@ -9,6 +9,17 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+/// The standard macro, but for its panic when standard error is closed, as by `2>&1 | head -n 1`:
+/// what cm still has to do, such as recording a run, does not depend on who reads its words.
+macro_rules! eprintln {
+    () => {
+        crate::say(format_args!(""))
+    };
+    ($($said:tt)*) => {
+        crate::say(format_args!($($said)*))
+    };
+}
+
 mod adjudicate;
 mod api;
 mod auth;
@@ -41,6 +52,7 @@ mod work;
 mod worktree;
 
 use std::cell::OnceCell;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -50,6 +62,12 @@ use serde_json::Value;
 
 use error::Error;
 use id::Id;
+
+fn say(line: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stderr(), "{line}") {
+        tracing::warn!(%error, "writing to standard error");
+    }
+}
 
 const CLI_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -176,6 +194,30 @@ enum Command {
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
     Review(review::Args),
+    /// Record a harness run cm did not start: run a command, or read a finished Claude session
+    /// (admin token).
+    ///
+    /// Either way the run is stored in the API under the --stage and --card you name, and counts
+    /// in `cm spend` and toward a loop's spend_limit_usd with its cost, which one long session
+    /// can move noticeably.
+    ///
+    /// After `--`, the command runs in this folder with this standard input, and its standard
+    /// output passes through unchanged. cm exits as it did, even if the run could not be sent,
+    /// and says on standard error what the run lacks. Counts need JSON output: --json for `codex
+    /// exec`, --output-format json or stream-json for `claude -p`.
+    ///
+    /// With a session file, cm sums the usage of each model's replies, subagents included, and
+    /// stores one run a model. Import a session once it has ended: a later import does not
+    /// replace the first.
+    #[command(
+        after_help = "Runs go with the epoch's admin token. Without one they wait in the local outbox, and the next\n\
+cm capture or cm spend push sends them. To mint one:\n  \
+cm token mint --key <file> --scope admin --for 10m\n\n\
+For example:\n  \
+cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md\n  \
+cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl"
+    )]
+    Capture(spend::capture::Args),
     /// Check the 5-hour and weekly limits for an account (no token or API).
     /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
     /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
@@ -402,7 +444,7 @@ enum ApiCommand {
 enum SpendCommand {
     /// Import old spend lines and retry outstanding sends.
     #[command(
-        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs. A session's run that met an earlier import counts as imported_before: that import stands.\nExample: cm spend push --settings settings.toml"
     )]
     Push {
         /// Runner settings for pricing old runs with unknown cost.
@@ -1022,6 +1064,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Review(args) => review::run(ctx, args).await,
+        Command::Capture(args) => return spend::capture::run(&ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -1147,6 +1190,7 @@ async fn execute(cli: Cli) -> ExitCode {
         | Command::AdjudicateWorker(_)
         | Command::Work(_)
         | Command::Review(_)
+        | Command::Capture(_)
         | Command::Claim(_)
         | Command::Answer(_)
         | Command::Submit(_)

@@ -857,9 +857,9 @@ impl AdjudicateWorker {
             epoch,
             card: self.card.clone(),
             lane: &lane,
-            launch: &self.launch,
+            launch: Some(&self.launch),
             generation: Some(built.seen.detail.generation),
-            packet_hash: &built.hash,
+            packet_hash: Some(&built.hash),
             pins: Some(&pins),
         };
         let kit = Some((*self.kit).clone());
