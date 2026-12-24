@@ -18,7 +18,7 @@ use crate::plan::call;
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
-fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
+pub(super) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     let path = dir.join(name);
     OpenOptions::new()

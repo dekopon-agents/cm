@@ -40,8 +40,8 @@ headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
 [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
 actor { login } beforeCommit { statusCheckRollup { contexts(first: 100, after: $cursor) { \
 pageInfo { hasNextPage endCursor } nodes { __typename \
-... on CheckRun { name conclusion isRequired(pullRequestNumber: $number) } \
-... on StatusContext { context state isRequired(pullRequestNumber: $number) } \
+... on CheckRun { name conclusion detailsUrl isRequired(pullRequestNumber: $number) } \
+... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $number) } \
 } } } } } } } } } }";
 
 const ENQUEUE: &str = "mutation Enqueue($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: \
@@ -98,17 +98,39 @@ pub struct Removal {
     pub actor: Option<Login>,
     before_commit: Option<Group>,
     /// Each required check that ended without passing, across all pages of the queue's merge
-    /// commit, by its name and how it ended.
+    /// commit.
     #[serde(skip)]
-    unpassed: Vec<(String, String)>,
+    unpassed: Vec<Ended>,
+}
+
+/// A required check that ended without passing on the queue's merge.
+#[derive(Clone)]
+pub struct Ended {
+    pub name: String,
+    /// In the forge's words: `FAILURE`, `TIMED_OUT`, `CANCELLED`.
+    state: String,
+    /// Where it ran, when the forge says: an Actions check's is its job's, under its run's.
+    address: Option<String>,
+}
+
+impl Ended {
+    /// What the note of a head's one more entry says of it, so a reader of the notes counts
+    /// which checks fail by chance and can open the run.
+    pub fn told(&self) -> String {
+        let Self { name, state, .. } = self;
+        match &self.address {
+            Some(address) => format!("{name} {state} at {address}"),
+            None => format!("{name} {state}"),
+        }
+    }
 }
 
 /// What the required checks on the queue's merge say of a removal.
 pub enum Cause {
-    /// The names of those that failed.
-    Failed(Vec<String>),
-    /// None failed, and at least one timed out or was cancelled: each with how it ended.
-    Late(Vec<String>),
+    /// Those that failed.
+    Failed(Vec<Ended>),
+    /// None failed, and at least one timed out or was cancelled.
+    Late(Vec<Ended>),
     /// They don't say.
     Unknown,
 }
@@ -144,11 +166,13 @@ enum Context {
     CheckRun {
         name: String,
         conclusion: Option<String>,
+        details_url: Option<String>,
         is_required: bool,
     },
     StatusContext {
         context: String,
         state: String,
+        target_url: Option<String>,
         is_required: bool,
     },
 }
@@ -167,42 +191,41 @@ impl Removal {
     }
 
     pub fn cause(&self) -> Cause {
-        let named = || (self.unpassed.iter()).filter(|(name, _)| !name.trim().is_empty());
-        let failed: Vec<_> = named()
-            .filter(|(_, state)| state == "FAILURE")
-            .map(|(name, _)| name.clone())
-            .collect();
+        let named = || (self.unpassed.iter()).filter(|c| !c.name.trim().is_empty());
+        let failed: Vec<_> = named().filter(|c| c.state == "FAILURE").cloned().collect();
         if !failed.is_empty() {
             return Cause::Failed(failed);
         }
-        let late = |(_, state): &(String, String)| state == "TIMED_OUT" || state == "CANCELLED";
+        let late = |c: &Ended| c.state == "TIMED_OUT" || c.state == "CANCELLED";
         if named().next().is_none() || !self.unpassed.iter().all(late) {
             return Cause::Unknown;
         }
-        Cause::Late(
-            named()
-                .map(|(name, state)| format!("{name} {state}"))
-                .collect(),
-        )
+        Cause::Late(named().cloned().collect())
     }
 }
 
 impl Context {
-    /// A required check that ended without passing: its name and how it ended.
-    fn unpassed(&self) -> Option<(String, String)> {
+    /// A required check that ended without passing.
+    fn unpassed(&self) -> Option<Ended> {
         match self {
             Self::CheckRun {
                 name,
                 conclusion: Some(state),
+                details_url: address,
                 is_required: true,
             }
             | Self::StatusContext {
                 context: name,
                 state,
+                target_url: address,
                 is_required: true,
             } => match state.as_str() {
                 "SUCCESS" | "NEUTRAL" | "SKIPPED" | "PENDING" | "EXPECTED" => None,
-                _ => Some((name.clone(), state.clone())),
+                _ => Some(Ended {
+                    name: name.clone(),
+                    state: state.clone(),
+                    address: address.clone().filter(|a| !a.is_empty()),
+                }),
             },
             _ => None,
         }

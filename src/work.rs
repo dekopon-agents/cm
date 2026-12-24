@@ -2491,7 +2491,16 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     let card = crate::stem(&args.file, args.card)?;
     // First, since the line check can push a stop card.
     let source = match args.at {
-        Some(at) => ChildFile::Registered(at),
+        Some(at) => {
+            let file = crate::git::registered(&args.file, &at)?;
+            if let Some(why) = crate::plan::misjudged(&file.text) {
+                return Err(Error::Input(format!(
+                    "{}: {why}: nothing was pushed or registered",
+                    file.path
+                )));
+            }
+            ChildFile::Registered(file)
+        }
         None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
     };
     if let Some(follows) = &follows {
@@ -2500,7 +2509,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
     let (file, published) = match source {
-        ChildFile::Registered(at) => (crate::git::registered(&args.file, &at)?, None),
+        ChildFile::Registered(file) => (file, None),
         ChildFile::Draft(draft) => {
             let file = crate::git::publish_child(&draft)?;
             let published = (file.path.clone(), file.commit.clone());
@@ -2534,12 +2543,13 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
 
 /// Where a child's file comes from: a commit main holds (`--at`), or the checkout.
 enum ChildFile {
-    Registered(String),
+    Registered(types::FileBody),
     Draft(crate::git::Draft),
 }
 
 /// The child's file, read once, and refused with every reason it is not `card`'s: its path,
-/// its folder on origin's main, and its header. Once pushed it could not be corrected.
+/// its folder on origin's main, its header and its Importance. Once pushed it could not be
+/// corrected.
 fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, Error> {
     let draft = crate::git::Draft::anywhere(file)?;
     let path = draft.path();
@@ -2556,6 +2566,7 @@ fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, 
         draft.text(),
         &format!("cmrn:{epoch}:card/{card}"),
     ));
+    whys.extend(crate::plan::misjudged(draft.text()));
     match whys.is_empty() {
         true => Ok(draft),
         false => Err(Error::Input(format!(

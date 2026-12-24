@@ -399,8 +399,8 @@ Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
-process would release its locks.
+the holder and exits. Use `--refresh-from-brew` only on the standing loop. A named run keeps
+the version it started with, and replacing its process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -436,19 +436,63 @@ Claude lane needs nothing more for a Codex engine. If the card's model changes b
 and the claim, the worker runs nothing and gives the claim back as a setup failure, which spends
 no attempt. The next pass reads the card again.
 
-Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
-The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
-fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
-the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
-release's reported commit. It runs the release's `cm api check`, which compares the API
-document the release was built from with the live API's `/openapi.json` and refuses a
-release that cannot read every answer the API can send. It then replaces itself with a copy
-of that release using the same arguments. Running workers finish on their original version.
+Each loop starts its workers from its own copy of cm, in `loops/<n>` under the epoch's runner
+state, so a `brew upgrade` or `brew cleanup` changes nothing for a loop that is running.
+Add `--refresh-from-brew` to have the loop follow releases. An epoch has one such loop on a
+machine, and its copies and the record of the last version that worked are always in
+`loops/refresh`:
 
-The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
-reload leaves the current version running. The loop logs the failure once and retries
-after later passes, even if the checkout already advanced. Without `--reload-from`
-the loop does no update checks.
+```sh
+brew install dekopon-agents/tap/cm
+cm run --loop --refresh-from-brew --every 60 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+Between passes, and no sooner than ten minutes after the last refresh, the loop runs `brew
+update`, then `brew upgrade` for `dekopon-agents/tap/cm` alone if the formula has a newer
+version than the loop runs. `brew update` also refreshes Homebrew itself and its other taps,
+and no other package is upgraded. The loop copies the installed binary into its folder and
+checks that the copy reports the formula's version and a commit. It then runs the copy's `cm
+api check`, which compares the API document the release was built from with the live API's
+`/openapi.json` and refuses a release that cannot read every answer the API can send, and the
+copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
+the copy, using the same arguments and the epoch it started with, even if the default epoch in
+your config has changed since. Running workers finish on the version they started with.
+
+`cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
+does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
+adjudicators, whose settings could start nothing. It starts no work, calls no API and writes
+nothing, so you can run it on an edited settings file too:
+
+```text
+cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
+```
+
+While that loop runs, a second one with the option for the same epoch is refused at start:
+
+```text
+cm: another loop with --refresh-from-brew already runs for demo on this machine: stop it first, or start this one without the option
+```
+
+Workers of a stopped loop do not count, so a restart need not wait for them.
+
+A restarted loop runs the version its launcher names. If that is not the last one that finished a
+pass here, the loop first checks it as a refresh does, against the version Homebrew installed it
+as, and goes back to the last that worked if it is refused. A release that refuses an argument goes
+back the same way. If the record of that version, or its file, cannot be read, a refused release
+stops the start instead.
+
+The loop needs `brew` on its `PATH`, and no checkout or compiler. The running version stays when:
+
+- the formula is pinned (the loop never unpins it) or its version is not newer
+- Homebrew's `cm` came from another formula
+- the new binary fails a check, refuses the loop's arguments, settings or lanes, or does not start
+- Homebrew is missing, fails, holds its lock for another process or does not answer in time
+
+`cm run: keeping cm …` gives the reason once, until it changes, and the loop tries again at the
+next refresh. `cm run: running cm …` and `cm run: handing over from cm … to cm …` name each
+version, its commit and the file it came from. To go back, start the loop without the option.
+Loops of different epochs can share one Homebrew: one upgrades, and the others copy what it
+installed.
 
 ```toml
 ledger = "owner/card-files"
@@ -510,9 +554,10 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
-When the queue drops a pull request because a required check timed out or was cancelled,
-and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
-both.
+When the queue drops a pull request because a required check failed, timed out or was
+cancelled, and it doesn't conflict with its base, ship puts the same reviewed head in once
+more, and the card's note names the checks and where they ran. If a check fails after that,
+ship ends in a conflict that names it. Any other second drop asks, naming both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -639,7 +684,7 @@ It needs no cm token, epoch, API or lane table. By default only the limits apply
 Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
-`cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
+`cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
 It records pass starts and durations, each worker's PID, log path, harness, model and effort, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
@@ -1351,11 +1396,15 @@ moved, cm pushes once more. If it moved again, nothing is registered: run the co
 
 Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
 `<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
-lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
+lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`. `cm child`
+and `cm card create` both refuse a file whose first body line starting `Importance:` gives none of
+`must hold`, `should work`, `cheap guard` and `curiosity`. No such line means `should work`, and
+only the owner gives `must hold`.
 
 If the push lands and the registration doesn't, cm prints the commit. Run the command again with
 `--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
-a file on main is never edited. `--at` registers any file a commit on origin's main holds.
+a file on main is never edited. `--at` registers any file a commit on origin's main holds,
+its `Importance:` line alone checked.
 
 ### A card line refused twice
 
@@ -1448,7 +1497,7 @@ The headers file holds one `Name=value` header per line and its mode must be at 
 cm skips blank lines, trims whitespace around the name and value, and keeps the last value
 for each name (case insensitive). Everything after the first `=` is part of the value.
 A bad line or a wider mode stops the loop at startup. The error names the file and each
-bad line without printing values. The loop reads `[telemetry]` at startup and on reload.
+bad line without printing values. The loop reads `[telemetry]` at startup and at a handoff.
 Workers receive the endpoint and file path and read the file again. If it has become
 unusable, the worker reports the error and continues without traces.
 

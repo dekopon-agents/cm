@@ -213,6 +213,10 @@ Example settings.toml prices in USD per million tokens
     /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
     /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
     /// is refused before anything is pushed.
+    ///
+    /// With or without `--at`, a body line starting `Importance:` must give `must hold` (only
+    /// the owner gives it), `should work`, `cheap guard` or `curiosity`. No line means
+    /// `should work`.
     #[command(
         after_help = "For example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
 --follows topic --file cards/rain/topic-2.md"
@@ -541,7 +545,9 @@ enum CardCommand {
     /// is filed on owner unless one is waiting.
     ///
     /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
-    /// card is refused, changing nothing.
+    /// card is refused, changing nothing. So is a body line starting `Importance:` that gives
+    /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
+    /// `curiosity`. No line means `should work`.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
@@ -763,6 +769,15 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    fn new(epoch: Option<Id>, json: bool) -> Self {
+        Self {
+            epoch,
+            default_epoch: OnceCell::new(),
+            config: OnceCell::new(),
+            json,
+        }
+    }
+
     fn config(&self) -> Result<&config::Config, Error> {
         if let Some(config) = self.config.get() {
             return Ok(config);
@@ -868,12 +883,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             "only watch accepts more than one --epoch".into(),
         ));
     }
-    let ctx = Ctx {
-        epoch: cli.epoch.first().cloned(),
-        default_epoch: OnceCell::new(),
-        config: OnceCell::new(),
-        json: cli.json,
-    };
+    let ctx = Ctx::new(cli.epoch.first().cloned(), cli.json);
     match cli.command {
         Command::Key(KeyCommand::New { out }) => {
             let public = tokens::new_key(&out)?;
@@ -1087,8 +1097,18 @@ fn main() -> ExitCode {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
-    let cli = Cli::parse();
-    if matches!(&cli.command, Command::Run(args) if args.loop_mode) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(refused) => {
+            // A loop restarted on a release that refuses its arguments can go back.
+            let gone = run::go_back(&refused, |given| Ctx::new(given, false).epoch().cloned());
+            if let Err(error) = gone {
+                eprintln!("cm: {error}");
+            }
+            refused.exit()
+        }
+    };
+    if matches!(&cli.command, Command::Run(args) if args.loop_mode && !args.check) {
         run::logging::run(execute(cli)).await
     } else {
         execute(cli).await
@@ -1097,21 +1117,23 @@ async fn run_main() -> ExitCode {
 
 async fn execute(cli: Cli) -> ExitCode {
     let checking = matches!(cli.command, Command::Card(CardCommand::Check(_)));
-    let result = if matches!(
-        cli.command,
-        Command::Run(_)
-            | Command::ShipWorker(_)
-            | Command::AdjudicateWorker(_)
-            | Command::Work(_)
-            | Command::Review(_)
-            | Command::Claim(_)
-            | Command::Answer(_)
-            | Command::Submit(_)
-            | Command::BugResult(_)
-            | Command::Ask(_)
-            | Command::Release(_)
-            | Command::Verdict(_)
-    ) {
+    let traced = match &cli.command {
+        // A check of a start is not one.
+        Command::Run(args) => !args.check,
+        Command::ShipWorker(_)
+        | Command::AdjudicateWorker(_)
+        | Command::Work(_)
+        | Command::Review(_)
+        | Command::Claim(_)
+        | Command::Answer(_)
+        | Command::Submit(_)
+        | Command::BugResult(_)
+        | Command::Ask(_)
+        | Command::Release(_)
+        | Command::Verdict(_) => true,
+        _ => false,
+    };
+    let result = if traced {
         let configured = match &cli.command {
             Command::Run(args) => run::traces(args),
             _ => Ok(None),

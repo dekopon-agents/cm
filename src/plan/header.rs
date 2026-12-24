@@ -82,6 +82,39 @@ pub(super) fn misnamed(name: &str, own: &str) -> Option<String> {
     (!same(name, own)).then(|| format!("its header names {name}, and this card is {own}"))
 }
 
+/// The words a card's Importance may be, strictest first.
+const LEVELS: [&str; 4] = ["must hold", "should work", "cheap guard", "curiosity"];
+
+/// Why the first line after the header that starts with `Importance:` gives none of the
+/// levels, if it doesn't. A file with no such line has nothing wrong.
+pub(crate) fn misjudged(text: &str) -> Option<String> {
+    const BOLD: [char; 2] = ['*', '_'];
+    // A header that can't be read is refused for that; here the whole text is the body.
+    let body = header_range(text).map_or(text, |header| &text[header.end..]);
+    let given = body.lines().find_map(|line| {
+        let (label, given) = line.split_once(':')?;
+        let label = label.trim_matches(BOLD);
+        label.eq_ignore_ascii_case("importance").then_some(given)
+    })?;
+    let given =
+        given.trim_start_matches(|c: char| c.is_whitespace() || c == '`' || BOLD.contains(&c));
+    let is = |level: &&str| {
+        let word = given.get(..level.len());
+        word.is_some_and(|word| word.eq_ignore_ascii_case(level))
+            && !given[level.len()..].starts_with(char::is_alphanumeric)
+    };
+    if LEVELS.iter().any(is) {
+        return None;
+    }
+    // The word alone: what a writer adds after it can run to a paragraph.
+    let word = given.split(['.', ',', ';', '(', '`', '*']).next()?.trim();
+    let levels = LEVELS.map(|level| format!("`{level}`")).join(", ");
+    Some(format!(
+        "its Importance is \"{word}\", and the levels are {levels} (no Importance line means \
+         `should work`, and only the owner gives `must hold`)"
+    ))
+}
+
 /// The opening TOML header shared by cards and ideas.
 pub(super) fn read_header<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Unheaded> {
     toml::from_str(&text[header_range(text)?]).map_err(Unheaded::Toml)
@@ -106,7 +139,7 @@ pub(super) fn header_range(text: &str) -> Result<std::ops::Range<usize>, Unheade
 
 #[cfg(test)]
 mod tests {
-    use super::{Header, Unheaded};
+    use super::{Header, Unheaded, misjudged};
 
     #[test]
     fn a_header_is_the_toml_between_its_plus_lines() {
@@ -126,5 +159,48 @@ mod tests {
             Header::read("+++\ntitle = \n+++\n"),
             Err(Unheaded::Toml(_))
         ));
+    }
+
+    #[test]
+    fn an_importance_is_one_of_the_four_levels_or_not_given() {
+        let judged = |body: &str| misjudged(&format!("+++\nname = \"n\"\n+++\n\n{body}\n"));
+        for fine in [
+            "Importance: must hold",
+            "Importance: should work, as a guess",
+            "Importance: cheap guard. Rare.",
+            "importance:CURIOSITY",
+            "**Importance:** Should work.",
+            "**Importance**: `cheap guard`",
+            "**Importance: must hold**",
+            "Importance: `should work` (a guess)",
+            "Work.",
+            "Its Importance: must work",
+            "- Importance: must work",
+            "Importance matters: must work",
+            // Only the first line counts.
+            "Importance: should work\nImportance: must work",
+        ] {
+            assert_eq!(judged(fine), None, "{fine}");
+        }
+        for (wrong, word) in [
+            ("Importance: must work (a guess).", "must work"),
+            ("**IMPORTANCE:** `nice to have`, and small", "nice to have"),
+            ("Work.\r\nImportance: high\r\n", "high"),
+            ("Importance: should workable", "should workable"),
+            ("Importance: should", "should"),
+            ("Importance: élevée", "élevée"),
+            ("Importance:", ""),
+            (
+                "Importance: must work\nImportance: should work",
+                "must work",
+            ),
+        ] {
+            let why = judged(wrong).expect(wrong);
+            let said = format!("its Importance is \"{word}\", and the levels are ");
+            assert!(why.starts_with(&said), "{why}");
+        }
+        // The header's own lines are not the body's.
+        let header = "+++\nname = \"\"\"\nImportance: x\"\"\"\n+++\nImportance: curiosity\n";
+        assert_eq!(misjudged(header), None);
     }
 }

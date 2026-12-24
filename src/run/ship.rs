@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::forge::{self, Cause, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
+use super::forge::{self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::git::{self, Oid, References};
@@ -71,6 +71,11 @@ const CLOSED: &str = "the pull request was closed without a merge";
 const CONFLICT: &str = "conflicts with the base";
 /// The merge with the base was made, and checks on it failed: which ones follow.
 const BROKEN: &str = "the merge with the base fails checks: ";
+
+fn broken(checks: &[Ended]) -> End {
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    End::Conflict(format!("{BROKEN}{}", names.join(", ")))
+}
 
 /// What the claim names: the repository, the pull request's number and `R`.
 struct Named {
@@ -273,6 +278,7 @@ enum Next {
     Again {
         removal: String,
         drop: String,
+        cause: Cause,
     },
     /// Read the required checks on `R`, then arm or re-run.
     Checks,
@@ -799,7 +805,7 @@ impl<'a> Pass<'a> {
                 Err(why) => Flow::Failed(why),
             },
             // Noted, the same read now calls for the checks and the entry.
-            Next::Again { removal, drop } => {
+            Next::Again { removal, drop, .. } => {
                 self.note(format!("{AGAIN}{}{AFTER}{removal}: {drop}", self.reviewed))
                     .await?;
                 Flow::Decide(Box::new(pull))
@@ -869,9 +875,11 @@ impl<'a> Pass<'a> {
     }
 
     /// A removal after the open arming note: why the entry is gone, from the forge's words. A
-    /// queue whose required checks timed out or were cancelled, none failed, buys `R` one more
-    /// entry. Any other drop that is not a merge or a conflict is an ask, its own dequeue's
-    /// included: the actor says whose it was. So is any after that entry, naming both.
+    /// pull request that conflicts with its base is a conflict. A queue whose required checks
+    /// failed, timed out or were cancelled buys `R` one more entry, whichever it was. After
+    /// that entry a failed check is a conflict, and any other drop an ask naming both. A drop
+    /// for anything else that is not a merge is an ask, its own dequeue's included: the actor
+    /// says whose it was.
     fn dropped(&self, pull: &Pull, removal: &Removal) -> Next {
         let reason = removal.reason.as_deref().unwrap_or("no reason given");
         let actor = removal
@@ -883,27 +891,33 @@ impl<'a> Pass<'a> {
             return Next::Wait;
         }
         let cause = removal.cause();
-        if let Cause::Failed(names) = &cause {
-            return Next::End(End::Conflict(format!("{BROKEN}{}", names.join(", "))));
-        }
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
-            return Next::End(End::Conflict(CONFLICT.to_owned()));
+            return Next::End(match &cause {
+                Cause::Failed(checks) => broken(checks),
+                Cause::Late(_) | Cause::Unknown => End::Conflict(CONFLICT.to_owned()),
+            });
         }
         let drop = match &cause {
-            Cause::Late(checks) => format!("{reason}, by {actor}; {}", checks.join(", ")),
-            Cause::Failed(_) | Cause::Unknown => format!("{reason}, by {actor}"),
+            Cause::Failed(checks) | Cause::Late(checks) => {
+                let told: Vec<String> = checks.iter().map(Ended::told).collect();
+                format!("{reason}, by {actor}; {}", told.join(", "))
+            }
+            Cause::Unknown => format!("{reason}, by {actor}"),
         };
         match (self.again(), cause) {
+            // Before the cause: the read that bought the entry decides again once it is noted.
             (Some((bought, _)), _) if bought == removal.id => Next::Checks,
-            (Some((_, first)), _) => Next::End(End::Ask(format!(
+            (Some(_), Cause::Failed(checks)) => Next::End(broken(&checks)),
+            (Some((_, first)), Cause::Late(_) | Cause::Unknown) => Next::End(End::Ask(format!(
                 "the merge queue dropped the pull request ({drop}) after dropping it once before ({first}), and this script enqueues a head again only once"
             ))),
-            (None, Cause::Late(_)) => Next::Again {
+            (None, cause @ (Cause::Failed(_) | Cause::Late(_))) => Next::Again {
                 removal: removal.id.clone(),
                 drop,
+                cause,
             },
-            (None, Cause::Failed(_) | Cause::Unknown) => Next::End(End::Ask(format!(
-                "the merge queue dropped the pull request ({drop}), and this script enqueues a head again only when required checks timed out or were cancelled and none failed"
+            (None, Cause::Unknown) => Next::End(End::Ask(format!(
+                "the merge queue dropped the pull request ({drop}), and this script enqueues a head again only when the queue itself drops it for required checks that failed, timed out or were cancelled"
             ))),
         }
     }
@@ -1290,14 +1304,19 @@ impl<'a> Pass<'a> {
     }
 
     /// What a read in step 8 ends in by itself: the ending it decides, or its merge proved or
-    /// asked about, or a drop this pass is too late to buy one more entry for. Any other
-    /// decision belongs to the minutes step 8 does not reopen.
+    /// asked about, or a drop this pass is too late to buy one more entry for: a conflict when
+    /// checks failed, else an ask. Any other decision belongs to the minutes step 8 does not
+    /// reopen.
     fn ending(&self, pull: &Pull, why: &str) -> Option<End> {
         match self.decide(pull) {
             Next::End(end) => Some(end),
             Next::Accept => Some(self.accept(pull).unwrap_or_else(|read| {
                 End::Ask(format!("{why}; the merge could not be read: {read}"))
             })),
+            Next::Again {
+                cause: Cause::Failed(checks),
+                ..
+            } => Some(broken(&checks)),
             Next::Again { drop, .. } => Some(End::Ask(format!(
                 "{why}; the merge queue dropped the pull request ({drop}), and this pass ended before it could enqueue the head again"
             ))),
