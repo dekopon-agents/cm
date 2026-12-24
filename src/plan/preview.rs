@@ -14,7 +14,7 @@ use crate::id::Id;
 
 /// Reads the table, every recipe file it names and the card's file from the disk, and prints
 /// each claim the API answers with. Every file that can't be read is named, and then nothing
-/// is sent.
+/// is sent. A recipe file is read only from inside the table's checkout.
 pub async fn preview(ctx: &Ctx, table: &Path, lane: &Id, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let card = crate::stem(file, None)?;
@@ -24,7 +24,7 @@ pub async fn preview(ctx: &Ctx, table: &Path, lane: &Id, file: &Path) -> Result<
     let mut unread = Vec::new();
     let mut drafts = Vec::new();
     for recipe in lanes.recipes {
-        match git::on_disk(&root, &recipe.path) {
+        match git::named_on_disk(&root, &recipe.path) {
             Ok(file) => drafts.push(DraftBody {
                 file,
                 id: recipe.id,

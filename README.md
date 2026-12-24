@@ -149,7 +149,7 @@ cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/ca
 ```
 
 cm reads the table, the files it names and the card from the disk, committed or not, and writes
-nothing. With the read token it follows that one card down that one lane and prints a line for each
+nothing. A file the table names must be inside the table's checkout, by its own path. With the read token it follows that one card down that one lane and prints a line for each
 claim: the lane, the card, its kind, and the packet's size in bytes or `no packet`. `--json` has the
 packet texts. The card's `relies_on` must be empty.
 

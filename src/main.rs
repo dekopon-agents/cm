@@ -431,8 +431,9 @@ enum EpochCommand {
     /// Show the packets a lane table would hand out as one card goes down one lane (read).
     ///
     /// Writes nothing, here or in the API. The table, every file it names and the card are read
-    /// from the disk, committed or not, so an edit is seen before it is published. The epoch
-    /// need not have the table or the card.
+    /// from the disk, committed or not, so an edit is seen before it is published. The table and
+    /// the card must each be in a Git checkout, and the files the table names in the table's own.
+    /// The epoch need not have the table or the card.
     ///
     /// Prints one line a claim, in the order the claims are made: the lane, the card, its kind,
     /// and the packet's size in bytes or `no packet`. --json has the packet texts. It follows
@@ -446,7 +447,7 @@ enum EpochCommand {
         /// The lane the card goes down.
         #[arg(long)]
         lane: Id,
-        /// The card's file, named `<card>.md`. The lane must fit it, and its relies_on must be
+        /// The card's file, named `<card>.md`: its name is the card's id. The lane must fit it, and its relies_on must be
         /// empty: the preview holds no other card.
         #[arg(long)]
         file: PathBuf,

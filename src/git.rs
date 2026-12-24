@@ -978,6 +978,24 @@ pub(crate) fn on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
     Ok(file_body(path.to_owned(), &id, text))
 }
 
+/// `on_disk` for a path that a file's text names, not the caller. It is read only where a commit
+/// could hold it: inside the checkout at `root`, by its own path, through no symlink and not in
+/// Git's own folder. So a table can't have a file from elsewhere on the machine read and sent.
+pub(crate) fn named_on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
+    let file = root.join(path);
+    let real = file.canonicalize().map_err(|e| Error::io(&file, e))?;
+    let top = root.canonicalize().map_err(|e| Error::io(root, e))?;
+    let own = Path::new(path).is_relative() && real == top.join(path);
+    if !own || real.starts_with(top.join(".git")) {
+        return Err(Error::Input(format!(
+            "{path} is not a file's own path in the checkout at {}: name it from the root, with no \
+             `..`, symlink or .git",
+            root.display()
+        )));
+    }
+    on_disk(root, path)
+}
+
 fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
     let shown = file.display();
     let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
