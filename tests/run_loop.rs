@@ -102,6 +102,9 @@ fi
 printf '{"ask":"test worker finished"}' > .cm/result.json
 "#;
 
+/// The lane table, in the rig's checkout of the card files' repository.
+const LANES: &str = "cards/work/lanes.toml";
+
 struct Rig {
     dir: tempfile::TempDir,
     key: PathBuf,
@@ -112,6 +115,7 @@ impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         repository(dir.path(), &[("source", "from the origin\n")]);
+        repository(&dir.path().join("cards"), &[("README", "card files\n")]);
         let rig = Self {
             key: dir.path().join("tokens/signing.pem"),
             now: SystemTime::now()
@@ -161,7 +165,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
 "#
             ));
         }
-        fs::write(self.path("lanes.toml"), text).unwrap();
+        fs::write(self.path(LANES), text).unwrap();
     }
 
     fn lane_settings(&self, lane: &str, extra: &str) -> String {
@@ -263,7 +267,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         let child = command
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
-            .args(["--lanes", "lanes.toml", "--settings", settings])
+            .args(["--lanes", LANES, "--settings", settings])
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1782,7 +1786,7 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
         ("build", "codex-exec", "model-a", "high"),
     ];
     rig.configure(&kits);
-    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let table = fs::read_to_string(rig.path(LANES)).unwrap();
     let (head, second) = table.split_once("[[lanes]]").unwrap();
     let mut rows: Vec<String> = second.split("[[lanes]]").map(str::to_owned).collect();
     rows[1] = rows[1].replace(
@@ -1791,7 +1795,7 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     );
     let table = format!("{head}[[lanes]]{}", rows.join("[[lanes]]"));
     assert!(table.contains("claude-model-x"), "{table}");
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path(LANES), table).unwrap();
     create(&rig.path("home/.claude-other"));
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofile = 'other'\n"));
@@ -1926,7 +1930,7 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
         &[],
     );
     rig.settings(&(default_harnesses() + &rig.lane_settings("new", "")));
-    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    let mut table = fs::read_to_string(rig.path(LANES)).unwrap();
     for (name, worker) in [
         ("ship", "script"),
         ("other", "script"),
@@ -1945,7 +1949,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
             table.push_str("limits = { capacity = 1, lease = 3600, attempts = 3 }\n");
         }
     }
-    fs::write(rig.path("lanes.toml"), &table).unwrap();
+    fs::write(rig.path(LANES), &table).unwrap();
     let api = rig.basic(vec![lane("new", &["card-1"], 1, 0)]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
@@ -1985,7 +1989,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
     let existing = fs::metadata(dir.join("new.jwt")).unwrap().ino();
     fs::remove_file(dir.join("idle.jwt")).unwrap();
     fs::remove_file(dir.join("ship.jwt")).unwrap();
-    fs::write(rig.path("lanes.toml"), table.replace("human", "SHIP")).unwrap();
+    fs::write(rig.path(LANES), table.replace("human", "SHIP")).unwrap();
     let api = rig.basic(vec![]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
@@ -2491,7 +2495,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         "--key",
         "tokens/signing.pem",
         "--lanes",
-        "lanes.toml",
+        LANES,
         "--settings",
         "settings.toml",
     ];

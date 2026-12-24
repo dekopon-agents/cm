@@ -7,7 +7,6 @@ pub(crate) mod answer;
 pub(crate) mod ended;
 
 use std::collections::BTreeMap;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
+use crate::card_files::CardFiles;
 use crate::error::{DIRECT_GRANT, EngineMismatch, Error, GrantProblem};
 use crate::git::{Oid, References, git};
 use crate::harness::{self, Outcome, Ran};
@@ -832,10 +832,8 @@ pub(crate) enum WorkerClone {
 pub(crate) struct CloneOrigins {
     pub(crate) fallback: String,
     pub(crate) repositories: BTreeMap<String, String>,
-    pub(crate) base_repository: Option<String>,
-    /// The repository holding the card files, named by the settings' `ledger`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ledger: Option<String>,
+    /// The lane table. The card files are read from the checkout it is in.
+    pub(crate) lanes: PathBuf,
     #[serde(default, skip_serializing_if = "References::is_empty")]
     pub(crate) references: References,
 }
@@ -852,23 +850,39 @@ impl CloneOrigins {
             .unwrap_or(&self.fallback)
     }
 
-    fn base_origin(&self) -> &str {
-        self.origin(self.base_repository.as_deref())
-    }
-
-    fn check_base(&self, repository: Option<&str>, base_origin: &str) -> Result<(), Error> {
-        let Some(repository) = repository else {
-            return Ok(());
+    /// The card files' own origin for a review of a `replace`, else the target's.
+    fn destination(&self, replace: bool, target: Option<&str>) -> Result<Destination, Error> {
+        let (repository, origin) = match replace {
+            true => (
+                Some("holding the card files"),
+                CardFiles::beside(&self.lanes)?.origin,
+            ),
+            false => (target, self.origin(target).to_owned()),
         };
-        let origin = self.origin(Some(repository));
-        if origin != base_origin {
-            return Err(Error::BaseOriginMismatch {
-                repository: repository.to_owned(),
+        Ok(Destination {
+            repository: repository.map(str::to_owned),
+            origin,
+        })
+    }
+}
+
+/// Where a claim's worktree is cloned from.
+struct Destination {
+    /// None for a claim with no target, which any clone serves.
+    repository: Option<String>,
+    origin: String,
+}
+
+impl Destination {
+    fn check_base(&self, base_origin: &str) -> Result<(), Error> {
+        match &self.repository {
+            Some(repository) if self.origin != base_origin => Err(Error::BaseOriginMismatch {
+                repository: repository.clone(),
                 base_origin: worktree::uncredentialed(base_origin),
-                target_origin: worktree::uncredentialed(origin),
-            });
+                target_origin: worktree::uncredentialed(&self.origin),
+            }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1063,99 +1077,67 @@ impl ClaimRequest<'_> {
         stopped(&self.held(claimed), error, Stop::Work(None)).await
     }
 
-    /// A prior claim is authoritative. For a new preflight, only change the
-    /// usual claim order when its pinned subject maps to another origin.
-    async fn preflight_origin<'a>(
-        &self,
-        origins: &'a CloneOrigins,
-        mode: Take<'_>,
-    ) -> Result<Option<&'a str>, Error> {
-        let (Take::LoopWorker(_), Some(card), Some(ledger)) =
-            (mode, self.card, origins.ledger.as_deref())
-        else {
-            return Ok(None);
-        };
-        // A custom lane can serve preflight gates too. Confirm the role
-        // in the view before following the subject.
-        if origins.base_repository.is_some()
-            || !(same(self.lane.as_str(), "preflight")
-                || card.as_str().to_ascii_lowercase().contains("~pre~"))
-        {
-            return Ok(None);
-        }
-        let gate = crate::plan::view(self.epoch, card).await?;
-        let types::RoleView::PreflightView(preflight) = gate.detail.role else {
-            return Ok(None);
-        };
-        let subject: Id = gate
-            .line
-            .subject
-            .ok_or_else(|| Error::BadReply {
+    /// The origin of the repository a claim's base must come from: the one the card's file
+    /// names, or for a gate or bug card the file of the card it is about.
+    async fn base_origin(&self, origins: &CloneOrigins) -> Result<String, Error> {
+        let mut card = self.card.ok_or(Error::BaseNeedsCard)?.clone();
+        loop {
+            let view = crate::plan::view(self.epoch, &card).await?;
+            if let types::RoleView::WorkView(work) = &view.detail.role {
+                let files = CardFiles::beside(&origins.lanes)?;
+                let repository = files.repository(self.epoch, &card, &work.file)?;
+                return Ok(origins.origin(Some(&repository)).to_owned());
+            }
+            if reads_replace(&view.detail.role) {
+                return Ok(CardFiles::beside(&origins.lanes)?.origin);
+            }
+            let bad = |why| Error::BadReply {
                 operation: "get_card",
-                why: format!("preflight {card} has no subject"),
-            })?
-            .parse()
-            .map_err(Error::Input)?;
-        let view = crate::plan::view(self.epoch, &subject).await?;
-        let types::RoleView::WorkView(work) = view.detail.role else {
-            return Ok(None);
-        };
-        if work.pin != preflight.pin {
-            return Ok(None);
+                why,
+            };
+            card = view
+                .line
+                .subject
+                .ok_or_else(|| {
+                    bad(format!(
+                        "{card} is about no card, so no file names the repository its base comes from"
+                    ))
+                })?
+                .parse()
+                .map_err(bad)?;
         }
-        let ledger = origins.origin(Some(ledger));
-        let repo = pinned_repository(
-            (ledger, origins.references.of(ledger)),
-            self.epoch,
-            &subject,
-            &work.file,
-        )?;
-        let origin = origins.origin(repo.as_deref());
-        Ok((origin != origins.fallback).then_some(origin))
     }
 
-    /// Keep the origin with the tip we sent so the claim's actual target
+    /// Claims without a base, and only if the API needs one, clones the card's repository and
+    /// claims with its main. Keep the origin with the tip we sent so the claim's actual target
     /// is checked against the clone, even if the subject changed meanwhile.
-    async fn send_for_clone<'a>(
+    async fn send_for_clone(
         &mut self,
         dir: &Path,
-        origins: &'a CloneOrigins,
+        origins: &CloneOrigins,
         mode: Take<'_>,
-    ) -> Result<(Option<types::ClaimReply>, Option<(&'a str, Oid)>), Error> {
-        let preflight = self
-            .preflight_origin(origins, mode)
-            .await
-            .unwrap_or_else(|error| {
+    ) -> Result<(Option<types::ClaimReply>, Option<(String, Oid)>), Error> {
+        match self.send(None, None).await {
+            // The refusal wrote nothing. Keep the launch and claim again with a client base.
+            Err(Error::Refused(types::Problem::Plain(problem)))
+                if problem.code == types::ProblemPlainCode::NoBase
+                    && !same(self.lane.as_str(), worktree::MERGE) =>
+            {
                 eprintln!(
-                    "cm: launch {}: cannot determine preflight origin: {error}",
-                    self.launch
+                    "cm: launch {}: {}; claiming again with main of the card's repository",
+                    self.launch,
+                    types::Problem::Plain(problem)
                 );
-                None
-            });
-        let origin = match preflight {
-            Some(origin) => origin,
-            None => match self.send(None, None).await {
-                Err(Error::Refused(types::Problem::Plain(problem)))
-                    if problem.code == types::ProblemPlainCode::NoBase
-                        && !same(self.lane.as_str(), worktree::MERGE) =>
-                {
-                    // The refusal wrote nothing. Keep the launch and retry with a client base.
-                    eprintln!(
-                        "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
-                        self.launch,
-                        types::Problem::Plain(problem)
-                    );
-                    origins.base_origin()
-                }
-                reply => return Ok((reply?, None)),
-            },
-        };
-        let (main, fresh) = mode
-            .clone_into(dir, origin, origins.references.of(origin))
-            .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
-            .inspect_err(|error| {
-                setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
-            })?;
+            }
+            reply => return Ok((reply?, None)),
+        }
+        let cloned = self.base_origin(origins).await.and_then(|origin| {
+            let fresh = mode.clone_into(dir, &origin, origins.references.of(&origin))?;
+            Ok((origin, ready_tip(dir)?, fresh))
+        });
+        let (origin, main, fresh) = cloned.inspect_err(|error| {
+            setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
+        })?;
         let reply = self.send(Some(main.to_string()), fresh).await?;
         Ok((reply, Some((origin, main))))
     }
@@ -1174,17 +1156,15 @@ impl ClaimRequest<'_> {
             .target
             .as_ref()
             .map(|target| target.repository.as_str());
-        let prepared = match reviews_replace(self.epoch, claimed).await {
+        let destination = reviews_replace(self.epoch, claimed)
+            .await
+            .and_then(|replace| origins.destination(replace, target));
+        let prepared = match destination {
             Err(why) => Err((why, None)),
-            Ok(replace) => {
-                let repository = if replace {
-                    origins.ledger.as_deref()
-                } else {
-                    target
-                };
-                let origin = origins.origin(repository);
+            Ok(destination) => {
+                let origin = destination.origin.as_str();
                 let clone_setup = |why| Error::CloneSetup {
-                    destination: match repository {
+                    destination: match &destination.repository {
                         Some(repository) => format!("repository {repository}"),
                         None => format!("lane {}", self.lane),
                     },
@@ -1192,8 +1172,8 @@ impl ClaimRequest<'_> {
                     why: Box::new(why),
                 };
                 match client_tip {
-                    Some((base_origin, main)) => origins
-                        .check_base(repository, base_origin)
+                    Some((base_origin, main)) => destination
+                        .check_base(&base_origin)
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
                     None => match clone_after_claim(dir, origins, origin, mode) {
@@ -1209,16 +1189,7 @@ impl ClaimRequest<'_> {
             Ok(main) => Ok((reply, Some(main))),
             Err((error, cloned)) => {
                 eprintln!("cm: claim {}: {error}", claimed.claim);
-                // Publish before releasing so the next pass can select a fresh
-                // main tip from the current table for this card.
-                let outcome = match &error {
-                    Error::BaseOriginMismatch { repository, .. } => Setup::RetryBase {
-                        card: claimed.card.clone(),
-                        repository: repository.clone(),
-                    },
-                    _ => Setup::failed(Stage::AfterClaim, &error),
-                };
-                setup::publish(self.status, &outcome);
+                setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
                 let held = self.held(claimed);
                 let site = ReportSite {
                     dir: cloned,
@@ -1231,62 +1202,8 @@ impl ClaimRequest<'_> {
     }
 }
 
-/// The ledger setting names an origin, not the cards directory. Find the
-/// subject in the pinned tree and only trust the bytes the API registered.
-fn pinned_repository(
-    (ledger, reference): (&str, Option<&Path>),
-    epoch: &Id,
-    subject: &Id,
-    pin: &types::Pin,
-) -> Result<Option<String>, Error> {
-    let (_, commit) = pin
-        .reference
-        .rsplit_once('@')
-        .ok_or_else(|| Error::BadReply {
-            operation: "get_card",
-            why: format!("the file pin {} names no commit", pin.reference),
-        })?;
-    let commit = Oid::parse(commit).map_err(Error::Input)?;
-    let scratch;
-    let root = if Path::new(ledger).is_absolute() {
-        PathBuf::from(ledger)
-    } else {
-        scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-        let dir = scratch.path().join("ledger");
-        worktree::clone_for_work(&dir, ledger, reference)?;
-        dir
-    };
-    let names = crate::git::bytes(
-        &root,
-        &[
-            "ls-tree",
-            "-rz",
-            "--full-tree",
-            "--name-only",
-            commit.as_str(),
-        ],
-    )?;
-    let suffix = format!("{epoch}/{subject}.md");
-    for name in names.split(|b| *b == 0) {
-        let path = Path::new(std::ffi::OsStr::from_bytes(name));
-        if !path.ends_with(&suffix) {
-            continue;
-        }
-        let path = std::str::from_utf8(name).map_err(|e| Error::Input(e.to_string()))?;
-        let file = crate::git::revision(&root, path, &commit)?;
-        if file.hash.eq_ignore_ascii_case(&pin.hash) {
-            return crate::plan::Header::read(&file.text)
-                .map(|header| header.repo)
-                .map_err(|why| Error::Input(format!("{path} at {commit}: {why}")));
-        }
-    }
-    Err(Error::Input(format!(
-        "no {suffix} at {commit} matches its registered hash"
-    )))
-}
-
 /// Whether a claim reviews a bug card's `replace`. Its commit holds the successor's card
-/// file, so it is in the ledger, not the card's repository. Only a review judging a commit
+/// file, so it is in the card files' repository, not the card's. Only a review judging a commit
 /// can be one, and only such a claim reads its card to tell.
 async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Result<bool, Error> {
     if claimed.card_kind != CardKind::Review
@@ -1299,13 +1216,17 @@ async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Resu
         why,
     })?;
     let seen = crate::plan::view(epoch, &card).await?;
-    Ok(matches!(
-        &seen.detail.role,
+    Ok(reads_replace(&seen.detail.role))
+}
+
+fn reads_replace(role: &types::RoleView) -> bool {
+    matches!(
+        role,
         types::RoleView::AfterView(after) if matches!(
             &after.read,
             types::ReadView::Result(read) if read.result == Some(types::RemedyWord::Replace)
         )
-    ))
+    )
 }
 
 /// Git can leave a clone when it fails to check out files. Only use a directory
@@ -1539,10 +1460,8 @@ async fn take(
                     && let Some(WorkerClone::Pending(origins)) = &plan.clone
                 {
                     origins
-                        .check_base(
-                            file.target.as_ref().map(|t| t.repository.as_str()),
-                            origins.base_origin(),
-                        )
+                        .destination(false, file.target.as_ref().map(|t| t.repository.as_str()))
+                        .and_then(|destination| destination.check_base(&origins.fallback))
                         .map_err(Preparation::Setup)?;
                 }
                 // Main may have moved since this launch first sent its client base.
@@ -2304,7 +2223,8 @@ pub struct BugResultArgs {
     usage: Option<String>,
 }
 
-/// A replace is reviewed in the ledger, even when the bug worker ran in another repository.
+/// A replace is reviewed in the card files' repository, even when the bug worker ran in
+/// another one.
 async fn replacement(
     epoch: &Id,
     bug: &str,
@@ -2744,7 +2664,7 @@ async fn plan(
     let mut plan = run::manual(
         (&worker.lane, engine),
         launch,
-        &table,
+        (&lanes, &table),
         settings.as_deref(),
         worker.settings.is_some(),
         checkout,

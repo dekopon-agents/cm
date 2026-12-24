@@ -41,7 +41,7 @@ fn work(output: &str, end: &str, traced: bool) -> Ran {
     }
     let out = command
         .args(["work", "--lane", "review", "--launch", "manual"])
-        .args(["--card", "work", "--lanes", "lanes.toml"])
+        .args(["--card", "work", "--lanes", LANES])
         .args(["--settings", "settings.toml"])
         .output()
         .unwrap();

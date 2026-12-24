@@ -266,6 +266,13 @@ pub fn text(out: &Output) -> (String, String) {
     )
 }
 
+pub fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(text);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(cwd)

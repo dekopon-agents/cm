@@ -409,7 +409,8 @@ script in the table. New and renewed tokens last 24 hours. The loop skips `owner
 script. IDs are compared without regard to ASCII case.
 
 The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
-model and effort. A `claude-print` kit, its `also` engines included, names each model by its
+model and effort. Keep it in a Git checkout of the card files' repository: cm reads the card
+files from there. A `claude-print` kit, its `also` engines included, names each model by its
 full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
 can change without an edit. The runner settings map each harness to its command and each lane
 to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`.
@@ -495,8 +496,6 @@ Loops of different epochs can share one Homebrew: one upgrades, and the others c
 installed.
 
 ```toml
-ledger = "owner/card-files"
-
 [run]
 ceiling = 6
 
@@ -508,10 +507,9 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
-"owner/card-files" = "https://forge.example/owner/card-files.git"
 
 [references]
-"owner/card-files" = "/path/to/card-files-checkout"
+"owner/another-repository" = "/path/to/another-checkout"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -618,8 +616,8 @@ for authentication. Mapped origins and lane fallbacks must omit inline credentia
 
 If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
 on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
-loop's workers and ships clone that origin, or a preflight reads the ledger from it, they take
-the objects the copy holds from there and the rest from the origin. The new clone keeps its own
+loop's workers and ships clone that origin, they take the objects the copy holds from there and
+the rest from the origin. The new clone keeps its own
 objects, so the copy can change or go away. The commit still comes from the origin, so an old
 copy only saves less time. If the path holds no repository Git can use, such as a missing or
 shallow one, the clone is an ordinary one. Manual starts do not use these entries.
@@ -760,25 +758,28 @@ cm removes what that try left and clones once more without `[references]`. A sec
 gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
 those starts, with Git's error in the setup record, until you remove its `[references]` line.
 
-Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
-If `repo` maps to a different origin from the lane's, the worker clones that origin and
-sends its current `main` tip with the first claim. If the file cannot be read or verified,
-the worker logs why and follows the usual claim order. If a preflight is claimed before
-cloning and has no target base, its verdict names the selected origin's main tip.
+The lane table must be in a Git checkout of the card files' repository, with an `origin` that
+follows the same rules as the others. The loop refuses to start on any other table, as does
+`--check`. If the API refuses a claim with `no_base`, the worker reads the card's `repo` from
+its file in that checkout, at the commit the card is registered at, and accepts only the bytes
+that match the registered hash. A gate or bug card's file is the one of the card it is about.
+The worker then clones that repository and claims again under the same launch with its `main`
+tip. If the checkout lacks the commit, the worker fetches that commit from `origin`, and no
+branch or file there changes. If the file can't be read, nothing is claimed: the start is a setup
+failure that names the card, the commit and the checkout, and is retried with backoff.
+A manual `cm work` does the same with its own lane table, and needs `--card` for it.
 
-If the API refuses a claim
-with `no_base`, the worker retries under the same launch with the main tip of the lane's
-origin. If the reply maps the card to a different origin, the worker records the repository
-name and releases the claim before starting the harness. The next loop start for that card
-uses the current mapping and a fresh main tip if the API needs a base again. The setup
-record survives a loop restart. This release and releases for clone, fetch or checkout
-failures after claiming spend no attempt (API 0.2.2). If Git leaves a
+If the claim's target maps to another origin than the one cloned, because the card was edited in
+between, the worker gives the claim back before starting the harness. This release and releases
+for clone, fetch or checkout failures after claiming spend no attempt (API 0.2.2). If a
+preflight is claimed before cloning and has no target base, its verdict names the selected
+origin's main tip. If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
 A bug card's `replace` names the commit where its most recently created child in front was
 registered with `cm child --front`, even under an earlier claim. `cm` reads that commit from
-the child's create event because the review needs the successor's card file in the ledger.
+the child's create event because the review needs the successor's card file.
 `cm bug-result replace` needs no `--commit`. If supplied there or to `cm answer replace`,
 it must match the registered commit. A `resume` or a lane bug's result still defaults to
 the worktree's `HEAD`.
@@ -788,9 +789,8 @@ A `resume` or `replace` says why in one line: `reason` in a worker's `.cm/result
 claim note. A worker's `resume` or `replace` without one gives the claim back. A lane bug's
 result has none.
 
-For a `replace` review the worker clones the repository the top-level `ledger` setting names.
-`ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
-origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
+With `[repositories]`, a `replace` review clones the origin of the checkout the lane table is
+in. When a worker lays out a review's, ship gate's or preflight's worktree and origin
 refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
 claim back once and the next pass pauses the lane with a fault naming the commit and the
 origin. Any other failed fetch is an ordinary setup failure, retried with backoff.

@@ -32,7 +32,7 @@ limits = {{ capacity = {capacity}, lease = 3600, attempts = 3 }}
 lane = {{ name = "Ship", asks = 2, preflight = false, after = [], adopts = false }}
 "#
     );
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path(LANES), table).unwrap();
 }
 
 fn claim(head: &str) -> (u16, String) {

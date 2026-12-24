@@ -693,6 +693,37 @@ fn fetch_with(
     }
 }
 
+/// The URL the checkout at `root` gives its origin, as written there, if it has one.
+pub(crate) fn origin(root: &Path) -> Result<Option<String>, Error> {
+    let args = ["config", "--get", "remote.origin.url"];
+    let out = run(root, &args)?;
+    match out.status.code() {
+        Some(1) => Ok(None),
+        _ => checked_text(root, &args, out).map(Some),
+    }
+}
+
+/// Fetch the commit `pin` names from origin if the checkout at `root` lacks it. People and other
+/// workers use that checkout, so no ref, file or `FETCH_HEAD` changes and no maintenance starts.
+pub(crate) fn fetch_pinned(root: &Path, pin: &crate::api::types::Pin) -> Result<(), Error> {
+    let commit = pin_commit(pin)?;
+    if holds(root, &["cat-file", "-e", commit.as_str()])? {
+        return Ok(());
+    }
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-auto-maintenance",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "origin",
+        commit.as_str(),
+    ];
+    checked_bytes(root, &args, run_class(root, &args, Class::Network)?).map(drop)
+}
+
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
 /// even if Git failed after writing it. Keep the earliest failure.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {

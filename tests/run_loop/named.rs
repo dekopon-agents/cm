@@ -965,7 +965,7 @@ fn blocked_work_waits_only_for_a_live_lease() {
 
 #[test]
 fn unreadable_configuration_recovers_on_the_next_pass() {
-    for file in ["lanes.toml", "settings.toml"] {
+    for file in [LANES, "settings.toml"] {
         let rig = Rig::new();
         let path = rig.path(file);
         let contents = fs::read(&path).unwrap();

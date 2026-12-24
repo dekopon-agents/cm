@@ -167,7 +167,21 @@ pub enum Error {
         origin: String,
         why: Box<Error>,
     },
-    /// A claim retried with the lane's main tip names a different mapped origin.
+    /// The lane table is in no checkout that cm can read card files from.
+    LanesOutsideCheckout {
+        lanes: PathBuf,
+        why: Box<Error>,
+    },
+    /// The registered card file, which names the repository a claim's base comes from, can't be
+    /// read from the lane table's checkout.
+    CardFile {
+        reference: String,
+        checkout: PathBuf,
+        why: Box<Error>,
+    },
+    /// The API needs a base for a claim that named no card, so no file names its repository.
+    BaseNeedsCard,
+    /// A claim sent with a base names a target of a different origin.
     BaseOriginMismatch {
         repository: String,
         base_origin: String,
@@ -274,6 +288,9 @@ impl Error {
             | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
+            | Self::LanesOutsideCheckout { .. }
+            | Self::CardFile { .. }
+            | Self::BaseNeedsCard
             | Self::BaseOriginMismatch { .. }
             | Self::NotInOrigin { .. }
             | Self::Stale(_)
@@ -500,6 +517,23 @@ impl fmt::Display for Error {
                 origin,
                 why,
             } => write!(f, "could not prepare {destination} from {origin:?}: {why}"),
+            Self::LanesOutsideCheckout { lanes, why } => write!(
+                f,
+                "the lane table {} must be in a Git checkout of the card files' repository, with an origin: {why}",
+                lanes.display()
+            ),
+            Self::CardFile {
+                reference,
+                checkout,
+                why,
+            } => write!(
+                f,
+                "cannot read the repository of {reference} from the lane table's checkout {}: {why}",
+                checkout.display()
+            ),
+            Self::BaseNeedsCard => f.write_str(
+                "the API needs a base commit, and which repository's depends on the card: give --card",
+            ),
             Self::BaseOriginMismatch {
                 repository,
                 base_origin,

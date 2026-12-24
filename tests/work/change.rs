@@ -1,7 +1,6 @@
 //! What a pull request's reviewer reads after its packet, and that no other claim gets it.
 
 use super::*;
-use sha2::{Digest, Sha256};
 
 const PACKET: &str = "Do the work.\n";
 const JUDGED: &str = r#"cat > "$SEEN"
@@ -86,11 +85,6 @@ pub(super) fn judging(mut claim: Value, head: &str) -> Value {
         "pull": "https://forge.example.invalid/o/r/pull/1"});
     claim["hash"] = json!(sha256(PACKET));
     claim
-}
-
-fn sha256(text: &str) -> String {
-    let digest = Sha256::digest(text);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]

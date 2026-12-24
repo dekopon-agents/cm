@@ -34,6 +34,86 @@ pub(super) fn clone_path(trees: &Path, request: &Value) -> PathBuf {
     trees.join(request["launch"].as_str().unwrap())
 }
 
+/// A harness that keeps its packet and accepts.
+pub(super) const ACCEPT: &str = r#"
+set -e
+cat > packet-seen
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#;
+
+/// Files `card` in the lane table's checkout and its origin, for `repo`, and gives its view.
+pub(super) fn filed(rig: &Rig, card: &str, repo: &str) -> String {
+    filed_in(&rig.path("cards/work"), card, repo)
+}
+
+fn filed_in(checkout: &Path, card: &str, repo: &str) -> String {
+    let text = format!("+++\nrepo = '{repo}'\n+++\n");
+    let pin = commit(
+        checkout,
+        &[(&format!("demo/{card}.md"), &text)],
+        "file a card",
+    );
+    let role = json!({
+        "kind":"work","pin":1,"moves":0,"commits":[pin],"relies_on":[],
+        "file":{"reference":format!("cmrn:demo:card/{card}@{pin}"),"hash":sha256(&text)}
+    });
+    card_view(card, "build", "work", role).to_string()
+}
+
+/// A preflight lane whose harness accepts, with `entries` under `[repositories]`.
+fn preflight_settings(rig: &Rig, entries: &str) {
+    rig.configure(&[("preflight", "codex-exec", "model-a", "high")]);
+    rig.settings(&format!(
+        "{}{}\n[repositories]\n{entries}",
+        default_harnesses(),
+        rig.lane_settings("preflight", "")
+    ));
+    tool(&rig.path("bin"), "harness", ACCEPT);
+}
+
+/// The API's answers about preflight cards, `<card>~pre~1`, each claimed only with a base and
+/// for the repository `target_of` it.
+pub(super) fn preflights(
+    req: &Request,
+    target_of: impl Fn(&str) -> &'static str,
+) -> Option<(u16, String)> {
+    if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
+        let subject = card.strip_suffix("~pre~1")?;
+        let role = json!({"kind":"preflight","pin":1});
+        let mut view = card_view(card, "preflight", "preflight", role);
+        view["line"]["subject"] = json!(subject);
+        return Some((200, view.to_string()));
+    }
+    if req.path.ends_with("/claims") {
+        let body = req.json();
+        let Some(base) = body.get("base") else {
+            return Some((409, problem("no_base", "need a client base")));
+        };
+        let card = body["card"].as_str().unwrap();
+        let mut target = target(card, target_of(card));
+        target["base"] = json!({"from":"client","commit":base});
+        let claim = reply(card, "preflight", Some(target), None);
+        return Some((200, claim.to_string()));
+    }
+    judged(req)
+}
+
+fn judged(req: &Request) -> Option<(u16, String)> {
+    let card = req.path.strip_suffix("/result")?.rsplit_once("claim-")?.1;
+    let receipt = json!({"kind":"judged","card":card,"verdict":"accept"});
+    let body = json!({"repeated":false,"receipt":receipt,"opened":[]});
+    Some((200, body.to_string()))
+}
+
+fn setup_path(rig: &Rig, lane: &str, claim: &Value) -> PathBuf {
+    let launch = claim["launch"].as_str().unwrap();
+    rig.path(&format!("logs/{lane}/{launch}.setup.json"))
+}
+
+fn setup_of(rig: &Rig, lane: &str, claim: &Value) -> Value {
+    serde_json::from_slice(&fs::read(setup_path(rig, lane, claim)).unwrap()).unwrap()
+}
+
 fn reason(report: &Request) -> String {
     report.json()["reason"].as_str().unwrap().to_owned()
 }
@@ -229,17 +309,17 @@ pub(super) fn card_view(card: &str, lane: &str, band: &str, role: Value) -> Valu
 }
 
 #[test]
-fn a_replace_posts_the_registered_child_commit_for_review_in_the_ledger() {
+fn a_replace_posts_the_registered_child_commit_for_review_in_the_card_files_repository() {
     const BUG: &str = "x~bug~1";
     const REVIEW: &str = "x~bug~1~review~1";
     let rig = Rig::new();
     let subject = repository(&rig.path("x"), &[("source", "in x\n")]);
-    let ledger = repository(&rig.path("ledger"), &[("cards/demo/new.md", "new\n")]);
-    let registered = sh(&ledger, &["rev-parse", "HEAD"]);
-    commit(&ledger, &[("later", "later\n")], "advance the ledger");
-    let origin = rig.path("ledger/origin.git");
+    let cards = rig.path("cards/work");
+    let registered = commit(&cards, &[("demo/new.md", "new\n")], "the successor");
+    commit(&cards, &[("later", "later\n")], "advance the card files");
+    let origin = rig.path("cards/origin.git");
     rig.settings(&format!(
-        "ledger = 'a/ledger'\n{}{}\n[repositories]\n\"a/x\" = {:?}\n\"a/ledger\" = {origin:?}",
+        "{}{}\n[repositories]\n\"a/x\" = {:?}",
         default_harnesses(),
         rig.lane_settings("build", ""),
         rig.path("x/origin.git")
@@ -318,7 +398,7 @@ esac
     let mut command = rig.cmd(&api);
     command
         .env("TEST_CM", env!("CARGO_BIN_EXE_cm"))
-        .env("CHILD_FILE", ledger.join("cards/demo/new.md"))
+        .env("CHILD_FILE", cards.join("demo/new.md"))
         .env("CHILD_COMMIT", &registered);
     let runner = rig.run_with(command, "1");
     let result = calls(&api, "/result", 1)[0].json();
@@ -350,14 +430,17 @@ esac
 }
 
 #[test]
-fn a_replace_is_reviewed_from_the_ledger_and_a_resume_from_the_cards_repository() {
+fn a_replace_is_reviewed_from_the_lane_tables_checkout_and_a_resume_from_the_cards_repository() {
     let rig = Rig::new();
     let x = repository(&rig.path("x"), &[("source", "in x\n")]);
-    let ledger = repository(&rig.path("ledger"), &[("cards/old.md", "old\n")]);
     let resumed = commit(&x, &[("source", "fixed\n")], "fix x");
-    let replaced = commit(&ledger, &[("cards/new.md", "new\n")], "the successor");
+    let replaced = commit(
+        &rig.path("cards/work"),
+        &[("demo/new.md", "new\n")],
+        "the successor",
+    );
     let x_origin = rig.path("x/origin.git");
-    let ledger_origin = rig.path("ledger/origin.git");
+    let cards_origin = rig.path("cards/origin.git");
     let absent = Command::new("git")
         .current_dir(&x_origin)
         .args(["cat-file", "-e", &replaced])
@@ -365,7 +448,7 @@ fn a_replace_is_reviewed_from_the_ledger_and_a_resume_from_the_cards_repository(
         .unwrap();
     assert!(!absent.success(), "{replaced} is in the card's repository");
     rig.settings(&format!(
-        "ledger = 'A/Ledger'\n{}{}\n[repositories]\n\"a/x\" = {x_origin:?}\n\"a/ledger\" = {ledger_origin:?}",
+        "{}{}\n[repositories]\n\"a/x\" = {x_origin:?}",
         default_harnesses(),
         rig.lane_settings("build", "")
     ));
@@ -380,7 +463,7 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     );
     // Both review a bug card on a card whose repository is a/x.
     let cases = [
-        ("x~bug~1~review~1", "replace", ledger_origin, replaced),
+        ("x~bug~1~review~1", "replace", cards_origin, replaced),
         ("y~bug~1~review~1", "resume", x_origin, resumed),
     ];
     let cards = cases.each_ref().map(|(card, ..)| *card);
@@ -446,7 +529,7 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 }
 
 #[test]
-fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
+fn no_base_claims_again_and_releases_a_target_edited_to_another_repository() {
     for mode in ["empty", "same", "different"] {
         let rig = Rig::new();
         let fallback = rig.path("origin.git");
@@ -457,6 +540,8 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
             _ => format!("\"A/X\" = {other:?}"),
         };
         settings(&rig, &entries);
+        // The file still names the lane's repository when the claim's target is another.
+        let work = filed(&rig, "work", if mode == "same" { "a/x" } else { "a/old" });
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let trees = rig.path("trees/build");
         let tip = state.base.clone();
@@ -475,6 +560,9 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
                     let mut target = target("work", "a/x");
                     target["base"] = json!({"from": "client", "commit": state.base});
                     return (200, reply("work", "work", Some(target), None).to_string());
+                }
+                if req.path == "/v1/epochs/demo/cards/work" {
+                    return (200, work.clone());
                 }
                 state.answer(req)
             }
@@ -512,6 +600,9 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
             for required in ["a/x", fallback.to_str().unwrap(), other.to_str().unwrap()] {
                 assert!(reason.contains(required), "{reason}");
             }
+            let setup = setup_of(&rig, "build", &claims[1]);
+            assert_eq!(setup["setup"], "failed", "{setup}");
+            assert_eq!(setup["stage"], "after_claim", "{setup}");
         } else {
             assert!(requests(&api, "/release").is_empty());
             assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), tip);
@@ -520,97 +611,49 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
 }
 
 #[test]
-fn preflight_uses_the_pinned_repository_on_its_first_claim_and_keeps_the_default() {
-    use sha2::{Digest, Sha256};
-
+fn a_claim_that_needs_a_base_gets_it_from_its_cards_own_repository_the_first_time() {
     let rig = Rig::new();
-    let files = [
-        ("cards/demo/x.md", "+++\nrepo = 'A/Ledger'\n+++\n"),
-        ("cards/demo/y.md", "+++\nrepo = 'a/tools'\n+++\n"),
-        ("cards/demo/z.md", "+++\nrepo = 'a/app'\n+++\n"),
-        // The pin's hash distinguishes another file with the same name.
-        ("archive/demo/y.md", "+++\nrepo = 'a/app'\n+++\n"),
-    ];
-    let ledger = repository(&rig.path("ledger"), &files);
-    let pin = sh(&ledger, &["rev-parse", "HEAD"]);
-    // The pinned file selects the repository, but its current main supplies the base.
-    let main = commit(
-        &ledger,
-        &[("cards/demo/x.md", files[2].1)],
-        "change repository",
-    );
-    let ledger = rig.path("ledger/origin.git");
-    let app = rig.path("origin.git");
-    repository(&rig.path("tools"), &[("source", "tools\n")]);
+    let work = repository(&rig.path("tools"), &[("source", "tools\n")]);
     let tools = rig.path("tools/origin.git");
-    rig.configure(&[("preflight", "codex-exec", "model-a", "high")]);
-    rig.settings(&format!(
-        "ledger = 'a/ledger'\n{}{}\n[repositories]\n'a/ledger' = {ledger:?}\n'a/app' = {app:?}\n'a/tools' = {tools:?}",
-        default_harnesses(),
-        rig.lane_settings("preflight", "")
-    ));
-    tool(
-        &rig.path("bin"),
-        "harness",
-        r#"
-set -e
-cat > packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
+    let app = rig.path("origin.git");
+    let cards = rig.path("cards/origin.git");
+    // The pin's hash tells y's file from another epoch's file of the same name.
+    commit(
+        &rig.path("cards/work"),
+        &[("archive/demo/y.md", "+++\nrepo = 'a/app'\n+++\n")],
+        "another y",
     );
-    let cards = ["x~pre~1", "y~pre~1", "z~pre~1"];
-    let state = rig.basic(vec![lane("preflight", &cards, 3, 0)]);
+    let views = [("x", "a/cards"), ("y", "A/Tools"), ("z", "a/app")]
+        .map(|(card, repo)| (card, filed(&rig, card, repo)));
+    // The pinned file names the repository, and that repository's main now is the base.
+    commit(
+        &rig.path("cards/work"),
+        &[("demo/y.md", "+++\nrepo = 'a/app'\n+++\n")],
+        "edit y again",
+    );
+    commit(&work, &[("source", "newer tools\n")], "advance");
+    preflight_settings(
+        &rig,
+        &format!("'a/cards' = {cards:?}\n'a/app' = {app:?}\n'a/tools' = {tools:?}"),
+    );
+    let state = rig.basic(vec![lane(
+        "preflight",
+        &["x~pre~1", "y~pre~1", "z~pre~1"],
+        3,
+        0,
+    )]);
     let api = StandIn::start(move |req, _| {
-        if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
-            let view = if let Some(subject) = card.strip_suffix("~pre~1") {
-                let role = json!({"kind":"preflight","pin":1});
-                let mut view = card_view(card, "preflight", "preflight", role);
-                view["line"]["subject"] = json!(subject);
-                view
-            } else {
-                let path = format!("cards/demo/{card}.md");
-                let (_, text) = files.iter().find(|(name, _)| *name == path).unwrap();
-                let hash: String = Sha256::digest(text.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let role = json!({
-                    "kind":"work","pin":1,"moves":0,"commits":[pin],"relies_on":[],
-                    "file":{"reference":format!("cmrn:demo:card/{card}@{pin}"),"hash":hash}
-                });
-                card_view(card, "build", "work", role)
-            };
-            return (200, view.to_string());
+        if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/")
+            && let Some((_, view)) = views.iter().find(|(name, _)| *name == card)
+        {
+            return (200, view.clone());
         }
-        if req.path.ends_with("/claims") {
-            let body = req.json();
-            let Some(base) = body.get("base") else {
-                return (409, problem("no_base", "need a client base"));
-            };
-            let card = body["card"].as_str().unwrap();
-            let mut target = target(
-                card,
-                match card {
-                    "x~pre~1" => "a/ledger",
-                    "y~pre~1" => "a/tools",
-                    _ => "a/app",
-                },
-            );
-            target["base"] = json!({"from":"client","commit":base});
-            return (
-                200,
-                reply(card, "preflight", Some(target), None).to_string(),
-            );
-        }
-        if let Some(path) = req.path.strip_suffix("/result") {
-            let card = path.rsplit_once("claim-").unwrap().1;
-            let receipt = json!({"kind":"judged","card":card,"verdict":"accept"});
-            return (
-                200,
-                json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
-            );
-        }
-        state.answer(req)
+        preflights(req, |card| match card {
+            "x~pre~1" => "a/cards",
+            "y~pre~1" => "a/tools",
+            _ => "a/app",
+        })
+        .unwrap_or_else(|| state.answer(req))
     });
     let runner = rig.run(&api, "60");
     until(|| {
@@ -623,22 +666,20 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
         .iter()
         .map(Request::json)
         .collect();
-    assert_eq!(claims.len(), 4, "{claims:?}");
-    assert_eq!(claims[2]["card"], cards[2]);
-    assert!(claims[2].get("base").is_none());
-    assert_eq!(claims[2]["launch"], claims[3]["launch"]);
-    for (claim, card, origin, tip) in [
-        (&claims[0], cards[0], &ledger, main),
-        (
-            &claims[1],
-            cards[1],
-            &tools,
-            sh(&tools, &["rev-parse", "main"]),
-        ),
-        (&claims[3], cards[2], &app, sh(&app, &["rev-parse", "main"])),
-    ] {
+    assert_eq!(claims.len(), 6, "{claims:?}");
+    for (pair, (card, origin)) in
+        claims
+            .chunks(2)
+            .zip([("x~pre~1", &cards), ("y~pre~1", &tools), ("z~pre~1", &app)])
+    {
+        let [refused, claim] = pair else {
+            panic!("{pair:?}")
+        };
+        assert!(refused.get("base").is_none());
+        assert_eq!(refused["launch"], claim["launch"]);
         assert_eq!(claim["card"], card);
-        assert_eq!(claim["base"], tip);
+        let tip = sh(origin, &["rev-parse", "main"]);
+        assert_eq!(claim["base"], tip, "{card}");
         let dir = clone_path(&rig.path("trees/preflight"), claim);
         assert_eq!(
             sh(&dir, &["remote", "get-url", "origin"]),
@@ -653,138 +694,289 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 }
 
 #[test]
-fn preflight_retries_with_the_mapped_main_and_keeps_the_default_for_other_cards() {
-    for restart in [false, true] {
+fn a_pinned_commit_the_checkout_lacks_is_fetched_and_nothing_else_there_changes() {
+    let rig = Rig::new();
+    repository(&rig.path("tools"), &[("source", "tools\n")]);
+    let tools = rig.path("tools/origin.git");
+    preflight_settings(&rig, &format!("'a/tools' = {tools:?}"));
+    // Someone's work in the checkout, on a branch of their own.
+    let checkout = rig.path("cards/work");
+    sh(&checkout, &["config", "fetch.prune", "true"]);
+    sh(&checkout, &["fetch", "-q", "origin"]);
+    sh(&checkout, &["switch", "-q", "-c", "draft"]);
+    fs::write(checkout.join("staged"), "staged\n").unwrap();
+    sh(&checkout, &["add", "staged"]);
+    fs::write(checkout.join("README"), "edited\n").unwrap();
+    let _ = fs::remove_file(checkout.join(".git/FETCH_HEAD"));
+    // Another checkout registers the card and advances main and another branch.
+    let elsewhere = rig.path("elsewhere");
+    let origin = rig.path("cards/origin.git");
+    sh(
+        &rig.path(""),
+        &["clone", "-q", origin.to_str().unwrap(), "elsewhere"],
+    );
+    for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid")] {
+        sh(&elsewhere, &["config", key, value]);
+    }
+    let y = filed_in(&elsewhere, "y", "a/tools");
+    let pin = sh(&elsewhere, &["rev-parse", "HEAD"]);
+    sh(&elsewhere, &["push", "-q", "origin", "HEAD:other"]);
+    sh(&elsewhere, &["tag", "tagged"]);
+    sh(&elsewhere, &["push", "-q", "origin", "tagged"]);
+    let has = || {
+        let args = ["cat-file", "-e", &pin];
+        let mut git = Command::new("git");
+        let git = git.current_dir(&checkout).args(args).status();
+        git.unwrap().success()
+    };
+    assert!(!has());
+    let look = || {
+        let index = fs::read(checkout.join(".git/index")).unwrap();
+        let seen = [
+            &["for-each-ref"][..],
+            &["symbolic-ref", "HEAD"],
+            &["--no-optional-locks", "status", "--porcelain"],
+            &["ls-files"],
+        ]
+        .map(|args| sh(&checkout, args));
+        let readme = fs::read_to_string(checkout.join("README")).unwrap();
+        (
+            index,
+            seen,
+            readme,
+            checkout.join(".git/FETCH_HEAD").exists(),
+        )
+    };
+    let before = look();
+    let state = rig.basic(vec![lane("preflight", &["y~pre~1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/cards/y" => (200, y.clone()),
+        _ => preflights(req, |_| "a/tools").unwrap_or_else(|| state.answer(req)),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/result", 1);
+    runner.stop();
+    assert!(requests(&api, "/release").is_empty());
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[1].json()["base"], sh(&tools, &["rev-parse", "main"]));
+    assert!(has());
+    assert!(look() == before, "{:?}", look().1);
+}
+
+#[test]
+fn no_claim_is_held_when_the_cards_file_does_not_name_its_repository() {
+    for case in ["hash", "commit", "header", "no subject"] {
         let rig = Rig::new();
-        repository(&rig.path("other"), &[("source", "other\n")]);
-        let other = rig.path("other/origin.git");
-        let fallback = rig.path("origin.git");
-        let configure = |origin: &Path| {
-            rig.settings(&format!(
-                "{}{}\n[repositories]\n'A/X' = {origin:?}\n'a/y' = {fallback:?}",
-                default_harnesses(),
-                rig.lane_settings("preflight", "")
-            ));
+        preflight_settings(&rig, "");
+        let mut view: Value = serde_json::from_str(&filed(&rig, "y", "a/tools")).unwrap();
+        let file = &mut view["detail"]["role"]["file"];
+        let mut pin = sh(&rig.path("cards/work"), &["rev-parse", "HEAD"]);
+        let why = match case {
+            "hash" => {
+                file["hash"] = json!("0".repeat(64));
+                "hashes to"
+            }
+            "commit" => {
+                pin = "1".repeat(40);
+                file["reference"] = json!(format!("cmrn:demo:card/y@{pin}"));
+                "not our ref"
+            }
+            "header" => {
+                let text = "+++\ntitle = 'y'\n+++\n";
+                pin = commit(&rig.path("cards/work"), &[("demo/y.md", text)], "no repo");
+                *file =
+                    json!({"reference": format!("cmrn:demo:card/y@{pin}"), "hash": sha256(text)});
+                "names no repo"
+            }
+            _ => "y~pre~1 is about no card",
         };
-        rig.configure(&[("preflight", "codex-exec", "model-a", "high")]);
-        configure(&other);
-        tool(
-            &rig.path("bin"),
-            "harness",
-            r#"
-set -e
-cat > packet-seen
-git remote get-url origin > origin-seen
-git rev-parse HEAD > head-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
-        );
-        let first = rig.basic(vec![lane("preflight", &["x"], 1, 0)]);
-        let next = RefCell::new(rig.basic(vec![lane("preflight", &["x", "y"], 2, 0)]));
-        let now = rig.now;
-        let api = StandIn::start(move |req, _| {
-            let mut next = next.borrow_mut();
-            let released = next.events.len() > 1;
-            if req.path.ends_with("/claims") {
-                let body = req.json();
-                let Some(base) = body.get("base") else {
-                    return (409, problem("no_base", "need a client base"));
-                };
-                let card = body["card"].as_str().unwrap();
-                let mut target = target(card, &format!("a/{card}"));
-                target["base"] = json!({"from":"client", "commit":base});
-                let mut claim = reply(card, "preflight", Some(target), None);
-                if released && card == "x" {
-                    claim["generation"] = json!(2);
-                    claim["claim"] = json!("retry-x");
-                }
-                return (200, claim.to_string());
+        let view = view.to_string();
+        let state = rig.basic(vec![lane("preflight", &["y~pre~1"], 1, 0)]);
+        let next = Cell::new(0);
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            "/v1/epochs/demo/cards/y" => (200, view.clone()),
+            // The API leaves a start with no claim to be made again.
+            DEMAND => {
+                next.set(next.get() + 1);
+                (200, state.demand.to_string())
             }
-            if req.path.ends_with("/claim-x/release") {
-                // Replay the first launch and offer the released card alongside
-                // a new card that still needs the default origin.
-                let mut start = start_event(2, "preflight", now);
-                start["launch"] = json!(first.starts.borrow()["preflight"].first().unwrap());
-                let claim = claim_event(3, "preflight", now, &start["launch"], "x", 1);
-                next.events
-                    .extend([start, claim, release_event(4, now, "x", 1)]);
+            "/v1/epochs/demo/cards/y~pre~1" if case == "no subject" => {
+                let role = json!({"kind":"preflight","pin":1});
+                let view = card_view("y~pre~1", "preflight", "preflight", role);
+                (200, view.to_string())
             }
-            if let Some(path) = req.path.strip_suffix("/result") {
-                let card = if path.ends_with("retry-x") { "x" } else { "y" };
-                let receipt = json!({"kind":"judged", "card":card, "verdict":"accept"});
-                return (
-                    200,
-                    json!({"repeated":false, "receipt":receipt, "opened":[]}).to_string(),
-                );
-            }
-            if released {
-                next.answer(req)
-            } else {
-                first.answer(req)
-            }
+            _ => preflights(req, |_| "a/tools").unwrap_or_else(|| state.answer(req)),
         });
-        let mut runner = rig.run(&api, if restart { "60" } else { "1" });
-        let release = calls(&api, "/release", 1);
-        assert!(release[0].path.ends_with("/claim-x/release"));
-        assert_eq!(release[0].json()["setup"], true);
-        let other = if restart {
-            runner.stop();
-            repository(&rig.path("moved"), &[("source", "new main\n")]);
-            let moved = rig.path("moved/origin.git");
-            configure(&moved);
-            runner = rig.run(&api, "60");
-            moved
-        } else {
-            other
-        };
-        until(|| {
-            (requests(&api, "/result").len() + requests(&api, "/release").len() >= 3).then_some(())
-        });
+        // A failed setup is tried again.
+        let runner = rig.run(&api, "1");
+        calls(&api, "/starts", 2);
+        let claim = calls(&api, "/claims", 1)[0].json();
+        until(|| setup_path(&rig, "preflight", &claim).exists().then_some(()));
         runner.stop();
-        assert_eq!(requests(&api, "/release").len(), 1);
-        let starts = requests(&api, "/starts");
-        assert_eq!(starts.len(), 3);
-        let claims = requests(&api, "/claims");
-        assert_eq!(claims.len(), 6);
-        let trees = rig.path("trees/preflight");
-        assert_eq!(
-            claims[1].json()["base"],
-            sh(&fallback, &["rev-parse", "main"])
-        );
-        assert!(
-            !clone_path(&trees, &claims[1].json())
-                .join("packet-seen")
-                .exists()
-        );
-        for (index, card, origin, id) in
-            [(1, "x", &other, "retry-x"), (2, "y", &fallback, "claim-y")]
-        {
-            let claim = claims[index * 2 + 1].json();
-            let main = sh(origin, &["rev-parse", "main"]);
-            assert_eq!(claim["launch"], starts[index].json()["launch"]);
-            assert_eq!(claim["card"], card);
-            assert_eq!(claim["base"], main);
-            let clone = clone_path(&trees, &claim);
-            let seen = |name| fs::read_to_string(clone.join(name)).unwrap();
-            assert_eq!(seen("origin-seen").trim(), origin.to_str().unwrap());
-            assert_eq!(seen("head-seen").trim(), main);
-            let result = requests(&api, "/result")
-                .into_iter()
-                .find(|req| req.path.ends_with(&format!("/{id}/result")))
-                .unwrap()
-                .json();
-            assert_eq!(result["verdict"], "accept");
-            assert_eq!(result["target"], main);
-            let launch = claim["launch"].as_str().unwrap();
-            let log = rig.path(&format!("logs/preflight/{launch}.log"));
-            until(|| {
-                fs::read_to_string(&log)
-                    .unwrap()
-                    .contains("receipt.verdict=accept")
-                    .then_some(())
-            });
+        for claim in requests(&api, "/claims") {
+            assert!(claim.json().get("base").is_none(), "{case}");
+        }
+        assert!(requests(&api, "/release").is_empty(), "{case}");
+        assert!(!clone_path(&rig.path("trees/preflight"), &claim).exists());
+        let setup = setup_of(&rig, "preflight", &claim);
+        assert_eq!(setup["setup"], "failed", "{case}: {setup}");
+        assert_eq!(setup["stage"], "before_claim", "{case}: {setup}");
+        let launch = claim["launch"].as_str().unwrap();
+        let log = fs::read_to_string(rig.path(&format!("logs/preflight/{launch}.log"))).unwrap();
+        for said in [setup["reason"].as_str().unwrap(), &log] {
+            assert!(said.contains(why), "{case}: {said}");
+            if case != "no subject" {
+                assert!(said.contains(&format!("card/y@{pin}")), "{case}: {said}");
+                let checkout = rig.path("cards/work").canonicalize().unwrap();
+                assert!(said.contains(checkout.to_str().unwrap()), "{case}: {said}");
+            }
         }
     }
+}
+
+#[test]
+fn a_base_for_a_bug_cards_review_follows_what_the_review_reads() {
+    let rig = Rig::new();
+    let tools = repository(&rig.path("tools"), &[("source", "tools\n")]);
+    let resumed = sh(&tools, &["rev-parse", "HEAD"]);
+    let tools = rig.path("tools/origin.git");
+    let y = filed(&rig, "y", "a/tools");
+    let replaced = sh(&rig.path("cards/work"), &["rev-parse", "HEAD"]);
+    settings(&rig, &format!("'a/tools' = {tools:?}"));
+    tool(&rig.path("bin"), "harness", ACCEPT);
+    let cases = [
+        ("y~bug~1~review~1", "resume", tools, resumed),
+        (
+            "y~bug~2~review~1",
+            "replace",
+            rig.path("cards/origin.git"),
+            replaced,
+        ),
+    ];
+    let cards = cases.each_ref().map(|(card, ..)| *card);
+    let state = rig.basic(vec![lane("build", &cards, 2, 0)]);
+    let served = cases
+        .each_ref()
+        .map(|(card, result, _, commit)| (*card, *result, commit.clone()));
+    let api = StandIn::start(move |req, _| {
+        let about = |mut view: Value, subject: &str| {
+            view["line"]["subject"] = json!(subject);
+            (200, view.to_string())
+        };
+        if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
+            if card == "y" {
+                return (200, y.clone());
+            }
+            if let Some((_, result, _)) = served.iter().find(|(name, ..)| *name == card) {
+                let bug = card.strip_suffix("~review~1").unwrap();
+                return about(reviews_result(card, result), bug);
+            }
+            assert_eq!(card, "y~bug~1", "a replace needs no card's file");
+            let role = json!({"kind":"bug","why":"ask"});
+            return about(card_view(card, "build", "gate", role), "y");
+        }
+        if req.path.ends_with("/claims") {
+            let body = req.json();
+            if body.get("base").is_none() {
+                return (409, problem("no_base", "need a client base"));
+            }
+            let card = body["card"].as_str().unwrap();
+            let (_, _, commit) = served.iter().find(|(name, ..)| *name == card).unwrap();
+            let claim = reply(card, "review", Some(target(card, "a/tools")), Some(commit));
+            return (200, claim.to_string());
+        }
+        judged(req).unwrap_or_else(|| state.answer(req))
+    });
+    let runner = rig.run(&api, "60");
+    until(|| {
+        (requests(&api, "/result").len() + requests(&api, "/release").len() == 2).then_some(())
+    });
+    runner.stop();
+    assert!(requests(&api, "/release").is_empty());
+    let claims = requests(&api, "/claims");
+    for (card, _, origin, commit) in cases {
+        let claim = claims
+            .iter()
+            .map(Request::json)
+            .find(|body| body["card"] == card && body.get("base").is_some())
+            .unwrap();
+        assert_eq!(claim["base"], sh(&origin, &["rev-parse", "main"]), "{card}");
+        let clone = clone_path(&rig.path("trees/build"), &claim);
+        assert_eq!(
+            sh(&clone, &["remote", "get-url", "origin"]),
+            origin.to_str().unwrap()
+        );
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), commit);
+    }
+}
+
+#[test]
+fn a_lane_table_outside_a_checkout_with_an_origin_is_refused_at_start() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    let checkout = rig.path("cards/work");
+    let plain = rig.path("lanes.toml");
+    fs::copy(checkout.join("lanes.toml"), &plain).unwrap();
+    let refused = |lanes: &str, why: &str| {
+        for extra in [&[][..], &["--check"]] {
+            let mut command = rig.cmd(&api);
+            command
+                .args(["run", "--loop", "--every", "1", "--key"])
+                .arg(&rig.key)
+                .args(["--lanes", lanes, "--settings", "settings.toml"])
+                .args(extra)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // A loop that starts after all never exits, so wait no longer than a runner may.
+            let out = Runner(Some(command.spawn().unwrap())).output();
+            let err = text(&out).1;
+            assert!(!out.status.success(), "{extra:?}: {err}");
+            let said = format!("the lane table {lanes} must be in a Git checkout");
+            assert!(err.contains(&said) && err.contains(why), "{extra:?}: {err}");
+        }
+    };
+    refused("lanes.toml", "not a git repository");
+    for (url, why) in [
+        ("../origin.git", "must be an absolute path"),
+        (
+            "https://user@example.invalid/cards.git",
+            "inline credentials",
+        ),
+    ] {
+        sh(&checkout, &["remote", "set-url", "origin", url]);
+        refused(LANES, why);
+    }
+    sh(&checkout, &["remote", "remove", "origin"]);
+    refused(LANES, "no remote is named origin");
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn a_ledger_setting_is_refused_with_what_replaced_it() {
+    let rig = Rig::new();
+    let api = rig.basic(Vec::new()).serve();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let check = || {
+        rig.cmd(&api)
+            .args(["run", "--loop", "--check", "--every", "1", "--key"])
+            .arg(&rig.key)
+            .args(["--lanes", LANES, "--settings", "settings.toml"])
+            .output()
+            .unwrap()
+    };
+    let accepted = check();
+    assert!(accepted.status.success(), "{:?}", text(&accepted));
+    rig.settings(&format!("ledger = 'a/cards'\n{settings}"));
+    let out = check();
+    assert!(!out.status.success());
+    let err = text(&out).1;
+    assert!(
+        err.contains(
+            "settings.toml: line 1, column 1: `ledger` is gone: cm reads the card files from the Git checkout the lane table is in. Delete this line"
+        ),
+        "{err}"
+    );
 }
 
 #[test]
@@ -933,10 +1125,14 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
             _ => {}
         }
         settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        let work = filed(&rig, "work", "a/old");
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let trees = rig.path("trees/build");
         let protected = outside.clone();
         let api = StandIn::start(move |req, _| {
+            if req.path == "/v1/epochs/demo/cards/work" {
+                return (200, work.clone());
+            }
             if req.path.ends_with("/claims") {
                 let body = req.json();
                 let clone = clone_path(&trees, &body);
