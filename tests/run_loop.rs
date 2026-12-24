@@ -648,6 +648,33 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     );
 }
 
+/// A Git too old to push a pull-request card ends the loop, or a motorcade, before its first
+/// pass, and `--check` says so.
+#[test]
+fn a_loop_on_git_older_than_2_46_starts_nothing() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let git = |version| {
+        let script = format!(
+            "for last; do :; done\n[ \"$last\" = --version ] && {{ echo 'git version {version}'; exit 0; }}"
+        );
+        rig.git_wrapper(&api, &script)
+    };
+    for extra in [&[][..], &["--card", "card-1"], &["--check"]] {
+        let out = rig.run_with_args(git("2.43.0"), "60", extra).output();
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{extra:?}: {err}");
+        let refusal = "a pull-request card's push needs Git 2.46 or newer, and this is \"git version 2.43.0\"";
+        assert!(err.contains(refusal), "{extra:?}: {err}");
+        assert!(api.requests().is_empty(), "{extra:?}");
+    }
+    rig.run_with_args(git("2.46.0"), "60", &["--check"])
+        .finish();
+    let runner = rig.run_with(git("2.46.0"), "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+}
+
 #[test]
 fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
     for granted in [true, false] {
