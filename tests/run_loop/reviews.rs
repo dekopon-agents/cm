@@ -221,6 +221,9 @@ fn assert_quiet_reviews() {
     api.verdict("mixed~review-a~3", "accept", 5);
     api.verdict("mixed~review-b~3", "fix", 1);
     api.fixes("ship", "ship", 1, 1);
+    for n in 1..=2 {
+        api.verdict(&format!("ship~check~{n}"), "fix", 1);
+    }
     api.submit("nested", 1);
     api.submit("nested", 2);
     for n in 1..=2 {

@@ -70,7 +70,8 @@ fn gate(name: &str) -> Kind {
     match name {
         "pre" | "preflight" => Kind::Preflight,
         "bug" | "triage" => Kind::Triage,
-        "ship" | MERGE => Kind::Merge,
+        // The ship script judges both gates, so a red check is no review's return.
+        "check" | "ship" | MERGE => Kind::Merge,
         _ => Kind::Review,
     }
 }

@@ -2292,6 +2292,16 @@ pub(crate) struct ReviewPlan {
     pub(crate) origin: String,
 }
 
+/// Why no start on a script lane other than ship can work.
+fn unrun_script(table: &crate::lanes::Lanes, lane: &str) -> Option<Error> {
+    match table.row(lane)? {
+        types::LaneRow::ScriptLane(_) if !same(lane, SHIP) => Some(Error::Input(format!(
+            "a script judges this lane, and the loop runs only the script lane {SHIP}: name {SHIP} as the lane of its gates"
+        ))),
+        _ => None,
+    }
+}
+
 fn model_row<'a>(
     table: &'a crate::lanes::Lanes,
     lane: &str,
@@ -2859,7 +2869,8 @@ fn engines<'a, T: From<&'a str>>(
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
         let Some(table_row @ types::LaneRow::ModelLane(row)) = config.table.row(lane) else {
-            return Err(Error::Input("no model row in the lane table".to_owned()));
+            return Err(unrun_script(&config.table, lane)
+                .unwrap_or_else(|| Error::Input("no model row in the lane table".to_owned())));
         };
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;

@@ -44,8 +44,11 @@ use crate::telemetry::{self, Launch, Start};
 use crate::work::{self, Held, Report};
 use ship::End;
 
-/// The one script lane 0.1.0 has.
+/// The one script lane 0.1.0 has. It judges ship gates and check gates.
 pub(crate) const SHIP: &str = "ship";
+
+/// The gate before any review: the script's word on the required checks.
+pub(crate) const CHECK: &str = "check";
 
 /// Marks the loop's already configured child, bound to the recorded launch it was given.
 pub(crate) const RUN_WORKER_LAUNCH: &str = "CM_RUN_WORKER_LAUNCH";
@@ -138,6 +141,9 @@ pub struct RunArgs {
     /// the loop escalates the yield itself.
     ///
     /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
+    /// The ship lane judges a lane's check gate too, before its reviews: accept once the required
+    /// checks pass, fix naming those that fail again after one re-run. It merges nothing. A
+    /// check holds one of the lane's slots while CI runs. The loop runs no other script lane.
     ///
     /// If a repository is slow to clone, name a copy of it on this machine:
     /// [references] "owner/name" = "/path/to/checkout". It needs a [repositories] entry too.
@@ -1045,6 +1051,7 @@ async fn claim_ship(
             )?,
             None,
         ),
+        End::Passed => (verdict(types::VerdictWord::Accept, Vec::new(), None)?, None),
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),

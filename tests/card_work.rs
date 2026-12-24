@@ -159,6 +159,8 @@ fn eight_runs() -> Fixture {
             verdict => f.event(end,json!({"verb":"verdict","card":card,"generation":1,"verdict":verdict,"findings":[]})),
         }
     }
+    // A red check is no review's return.
+    f.event(2900,json!({"verb":"verdict","card":"item~check~2","generation":1,"verdict":"fix","findings":[]}));
     // A script's claim contributes no model time.
     f.claim(3000, "item~ship~2", 1, "ship", "script");
     f.event(3700,json!({"verb":"verdict","card":"item~ship~2","generation":1,"verdict":"accept","findings":[]}));
