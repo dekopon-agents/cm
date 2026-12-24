@@ -66,6 +66,50 @@ Touch ID, with the whole item as JSON on its stdin. In the name `:` becomes `-`,
 digits of the stored document's SHA-256 and the reload command to run next. The reload's answer
 shows the same digits once the API holds the login.
 
+## Subscription accounts and their reserves
+
+The API keeps each subscription's usage, and a reserve for each usage window: the percent kept
+back from cm's own work. Register an account, or change a registered one's reserves, with the
+admin token:
+
+```sh
+cm quota account add claude:example --provider anthropic-subscription \
+  --reserve five-hour=5 --reserve weekly=20 --reason "keep a fifth of the week"
+cm quota account add codex --provider openai-chatgpt-subscription --reason "a new subscription"
+```
+
+`--reserve` takes `five-hour` or `weekly`, each at most once, and a percent from 0 to 100. A window
+you don't name keeps its reserve. A new account starts with 0 for five hours, and for the week
+with 10 (Claude) or 5 (Codex). These are the API's reserves: `[reserve]` in the runner's settings
+is separate, and neither changes the other.
+
+With the read token, `cm quota account list` shows each account's login state, its two reserves,
+and its latest reading with that reading's age. It asks no vendor for a new one:
+
+```
+claude:example (anthropic-subscription): login live; reserve five-hour 5%, weekly 20%
+  read 3m ago, at 2026-01-02 03:04 UTC
+  five-hour 12.5% used, resets 2026-01-02 06:00 UTC
+  weekly 40% used, resets 2026-01-07 09:00 UTC
+codex (openai-chatgpt-subscription): login vault_unreachable (pending); reserve five-hour 0%, weekly 5%
+  no usage reading
+```
+
+`--json` prints the API's answer with `reading_age_seconds` added to each account that has a
+reading.
+
+After `cm auth login` stores a login, or after you empty its item to take the login away, have the
+API read it again with the admin token:
+
+```sh
+cm quota credential reload claude:example --reason "a new login"
+```
+
+It prints the login's state, a cause when the API gives one, and the first 8 hex digits of the
+SHA-256 of the login the API read, or that it read none. Any state is an answer, so cm exits zero.
+cm waits two minutes and sends the reload once. If no answer comes, the reload may still have gone
+on: `cm quota account list` shows the state it left.
+
 ## Ideas
 
 `cm idea register --at <commit> <file>...` reads the files at a commit on `origin/main` with

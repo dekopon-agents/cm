@@ -102,6 +102,11 @@ pub enum Error {
         path: PathBuf,
         why: std::io::Error,
     },
+    /// `quota account add` was given reserves it does not take, every problem named: nothing
+    /// was sent.
+    Reserves(Vec<crate::quota::ReserveProblem>),
+    /// `quota credential reload` got no answer, or a 5xx: the reload may go on in the API.
+    ReloadUnanswered(Box<Error>),
     /// Registration stopped after the API confirmed the preceding ideas.
     IdeaRegistration {
         path: String,
@@ -281,6 +286,8 @@ impl Error {
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
+            | Self::Reserves(_)
+            | Self::ReloadUnanswered(_)
             | Self::IdeaRegistration { .. }
             | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
@@ -623,6 +630,15 @@ impl fmt::Display for Error {
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
                 f.write_str(&named.join("; "))
             }
+            Self::Reserves(problems) => {
+                let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                f.write_str(&named.join("; "))
+            }
+            Self::ReloadUnanswered(why) => write!(
+                f,
+                "{why}\nThe reload may have gone on all the same. Before sending it again, see the \
+                 login's state with: cm quota account list"
+            ),
             Self::IdeaRegistration {
                 path,
                 registered,
