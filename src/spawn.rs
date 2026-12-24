@@ -912,9 +912,8 @@ fn signal_owned_group(child: &Child, signal: Signal, errors: &mut Vec<CleanupErr
             return false;
         }
     }
-    if let Err(cause) = signal_group(child, signal)
-        && cause.raw_os_error() != Some(libc::ESRCH)
-    {
+    // The caller still holds the leader, so this group ID cannot be reused.
+    if let Err(cause) = ProcessGroup(child.id() as libc::pid_t).reach(signal) {
         errors.push(CleanupError::SentSignal { signal, cause });
     }
     true
@@ -1011,9 +1010,33 @@ fn peek(child: &Child) -> io::Result<Option<ExitStatus>> {
     }
 }
 
-fn signal_group(child: &Child, signal: Signal) -> io::Result<()> {
-    // The caller still holds the leader, so this group ID cannot be reused.
-    ProcessGroup(child.id() as libc::pid_t).signal(signal)
+/// Sort a group signal's answer: true if it was sent, false if nothing live is there to get
+/// it. An error stands only while a member lives or `live` cannot tell.
+fn reached(
+    send: impl Fn() -> io::Result<()>,
+    live: impl Fn() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let sent = || match send() {
+        Ok(()) => Ok(true),
+        Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        // macOS returns EPERM for a zombie-only group as well as for a process we cannot
+        // signal.
+        Err(cause) if cfg!(target_os = "macos") && cause.raw_os_error() == Some(libc::EPERM) => {
+            match live() {
+                Ok(true) => Err(cause),
+                Ok(false) => Ok(false),
+                Err(unknown) => Err(io::Error::other(format!(
+                    "{cause}; looking for live members: {unknown}"
+                ))),
+            }
+        }
+        Err(cause) => Err(cause),
+    };
+    match sent() {
+        // A fork may have appeared between the signal and the look at the group.
+        Err(cause) if cause.raw_os_error() == Some(libc::EPERM) => sent(),
+        answer => answer,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1033,36 +1056,17 @@ impl ProcessGroup {
         Ok(())
     }
 
+    /// Signal the group's live members. False if it has none left.
+    fn reach(self, signal: Signal) -> io::Result<bool> {
+        reached(|| self.signal(signal), || self.has_live_members())
+    }
+
     fn sweep(self, until: Instant) -> io::Result<()> {
         // A KILL can race with a member forking. Keep the leader unreaped
         // to reserve this ID while sweeping from outside the group.
         loop {
-            match self.signal(Signal::Kill) {
-                Ok(()) => {}
-                Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-                // macOS returns EPERM for a zombie-only group as well as for
-                // a process we cannot signal. Check before dropping the PGID.
-                #[cfg(target_os = "macos")]
-                Err(cause) if cause.raw_os_error() == Some(libc::EPERM) => {
-                    if !self.has_live_members()? {
-                        return Ok(());
-                    }
-                    // A fork may have appeared between the signal and the
-                    // snapshot. If the retry still fails, preserve its cause.
-                    match self.signal(Signal::Kill) {
-                        Ok(()) => {}
-                        Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-                        Err(cause) if cause.raw_os_error() == Some(libc::EPERM) => {
-                            return if self.has_live_members()? {
-                                Err(cause)
-                            } else {
-                                Ok(())
-                            };
-                        }
-                        Err(cause) => return Err(cause),
-                    }
-                }
-                Err(cause) => return Err(cause),
+            if !self.reach(Signal::Kill)? {
+                return Ok(());
             }
             // Linux can still deliver a group signal to zombies, including our
             // unreaped leader. Wait for live members only.
@@ -1146,7 +1150,7 @@ impl ProcessGroup {
             }
             let stat = match std::fs::read(entry.path().join("stat")) {
                 Ok(stat) => stat,
-                Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
+                Err(cause) if ended(&cause) => continue,
                 Err(cause) => return Err(cause),
             };
             // The process name may contain spaces or parentheses. After its last
@@ -1167,6 +1171,12 @@ impl ProcessGroup {
         }
         Ok(false)
     }
+}
+
+/// Reading `/proc/<pid>/stat`: the process was gone before the open, or before the read.
+#[cfg(any(target_os = "linux", test))]
+fn ended(cause: &io::Error) -> bool {
+    cause.kind() == io::ErrorKind::NotFound || cause.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(test)]

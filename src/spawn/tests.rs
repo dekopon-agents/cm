@@ -336,8 +336,50 @@ echo line; exit 0"#,
         )
         .unwrap_err();
     check_elapsed(start, SHORT);
+    // Only the dead leader is left in the group, so both signals find nothing to end.
+    assert!(
+        matches!(&error, Failure::TimedOut { cleanup, .. } if cleanup.is_empty()),
+        "{error:?}"
+    );
     check_timeout(error, SHORT, Some(0));
     assert!(alive(&tree.grandchild()));
+}
+
+#[test]
+fn a_failed_group_signal_stands_only_while_a_member_may_live() {
+    let errno = |raw| move || Err::<(), _>(io::Error::from_raw_os_error(raw));
+    let raw = |answer: io::Result<bool>| answer.map_err(|cause| cause.raw_os_error());
+    assert_eq!(raw(reached(|| Ok(()), || Ok(true))), Ok(true));
+    assert_eq!(raw(reached(errno(libc::ESRCH), || Ok(true))), Ok(false));
+    assert_eq!(
+        raw(reached(errno(libc::EINVAL), || Ok(false))),
+        Err(Some(libc::EINVAL))
+    );
+    assert_eq!(
+        raw(reached(errno(libc::EPERM), || Ok(true))),
+        Err(Some(libc::EPERM))
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(raw(reached(errno(libc::EPERM), || Ok(false))), Ok(false));
+        let unknown = reached(errno(libc::EPERM), || Err(io::Error::other("no list")));
+        let said = unknown.unwrap_err().to_string();
+        assert!(
+            said.contains("not permitted") && said.contains("no list"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_process_that_ends_before_its_stat_is_read_counts_as_gone() {
+    for (raw, gone) in [
+        (libc::ENOENT, true),
+        (libc::ESRCH, true),
+        (libc::EACCES, false),
+    ] {
+        assert_eq!(ended(&io::Error::from_raw_os_error(raw)), gone);
+    }
 }
 
 #[test]
@@ -455,7 +497,9 @@ fn failed_steps_end_the_group_except_for_echild() {
                 let leader = alive(&pid);
                 let grandchild = alive(&tree.grandchild());
                 if leader {
-                    signal_group(&child, Signal::Kill).unwrap();
+                    ProcessGroup(child.id() as libc::pid_t)
+                        .signal(Signal::Kill)
+                        .unwrap();
                     child.wait().unwrap();
                 }
                 assert!(

@@ -64,7 +64,15 @@ impl StandIn {
     pub fn start_with<B: Into<Vec<u8>>>(
         answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at("127.0.0.1:0", answer)
+    }
+
+    /// As `start_with`, on `address`.
+    pub fn start_at<B: Into<Vec<u8>>>(
+        address: &str,
+        answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(address).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
@@ -170,8 +178,8 @@ pub fn events_read(req: &Request) -> bool {
             .is_some_and(|p| p.ends_with("/events"))
 }
 
-/// The answer to a read of an epoch's events or board, the reads `card create` makes before
-/// it registers, for an epoch with no history and no cards; `None` for any other call.
+/// The answer to a read of an epoch's events or board, for an epoch with no history and no
+/// cards; `None` for any other call.
 pub fn no_history(req: &Request) -> Option<(u16, String)> {
     if events_read(req) {
         let page = serde_json::json!({"lineage": "l-1", "page": "all", "entries": []});

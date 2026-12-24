@@ -140,7 +140,7 @@ impl CheckDraft {
             .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))?;
         let origin = settings
             .repository_origins()?
-            .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
+            .and_then(|mut named| named.origins.remove(&repo.to_ascii_lowercase()))
             .ok_or_else(|| Error::Input(format!("no [repositories] entry for {repo}")))?;
         let mut interrupt = signal(SignalKind::interrupt())
             .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;

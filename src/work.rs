@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::error::{DIRECT_GRANT, Error, GrantProblem};
-use crate::git::{Oid, git};
+use crate::git::{Oid, References, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
@@ -805,12 +805,17 @@ impl Take<'_> {
         )
     }
 
-    fn clone_into(self, dir: &Path, origin: &str) -> Result<Option<worktree::NewClone>, Error> {
+    fn clone_into(
+        self,
+        dir: &Path,
+        origin: &str,
+        reference: Option<&Path>,
+    ) -> Result<Option<worktree::NewClone>, Error> {
         if self.manual() {
             // Leave the checkout empty until direct work has verified its grant.
-            worktree::clone_for_work(dir, origin).map(Some)
+            worktree::clone_for_work(dir, origin, None).map(Some)
         } else {
-            crate::git::clone_into(dir, origin).map(|()| None)
+            crate::git::clone_into(dir, origin, reference).map(|()| None)
         }
     }
 }
@@ -830,6 +835,8 @@ pub(crate) struct CloneOrigins {
     /// The repository holding the card files, named by the settings' `ledger`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger: Option<String>,
+    #[serde(default, skip_serializing_if = "References::is_empty")]
+    pub(crate) references: References,
 }
 
 impl CloneOrigins {
@@ -1054,8 +1061,9 @@ impl ClaimRequest<'_> {
         if work.pin != preflight.pin {
             return Ok(None);
         }
+        let ledger = origins.origin(Some(ledger));
         let repo = pinned_repository(
-            origins.origin(Some(ledger)),
+            (ledger, origins.references.of(ledger)),
             self.epoch,
             &subject,
             &work.file,
@@ -1101,7 +1109,7 @@ impl ClaimRequest<'_> {
             },
         };
         let (main, fresh) = mode
-            .clone_into(dir, origin)
+            .clone_into(dir, origin, origins.references.of(origin))
             .and_then(|fresh| ready_tip(dir).map(|main| (main, fresh)))
             .inspect_err(|error| {
                 setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
@@ -1146,7 +1154,7 @@ impl ClaimRequest<'_> {
                         .check_base(repository, base_origin)
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
-                    None => match clone_after_claim(dir, origin, mode) {
+                    None => match clone_after_claim(dir, origins, origin, mode) {
                         Ok(()) => ready_tip(dir)
                             .map(CheckoutTip::AfterClaim)
                             .map_err(|why| (clone_setup(why), Some(dir))),
@@ -1190,7 +1198,7 @@ impl ClaimRequest<'_> {
 /// The ledger setting names an origin, not the cards directory. Find the
 /// subject in the pinned tree and only trust the bytes the API registered.
 fn pinned_repository(
-    ledger: &str,
+    (ledger, reference): (&str, Option<&Path>),
     epoch: &Id,
     subject: &Id,
     pin: &types::Pin,
@@ -1209,7 +1217,7 @@ fn pinned_repository(
     } else {
         scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
         let dir = scratch.path().join("ledger");
-        worktree::clone_for_work(&dir, ledger)?;
+        worktree::clone_for_work(&dir, ledger, reference)?;
         dir
     };
     let names = crate::git::bytes(
@@ -1268,9 +1276,15 @@ async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Resu
 /// that appeared at this launch's path during the clone, without following links.
 fn clone_after_claim<'a>(
     dir: &'a Path,
+    origins: &CloneOrigins,
     origin: &str,
     mode: Take<'_>,
 ) -> Result<(), (Error, Option<&'a Path>)> {
+    if let Take::LoopWorker = mode {
+        let reference = origins.references.of(origin);
+        return worktree::clone_claimed(dir, origin, reference)
+            .map_err(|(error, kept)| (error, kept.then_some(dir)));
+    }
     let metadata = || {
         match dir.symlink_metadata() {
             Ok(meta) => Ok(Some(meta)),
@@ -1280,7 +1294,8 @@ fn clone_after_claim<'a>(
         .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
     };
     let fresh = matches!(metadata(), Ok(None));
-    mode.clone_into(dir, origin).map(drop).map_err(|error| {
+    let cloned = mode.clone_into(dir, origin, None);
+    cloned.map(drop).map_err(|error| {
         let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
         (error, safe.then_some(dir))
     })
@@ -1345,9 +1360,10 @@ async fn take(
     let manual = mode.manual();
     let (origins, fresh) = match mode {
         Take::ConfiguredWorker { plan, .. } => match &plan.clone {
-            Some(WorkerClone::BeforeClaim(origin)) => {
-                (None, Some(worktree::clone_for_work(&plan.dir, origin)?))
-            }
+            Some(WorkerClone::BeforeClaim(origin)) => (
+                None,
+                Some(worktree::clone_for_work(&plan.dir, origin, None)?),
+            ),
             Some(WorkerClone::AfterClaim(origins)) => (Some(origins), None),
             Some(WorkerClone::Pending(_)) => (None, None),
             None => (origins, None),
@@ -2427,9 +2443,12 @@ pub struct ChildArgs {
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
+    #[command(flatten)]
+    said: crate::line::Said,
 }
 
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
+    let follows = args.said.follows(&args.on)?;
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
     // First, since the line check can push a stop card.
@@ -2437,21 +2456,8 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         Some(at) => ChildFile::Registered(at),
         None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
     };
-    // A child on a person's lane is no version of any line: nothing more is read for it.
-    if !crate::board::PEOPLE
-        .iter()
-        .any(|p| same(p, args.on.as_str()))
-    {
-        // The card it is written under: a bug card's subject's line is the child's too.
-        let under = held.claimed_bug().await?;
-        crate::line::check(crate::line::New {
-            card: &card,
-            lane: &args.on,
-            file: &args.file,
-            epoch: held.epoch(),
-            under: under.as_deref(),
-        })
-        .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(held.epoch(), follows, &args.file).await?;
     }
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
@@ -2465,7 +2471,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     };
     let body = types::ChildBody {
         file,
-        follows: None,
+        follows: follows.map(Id::into),
         front: args.front,
         lane: args.on.to_string(),
     };

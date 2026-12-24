@@ -1041,7 +1041,12 @@ fn a_start_can_be_checked_and_writes_nothing() {
     let (code, (_, err)) = check(&["--card", "card-1"]);
     assert_eq!(code, Some(2), "{err}");
     // A lane with no settings here is another loop's, and a ceiling of zero is a pause.
-    let table = |kit| [("build", kit, "m", "high"), ("other", "none", "m", "high")];
+    let table = |kit| {
+        [
+            ("build", kit, "model-a", "high"),
+            ("other", "none", "model-a", "high"),
+        ]
+    };
     brew.rig.lane_table(&table("codex-exec"), &[]);
     let lane = brew.rig.lane_settings("build", "");
     brew.rig.settings(&format!(
@@ -1054,8 +1059,7 @@ fn a_start_can_be_checked_and_writes_nothing() {
     let lane = brew.rig.lane_settings("build", "ceiling = 0");
     let telemetry =
         "[telemetry]\ntraces_endpoint = \"http://127.0.0.1:9\"\nheaders_file = \"none\"";
-    let adjudicate =
-        "[adjudicate.epochs.demo]\nharness = \"codex-exec\"\nmodel = \"m\"\neffort = \"high\"";
+    let adjudicate = "[adjudicate.epochs.demo]\nharness = \"codex-exec\"\nmodel = \"model-a\"\neffort = \"high\"";
     let harnesses = default_harnesses();
     brew.rig.settings(&format!(
         "{harnesses}{lane}\n{telemetry}\n{adjudicate}\n[release.app]\nrenamed = 1\n"

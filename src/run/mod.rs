@@ -35,6 +35,7 @@ use tracing::Instrument;
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
+use crate::git::References;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::Stage;
@@ -136,6 +137,10 @@ pub struct RunArgs {
     /// the loop escalates the yield itself.
     ///
     /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
+    ///
+    /// If a repository is slow to clone, name a copy of it on this machine:
+    /// [references] "owner/name" = "/path/to/checkout". It needs a [repositories] entry too.
+    /// Clones take what they can from the copy and keep their own objects.
     ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
     /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
@@ -891,6 +896,8 @@ pub(crate) struct ShipWorker {
     checkout: Option<PathBuf>,
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
     repositories: Option<BTreeMap<String, String>>,
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<References>(arg))]
+    references: Option<References>,
     #[arg(long)]
     setup_status: PathBuf,
     /// Direct landings and queue summaries from [lanes.ship], in JSON.
@@ -905,7 +912,9 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let source = ship::Source::new(self.repositories.as_ref(), self.checkout.as_deref())
+        let references = self.references.clone().unwrap_or_default();
+        let repositories = self.repositories.as_ref().map(|r| (r, &references));
+        let source = ship::Source::new(repositories, self.checkout.as_deref())
             .ok_or_else(|| Error::Input("missing ship checkout or repositories".into()))?;
         let directs = self.direct.clone().unwrap_or_default();
         let worker = claim_ship(

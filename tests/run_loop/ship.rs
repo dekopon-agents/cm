@@ -63,23 +63,28 @@ pub(super) fn gate(card: &str) -> (u16, String) {
 
 #[test]
 fn ships_both_repositories_past_an_unlisted_gate() {
-    ship_repositories(&["missing", "one", "two"], 1);
+    ship_repositories(&["missing", "one", "two"], 1, FirstClone::Works);
 }
 
 #[test]
 fn ships_checkout_alongside_mapped_repositories() {
-    ship_repositories(&["missing", "one", "fixed", "two"], 1);
+    ship_repositories(&["missing", "one", "fixed", "two"], 1, FirstClone::Works);
 }
 
 #[test]
 fn ships_two_repositories_together_without_a_fixed_checkout() {
-    ship_repositories(&["one", "two"], 2);
+    ship_repositories(&["one", "two"], 2, FirstClone::Works);
+}
+
+#[test]
+fn ships_from_a_second_clone_when_the_first_leaves_files_behind() {
+    ship_repositories(&["missing", "one", "two"], 1, FirstClone::LeavesFiles);
 }
 
 #[test]
 fn a_pass_with_a_free_slot_does_not_claim_a_queued_ship_again() {
     // The local worker limit alone would hide a duplicate with only two slots.
-    ship_repositories(&["one", "two"], 3);
+    ship_repositories(&["one", "two"], 3, FirstClone::Works);
 }
 
 pub(super) fn queue(home: &Path, name: &str, head: &str, merge: &str) {
@@ -135,7 +140,14 @@ enum ShipState {
     Done,
 }
 
-fn ship_repositories(cards: &'static [&str], capacity: u32) {
+#[derive(PartialEq)]
+enum FirstClone {
+    Works,
+    /// The clone that borrows from a local copy fails halfway.
+    LeavesFiles,
+}
+
+fn ship_repositories(cards: &'static [&str], capacity: u32, first: FirstClone) {
     let rig = Rig::new();
     configure(&rig, 6);
     ship_capacity(&rig, capacity);
@@ -165,6 +177,12 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
         let merge = commit(&work, &[("reviewed", name)], "squashed");
         queue(&rig.path("home"), name, &head, &merge);
         commits.insert(name, (head, merge));
+    }
+    if first == FirstClone::LeavesFiles {
+        settings.push_str(&format!(
+            "[references]\n'o/ONE' = {:?}\n",
+            rig.path("one/work")
+        ));
     }
     // No direct repositories. The queued worker still needs its summary.
     settings.push_str("\n[lanes.ship.repositories.'O/one']\nsummary = 'CI result'\n");
@@ -225,7 +243,22 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
         }
         state.answer(req)
     });
-    let mut command = rig.cmd(&api);
+    let mut command = match first {
+        FirstClone::Works => rig.cmd(&api),
+        FirstClone::LeavesFiles => rig.git_wrapper(
+            &api,
+            r#"
+for dir; do :; done
+case " $* " in
+    *" clone "*--reference-if-able*)
+        echo first >> "$HOME/ship-clones"
+        mkdir "$dir/.git"; echo left > "$dir/.git/left"; echo left > "$dir/left"
+        exit 128 ;;
+    *" clone "*one/origin.git*) echo second >> "$HOME/ship-clones" ;;
+esac
+"#,
+        ),
+    };
     command.env("CM_SHIP_MINUTE_MS", "200");
     let runner = rig.run_with(command, "1");
     let releases = usize::from(cards.contains(&"missing"));
@@ -280,6 +313,10 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
     }
     assert_eq!(claims, cards, "{stderr}");
     assert!(rig.path("home/inspected").exists(), "{stderr}");
+    if first == FirstClone::LeavesFiles {
+        let tries = fs::read_to_string(rig.path("home/ship-clones")).unwrap();
+        assert_eq!(tries, "first\nsecond\n");
+    }
     assert_eq!(requests(&api, "/release").len(), releases);
     assert_eq!(requests(&api, "/result").len(), expected.len());
     for (name, (head, merge)) in expected {
