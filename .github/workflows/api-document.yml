@@ -1,0 +1,231 @@
+name: API document
+
+# Keeps openapi/cm-api.json at the newest API release. When that release's document differs from
+# main's in more than its version, `propose` opens one pull request from the branch
+# api-document/next, or moves the open one, and `queue` puts it in the merge queue once CI passed
+# on it. When CI fails it stays open: the document needs code, which lands in a pull request that
+# also brings the document, and the next run then closes this one.
+#
+# The API's repository is private and this one's logs are public. The scripts print the version and
+# their decision, and keep every answer in a file. A push or a pull request by the built-in
+# GITHUB_TOKEN starts no CI and cannot be queued, so the release App makes them. A commit it makes
+# through the API is signed by GitHub, and `queue` looks for that.
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *" # off the hour, when GitHub starts schedules late
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [api-document/next]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  BRANCH: api-document/next
+  DOCUMENT: openapi/cm-api.json
+
+jobs:
+  propose:
+    name: propose the newest document
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: api-document
+      cancel-in-progress: false
+    steps:
+      - id: api-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          owner: dekopon-agents
+          repositories: campaign-trail
+          permission-contents: read
+      # `todo` is open, move, close or, when there is nothing to do, empty.
+      - name: Compare the newest release's document with main's
+        id: compare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_TOKEN: ${{ steps.api-token.outputs.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          raw='Accept: application/vnd.github.raw+json'
+          source=campaign-api/openapi/cm-api.json
+          api() { GH_TOKEN=$API_TOKEN gh api "repos/dekopon-agents/campaign-trail/$1" "${@:2}"; }
+          # The release's own commit writes the version, so no copy from the API's main has it.
+          bare() { jq -eS 'del(.info.version)' "$1" > "$1.bare"; }
+
+          # shellcheck disable=SC2016 # the query's own variables
+          gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
+            -f next="refs/heads/$BRANCH" -f query='
+            query($owner: String!, $name: String!, $next: String!) {
+              repository(owner: $owner, name: $name) {
+                main: ref(qualifiedName: "refs/heads/main") { target { ... on Commit { oid tree { oid } } } }
+                next: ref(qualifiedName: $next) {
+                  associatedPullRequests(first: 1, states: OPEN, baseRefName: "main") {
+                    nodes { number mergeable isInMergeQueue }
+                  }
+                }
+              }
+            }' > cm.json
+          jq '.data.repository.next.associatedPullRequests.nodes[0] // {}' cm.json > pull.json
+          if [[ $(jq .isInMergeQueue pull.json) == true ]]; then
+            echo "::notice::the pull request is in the merge queue, so this run leaves it alone"
+            exit 0
+          fi
+          pull=$(jq -r '.number // empty' pull.json)
+          main=$(jq -r .data.repository.main.target.oid cm.json)
+
+          api "git/matching-refs/tags/cm-api-?per_page=100" --paginate > tags.json
+          version=$(jq -rs 'add | [.[].ref | capture("^refs/tags/cm-api-(?<v>[0-9]+[.][0-9]+[.][0-9]+)$").v]
+            | max_by(split(".") | map(tonumber)) // error("no cm-api-X.Y.Z tag")' tags.json)
+          api "contents/$source?ref=cm-api-$version" -H "$raw" > released.json
+          gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT?ref=$main" -H "$raw" > main.json
+          bare released.json
+          bare main.json
+
+          has=
+          if cmp -s released.json.bare main.json.bare; then
+            has="the document of $version"
+          else
+            # A change here can bring a document the API's main has and no release has yet.
+            api "commits?sha=cm-api-$version&path=$source&per_page=100" > released-commits.json
+            api "commits?sha=main&path=$source&per_page=50" > commits.json
+            unreleased=$(jq -r --slurpfile released released-commits.json \
+              '[.[].sha] - [$released[0][].sha] | .[]' commits.json)
+            for commit in $unreleased; do
+              api "contents/$source?ref=$commit" -H "$raw" > unreleased.json
+              bare unreleased.json
+              if cmp -s unreleased.json.bare main.json.bare; then
+                has="a newer document than $version's"
+                break
+              fi
+            done
+          fi
+
+          # A push restarts CI, so an open pull request moves only when it has to.
+          todo=
+          if [[ -n $has ]]; then
+            echo "::notice::main has $has"
+            if [[ -n $pull ]]; then todo=close; fi
+          elif [[ -z $pull ]]; then
+            todo=open
+          else
+            gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT?ref=$BRANCH" -H "$raw" > next.json
+            bare next.json
+            if [[ $(jq -r .mergeable pull.json) == CONFLICTING ]] || ! cmp -s released.json.bare next.json.bare; then
+              todo=move
+            else
+              echo "::notice::#$pull has the document of $version"
+            fi
+          fi
+          printf '%s\n' "todo=$todo" "pull=$pull" "version=$version" >> "$GITHUB_OUTPUT"
+      - id: cm-token
+        if: steps.compare.outputs.todo != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          owner: dekopon-agents
+          repositories: cm
+          permission-contents: write
+          permission-pull-requests: write
+      # One commit on main, then the branch goes to it in one step. A branch that stood at main for
+      # a moment would have GitHub close its pull request.
+      - name: Open, move or close the pull request
+        if: steps.compare.outputs.todo != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.cm-token.outputs.token }}
+          TODO: ${{ steps.compare.outputs.todo }}
+          PULL: ${{ steps.compare.outputs.pull }}
+          VERSION: ${{ steps.compare.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          repo=repos/$GITHUB_REPOSITORY
+          if [[ $TODO == close ]]; then
+            gh api -X PATCH "$repo/pulls/$PULL" -f state=closed \
+              -f body="Closed: main has this document, or a newer one." --silent
+            echo "::notice::closed #$PULL"
+            exit 0
+          fi
+
+          title="Take the API document of release $VERSION"
+          body="Replaces \`$DOCUMENT\` with the one the API's release $VERSION ships, and changes nothing else.
+
+          The workflow \`api-document.yml\` made this and puts it in the merge queue when CI passes. When CI fails, the document needs code: land the document with that code in another pull request, and this one closes."
+          jq --rawfile content released.json --arg path "$DOCUMENT" '{
+              base_tree: .data.repository.main.target.tree.oid,
+              tree: [{path: $path, mode: "100644", type: "blob", content: $content}]
+            }' cm.json > tree.json
+          tree=$(gh api "$repo/git/trees" --input tree.json --jq .sha)
+          main=$(jq -r .data.repository.main.target.oid cm.json)
+          commit=$(gh api "$repo/git/commits" -f message="$title"$'\n\n'"$body" -f tree="$tree" \
+            -f "parents[]=$main" --jq .sha)
+
+          if [[ $TODO == move ]]; then
+            gh api -X PATCH "$repo/pulls/$PULL" -f title="$title" -f body="$body" --silent
+          fi
+          if [[ $(jq .data.repository.next cm.json) == null ]]; then
+            gh api "$repo/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" --silent
+          else
+            gh api -X PATCH "$repo/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true --silent
+          fi
+          if [[ $TODO == open ]]; then
+            PULL=$(gh api "$repo/pulls" -f title="$title" -f body="$body" -f head="$BRANCH" -f base=main --jq .number)
+          fi
+          echo "::notice::#$PULL has the document of $VERSION"
+
+  queue:
+    name: queue the document
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - id: queue-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          owner: dekopon-agents
+          repositories: cm
+          permission-contents: write
+          permission-pull-requests: write
+      # Both the pull request and its commit have to be the App's: a commit someone pushed on top
+      # waits for a person. GitHub refuses when the head is no longer the commit CI passed on.
+      - name: Put it in the merge queue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.queue-token.outputs.token }}
+          APP: ${{ steps.queue-token.outputs.app-slug }}[bot]
+          HEAD: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD/pulls" > "$RUNNER_TEMP/pulls.json"
+          id=$(jq -r '[.[] | select(.state == "open" and .base.ref == "main" and .head.sha == env.HEAD
+            and .head.ref == env.BRANCH and .head.repo.full_name == env.GITHUB_REPOSITORY
+            and .user.login == env.APP) | .node_id] | first // empty' "$RUNNER_TEMP/pulls.json")
+          if [[ -z $id ]]; then
+            echo "::notice::$HEAD is not the head of an open pull request from $APP's $BRANCH into main"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD" > "$RUNNER_TEMP/commit.json"
+          signed=$(jq '.author.login == env.APP and .commit.verification.verified == true' "$RUNNER_TEMP/commit.json")
+          if [[ $signed != true ]]; then
+            echo "::notice::$HEAD is not a signed commit by $APP, so it waits for a person"
+            exit 0
+          fi
+          # shellcheck disable=SC2016 # the query's own variables
+          gh api graphql -f pull="$id" -f head="$HEAD" -f query='
+            mutation($pull: ID!, $head: GitObjectID!) {
+              enqueuePullRequest(input: {pullRequestId: $pull, expectedHeadOid: $head}) {
+                mergeQueueEntry { position state }
+              }
+            }'
