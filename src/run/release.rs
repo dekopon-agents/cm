@@ -1931,13 +1931,32 @@ struct Found<'a> {
     charted: Option<Version>,
 }
 
-/// One pass of the loop: which it is, counted from its start, and how long it waits between them.
+/// Keeps that the loop runs cm `running`, for every row whose deploy names its client. Called
+/// before a pass starts a worker, so no version that started one is missed.
+pub(super) fn ran(rows: &[Release], files: &mut state::Files, running: Version) {
+    let Some(deploys) = &mut files.deploys else {
+        return;
+    };
+    let names_client = |row: &&Release| {
+        let deploy = row.deploy.as_ref();
+        deploy.and_then(deploy::Settings::client_row).is_some()
+    };
+    for row in rows.iter().filter(names_client) {
+        if let Err(error) = deploy::ran(deploys, &row.name, running) {
+            tracing::info!("cm run: deploy: {}: {error}", row.repository);
+        }
+    }
+}
+
+/// One pass of the loop: which it is, counted from its start, how long it waits between them, and
+/// the cm that makes it.
 #[derive(Clone, Copy)]
 pub(super) struct Tick {
     pub(super) pass: u64,
     pub(super) every: Duration,
     /// The loop goes on with the release or deploy in flight, and begins none.
     pub(super) draining: bool,
+    pub(super) running: Version,
 }
 
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
@@ -1956,12 +1975,13 @@ impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
-    /// Returns where both stand.
+    /// `rows` are every release in the settings. Returns where both stand.
     pub(super) async fn pass(
         &mut self,
         tick: Tick,
         epoch: &Id,
         settings: &Release,
+        rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
     ) -> Row {
@@ -1997,11 +2017,11 @@ impl Releaser {
         };
         tell(settings, &mut store).await;
         let release = Report {
-            failed: store.failed().map(|e| stuck::Failed {
+            failed: Vec::from_iter(store.failed().map(|e| stuck::Failed {
                 version: e.version.to_string(),
                 what: e.why.clone().unwrap_or_else(|| "it failed".to_owned()),
                 at: e.at,
-            }),
+            })),
             waits: None,
             stood,
             version: version.map(|v| v.to_string()),
@@ -2009,10 +2029,11 @@ impl Releaser {
         let mut deploy_report = None;
         if let Some(file) = &mut files.deploys {
             let kept = store.kept;
+            let client = (settings.deploy.as_ref()).and_then(deploy::Settings::client_row);
             let newest = deploy::Newest {
                 released: kept.ready(),
-                client: (settings.deploy.as_ref())
-                    .and_then(deploy::Settings::client_row)
+                row: client.and_then(|name| rows.iter().find(|row| row.name == name)),
+                client: client
                     .and_then(|row| files.releases.get(row))
                     .and_then(|row| {
                         Some(deploy::Tagged {

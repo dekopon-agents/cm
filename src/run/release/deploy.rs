@@ -23,7 +23,8 @@
 //!
 //! With a `client` table, a deploy opens nothing until the newest ready release of the row it
 //! names can read every answer in the API document this release serves. A rollback waits for no
-//! client.
+//! client. With `line` and `branch` in it, the loop then raises the oldest client the app accepts,
+//! in a deploy of its own that changes that one pin line ([`raise`]).
 //!
 //! A live check that fails puts the previous release back by itself, and tells the owner after
 //! in one line. The previous release is the one whose pin lines the failed deploy's merge
@@ -40,7 +41,7 @@
 //! recorded before it is made, where each condition stands, and the deploys that ended, with any
 //! line the webhook has not taken yet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,17 +56,21 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use self::config::Carried;
+use self::raise::Ran;
 use super::condition::{self, After, Condition, Kind, Read, headers, key, secret};
 use super::turn::{self, Heard};
 use super::{
-    Answer, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread, now, post,
-    stuck,
+    Answer, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread, Version, now,
+    post, stuck,
 };
 use crate::compat;
 use crate::error::Error;
 use crate::id::Id;
 
 mod config;
+mod raise;
+
+pub(super) use raise::ran;
 
 /// The live check, in time spent looking from the pull request's merge, and any wait for its
 /// render check.
@@ -141,6 +146,10 @@ struct Client {
     document: String,
     /// The API document this release serves, a path in its own repository.
     serves: String,
+    /// The pin line that names the oldest client the app accepts, a template filled with
+    /// `{client}`, and the branch of the deploy that raises it: both or neither.
+    line: Option<String>,
+    branch: Option<String>,
 }
 
 /// Takes the keys `after` replaced out of the `deploy` table of the release `name`, and says for
@@ -191,6 +200,7 @@ impl Settings {
                 client.row
             ));
         }
+        problems.extend(self.client.iter().flat_map(|client| client.problems(name)));
         problems
     }
 
@@ -233,6 +243,8 @@ pub(super) struct Newest<'a> {
     pub(super) released: Option<&'a super::Tags>,
     /// The one of the row its `client` table names.
     pub(super) client: Option<Tagged<'a>>,
+    /// That row itself.
+    pub(super) row: Option<&'a super::Release>,
 }
 
 /// What the deploy fills its templates with.
@@ -371,6 +383,7 @@ impl Pinned {
         let pins = self.pins();
         Flight {
             core: self.tag.clone(),
+            raise: None,
             chart_version: pins.chart.map(str::to_owned),
             digest: pins.digest.to_owned(),
             branch: pins.fill(&s.branch),
@@ -477,6 +490,10 @@ fn in_flight<'a>(runs: &'a [Run], branch: &str) -> Option<&'a Run> {
 struct Flight {
     /// The release's core tag.
     core: String,
+    /// The client version this deploy raises the app's oldest accepted one to, or puts back
+    /// from: its release is already deployed, and `lines` is the client's line alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raise: Option<Version>,
     /// The chart version the deployed app must run on.
     #[serde(skip_serializing_if = "Option::is_none")]
     chart_version: Option<String>,
@@ -534,6 +551,14 @@ impl Flight {
         self.stage = Stage::Live(Live::new(merge, since, spent));
     }
 
+    /// What a rollback puts back, as its line names it.
+    fn restores(&self) -> String {
+        match self.raise {
+            None => self.core.clone(),
+            Some(_) => quoted(&self.lines),
+        }
+    }
+
     fn pins<'a>(&'a self, release: &super::Release) -> Pins<'a> {
         let core = self.core.strip_prefix(&release.tag_prefix);
         Pins {
@@ -542,6 +567,19 @@ impl Flight {
             digest: &self.digest,
         }
     }
+}
+
+/// The deploy of the release `core`, or its raise to the client `raise`, as a line names it.
+fn subject(core: &str, raise: Option<Version>) -> String {
+    match raise {
+        None => format!("the deploy of {core}"),
+        Some(client) => format!("the raise of its oldest accepted client to {client}"),
+    }
+}
+
+/// Pin lines, as a line of the log names them.
+fn quoted(lines: &[String]) -> String {
+    format!("`{}`", lines.join("`, `"))
 }
 
 /// A deploy whose live check failed, and how the release before it came back.
@@ -569,19 +607,30 @@ enum How {
 }
 
 impl Back {
-    /// The one line the owner is told: what failed, then `outcome`.
-    fn told(&self, repo: &str, outcome: &str) -> String {
+    /// The one line the owner is told: what failed, a release's deploy or its raise to `raise`,
+    /// then `outcome`.
+    fn told(&self, repo: &str, raise: Option<Version>, outcome: &str) -> String {
         format!(
-            "{repo}: the deploy of {} failed {}; it merged as {}. {outcome}",
-            self.core, self.failed, self.merge
+            "{repo}: {} failed {}; it merged as {}. {outcome}",
+            subject(&self.core, raise),
+            self.failed,
+            self.merge
         )
     }
 
     /// What was put back, for the line.
-    fn put(&self, core: &str, merge: &str) -> String {
+    fn put(&self, restored: &str, merge: &str) -> String {
         match self.how {
-            How::Rollback => format!("Rolled back to {core}, merged as {merge}"),
-            How::Found => format!("main had already gone back to {core}, at {merge}"),
+            How::Rollback => format!("Rolled back to {restored}, merged as {merge}"),
+            How::Found => format!("main had already gone back to {restored}, at {merge}"),
+        }
+    }
+
+    /// What stays when nothing is put back: the failed release, or the raised line.
+    fn stays(&self, raise: Option<Version>) -> String {
+        match raise {
+            None => self.core.clone(),
+            Some(_) => quoted(&self.lines),
         }
     }
 }
@@ -859,6 +908,12 @@ enum Step {
         tag: String,
         hold: Hold,
     },
+    /// Every release is deployed, and the oldest accepted client stays as it is.
+    Unraised(String),
+    /// The raise to `client` is open, and the loop has not run that long enough to go on with it.
+    Unsettled {
+        client: Version,
+    },
     InFlight {
         run: u64,
         branch: String,
@@ -905,7 +960,7 @@ enum Step {
     },
     /// The live check failed; the next pass puts the previous release back.
     Failing {
-        tag: String,
+        subject: String,
         failed: String,
     },
     /// `main` no longer pins the failed release: the release it pins is checked instead.
@@ -930,6 +985,14 @@ impl fmt::Display for Step {
                     Hold::Config(why) => write!(f, "the config its cards need is known: {why}"),
                 }
             }
+            Self::Unraised(why) => write!(f, "not raising the oldest accepted client: {why}"),
+            Self::Unsettled { client } => write!(
+                f,
+                "the raise to {client} waits unmerged: this loop has not run cm {client} or newer \
+                 for {} hours since it last ran an older one; close its pull request to let the \
+                 next release go first",
+                raise::SETTLED_HOURS
+            ),
             Self::InFlight { run, branch } => write!(
                 f,
                 "deploy run {run} for {branch} is queued or running; waiting for it"
@@ -974,7 +1037,7 @@ impl fmt::Display for Step {
                     "waiting for the check's answer, sent {seconds} seconds ago"
                 )
             }
-            Self::Failing { tag, failed } => write!(f, "the deploy of {tag} failed {failed}"),
+            Self::Failing { subject, failed } => write!(f, "{subject} failed {failed}"),
             Self::Found { main, tag } => write!(
                 f,
                 "main at {main} no longer pins the failed release; checking the release it pins, \
@@ -1036,6 +1099,8 @@ impl Step {
             },
             // The report says it at once.
             Self::Person(_) => Stood::Idle,
+            // A raise can wait for hours, or for a later release: nothing stands still.
+            Self::Unraised(_) => Stood::Idle,
             _ => Stood::Step {
                 key: what.clone(),
                 what,
@@ -1083,6 +1148,13 @@ pub(super) struct Kept {
     /// The newest deploys that ended, newest last.
     #[serde(default)]
     ended: Vec<Ended>,
+    /// The newest raises of the oldest accepted client that ended, newest last, each `tag` the
+    /// client's version.
+    #[serde(default)]
+    raised: Vec<Ended>,
+    /// The versions of cm this loop ran, for the raise.
+    #[serde(default)]
+    ran: Vec<Ran>,
     /// Owner cards not filed yet, each tried again every pass until it is.
     #[serde(default)]
     cards: Vec<OwnerCard>,
@@ -1114,6 +1186,16 @@ struct Ended {
     /// How a deploy that did not leave this release running ended, a rolled back one included.
     #[serde(default)]
     failed: Option<Fallen>,
+    /// What passed the live check. None in a journal from before it was kept, too.
+    #[serde(default)]
+    passed: Option<Passed>,
+}
+
+/// What a deploy that passed its live check runs beside its core version.
+#[derive(Clone, Deserialize, Serialize)]
+struct Passed {
+    chart_version: Option<String>,
+    digest: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1123,19 +1205,27 @@ struct Fallen {
 }
 
 /// How a deploy ended, for `deploy.json`.
-#[derive(Clone, Copy)]
 enum Ending {
-    Deployed,
+    Deployed(Passed),
     Failed,
+    /// A raise `main` moved past: nothing was written, and it may be opened again.
+    Dropped,
 }
 
 struct Store<'a> {
     file: &'a mut super::state::File<Kept>,
     name: &'a str,
     kept: Kept,
+    /// The cm that makes the pass.
+    running: Version,
 }
 
 impl Store<'_> {
+    /// The newest client the loop has run long enough for the app to refuse older ones.
+    fn settled(&self) -> Option<Version> {
+        raise::settled(&self.kept.ran, self.running, now())
+    }
+
     fn save(&mut self) -> Result<(), Problem> {
         self.file
             .put(self.name, self.kept.clone())
@@ -1147,7 +1237,8 @@ impl Store<'_> {
         self.save()
     }
 
-    /// Ends the deploy of `tag`: logs its line, and keeps it for the webhook when there is one.
+    /// Ends the deploy of `tag`, or the raise in flight: logs its line, and keeps it for the
+    /// webhook when there is one.
     fn end(
         &mut self,
         release: &super::Release,
@@ -1156,20 +1247,27 @@ impl Store<'_> {
         line: String,
     ) -> Result<Step, Problem> {
         tracing::info!("cm run: deploy: {line}");
-        self.kept.flight = None;
-        self.kept.ended.push(Ended {
-            tag: tag.to_owned(),
-            failed: match ending {
-                Ending::Deployed => None,
-                Ending::Failed => Some(Fallen {
-                    line: line.clone(),
-                    at: now(),
-                }),
-            },
+        let raise = self.kept.flight.take().and_then(|flight| flight.raise);
+        let (tag, ended) = match raise {
+            Some(client) => (client.to_string(), &mut self.kept.raised),
+            None => (tag.to_owned(), &mut self.kept.ended),
+        };
+        let (passed, failed) = match ending {
+            Ending::Deployed(passed) => (Some(passed), None),
+            Ending::Failed => {
+                let line = line.clone();
+                (None, Some(Fallen { line, at: now() }))
+            }
+            Ending::Dropped => (None, None),
+        };
+        ended.push(Ended {
+            tag,
             untold: release.webhook_file.is_some().then_some(line),
+            failed,
+            passed,
         });
-        let over = self.kept.ended.len().saturating_sub(ENDED);
-        self.kept.ended.drain(..over);
+        let over = ended.len().saturating_sub(ENDED);
+        ended.drain(..over);
         self.save()?;
         Ok(Step::Ended)
     }
@@ -1184,30 +1282,32 @@ impl Store<'_> {
         failure: Failure,
     ) -> Result<Step, Problem> {
         let repo = &release.repository;
+        let raise = self.kept.flight.as_ref().and_then(|flight| flight.raise);
         if let Some(flight) = self.kept.flight.clone() {
             let merged = match &flight.stage {
                 Stage::Live(live) => Some(live.merge.clone()),
                 _ => None,
             };
-            if let Some(back) = flight.back {
+            if let Some(back) = &flight.back {
                 // Merged, what was put back is what runs; else the failed release still is.
                 let outcome = match merged {
                     Some(merge) => format!(
                         "{}: its live check failed {failure}. Nothing more is tried: the app is \
                          down and needs the owner.",
-                        back.put(&flight.core, &merge)
+                        back.put(&flight.restores(), &merge)
                     ),
                     None => format!(
                         "The rollback to {} failed: {failure}. Nothing more is tried: {} stays up \
                          and needs the owner.",
-                        flight.core, back.core
+                        flight.restores(),
+                        back.stays(raise)
                     ),
                 };
                 return self.end(
                     release,
                     &back.core,
                     Ending::Failed,
-                    back.told(repo, &outcome),
+                    back.told(repo, raise, &outcome),
                 );
             }
             if let (Some(merge), Failure::Live(_)) = (merged, &failure) {
@@ -1220,14 +1320,15 @@ impl Store<'_> {
                     ..flight
                 })?;
                 return Ok(Step::Failing {
-                    tag: tag.to_owned(),
+                    subject: subject(tag, raise),
                     failed,
                 });
             }
         }
+        let subject = subject(tag, raise);
         let line = match failure {
-            Failure::Live(unmet) => format!("{repo}: the deploy of {tag} failed at {unmet}"),
-            other => format!("{repo}: the deploy of {tag} failed: {other}"),
+            Failure::Live(unmet) => format!("{repo}: {subject} failed at {unmet}"),
+            other => format!("{repo}: {subject} failed: {other}"),
         };
         self.end(release, tag, Ending::Failed, line)
     }
@@ -1301,9 +1402,28 @@ struct CheckRun {
 impl Gh<'_> {
     /// The body of the GitHub release of `tag`.
     fn published(&self, tag: &str) -> Result<String, Unread> {
+        let release: Published = self.api(&self.release_path(tag))?;
+        Ok(release.body.unwrap_or_default())
+    }
+
+    /// Whether `tag` has a GitHub release.
+    fn has_release(&self, tag: &str) -> Result<bool, Unread> {
+        let release: Option<Published> = self.find(&self.release_path(tag))?;
+        Ok(release.is_some())
+    }
+
+    fn release_path(&self, tag: &str) -> String {
         let tag = utf8_percent_encode(tag, PART);
-        let path = format!("repos/{}/releases/tags/{tag}", self.repo);
-        Ok(self.api::<Published>(&path)?.body.unwrap_or_default())
+        format!("repos/{}/releases/tags/{tag}", self.repo)
+    }
+
+    /// What is at `path`; none when the forge has nothing there.
+    fn find<T: DeserializeOwned + Serialize>(&self, path: &str) -> Result<Option<T>, Unread> {
+        match self.api(path) {
+            Ok(found) => Ok(Some(found)),
+            Err(Unread::Failed(Failed::Other(why))) if why.contains("HTTP 404") => Ok(None),
+            Err(failed) => Err(failed),
+        }
     }
 
     fn main(&self) -> Result<String, Unread> {
@@ -1316,10 +1436,8 @@ impl Gh<'_> {
     fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
         let at = utf8_percent_encode(at, PART);
         let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
-        let contents: Contents = match self.api(&path) {
-            Ok(contents) => contents,
-            Err(Unread::Failed(Failed::Other(why))) if why.contains("HTTP 404") => return Ok(None),
-            Err(failed) => return Err(failed),
+        let Some(contents) = self.find::<Contents>(&path)? else {
+            return Ok(None);
         };
         let unread = |why: &dyn fmt::Display| Unread::from(Failed::Other(format!("{path}: {why}")));
         if contents.encoding != "base64" {
@@ -1847,16 +1965,15 @@ enum Turn {
 pub(super) struct Deployer {
     turn: Option<(String, Turn)>,
     watch: Watch,
-    judged: Option<Judged>,
+    /// Why each client's document cannot read a release's, none when it can. A tag's file does
+    /// not change, so each pair is read and judged once.
+    judged: BTreeMap<Pair, Vec<String>>,
+    /// The repository and tag of each client's release seen on the forge.
+    published: BTreeSet<[String; 2]>,
 }
 
-/// Why a client's document cannot read a release's, none when it can. A tag's file does not
-/// change, so each pair is read and judged once.
-struct Judged {
-    /// The repository, tag and path of the client's document, then of the release's.
-    pair: [[String; 3]; 2],
-    refusals: Vec<String>,
-}
+/// The repository, tag and path of a client's document, then of a release's.
+type Pair = [[String; 3]; 2];
 
 impl Deployer {
     /// One pass of the deploy of the newest release: reads, at most one write, and a line in the
@@ -1876,22 +1993,28 @@ impl Deployer {
         let repo = &release.repository;
         let name = &release.name;
         let kept = file.get(name).cloned().unwrap_or_default();
-        let mut store = Store { file, name, kept };
+        let mut store = Store {
+            file,
+            name,
+            kept,
+            running: tick.running,
+        };
         let bare = |tag: &str| {
             let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
             version.to_owned()
         };
         // A rollback is still the deploy of the release that failed.
         let version = match &store.kept.flight {
-            Some(flight) => Some(
-                flight
-                    .back
-                    .as_ref()
-                    .map_or(&*flight.core, |back| &back.core),
-            ),
-            None => newest.released.map(super::Tags::core),
-        }
-        .map(bare);
+            Some(Flight {
+                raise: Some(client),
+                ..
+            }) => Some(client.to_string()),
+            Some(Flight {
+                back: Some(back), ..
+            }) => Some(bare(&back.core)),
+            Some(flight) => Some(bare(&flight.core)),
+            None => newest.released.map(|tags| bare(tags.core())),
+        };
         let stopped = self
             .step(release, s, dir, &mut store, newest, tick.draining)
             .await;
@@ -1922,7 +2045,9 @@ impl Deployer {
         };
         tell(release, &mut store).await;
         file_cards(epoch, release, &mut store).await;
-        let failed = store.kept.ended.last().and_then(|e| {
+        let last = [store.kept.ended.last(), store.kept.raised.last()];
+        // Both, so the one ended first is not forgotten and then told again as new.
+        let failed = last.into_iter().flatten().filter_map(|e| {
             let failed = e.failed.as_ref()?;
             Some(stuck::Failed {
                 version: bare(&e.tag),
@@ -1930,6 +2055,7 @@ impl Deployer {
                 at: Some(failed.at),
             })
         });
+        let failed = failed.collect();
         let waits = store.kept.flight.as_ref().and_then(|flight| {
             let waits = flight.waits.as_ref()?;
             Some(stuck::Waits {
@@ -1966,14 +2092,12 @@ impl Deployer {
             if draining {
                 return Ok(None);
             }
-            let (core, chart) = match newest.released {
+            let ended = |tags: &super::Tags| store.kept.ended.iter().any(|e| e.tag == tags.core());
+            let (core, chart) = match newest.released.filter(|tags| !ended(tags)) {
                 Some(super::Tags::Core([core])) => (core, None),
                 Some(super::Tags::WithChart([core, chart])) => (core, Some(chart.as_str())),
-                None => return Ok(None),
+                None => return self.raise(release, s, &source, &gh, store, newest.row),
             };
-            if store.kept.ended.iter().any(|e| e.tag == *core) {
-                return Ok(None);
-            }
             if let Some(why) = self.held(s, &source, store, core, newest.client)? {
                 return Ok(Some(Step::Held {
                     tag: core.clone(),
@@ -2096,6 +2220,10 @@ impl Deployer {
                         if let Some(back) = flight.back.clone() {
                             let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
                             if !holds(&pinned, &back.lines) {
+                                if flight.raise.is_some() {
+                                    return raise::gone(release, store, &flight, &back, &main)
+                                        .map(Some);
+                                }
                                 tracing::info!(
                                     "cm run: deploy: {}: main moved off {} while the rollback \
                                      pull request {} was open; leaving it as it is",
@@ -2105,6 +2233,17 @@ impl Deployer {
                                 );
                                 return found(release, s, &gh, store, main, &pinned, back)
                                     .map(Some);
+                            }
+                        } else if let Some(client) = flight.raise {
+                            // The line never goes down: a newer one on `main` stays. And the
+                            // value is of the release it was opened for alone.
+                            let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
+                            if !raise::raises(s, &pinned, &flight.pins(release), client) {
+                                let pull = pull.number;
+                                return raise::overtaken(
+                                    release, store, &flight, client, pull, &main,
+                                )
+                                .map(Some);
                             }
                         }
                         return dispatch(
@@ -2193,7 +2332,12 @@ impl Deployer {
                         lines: flight.lines.clone(),
                         how: How::Rollback,
                     };
-                    return roll_back(release, s, &gh, &source, store, flight, back).map(Some);
+                    return if flight.raise.is_some() {
+                        raise::lower(release, s, &gh, store, flight, back)
+                    } else {
+                        roll_back(release, s, &gh, &source, store, flight, back)
+                    }
+                    .map(Some);
                 }
             }
         }
@@ -2238,33 +2382,15 @@ impl Deployer {
         core: &str,
         client: &Tagged<'_>,
     ) -> Read {
-        let theirs = Gh {
-            dir: source.dir,
-            repo: client.repository,
-        };
-        let pair = [
-            [client.repository, client.tag, &settings.document],
-            [source.repo, core, &settings.serves],
-        ]
-        .map(|file| file.map(str::to_owned));
-        let judged = match self.judged.take().filter(|judged| judged.pair == pair) {
-            Some(judged) => judged,
-            None => {
-                let ours = document(&theirs, &settings.document, client.tag);
-                let live = document(source, &settings.serves, core);
-                let refusals = match (ours, live) {
-                    (Ok(ours), Ok(live)) => compat::refusals(&ours, &live),
-                    (ours, live) => {
-                        let why: Vec<String> =
-                            [ours.err(), live.err()].into_iter().flatten().collect();
-                        return Read::Unread(why.join("; "));
-                    }
-                };
-                Judged { pair, refusals }
+        let refusals = match self.judge(settings, source, core, client) {
+            Ok(refusals) => refusals,
+            Err(unusable) => {
+                let why: Vec<String> = unusable.iter().flatten().map(Unusable::to_string).collect();
+                return Read::Unread(why.join("; "));
             }
         };
-        let (tag, refusals) = (client.tag, &judged.refusals);
-        let read = if refusals.is_empty() {
+        let tag = client.tag;
+        if refusals.is_empty() {
             Read::Met(format!("{tag} reads every answer {core} sends"))
         } else {
             let named = refusals.iter().take(NAMED).cloned().collect::<Vec<_>>();
@@ -2277,9 +2403,40 @@ impl Deployer {
                 settings.row,
                 named.join("; ")
             ))
+        }
+    }
+
+    /// Why `client` cannot read the document the release `core` serves, none when it can. The
+    /// error is what is wrong with the client's document, then with the release's.
+    fn judge(
+        &mut self,
+        settings: &Client,
+        source: &Gh<'_>,
+        core: &str,
+        client: &Tagged<'_>,
+    ) -> Result<&[String], [Option<Unusable>; 2]> {
+        let theirs = Gh {
+            dir: source.dir,
+            repo: client.repository,
         };
-        self.judged = Some(judged);
-        read
+        let pair: Pair = [
+            [client.repository, client.tag, &settings.document],
+            [source.repo, core, &settings.serves],
+        ]
+        .map(|file| file.map(str::to_owned));
+        // Only the newest release looked at is asked for again.
+        self.judged.retain(|[_, serves], _| *serves == pair[1]);
+        match self.judged.entry(pair) {
+            Entry::Occupied(judged) => Ok(judged.into_mut()),
+            Entry::Vacant(unjudged) => {
+                let ours = document(&theirs, &settings.document, client.tag);
+                let live = document(source, &settings.serves, core);
+                match (ours, live) {
+                    (Ok(ours), Ok(live)) => Ok(unjudged.insert(compat::refusals(&ours, &live))),
+                    (ours, live) => Err([ours.err(), live.err()]),
+                }
+            }
+        }
     }
 
     /// The live check after the merge: Argo CD's steps and then the declared checks, read again
@@ -2597,20 +2754,43 @@ fn probed(gh: &Gh<'_>, workflow: &str, merge: &str) -> Read {
     }
 }
 
+/// Why there is no API document to judge.
+enum Unusable {
+    /// The forge did not give the file at `at`.
+    Unread { at: String, failed: Failed },
+    /// There is none there, or it is another file. A tag's file does not change.
+    None(String),
+}
+
+impl fmt::Display for Unusable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unread { at, failed } => write!(f, "reading {at}: {failed}"),
+            Self::None(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The API document at `path` in the repository of `gh` at `tag`, or why there is none. One with
 /// no `paths` is another file: it would refuse nothing.
-fn document(gh: &Gh<'_>, path: &str, tag: &str) -> Result<serde_json::Value, String> {
+fn document(gh: &Gh<'_>, path: &str, tag: &str) -> Result<serde_json::Value, Unusable> {
     let at = format!("{path} at {tag} in {}", gh.repo);
-    let text = gh
-        .file(path, tag)
-        .map_err(|unread| format!("reading {at}: {}", Failed::from(unread)))?
-        .ok_or_else(|| format!("there is no {at}"))?;
-    let document: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{at} is not JSON: {e}"))?;
+    let text = match gh.file(path, tag) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Err(Unusable::None(format!("there is no {at}"))),
+        Err(unread) => {
+            let failed = unread.into();
+            return Err(Unusable::Unread { at, failed });
+        }
+    };
+    let document: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Unusable::None(format!("{at} is not JSON: {e}")))?;
     if document["paths"].is_object() {
         Ok(document)
     } else {
-        Err(format!("{at} is no OpenAPI document: it has no paths"))
+        Err(Unusable::None(format!(
+            "{at} is no OpenAPI document: it has no paths"
+        )))
     }
 }
 
@@ -2639,19 +2819,27 @@ fn passed(
 ) -> Result<Step, Problem> {
     let tag = &flight.core;
     if let Some(back) = &flight.back {
-        let outcome = format!("{}: its live check passed.", back.put(tag, merge));
-        let line = back.told(&release.repository, &outcome);
+        let put = back.put(&flight.restores(), merge);
+        let outcome = format!("{put}: its live check passed.");
+        let line = back.told(&release.repository, flight.raise, &outcome);
         return store.end(release, &back.core, Ending::Failed, line);
     }
-    let chart = flight
-        .chart_version
-        .map(|v| format!("chart {v}, "))
-        .unwrap_or_default();
-    let line = format!(
-        "{}: deployed {tag} ({chart}{}) at {merge}",
-        release.repository, flight.digest
-    );
-    store.end(release, tag, Ending::Deployed, line)
+    let repo = &release.repository;
+    let line = match (flight.raise, &flight.chart_version) {
+        (Some(client), _) => {
+            format!("{repo}: raised the oldest client {tag} accepts to {client}, at {merge}")
+        }
+        (None, Some(chart)) => format!(
+            "{repo}: deployed {tag} (chart {chart}, {}) at {merge}",
+            flight.digest
+        ),
+        (None, None) => format!("{repo}: deployed {tag} ({}) at {merge}", flight.digest),
+    };
+    let passed = Passed {
+        chart_version: flight.chart_version,
+        digest: flight.digest,
+    };
+    store.end(release, &flight.core, Ending::Deployed(passed), line)
 }
 
 /// Why Argo CD's steps do not all hold this pass.
@@ -2741,6 +2929,7 @@ fn start(
     let head = gh.main()?;
     let flight = Flight {
         core: core.to_owned(),
+        raise: None,
         chart_version: pins.chart.map(str::to_owned),
         digest: digest.clone(),
         branch: pins.fill(&s.branch),
@@ -2796,6 +2985,7 @@ fn roll_back(
     let Some(previous) = Pinned::read(release, s, &replaced, &merged) else {
         let line = back.told(
             repo,
+            None,
             &format!(
                 "No rollback: the pins its merge replaced, at {before}, do not read as a release. \
                  {} stays up and needs the owner.",
@@ -2823,6 +3013,7 @@ fn roll_back(
         };
         let line = back.told(
             repo,
+            None,
             &format!(
                 "No rollback: {moved}, and a release refuses a newer store at start. {} stays \
                  up; {card}.",
@@ -2875,6 +3066,7 @@ fn found(
     let Some(found) = Pinned::read(release, s, pinned, &merged) else {
         let line = back.told(
             &release.repository,
+            None,
             &format!(
                 "main at {main} no longer pins it, and what it pins does not read as a release: \
                  nothing was checked, and the app needs the owner."
@@ -2962,7 +3154,9 @@ async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>)
 }
 
 /// Dispatches `action` with `head` as `expected_head`, unless a run for the branch is queued or
-/// running. The write is kept before it is made; one not made is taken back.
+/// running. The write is kept before it is made; one not made is taken back. A raise not put back
+/// yet waits here while the loop has not run its client long enough: a restart on an older cm can
+/// find one open.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     release: &super::Release,
@@ -2974,6 +3168,11 @@ fn dispatch(
     head: String,
     base: String,
 ) -> Result<Step, Problem> {
+    if let (Some(client), None) = (flight.raise, &flight.back)
+        && store.settled().is_none_or(|settled| settled < client)
+    {
+        return Ok(Step::Unsettled { client });
+    }
     let runs = gh.runs(&s.workflow)?;
     // A run queued or running for the branch, else one already made for this dispatch, is
     // followed instead: its stage is kept, and the next pass reads it. A running run comes
@@ -3066,7 +3265,7 @@ fn dispatch(
 async fn tell(release: &super::Release, store: &mut Store<'_>) {
     let repo = &release.repository;
     let mut changed = false;
-    for ended in &mut store.kept.ended {
+    for ended in store.kept.ended.iter_mut().chain(&mut store.kept.raised) {
         let Some(line) = &ended.untold else {
             continue;
         };
@@ -3152,6 +3351,7 @@ mod tests {
             pass,
             every: EVERY,
             draining: false,
+            running: Version::new(0, 1, 0),
         }
     }
 

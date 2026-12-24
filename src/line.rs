@@ -509,6 +509,14 @@ pub fn utc(at: u64) -> String {
     }
 }
 
+/// The time of day `at` as `HH:MMZ`.
+pub fn clock(at: u64) -> String {
+    match i64::try_from(at).map(time::OffsetDateTime::from_unix_timestamp) {
+        Ok(Ok(at)) => format!("{:02}:{:02}Z", at.hour(), at.minute()),
+        Ok(Err(_)) | Err(_) => utc(at),
+    }
+}
+
 /// The `name` the API requires in the header of the file of `card` in `epoch`.
 pub(crate) fn card_name(epoch: &Id, card: &str) -> String {
     format!("cmrn:{epoch}:card/{card}")

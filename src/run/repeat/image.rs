@@ -69,7 +69,7 @@ fn patience() -> Duration {
 
 /// The version this loop runs. A debug build reads `CM_RUN_VERSION`, so one build can stand
 /// in for several releases.
-fn running() -> Result<Version, Error> {
+pub(super) fn running() -> Result<Version, Error> {
     #[cfg(debug_assertions)]
     if let Some(version) = std::env::var("CM_RUN_VERSION")
         .ok()

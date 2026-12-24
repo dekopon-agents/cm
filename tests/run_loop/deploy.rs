@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "deploy_config.rs"]
 mod config;
+#[path = "deploy_raise.rs"]
+mod raise;
 
 const DEPLOY: &str = "example-org/example-deploy";
 const BRANCH: &str = "pins/example-0.123.0";

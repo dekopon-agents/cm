@@ -571,7 +571,7 @@ enum CardCommand {
     /// draft unregistered for batch review. The judge does not run.
     Check(run::CheckDraft),
     /// Create a card from its file at a commit on origin/main, on a lane (plan; with
-    /// --follows, read too).
+    /// --follows or --replaces, read too).
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
     /// refusals count; or --new-line if it isn't. A card on owner or mac takes neither.
@@ -587,13 +587,17 @@ enum CardCommand {
     /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
     /// `curiosity`. No line means `should work`.
     ///
+    /// To join or redo planned cards, write the whole new card and name them with --replaces and
+    /// a --reason. It is one write or none, and prints the new card's place in line, each card
+    /// it replaced and each card that now waits on it.
+    ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
     /// registered at the commit that last changed it, so running it again is safe; one main
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
     #[command(
-        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md"
+        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --new-line --file cards/both.md --replaces topic --replaces other --reason \"one change does both\""
     )]
     Create {
         /// The card's id; the file's name without its extension by default.
@@ -607,6 +611,8 @@ enum CardCommand {
         at: Option<String>,
         #[command(flatten)]
         said: line::Said,
+        #[command(flatten)]
+        replaces: plan::Replaces,
     },
     /// Move a planned card to another lane, swap it with a card on its belt (plan, read), or
     /// change which of its lane's models it names (admin, read).
@@ -972,9 +978,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             file,
             at,
             said,
+            replaces,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said, replaces).await
         }
         Command::Card(CardCommand::Edit {
             card,

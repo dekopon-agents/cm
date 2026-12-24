@@ -353,7 +353,10 @@ fn serve_hook(rig: &Rig, lanes: Vec<Value>, refusals: usize) -> StandIn {
 
 /// A loop whose passes start 50 ms apart, or one after another when each takes longer.
 fn start(rig: &Rig, api: &StandIn) -> Runner {
-    let mut command = rig.cmd(api);
+    start_by(rig, rig.cmd(api))
+}
+
+fn start_by(rig: &Rig, mut command: Command) -> Runner {
     command.env("CM_TEST_EVERY_MS", "50");
     rig.run_with(command, "1")
 }
@@ -361,11 +364,15 @@ fn start(rig: &Rig, api: &StandIn) -> Runner {
 /// At least `n` whole passes of a loop, then its log. A pass that finds the turn `api` answers
 /// still open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    passes_by(rig, api, n, rig.cmd(api))
+}
+
+fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     let answers = settings.contains(&format!("{}/webhooks/check", api.url));
     let mut seen = requests(api, DEMAND).len();
     let mut enough = seen + n + 1;
-    let runner = start(rig, api);
+    let runner = start_by(rig, command);
     until(|| {
         let now = requests(api, DEMAND).len();
         if answers && turn_open(rig) {

@@ -75,7 +75,8 @@ pub(super) enum Stood {
 
 /// What a pass says of one part of a row.
 pub(super) struct Report {
-    pub failed: Option<Failed>,
+    /// More than one when a deploy and a raise of the oldest accepted client both ended failed.
+    pub failed: Vec<Failed>,
     /// Told at once, with no clock.
     pub waits: Option<Waits>,
     pub stood: Stood,
@@ -211,7 +212,7 @@ impl Releases {
                 what: what.to_owned(),
                 since,
             };
-            if let Some(failed) = report.failed {
+            for failed in report.failed {
                 // An older journal gives no time: when it was first told stands in.
                 let since = failed.at.unwrap_or_else(|| {
                     was.iter()
@@ -275,7 +276,7 @@ mod tests {
     fn row(stood: Stood, version: Option<&str>) -> Row {
         Row {
             release: Report {
-                failed: None,
+                failed: Vec::new(),
                 waits: None,
                 stood,
                 version: version.map(str::to_owned),
@@ -336,7 +337,7 @@ mod tests {
     fn an_outage_is_told_beside_a_deploys_overdue_step_too() {
         let deploy = |stood| Row {
             deploy: Some(Report {
-                failed: None,
+                failed: Vec::new(),
                 waits: None,
                 stood,
                 version: Some("0.2.0".to_owned()),
@@ -359,7 +360,7 @@ mod tests {
     fn a_pass_that_cannot_prepare_is_an_error_of_each_row_and_keeps_what_failed() {
         let mut releases = Releases::default();
         let mut failed = step("a");
-        failed.release.failed = Some(Failed {
+        failed.release.failed.push(Failed {
             version: "0.1.0".to_owned(),
             what: "refused".to_owned(),
             at: Some(5),
@@ -400,7 +401,7 @@ mod tests {
         let mut releases = Releases::default();
         for now in [10, 20] {
             let mut failed = row(Stood::Idle, None);
-            failed.release.failed = Some(Failed {
+            failed.release.failed.push(Failed {
                 version: "0.2.0".to_owned(),
                 what: "refused".to_owned(),
                 at: None,
