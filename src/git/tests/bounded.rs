@@ -148,7 +148,7 @@ fn ssh_case(test: &str, choice: Ssh) {
         let began = Instant::now();
         let why = match choice {
             Ssh::Template => {
-                let out = clone_command(dir)
+                let out = clone_command(dir, None)
                     .arg(ORIGIN)
                     .arg("cloned")
                     .start("git clone into cloned", Mode::run(Class::Network))

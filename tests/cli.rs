@@ -222,6 +222,118 @@ fn the_api_address_comes_from_the_config_unless_cm_api_is_set() {
     assert_eq!(configured.requests().len(), 1);
 }
 
+/// Each address is tried with a stand-in as the proxy for every host, so a request to any of
+/// them, sent in the clear or as a `CONNECT`, is one the proxy keeps. A loopback `http://`
+/// address is the exception: the proxy could be another machine, so only the API is sent it.
+#[test]
+fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_is_sent() {
+    let answer = |_: &Request, _| Reply::Answer(404, problem("no_such_card", "no card"));
+    let proxy = StandIn::start_with(answer);
+    let v4 = StandIn::start_with(answer);
+    let v6 = StandIn::start_at("[::1]:0", answer);
+    let port = v4.url.rsplit(':').next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let config = dir.path().join("cm/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let command = |args: &[&str]| {
+        let mut command = cm_command();
+        for unset in ["CM_API", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            command.env_remove(unset);
+        }
+        for variable in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(variable, &proxy.url);
+        }
+        command
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args);
+        command
+    };
+    let show = ["--epoch", "demo", "card", "show", "--card", "card-9"];
+    // What `address` came to from CM_API, then from the config: how it ended, stderr, and
+    // the methods sent to the proxy, then to the API on either loopback address.
+    let sent = || {
+        [&proxy, &v4, &v6].map(|at| {
+            let seen = std::mem::take(&mut *at.seen.lock().unwrap());
+            seen.into_iter().map(|r| r.method).collect::<Vec<_>>()
+        })
+    };
+    let tried = |address: &str| {
+        std::fs::write(&config, "").unwrap();
+        let given = command(&show).env("CM_API", address).output().unwrap();
+        let given = (given.status.success(), text(&given).1, sent());
+        std::fs::write(&config, format!("api = {address:?}\n")).unwrap();
+        let configured = command(&show).output().unwrap();
+        let configured = (configured.status.success(), text(&configured).1, sent());
+        [
+            ("CM_API", given),
+            ("api in the user's cm config", configured),
+        ]
+    };
+
+    let in_the_clear = r#"has the scheme "http":"#;
+    for (address, why) in [
+        ("http://cm.example.test", in_the_clear),
+        ("HTTP://cm.example.test/", in_the_clear),
+        (&format!("http://localhost:{port}"), in_the_clear),
+        ("http://127.0.0.1.example.test", in_the_clear),
+        ("http://127.0.0.1@cm.example.test", in_the_clear),
+        ("http://128.0.0.1", in_the_clear),
+        ("http://0.0.0.0", in_the_clear),
+        ("http://[::2]", in_the_clear),
+        ("ftp://127.0.0.1", r#"has the scheme "ftp":"#),
+        (
+            "cm.example.test:443",
+            r#"has the scheme "cm.example.test":"#,
+        ),
+        ("cm.example.test", "has no scheme:"),
+        ("", "has no scheme:"),
+        ("https://", r#"has the scheme "https" and cannot be read"#),
+        ("http://", r#"has the scheme "http" and cannot be read"#),
+    ] {
+        for (source, (succeeded, err, sent)) in tried(address) {
+            assert!(!succeeded, "{address:?} from {source}: {err}");
+            assert!(
+                sent.iter().all(Vec::is_empty),
+                "{address:?} from {source}: {sent:?}"
+            );
+            let start = format!("cm: the API's address, from {source}, {why}");
+            assert!(err.starts_with(&start), "{address:?}: {err}");
+            assert!(err.contains("Use https://<host>"), "{address:?}: {err}");
+        }
+    }
+    for (address, to) in [
+        (&*v4.url, [&[][..], &["GET"], &[]]),
+        (&format!("{}/", v6.url), [&[], &[], &["GET"]]),
+        ("https://cm.example.test", [&["CONNECT"], &[], &[]]),
+    ] {
+        for (source, (_, err, sent)) in tried(address) {
+            assert!(!err.contains("nothing was sent"), "{address:?}: {err}");
+            assert_eq!(sent, to, "{address:?} from {source}: {err}");
+        }
+    }
+
+    // The commands that read the address with no token, or before they serve, get it too.
+    for args in [&["health"][..], &["upgrade"], &["board", "--web"]] {
+        let out = command(args)
+            .env("CM_API", "http://cm.example.test")
+            .output()
+            .unwrap();
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(in_the_clear), "{args:?}: {err}");
+    }
+    assert!(sent().iter().all(Vec::is_empty));
+}
+
 #[test]
 fn a_command_on_a_route_with_no_epoch_still_needs_one() {
     let api = StandIn::start(|_, _| (200, "{}".to_owned()));
@@ -582,16 +694,9 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "plan", None);
     token(&tokens, "demo", "read", None);
-    let api = StandIn::start(|req, _| {
-        match no_history(req) {
-        Some(answer) => answer,
-        None => (
-            200,
-            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
-                .to_string(),
-        ),
-    }
-    });
+    let created = json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"},
+        "opened": []});
+    let api = StandIn::start(move |_, _| (200, created.to_string()));
     let file = work.join("cards/card-1.md");
     let out = cm(
         &api.url,
@@ -601,6 +706,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -623,6 +729,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -659,10 +766,7 @@ struct Publish {
 
 impl Publish {
     fn new() -> Self {
-        Self::with(StandIn::start(|req, _| match no_history(req) {
-            Some(answer) => answer,
-            None => (200, created_reply(false)),
-        }))
+        Self::with(StandIn::start(|_, _| (200, created_reply(false))))
     }
 
     /// As `new`, against `api`.
@@ -680,7 +784,7 @@ impl Publish {
         }
     }
 
-    /// The card creations sent: an empty board read is no registration.
+    /// The card creations sent.
     fn created(&self) -> Vec<Request> {
         creations(&self.api)
     }
@@ -697,6 +801,7 @@ impl Publish {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -711,7 +816,8 @@ impl Publish {
     /// `create`, with `more` after its arguments.
     fn create_with(&self, path: &str, more: &[&str]) -> std::process::Output {
         let file = self.work.join(path);
-        let mut args = vec!["--epoch", "demo", "card", "create", "--lane", "lane-a"];
+        let mut args = vec!["--epoch", "demo", "card", "create", "--new-line"];
+        args.extend(["--lane", "lane-a"]);
         args.extend(["--file", file.to_str().unwrap()]);
         args.extend(more);
         cm(&self.api.url, &self.tokens, &args)
@@ -753,10 +859,16 @@ impl Publish {
     /// origin's main from a second clone, so each of those pushes finds main moved. The
     /// commit adds `adds` with `upstream` in it, if given.
     fn moving_git(&self, moves: u32, adds: Option<&str>) -> std::path::PathBuf {
-        let side = self.side();
         let add = adds.map_or(String::new(), |name| {
             format!("printf 'upstream\\n' > '{name}' && '{{real}}' add '{name}' &&")
         });
+        self.moving_git_with(moves, &add)
+    }
+
+    /// As `moving_git`, each commit made of what `add` stages: shell that ends in `&&`, with
+    /// `{real}` for Git.
+    fn moving_git_with(&self, moves: u32, add: &str) -> std::path::PathBuf {
+        let side = self.side();
         let real = std::process::Command::new("which")
             .arg("git")
             .output()
@@ -848,9 +960,6 @@ fn a_card_file_main_holds_unchanged_registers_where_it_last_changed_and_pushes_n
 fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
     let first = std::sync::Mutex::new(None);
     let rig = Publish::with(StandIn::start_with(move |req, _| {
-        if let Some(answer) = no_history(req) {
-            return answer.into();
-        }
         let mut first = first.lock().unwrap();
         match first.as_ref() {
             None => {
@@ -880,8 +989,8 @@ fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
 
 #[test]
 fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
-    let rig = Publish::with(StandIn::start(|req, _| {
-        no_history(req).unwrap_or_else(|| (409, problem("no_header", "the file has no header")))
+    let rig = Publish::with(StandIn::start(|_, _| {
+        (409, problem("no_header", "the file has no header"))
     }));
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
     let out = rig.create("cards/card-2.md", None);
@@ -916,19 +1025,7 @@ fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
 #[test]
 fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
     let header = |title: &str| format!("+++\ntitle = \"{title}\"\nrepo = \"o/r\"\n+++\n\nWork.\n");
-    let rig = Publish::with(StandIn::start(|req, _| {
-        if board_read(req) {
-            let mut board: serde_json::Value = serde_json::from_str(&empty_board()).unwrap();
-            board["cards"] = json!([{"card": "other", "lane": "lane-a", "stale": [],
-                "state": "planned", "waits_on": []}]);
-            return (200, board.to_string());
-        }
-        match (no_history(req), req.method.as_str()) {
-            (Some(answer), _) => answer,
-            (None, "GET") => (404, problem("no_such_card", "no such card")),
-            (None, _) => (200, created_reply(false)),
-        }
-    }));
+    let rig = Publish::with(StandIn::start(|_, _| (200, created_reply(false))));
     commit(
         &rig.work,
         &[("cards/other.md", &header("The other card"))],
@@ -962,10 +1059,8 @@ fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
         .map(|sent| sent.json()["file"]["commit"].clone())
         .collect();
     assert_eq!(commits, [pushed.as_str(), at.as_str()]);
-    // Of the API it read the epoch's history and board, for the line, and no card.
-    for read in rig.api.requests().iter().filter(|r| r.method == "GET") {
-        assert!(board_read(read) || events_read(read), "{}", read.path);
-    }
+    // A card that starts a line reads nothing of the API.
+    assert!(rig.api.requests().iter().all(|r| r.method == "PUT"));
 }
 
 #[test]
@@ -990,7 +1085,21 @@ fn without_a_read_token_nothing_is_pushed_or_registered() {
     std::fs::remove_file(rig.tokens.join("demo/read.jwt")).unwrap();
     let before = rig.origin_main();
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
-    let out = rig.create("cards/card-2.md", None);
+    // The line of the card it follows is read first.
+    let file = rig.work.join("cards/card-2.md");
+    let args = [
+        "--epoch",
+        "demo",
+        "card",
+        "create",
+        "--follows",
+        "card-1",
+        "--lane",
+        "lane-a",
+        "--file",
+        file.to_str().unwrap(),
+    ];
+    let out = cm(&rig.api.url, &rig.tokens, &args);
     assert!(!out.status.success());
     assert!(text(&out).1.contains("read.jwt"), "{:?}", text(&out));
     assert!(rig.api.requests().is_empty());
@@ -1199,6 +1308,405 @@ fn a_main_that_moves_on_both_pushes_registers_nothing() {
         "moved\nmoved\nstart"
     );
     assert!(rig.created().is_empty());
+}
+
+/// The file of the work card `id` of `demo`.
+fn child_file(id: &str) -> String {
+    format!(
+        "+++\nname = \"cmrn:demo:card/{id}\"\ntitle = \"T\"\nclasses = [\"change\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nWork.\n"
+    )
+}
+
+/// `cm child` under triage's claim, without `--at`.
+impl Publish {
+    /// As `new`, with triage's work token, and `cards/demo/` and `AGENTS.md` on origin's main.
+    fn for_child(api: StandIn) -> Self {
+        let rig = Self::with(api);
+        token(&rig.tokens, "demo", "work", Some("triage"));
+        let first = child_file("card-1");
+        commit(
+            &rig.work,
+            &[("cards/demo/card-1.md", &first), ("AGENTS.md", "rules\n")],
+            "cards",
+        );
+        rig
+    }
+
+    fn new_child() -> Self {
+        Self::for_child(StandIn::start(|req, _| match no_history(req) {
+            Some(answer) => answer,
+            None => (200, created_reply(false)),
+        }))
+    }
+
+    /// `cm child` of `file` onto `lane-a`, with `bin` first on PATH and `more` arguments.
+    fn child(
+        &self,
+        file: &std::path::Path,
+        bin: Option<&std::path::Path>,
+        more: &[&str],
+    ) -> std::process::Output {
+        let mut args = vec!["--epoch", "demo", "child", "--lane", "triage"];
+        args.extend(["--claim", "claim-1", "--on", "lane-a", "--new-line"]);
+        args.extend(["--file", file.to_str().unwrap()]);
+        args.extend(more);
+        match bin {
+            Some(bin) => cm_with_path(&self.api.url, &self.tokens, bin, &args),
+            None => cm(&self.api.url, &self.tokens, &args),
+        }
+    }
+
+    /// `path` in the checkout, holding `text`.
+    fn write(&self, path: &str, text: &str) -> std::path::PathBuf {
+        let file = self.work.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// Nothing was pushed since origin's main was `before`, and nothing registered.
+    fn untouched(&self, before: &str) {
+        assert_eq!(self.origin_main(), before);
+        assert!(self.api.writes().is_empty());
+    }
+}
+
+/// From the clone on main, a detached worktree and a second clone on main, each with other
+/// changes staged, loose and committed.
+#[test]
+fn a_child_file_is_put_alone_on_main_and_registered_there_from_any_checkout() {
+    let rig = Publish::new_child();
+    let detached = rig.dir.path().join("detached");
+    sh(
+        &rig.work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            detached.to_str().unwrap(),
+        ],
+    );
+    let second = rig.side();
+    for (n, checkout) in [&rig.work, &detached, &second].into_iter().enumerate() {
+        let before = rig.origin_main();
+        let id = format!("new-{n}");
+        let path = format!("cards/demo/{id}.md");
+        let put = |path: &str, text: &str| {
+            std::fs::create_dir_all(checkout.join(path).parent().unwrap()).unwrap();
+            std::fs::write(checkout.join(path), text).unwrap();
+        };
+        put("committed.txt", "committed\n");
+        sh(checkout, &["add", "committed.txt"]);
+        sh(checkout, &["commit", "-q", "-m", "local"]);
+        put("AGENTS.md", "changed\n");
+        put(".claude/settings.json", "{}\n");
+        sh(checkout, &["add", ".claude/settings.json"]);
+        put(&path, &child_file(&id));
+        let state = || {
+            (
+                sh(checkout, &["rev-parse", "HEAD"]),
+                sh(checkout, &["status", "--porcelain"]),
+            )
+        };
+        let stood = state();
+
+        let out = rig.child(&checkout.join(&path), None, &["--front"]);
+
+        assert!(out.status.success(), "{:?}", text(&out));
+        let origin = rig.dir.path().join("origin.git");
+        let pushed = rig.origin_main();
+        let parent = sh(&origin, &["rev-parse", &format!("{pushed}^")]);
+        assert_eq!(parent, before);
+        assert_eq!(
+            sh(
+                &origin,
+                &["diff-tree", "--name-status", "-r", &parent, &pushed]
+            ),
+            format!("A\t{path}")
+        );
+        assert_eq!(state(), stood);
+        let sent = rig.api.writes().pop().unwrap();
+        assert_eq!(
+            sent.path,
+            format!("/v1/epochs/demo/claims/claim-1/children/{id}")
+        );
+        let sent = sent.json();
+        assert_eq!(sent["file"]["commit"], pushed.as_str());
+        assert_eq!(sent["file"]["path"], path.as_str());
+        assert_eq!(sent["file"]["text"], child_file(&id).as_str());
+        assert_eq!(sent["front"], true);
+    }
+    assert_eq!(rig.api.writes().len(), 3);
+}
+
+/// As a triage worker runs it: the claim and its epoch are the worktree's, whose `HEAD` is
+/// detached, and `--file` is in it.
+#[test]
+fn a_child_file_is_published_under_the_claim_its_detached_worktree_holds() {
+    let rig = Publish::new_child();
+    sh(&rig.work, &["checkout", "-q", "--detach"]);
+    let tip = rig.origin_main();
+    let claim = json!({"epoch": "demo", "lane": "triage", "launch": "launch-1", "reap": [],
+        "tip": tip, "direct": false, "card": "card-1~bug~1", "claim": "claim-1",
+        "card_kind": "bug", "generation": 1, "lease_until": null, "target": null,
+        "judges": null, "pins": []});
+    rig.write(".cm/claim.json", &claim.to_string());
+    let child = |path: &str, id: &str| {
+        let file = rig.write(path, &child_file(id));
+        let mut args = vec!["child", "--worktree", rig.work.to_str().unwrap()];
+        args.extend(["--launch", "launch-1", "--on", "lane-a", "--front"]);
+        args.push("--new-line");
+        args.extend(["--file", file.to_str().unwrap()]);
+        cm(&rig.api.url, &rig.tokens, &args)
+    };
+    let out = child("cards/rain/new.md", "new");
+    assert!(
+        text(&out).1.contains("<cards folder>/demo/new.md"),
+        "{:?}",
+        text(&out)
+    );
+    rig.untouched(&tip);
+    let out = child("cards/demo/new.md", "new");
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), tip);
+    let sent = rig.api.writes();
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/children/new");
+    assert_eq!(sent[0].json()["file"]["commit"], rig.origin_main().as_str());
+}
+
+#[test]
+fn a_child_file_that_is_not_the_cards_own_pushes_nothing() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    let whole = child_file("new");
+    let without = |field: &str| {
+        let kept = whole.lines().filter(|l| !l.starts_with(field));
+        kept.map(|l| format!("{l}\n")).collect::<String>()
+    };
+    let elsewhere = "this card's file is <cards folder>/demo/";
+    let no_folder = "origin's main holds no such folder";
+    let rows: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            ".claude/settings.json",
+            "{}\n",
+            &[],
+            &[elsewhere, "it opens with no +++ header"],
+        ),
+        ("cards/new.md", &whole, &[], &[elsewhere]),
+        ("new.md", &whole, &[], &[elsewhere]),
+        ("cards/rain/new.md", &whole, &[], &[elsewhere]),
+        ("cards/xdemo/new.md", &whole, &[], &[elsewhere]),
+        ("cards/demo/new.txt", &whole, &[], &[elsewhere]),
+        (
+            "cards/demo/new.md",
+            &whole,
+            &["--card", "other"],
+            &[elsewhere, "names cmrn:demo:card/new"],
+        ),
+        ("drafts/demo/new.md", &whole, &[], &[no_folder]),
+        (
+            "demo/new.md",
+            &without("title"),
+            &[],
+            &[no_folder, "lacks title"],
+        ),
+        (
+            "cards/demo/new.md",
+            &child_file("other"),
+            &[],
+            &["names cmrn:demo:card/other"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("name"),
+            &[],
+            &["its header lacks name:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("title"),
+            &[],
+            &["its header lacks title:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("classes"),
+            &[],
+            &["its header lacks classes:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("repo"),
+            &[],
+            &["its header lacks repo:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("relies_on"),
+            &[],
+            &["its header lacks relies_on:"],
+        ),
+        (
+            "cards/demo/new.md",
+            "+++\nname = \"new\"\n+++\n",
+            &[],
+            &["lacks title, classes, repo, relies_on; its header names new"],
+        ),
+        (
+            "cards/demo/new.md",
+            "+++\ntitle = 5\n+++\n",
+            &[],
+            &["invalid type"],
+        ),
+        ("cards/demo/new.md", "+++\n", &[], &["never closes"]),
+    ];
+    for (path, body, more, whys) in rows {
+        let file = rig.write(path, body);
+        let out = rig.child(&file, None, more);
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{path}");
+        for why in whys.iter().chain(&["nothing was pushed or registered"]) {
+            assert!(stderr.contains(why), "{path}, {why}: {stderr}");
+        }
+        rig.untouched(&before);
+    }
+    // A link is no card file, though what it names is one.
+    let link = rig.work.join("cards/demo/link.md");
+    std::os::unix::fs::symlink(rig.write("link-to.md", &child_file("link")), &link).unwrap();
+    let out = rig.child(&link, None, &[]);
+    assert!(
+        text(&out).1.contains("is not a regular file"),
+        "{:?}",
+        text(&out)
+    );
+    rig.untouched(&before);
+}
+
+#[test]
+fn a_child_push_is_made_again_when_main_moved_and_only_once() {
+    for (moves, lands) in [(1, true), (2, false)] {
+        let rig = Publish::new_child();
+        let bin = rig.moving_git(moves, None);
+        let file = rig.write("cards/demo/new.md", &child_file("new"));
+        let out = rig.child(&file, Some(&bin), &[]);
+        assert_eq!(out.status.success(), lands, "{:?}", text(&out));
+        assert_eq!(rig.pushes(), 2);
+        let subjects = sh(
+            &rig.dir.path().join("origin.git"),
+            &["log", "--format=%s", "-2", "main"],
+        );
+        if lands {
+            assert_eq!(subjects, "Add cards/demo/new.md\nmoved");
+            let sent = rig.api.writes()[0].json();
+            assert_eq!(sent["file"]["commit"], rig.origin_main().as_str());
+        } else {
+            assert_eq!(subjects, "moved\nmoved");
+            let (_, stderr) = text(&out);
+            assert!(stderr.contains("moved during both pushes"), "{stderr}");
+            assert!(stderr.contains("run it again"), "{stderr}");
+            assert!(rig.api.writes().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_child_push_made_again_does_not_bring_back_a_folder_main_dropped() {
+    let rig = Publish::new_child();
+    let bin = rig.moving_git_with(1, "'{real}' rm -q -r cards/demo &&");
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let out = rig.child(&file, Some(&bin), &[]);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("no longer holds the folder"), "{stderr}");
+    assert_eq!(rig.pushes(), 1);
+    let origin = rig.dir.path().join("origin.git");
+    assert_eq!(sh(&origin, &["log", "--format=%s", "-1", "main"]), "moved");
+    assert!(rig.api.writes().is_empty());
+}
+
+#[test]
+fn a_child_whose_push_fails_or_whose_lane_has_no_token_is_not_registered() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let hook = rig.dir.path().join("origin.git/hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    executable(&hook, "#!/bin/sh\nexit 1\n");
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("may have landed"), "{:?}", text(&out));
+    rig.untouched(&before);
+
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::remove_dir_all(&rig.tokens).unwrap();
+    token(&rig.tokens, "demo", "read", None);
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    rig.untouched(&before);
+}
+
+/// The way on it names registers the file as pushed; a corrected one needs a new id.
+#[test]
+fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
+    let refusals = std::sync::Mutex::new(1);
+    let rig = Publish::for_child(StandIn::start(move |req, _| {
+        if let Some(answer) = no_history(req) {
+            return answer;
+        }
+        let mut left = refusals.lock().unwrap();
+        match *left {
+            0 => (200, created_reply(false)),
+            _ => {
+                *left -= 1;
+                (409, problem("epoch_closed", "the epoch is closed"))
+            }
+        }
+    }));
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let out = rig.child(&file, None, &[]);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    let pushed = rig.origin_main();
+    assert!(stderr.contains("the epoch is closed"), "{stderr}");
+    let last = stderr.trim().lines().last().unwrap();
+    for said in [
+        format!("origin's main holds cards/demo/new.md at {pushed}"),
+        format!("run this again with --at {pushed}"),
+        "write the corrected card under a new id".to_owned(),
+    ] {
+        assert!(last.contains(&said), "{said}: {stderr}");
+    }
+    let out = rig.child(&file, None, &["--at", &pushed]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = rig.api.writes();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].json(), sent[1].json());
+
+    std::fs::write(&file, format!("{}Corrected.\n", child_file("new"))).unwrap();
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("Write this card under a new id"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(rig.origin_main(), pushed);
+    assert_eq!(rig.api.writes().len(), 2);
+}
+
+/// `--at` reads the file at the commit as it always did: no folder or header is asked for.
+#[test]
+fn a_child_registered_at_a_commit_pushes_nothing_and_needs_no_epoch_folder() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-1.md"), "on disk\n").unwrap();
+    let out = rig.child(&rig.work.join("cards/card-1.md"), None, &["--at", "HEAD"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), before);
+    let sent = rig.api.writes()[0].json();
+    assert_eq!(sent["file"]["commit"], before.as_str());
+    assert_eq!(sent["file"]["text"], "one\n");
 }
 
 #[test]
@@ -1455,6 +1963,46 @@ fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
         applied["lanes"][0]["lane"]["after"][0][0]["lane"], "review",
         "the table HEAD holds, with its review"
     );
+}
+
+#[test]
+fn epoch_apply_prints_why_the_api_keeps_a_lane_or_refuses_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[
+            ("epochs/demo.toml", LANES),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
+        ],
+    );
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    let table = work.join("epochs/demo.toml");
+    for code in ["lane_holds_cards", "lane_was_dropped"] {
+        let api = StandIn::start(
+            move |req, _| match req.path.strip_prefix("/v1/revisions/") {
+                Some(name) => {
+                    let body = req.json();
+                    let commit = body["commit"].as_str().unwrap();
+                    let reply = json!({"reference": format!("cmrn::{name}@{commit}"),
+                    "hash": body["hash"], "mark": "0123456789abcdef0123456789abcdef"});
+                    (200, reply.to_string())
+                }
+                None => (409, problem(code, "lane-b is refused")),
+            },
+        );
+        let args = ["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()];
+        let out = cm(&api.url, &tokens, &args);
+        assert!(!out.status.success());
+        let stderr = text(&out).1;
+        assert!(
+            stderr.contains(&format!("refused {code}: lane-b is refused")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -5115,7 +5663,15 @@ fn a_restore_is_sent_once() {
     let out = cm(
         &api.url,
         dir.path(),
-        &["--epoch", "demo", "restore", "--copy", "copy-1"],
+        &[
+            "--epoch",
+            "demo",
+            "restore",
+            "--copy",
+            "copy-1",
+            "--reason",
+            "lost writes",
+        ],
     );
     assert!(!out.status.success(), "{:?}", text(&out));
     assert_eq!(api.requests().len(), 1);
@@ -5583,7 +6139,7 @@ fn card_show_interleaves_notes_by_sequence_and_keeps_json_separate() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "card-1 on lane-a: working\n4 events in its history\n\
+        "card-1 on lane-a: working\nno transitions recorded yet\n4 events in its history\n\
         1970-01-01 00:01 UTC planner (card note): first\n\
         1970-01-01 00:02 UTC worker (claim 3): next step\n\
         1970-01-01 00:02 UTC observer (card note): last\n"
@@ -5636,13 +6192,13 @@ fn a_card_history_with_an_empty_opened_list_reads() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "card-1 on lane-a: working\n2 events in its history\n"
+        "card-1 on lane-a: working\nno transitions recorded yet\n2 events in its history\n"
     );
 }
 
-/// Every force carries what its caller read of the card: a release and a ship the lineage,
-/// generation and count of submissions, a cancel and a reset the lineage, so one read before
-/// a restore, a new claim or a submit is refused stale and never applied.
+/// Every force carries what its caller read of the card: a release, a ship, a resume and a
+/// continue the lineage, generation and count of submissions, a cancel and a reset the lineage,
+/// so one read before a restore, a new claim or a submit is refused stale and never applied.
 #[test]
 fn every_force_sends_what_it_read_of_the_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -5672,6 +6228,8 @@ fn every_force_sends_what_it_read_of_the_card() {
             vec!["--counter", "attempts"],
             json!({"lineage": "l-1"}),
         ),
+        ("resume", vec![], read.clone()),
+        ("continue", vec![], read.clone()),
     ] {
         let mut args = vec!["--epoch", "demo", "force", "--card", "card-1", form];
         args.extend(["--reason", "r"]);
@@ -5683,6 +6241,8 @@ fn every_force_sends_what_it_read_of_the_card() {
         assert_eq!(view.path, "/v1/epochs/demo/cards/card-1", "{form}");
         assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{form}");
         let body = force.json();
+        assert_eq!(body["form"], form, "{body}");
+        assert_eq!(body["reason"], "r", "{body}");
         for (key, value) in sent.as_object().unwrap() {
             assert_eq!(&body[key], value, "{form}: {key} in {body}");
         }
@@ -5693,6 +6253,41 @@ fn every_force_sends_what_it_read_of_the_card() {
                 "{form}: {body}"
             );
         }
+    }
+}
+
+#[test]
+fn a_resume_and_a_continue_need_a_reason_and_print_the_apis_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    for (form, code) in [("resume", "not_stopped"), ("continue", "not_ready")] {
+        let api = StandIn::start(move |req, _| match req.method.as_str() {
+            "GET" => (200, card_view(3, 2).to_string()),
+            _ => (409, problem(code, "card-1 can't go on")),
+        });
+        let args = ["--epoch", "demo", "force", "--card", "card-1", form];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(!out.status.success(), "{form}");
+        assert!(text(&out).1.contains("--reason"), "{:?}", text(&out));
+        assert!(api.requests().is_empty(), "{form}");
+
+        let out = cm(
+            &api.url,
+            dir.path(),
+            &[&args[..], &["--reason", "r"]].concat(),
+        );
+        assert!(!out.status.success(), "{form}");
+        let said = text(&out).1;
+        let refusal = format!("refused {code}: card-1 can't go on");
+        assert!(said.contains(&refusal), "{said}");
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2, "{form}");
+        let admin = std::fs::read_to_string(dir.path().join("demo/admin.jwt")).unwrap();
+        assert_eq!(
+            sent[1].header("authorization"),
+            Some(format!("Bearer {}", admin.trim()).as_str())
+        );
     }
 }
 

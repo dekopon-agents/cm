@@ -424,6 +424,22 @@ fn an_unreadable_snapshot_or_state_stops_without_overwriting_it() {
 }
 
 #[test]
+fn a_refused_address_ends_the_watch_at_once_and_is_no_outage() {
+    let dir = rig();
+    let api = StandIn {
+        url: "http://cm.example.test".to_owned(),
+        seen: Default::default(),
+    };
+    for _ in 0..2 {
+        let out = watch(dir.path(), &api, &[]);
+        let (line, err) = text(&out);
+        assert!(!out.status.success() && line.is_empty(), "{line}{err}");
+        assert!(err.contains(r#"has the scheme "http":"#), "{err}");
+    }
+    assert!(!dir.path().join("tokens.watch.json").exists());
+}
+
+#[test]
 fn a_later_failed_read_does_not_hide_a_yield_or_repeat_it_after_restart() {
     let dir = rig();
     let polls = Cell::new(0);

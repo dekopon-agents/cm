@@ -1,5 +1,6 @@
 //! `cm-ci`: checks and reports for CI and release workflows.
 
+mod dependabot;
 mod git;
 mod registry;
 mod trial;
@@ -45,6 +46,10 @@ enum Command {
     /// there says it, and the commit is on origin/main or changes no file but Cargo.toml and
     /// Cargo.lock on top of one that is.
     CheckTag { tag: String, commit: String },
+    /// Reads a Dependabot commit's message on stdin and prints `yes` when every dependency it
+    /// lists is a patch, else `no`, with why on stderr. Both exit 0. For example:
+    /// `git log -1 --format=%B <SHA> | cm-ci dependabot-patch`.
+    DependabotPatch,
 }
 
 #[derive(clap::Args)]
@@ -82,6 +87,27 @@ fn answered(answer: Result<String, Vec<version::Refusal>>) -> ExitCode {
     }
 }
 
+/// An update that waits for a person is an answer, not a failure.
+fn dependabot_patch() -> ExitCode {
+    let message = match std::io::read_to_string(std::io::stdin().lock()) {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("cm-ci: could not read the commit message: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match dependabot::patches(&message) {
+        Ok(()) => println!("yes"),
+        Err(waits) => {
+            println!("no");
+            for wait in waits {
+                eprintln!("cm-ci: {wait}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = match Cli::parse().command {
         Command::PrivatePackage(args) => args,
@@ -103,6 +129,7 @@ fn main() -> ExitCode {
             let checked = version::check(&Git::new("."), &tag, &commit);
             return answered(checked.map(|version| version.to_string()));
         }
+        Command::DependabotPatch => return dependabot_patch(),
     };
     let login = Login::from_env(|name| std::env::var(name));
     let check = Check::new(

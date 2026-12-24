@@ -3,6 +3,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "work/change.rs"]
+mod change;
 mod common;
 #[path = "work/operator.rs"]
 mod operator;
@@ -1176,7 +1178,7 @@ fn a_replace_without_a_front_child_gives_the_claim_back() {
     let api = api(reply("bug", "claim-1", &base, FAR), |req, _| {
         no_history(req)
     });
-    let script = r#"printf '{"result":"replace"}' > .cm/result.json"#;
+    let script = r#"printf '{"result":"replace","reason":"split"}' > .cm/result.json"#;
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let writes = api.writes();
@@ -1194,7 +1196,7 @@ fn a_bug_cards_resume_is_posted_after_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "triage", FILES);
     let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
-    let script = r#"printf '{"result":"resume"}' > .cm/result.json; exit 1"#;
+    let script = r#"printf '{"result":"resume","reason":"the runner\\nwas down"}' > .cm/result.json; exit 1"#;
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
@@ -1204,6 +1206,36 @@ fn a_bug_cards_resume_is_posted_after_exit_one() {
     assert_eq!(body["kind"], "result");
     assert_eq!(body["revision"]["commit"], base.as_str());
     assert_eq!(body["result"], "resume");
+    assert_eq!(body["reason"], "the runner was down");
+}
+
+/// The API refuses a remedy without its reason, so the claim goes back with what is missing.
+#[test]
+fn a_remedy_without_a_reason_gives_the_claim_back() {
+    for result in [
+        r#"{"result":"replace","ask":null}"#,
+        r#"{"result":"resume","reason":" ","ask":null}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "triage", FILES);
+        let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "triage",
+            &[],
+            &script,
+            &[],
+            None,
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{result}");
+        assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/release");
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(reason.contains("and no reason: say why"), "{reason}");
+    }
 }
 
 /// A card that adopts a pull request is worked on its branch, and that pull request is the one
@@ -2792,6 +2824,9 @@ fn every_result_schema_is_a_strict_structured_output() {
         assert_eq!(strict(&schema, true), Ok(()), "{kind}: {schema}");
         if matches!(kind, "work" | "bug") {
             assert!(schema["properties"].get("blocked").is_none(), "{kind}");
+            if kind == "bug" {
+                assert_eq!(schema["required"], json!(["result", "reason", "ask"]));
+            }
         } else {
             assert_eq!(
                 schema["required"],
@@ -2850,14 +2885,14 @@ fn each_result_reads_in_its_strict_form() {
         (
             "bug result",
             "bug",
-            r#"{"result":"none","ask":null}"#,
+            r#"{"result":"none","reason":null,"ask":null}"#,
             "/result",
             "result",
         ),
         (
             "bug ask",
             "bug",
-            r#"{"result":null,"ask":"q"}"#,
+            r#"{"result":null,"reason":null,"ask":"q"}"#,
             "/asks",
             "",
         ),
@@ -3136,7 +3171,7 @@ fn a_result_written_as_an_array_is_no_result() {
             r#"{"verdict":"fix","findings":[["r1","t"]],"blocked":null}"#,
         ),
         ("lane-a", "work", r#"["s",null]"#),
-        ("triage", "bug", r#"["none",null]"#),
+        ("triage", "bug", r#"["none",null,null]"#),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), lane, FILES);

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
+use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
 use crate::spend::{Counts, Kit, Meter};
@@ -127,6 +128,8 @@ pub(crate) enum Ends<'a> {
         pins: &'a [Pin],
         kit: Option<&'a Kit>,
         retry_of: Option<&'a crate::Id>,
+        /// Text for the worker's standard input after the packet, which stays as handed out.
+        added: Option<&'a str>,
     },
     /// A standalone review has no lease. Reserve stdout for its receipt.
     Review { kit: &'a Kit, cancel: &'a Path },
@@ -149,12 +152,22 @@ pub(crate) enum Ends<'a> {
     },
 }
 
-/// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
-/// input and its standard output passed through. With ten minutes of the lease left (none on
-/// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
-/// On normal exit, remaining group members are killed. Returns how it ended and step 6's
-/// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. The session is read
+impl<'a> Ends<'a> {
+    /// What the worker's standard input holds after the packet.
+    fn added(self) -> &'a str {
+        match self {
+            Self::WithResult { added, .. } => added.unwrap_or_default(),
+            Self::Review { .. } | Self::Draft { .. } | Self::WithWrite { .. } => "",
+        }
+    }
+}
+
+/// Step 5: the command in a process group of its own in `dir`, with the packet and any added
+/// text on its standard input and its standard output passed through. With ten minutes of the
+/// lease left (none on a person's lane) or on cancellation the group gets TERM and a grace
+/// period before KILL. On normal exit, remaining group members are killed. Returns how it
+/// ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
+/// output before the cutoff, or before normal completion on an uncut run. The session is read
 /// from the same lines.
 pub fn ran(
     dir: &Path,
@@ -177,6 +190,11 @@ pub fn ran(
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str());
+    if launch.claude(executable) {
+        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
+        // outlive it and hold hundreds of megabytes.
+        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
+    }
     let options = match args {
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
@@ -221,8 +239,20 @@ pub fn ran(
         })?;
     let mut evidence = evidence::Events::default();
     if let Some(mut stdin) = child.take_stdin() {
+        let added = ends.added().to_owned();
         std::thread::spawn(move || {
-            let _ = stdin.write_all(&packet);
+            let sent = stdin
+                .write_all(&packet)
+                .and_then(|()| stdin.write_all(added.as_bytes()));
+            // The start record counts the added bytes before they are sent.
+            if let Err(cause) = sent
+                && !added.is_empty()
+            {
+                eprintln!(
+                    "cm work: the worker closed its standard input before all {} added bytes: {cause}",
+                    added.len()
+                );
+            }
         });
     }
     // A slow reader of cm's stdout holds up the writer alone.
@@ -575,9 +605,10 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
         CardKind::Bug => (
             serde_json::json!({
                 "result": {"type": ["string", "null"], "enum": ["resume", "replace", "none", null]},
+                "reason": text("With resume or replace, why, in one line: it is what the next reader of the card's history gets. Null with none or an ask."),
                 "ask": text("A question only a person can answer, in place of a result. Null with a result."),
             }),
-            &["result", "ask"],
+            &["result", "reason", "ask"],
         ),
         // No worker of this cm takes a check card: the claim's intake gives it back before a
         // schema is written. The arm is here only to keep the match total.
@@ -631,11 +662,12 @@ enum Word {
     None,
 }
 
-/// A bug card's result: exactly one of the two.
+/// A bug card's result: exactly one of `result` and `ask`, and `reason` with a remedy.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Remedied {
     result: Option<Word>,
+    reason: Option<String>,
     ask: Option<String>,
 }
 
@@ -655,7 +687,8 @@ pub enum Outcome {
         verdict: VerdictWord,
         findings: Vec<FindingBody>,
     },
-    Result(Option<RemedyWord>),
+    /// A bug card's decision, or none for a lane's bug card.
+    Result(Option<Decision>),
 }
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
@@ -693,13 +726,27 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         CardKind::Bug => match crate::strict::from_slice(&text) {
-            Ok(Remedied { result, ask }) => match (result, ask) {
-                (Some(Word::Resume), None) => Outcome::Result(Some(RemedyWord::Resume)),
-                (Some(Word::Replace), None) => Outcome::Result(Some(RemedyWord::Replace)),
-                (Some(Word::None), None) => Outcome::Result(None),
-                (None, Some(ask)) => Outcome::Ask(ask),
-                _ => neither("result and ask"),
-            },
+            Ok(Remedied {
+                result,
+                reason,
+                ask,
+            }) => {
+                let decided = |word: RemedyWord| match reason.as_deref().and_then(Reason::reported)
+                {
+                    Some(reason) => Outcome::Result(Some(Decision { word, reason })),
+                    None => Outcome::Invalid(format!(
+                        "{RESULT} has {word} and no reason: say why in one line under \"reason\""
+                    )),
+                };
+                match (result, ask) {
+                    (Some(Word::Resume), None) => decided(RemedyWord::Resume),
+                    (Some(Word::Replace), None) => decided(RemedyWord::Replace),
+                    // The API takes no reason with these, so one given is left out.
+                    (Some(Word::None), None) => Outcome::Result(None),
+                    (None, Some(ask)) => Outcome::Ask(ask),
+                    _ => neither("result and ask"),
+                }
+            }
             Err(e) => unmatched(e),
         },
         // Unreachable in practice: the claim's intake gives a check claim back.

@@ -1,6 +1,6 @@
 //! A standalone review. Only cm supplies the subject, the spend and the gate flag.
 
-mod trunk;
+pub(crate) mod trunk;
 
 use std::fmt;
 use std::fs;
@@ -536,7 +536,7 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     }
 
     uninterrupted(cancel)?;
-    git::clone_into(dir, &plan.origin)?;
+    git::clone_into(dir, &plan.origin, None)?;
     let (base, head) = subject.commits(dir, repo)?;
     if let Some(previous) = round.previous() {
         resolve(dir, previous.as_str())?;

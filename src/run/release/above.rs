@@ -19,6 +19,7 @@ pub(super) struct Seen {
 /// Seconds since 1970.
 struct Silent {
     since: u64,
+    /// When it was last read, or last had its turn to be.
     read: u64,
 }
 
@@ -46,12 +47,16 @@ impl Above {
             .map(|(commit, silent)| (silent.read, commit.clone()))
             .collect();
         quiet.sort();
-        let skip: BTreeSet<String> = quiet
-            .into_iter()
-            .skip(1)
-            .map(|(_, commit)| commit)
-            .collect();
-        let found = self.scan(from, &skip, now, &mut read)?;
+        let mut quiet = quiet.into_iter().map(|(_, commit)| commit);
+        let turn = quiet.next();
+        let skip: BTreeSet<String> = quiet.collect();
+        let found = self.scan(from, &skip, now, &mut read);
+        // The turn is spent even when a floor below it, or an error, ended the scan first: else
+        // it would be chosen every pass, and the quiet commits below that floor never.
+        if let Some(silent) = turn.and_then(|commit| self.0.get_mut(&commit)) {
+            silent.read = now;
+        }
+        let found = found?;
         if found.is_ok() && !skip.is_empty() {
             return self.scan(from, &BTreeSet::new(), now, &mut read);
         }
@@ -105,6 +110,26 @@ mod tests {
 
     const MINUTE: u64 = 60;
 
+    /// What a pass found when each commit, by its number, shows `seen`, and the commits it read.
+    fn pass_over(
+        above: &mut Above,
+        from: &[String],
+        minute: u64,
+        seen: impl Fn(usize) -> Result<Seen, Problem>,
+    ) -> (Result<Result<Basis, Unfloored>, Problem>, Vec<usize>) {
+        let mut reads = Vec::new();
+        let found = above.floor(from, minute * MINUTE, |commit| {
+            let n = from.iter().position(|c| c == commit).unwrap();
+            reads.push(n);
+            seen(n)
+        });
+        (found, reads)
+    }
+
+    fn uploaded(bump: Bump) -> Uploaded {
+        Uploaded::Read { bump, run: 1 }
+    }
+
     /// The bump each commit's CI uploaded, by its number, and the commits a pass read.
     fn pass(
         above: &mut Above,
@@ -112,17 +137,11 @@ mod tests {
         minute: u64,
         floors: &[(usize, Bump)],
     ) -> (Option<Bump>, Vec<usize>) {
-        let mut reads = Vec::new();
-        let found = above.floor(from, minute * MINUTE, |commit| {
-            let n = from.iter().position(|c| c == commit).unwrap();
-            reads.push(n);
-            let uploaded = floors.iter().find(|(at, _)| *at == n);
+        let (found, reads) = pass_over(above, from, minute, |n| {
+            let floor = floors.iter().find(|(at, _)| *at == n);
             Ok(Seen {
                 unsettled: None,
-                uploaded: uploaded.map_or(Uploaded::None(Vec::new()), |(_, bump)| Uploaded::Read {
-                    bump: *bump,
-                    run: 1,
-                }),
+                uploaded: floor.map_or(Uploaded::None(Vec::new()), |(_, bump)| uploaded(*bump)),
             })
         });
         let bump = match found {
@@ -164,5 +183,69 @@ mod tests {
         from.push("commit 4".to_owned());
         let floors = [(3, Bump::Minor), (4, Bump::Patch)];
         assert_eq!(pass(&mut above, &from, 21, &floors).0, Some(Bump::Minor));
+    }
+
+    /// Commit 2 shows `blocked` from minute 5 on, commit 3 above it never has a run, and commit
+    /// 1's cancelled run is started again and passes at minute 60.
+    fn a_late_floor_is_taken_below(blocked: impl Fn() -> Result<Seen, Problem>) {
+        let from: Vec<String> = (0..4).map(|n| format!("commit {n}")).collect();
+        let mut above = Above::default();
+        let mut pass = |minute| {
+            pass_over(&mut above, &from, minute, |n| match n {
+                1 if minute >= 60 => Ok(Seen {
+                    unsettled: None,
+                    uploaded: uploaded(Bump::Minor),
+                }),
+                2 if minute >= 5 => blocked(),
+                2 => Ok(Seen {
+                    unsettled: Some(Unfloored::Going {
+                        commit: from[2].clone(),
+                        runs: vec![2],
+                    }),
+                    uploaded: Uploaded::None(Vec::new()),
+                }),
+                _ => Ok(Seen {
+                    unsettled: None,
+                    uploaded: Uploaded::None(Vec::new()),
+                }),
+            })
+        };
+        for minute in 0..60 {
+            let (found, _) = pass(minute);
+            assert!(!matches!(found, Ok(Ok(_))), "a floor at minute {minute}");
+        }
+        let taken = (60..=63).find_map(|minute| match pass(minute).0 {
+            Ok(Ok(Basis::Floor { bump, .. })) => Some(bump),
+            _ => None,
+        });
+        assert_eq!(taken, Some(Bump::Minor));
+    }
+
+    #[test]
+    fn a_late_floor_is_taken_below_a_floor_beside_a_red_run() {
+        a_late_floor_is_taken_below(|| {
+            Ok(Seen {
+                unsettled: Some(Unfloored::Red {
+                    commit: "commit 2".to_owned(),
+                    runs: vec!["run 2 ended failure".to_owned()],
+                }),
+                uploaded: uploaded(Bump::Patch),
+            })
+        });
+    }
+
+    #[test]
+    fn a_late_floor_is_taken_below_a_floor_that_does_not_read() {
+        a_late_floor_is_taken_below(|| {
+            Ok(Seen {
+                unsettled: None,
+                uploaded: Uploaded::Unread("no floor in it".to_owned()),
+            })
+        });
+    }
+
+    #[test]
+    fn a_late_floor_is_taken_below_a_commit_whose_read_fails() {
+        a_late_floor_is_taken_below(|| Err(Problem::NoMain));
     }
 }

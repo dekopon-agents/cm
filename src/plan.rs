@@ -5,11 +5,14 @@ mod header;
 pub mod ideas;
 mod moves;
 mod preview;
+mod sweep;
+mod trail;
 mod why;
 pub use first::first;
-pub(crate) use header::Header;
+pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
 pub use preview::preview;
+pub use sweep::repin_behind;
 pub use why::why;
 
 use std::path::Path;
@@ -19,6 +22,7 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
+use crate::reason::{Flag, Reason};
 use crate::tokens::Token;
 use header::Unheaded;
 use types::StateWord;
@@ -189,25 +193,22 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-/// A card's registration: first its line's refusals counted, then its file's header checked,
-/// then the file pushed, or read at `at`, then the card created.
+/// A card's registration: first the refusals of the line it says it is in counted, then its
+/// file's header checked, then the file pushed, or read at `at`, then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
+    said: crate::line::Said,
 ) -> Result<(), Error> {
+    let follows = said.follows(lane)?;
     let epoch = ctx.epoch()?;
     // A line refused twice registers nothing, and its stop card is filed.
-    crate::line::check(crate::line::New {
-        card: &card,
-        lane,
-        file,
-        epoch,
-        under: None,
-    })
-    .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(epoch, follows, file).await?;
+    }
     // The client next: without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
     let file = match at {
@@ -225,6 +226,7 @@ pub async fn create_card(
     };
     let body = types::CardBody {
         file,
+        follows: follows.map(Id::into),
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
@@ -245,11 +247,9 @@ fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Err
         Err(why) => why.to_string(),
         Ok(header) => {
             let own = format!("cmrn:{epoch}:card/{card}");
-            match header.name {
-                Some(name) if !same(&name, &own) => {
-                    format!("its header names {name}, and this card is {own}")
-                }
-                Some(_) | None => return Ok(()),
+            match header.name.and_then(|name| header::misnamed(&name, &own)) {
+                Some(why) => why,
+                None => return Ok(()),
             }
         }
     };
@@ -267,20 +267,57 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
     )
 }
 
-/// An edit sends the card's count of edits and the lineage it read them in.
-pub async fn edit(ctx: &Ctx, card: &Id, lane: Option<Id>, swap: Option<Id>) -> Result<(), Error> {
+enum Edit {
+    Lane(Id, Reason),
+    Swap(Id),
+    /// The model the card is to name, or `None` for none.
+    Model(Option<String>),
+}
+
+/// An edit sends the card's count of edits and the lineage it read them in, and a lane move
+/// why. A model goes to its own route, with the admin token.
+pub async fn edit(
+    ctx: &Ctx,
+    card: &Id,
+    lane: Option<Id>,
+    swap: Option<Id>,
+    model: Option<String>,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let edit = match (lane, swap, model, reason) {
+        (Some(lane), None, None, reason) => Edit::Lane(lane, Reason::given(Flag::Reason, reason)?),
+        (None, Some(other), None, None) => Edit::Swap(other),
+        (None, None, Some(model), None) => Edit::Model((model != "default").then_some(model)),
+        _ => {
+            return Err(Error::Input(
+                "give --lane with --reason, --swap alone, or --model alone".to_owned(),
+            ));
+        }
+    };
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
-    let body = match (lane, swap) {
-        (Some(lane), None) => types::EditBody::ToLane(types::EditBodyToLane {
+    let body = match edit {
+        Edit::Lane(lane, reason) => types::EditBody::ToLane(types::EditBodyToLane {
             change: types::EditBodyToLaneChange::Lane,
             edits: seen.detail.edits,
             lane: lane.to_string(),
             lineage: seen.lineage,
+            reason: reason.into_text(),
         }),
-        (None, Some(other)) => swap_with(&seen, other.as_str()),
-        (Some(_), Some(_)) | (None, None) => {
-            return Err(Error::Input("give one of --lane and --swap".to_owned()));
+        Edit::Swap(other) => swap_with(&seen, other.as_str()),
+        Edit::Model(model) => {
+            let body = types::ModelBody {
+                edits: seen.detail.edits,
+                lineage: seen.lineage,
+                model,
+            };
+            return ctx.answer(&call!(
+                with(epoch, "admin")?,
+                name_model,
+                epoch.as_str(),
+                card.as_str(),
+                &body
+            )?);
         }
     };
     ctx.answer(&call!(
@@ -302,8 +339,26 @@ fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
     })
 }
 
-/// A re-pin names the commit the card is moved from, as its view shows it.
-pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Error> {
+/// The commit a work card's file is pinned at.
+fn pinned_at(work: &types::RoleViewWorkView) -> Result<&str, Error> {
+    match work.file.reference.rsplit_once('@') {
+        Some((_, commit)) => Ok(commit),
+        None => Err(Error::BadReply {
+            operation: "get_card",
+            why: format!("the file pin {} names no commit", work.file.reference),
+        }),
+    }
+}
+
+/// A re-pin names the commit the card is moved from, as its view shows it, and why.
+pub async fn repin(
+    ctx: &Ctx,
+    card: &Id,
+    file: &Path,
+    at: &str,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let reason = Reason::given(Flag::Reason, reason)?;
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
     let types::RoleView::WorkView(work) = &seen.detail.role else {
@@ -311,18 +366,11 @@ pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Er
             "{card} is not a work card: only a work card has a file to re-pin"
         )));
     };
-    let from = work
-        .file
-        .reference
-        .rsplit_once('@')
-        .map(|(_, commit)| commit.to_owned())
-        .ok_or(Error::BadReply {
-            operation: "get_card",
-            why: format!("the file pin {} names no commit", work.file.reference),
-        })?;
+    let from = pinned_at(work)?;
     let body = types::RepinBody {
         file: git::registered(file, at)?,
-        from,
+        from: from.to_owned(),
+        reason: reason.into_text(),
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -570,7 +618,24 @@ pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), E
         add_card_note,
         epoch.as_str(),
         card.as_str(),
-        &types::NoteBody { note }
+        &types::CardNoteBody { answer: None, note }
+    )?)
+}
+
+/// The owner's own answer, on the version of a line it is about: the commit that holds it and
+/// the owner's words. The line's refusals before it no longer count.
+pub async fn note_answer(ctx: &Ctx, card: &Id, commit: String, note: String) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    crate::line::takes_answer(epoch, card).await?;
+    ctx.answer(&call!(
+        with(epoch, "admin")?,
+        add_card_note,
+        epoch.as_str(),
+        card.as_str(),
+        &types::CardNoteBody {
+            answer: Some(commit),
+            note
+        }
     )?)
 }
 
@@ -601,6 +666,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
+        text.push_str(&trail::plain(&seen));
         text.push_str(&format!("\n{} events in its history", seen.history.len()));
         // Only history gives both kinds of note a sequence, even within one second.
         let mut notes = Vec::new();
@@ -907,6 +973,21 @@ pub enum Force {
         #[arg(long)]
         reason: String,
     },
+    /// Send a stopped card back to its builder for another round: counters at their cap go to
+    /// zero and its open bug cards ship with `resume` (reads the card's generation, submissions
+    /// and lineage first).
+    Resume {
+        #[arg(long)]
+        reason: String,
+    },
+    /// Send a stopped card on as it stands: a resume, then its last submission goes in again at
+    /// the same revision, with an accept supplied for each review that refused it. A ship gate
+    /// or check that refused it runs again (reads the card's generation, submissions and
+    /// lineage first).
+    Continue {
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1007,6 +1088,20 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
             lineage,
             reason,
         }),
+        Force::Resume { reason } => types::ForceBody::Resume(types::ForceBodyForceResume {
+            form: types::ForceBodyForceResumeForm::Resume,
+            generation,
+            lineage,
+            reason,
+            submissions,
+        }),
+        Force::Continue { reason } => types::ForceBody::Continue(types::ForceBodyForceContinue {
+            form: types::ForceBodyForceContinueForm::Continue,
+            generation,
+            lineage,
+            reason,
+            submissions,
+        }),
     };
     ctx.answer(&call!(
         with(epoch, "admin")?,
@@ -1019,8 +1114,11 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
 
 /// Sent once, never again by cm itself: a restore sent again after work resumed would roll
 /// that work back again.
-pub async fn restore(ctx: &Ctx, copy: String) -> Result<(), Error> {
-    let body = types::RestoreBody { copy };
+pub async fn restore(ctx: &Ctx, copy: String, reason: Option<String>) -> Result<(), Error> {
+    let body = types::RestoreBody {
+        copy,
+        reason: Reason::given(Flag::Reason, reason)?.into_text(),
+    };
     ctx.answer(&call!(with(ctx.epoch()?, "admin")?, restore, &body)?)
 }
 
