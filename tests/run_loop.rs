@@ -11,6 +11,8 @@ mod cleanup;
 mod common;
 #[path = "run_loop/ended.rs"]
 mod ended;
+#[path = "run_loop/engines.rs"]
+mod engines;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/idle.rs"]
@@ -1790,13 +1792,21 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     let table = format!("{head}[[lanes]]{}", rows.join("[[lanes]]"));
     assert!(table.contains("claude-model-x"), "{table}");
     fs::write(rig.path("lanes.toml"), table).unwrap();
-    let api = rig
-        .basic(vec![
-            lane("first", &["first-card"], 1, 0),
-            lane("second", &["second-card"], 1, 0),
-            lane("build", &["card-1"], 1, 0),
-        ])
-        .serve();
+    create(&rig.path("home/.claude-other"));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofile = 'other'\n"));
+    let state = rig.basic(vec![
+        lane("first", &["first-card"], 1, 0),
+        lane("second", &["second-card"], 1, 0),
+        lane("build", &["card-1"], 1, 0),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        // Only the lane of several engines has its card read.
+        if req.path.ends_with("/cards/second-card") {
+            return engines::view("second-card", None);
+        }
+        state.answer(req)
+    });
     let runner = rig.run(&api, "1");
     calls(&api, "/build/starts", 1);
     calls(&api, "/health", 2);

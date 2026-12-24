@@ -447,8 +447,35 @@ enum EpochCommand {
     ///
     /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
     /// an alias such as opus is refused before anything is sent.
+    ///
+    /// To look first, `cm epoch preview` shows the packets the table would hand out, from the
+    /// files on disk.
     #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
+    /// Show the packets a lane table would hand out as one card goes down one lane (read).
+    ///
+    /// Writes nothing, here or in the API. The table, every file it names and the card are read
+    /// from the disk, committed or not, so an edit is seen before it is published. The table and
+    /// the card must each be in a Git checkout, and the files the table names in the table's own.
+    /// The epoch need not have the table or the card.
+    ///
+    /// Prints one line a claim, in the order the claims are made: the lane, the card, its kind,
+    /// and the packet's size in bytes or `no packet`. --json has the packet texts. It follows
+    /// one card down one lane: run it again for another.
+    #[command(
+        after_help = "For example:\n  cm --epoch demo epoch preview epochs/demo.toml --lane build --file cards/demo/card-9.md"
+    )]
+    Preview {
+        /// The lane table.
+        table: PathBuf,
+        /// The lane the card goes down.
+        #[arg(long)]
+        lane: Id,
+        /// The card's file, named `<card>.md`: its name is the card's id. The lane must fit it, and its relies_on must be
+        /// empty: the preview holds no other card.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
     Close,
     /// Prune a closed epoch's events (admin).
@@ -883,6 +910,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
+        Command::Epoch(EpochCommand::Preview { table, lane, file }) => {
+            plan::preview(&ctx, &table, &lane, &file).await
+        }
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,

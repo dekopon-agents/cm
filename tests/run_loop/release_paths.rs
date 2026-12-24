@@ -35,7 +35,10 @@ fn main_line(commits: &[(u32, Did)], below: u32) -> Vec<Value> {
                 Did::Merged => ("A card (#5)".to_owned(), merged("card/demo/a")),
                 Did::From(branch) => ("An update (#5)".to_owned(), merged(branch)),
                 Did::Landed => (
-                    format!("A change\n\nCard: one\nPull request: {REPO}#5\nReviewed head: {head}"),
+                    format!(
+                        "A change\n\nCard: one~ship~1\nPull request: {REPO}#5\n\
+                         Reviewed head: {head}"
+                    ),
                     json!([]),
                 ),
                 Did::Titled => (format!("Card: one\n\nNot Reviewed head: {head}"), json!([])),

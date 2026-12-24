@@ -17,6 +17,10 @@
 //! check transport, sent once every other check holds and within the time left. A turn cut off
 //! because the loop stopped is asked once more.
 //!
+//! A release can need config beside its pins, which its cards name ([`config`]). The workflow
+//! takes those branches along, and cm merges such a pull request only when every file it changes
+//! is the pin file or in `config_free`. Any other waits for a person to merge it, told at once.
+//!
 //! With a `client` table, a deploy opens nothing until the newest ready release of the row it
 //! names can read every answer in the API document this release serves. A rollback waits for no
 //! client.
@@ -24,7 +28,8 @@
 //! A live check that fails puts the previous release back by itself, and tells the owner after
 //! in one line. The previous release is the one whose pin lines the failed deploy's merge
 //! replaced. cm opens and merges a rollback of it through the same workflow, with `rollback`
-//! set, and runs the same live check on the rollback's merge. It opens none when `main` no longer
+//! set, and runs the same live check on the rollback's merge. The rollback of a deploy that carried
+//! config reverts its merge commit, and waits for no one. It opens none when `main` no longer
 //! pins the failed release (the probe or a person put something back first: what `main` pins is
 //! checked instead), or when the two releases do not declare the same store schema: the failed
 //! release stays up and an owner card says why. A rollback that fails is not tried again, and a
@@ -49,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
+use self::config::Carried;
 use super::condition::{self, After, Condition, Kind, Read, headers, key, secret};
 use super::turn::{self, Heard};
 use super::{
@@ -58,6 +64,8 @@ use super::{
 use crate::compat;
 use crate::error::Error;
 use crate::id::Id;
+
+mod config;
 
 /// The live check, in time spent looking from the pull request's merge, and any wait for its
 /// render check.
@@ -86,8 +94,9 @@ pub(super) struct Settings {
     pub(super) enabled: bool,
     /// The deploy repository, `owner/name`.
     repository: String,
-    /// Its deploy workflow, which takes `action`, `file`, `branch`, `lines`, `expected_head` and
-    /// `rollback`, and names its runs `deploy <branch> <action> <expected_head>`.
+    /// Its deploy workflow, which takes `action`, `file`, `branch`, `lines`, `expected_head`,
+    /// `rollback` and, only for a deploy with config or its rollback, `config` or `revert`. It
+    /// names its runs `deploy <branch> <action> <expected_head>`.
     workflow: String,
     /// The pin file the workflow writes.
     file: String,
@@ -116,6 +125,10 @@ pub(super) struct Settings {
     after: Vec<After>,
     /// Holds a deploy until a released client can read what it serves.
     client: Option<Client>,
+    /// Path prefixes in the deploy repository: a deploy with config merges by itself when it
+    /// changes nothing else but the pin file.
+    #[serde(default)]
+    config_free: Vec<String>,
 }
 
 /// `[release.<name>.deploy.client]`.
@@ -160,6 +173,14 @@ impl Settings {
             problems.push(format!(
                 "[release.{name}.deploy]: the check of kind \"turn\" must come last in after: it is \
                  sent once the others hold"
+            ));
+        }
+        // `paths` takes both: here one would free every file, and the other exclude none.
+        let bad = |prefix: &String| prefix.is_empty() || prefix.starts_with('!');
+        if self.config_free.iter().any(bad) {
+            problems.push(format!(
+                "[release.{name}.deploy]: config_free takes path prefixes, such as \
+                 \"apps/example/\", none empty and none that starts with \"!\""
             ));
         }
         if let Some(client) = &self.client
@@ -345,8 +366,8 @@ impl Pinned {
         }
     }
 
-    /// The flight that puts it back after `back`, at `stage`.
-    fn flight(&self, s: &Settings, stage: Stage, back: Back) -> Flight {
+    /// The flight that puts it back after `back`, at `stage`, with `carried`.
+    fn flight(&self, s: &Settings, stage: Stage, back: Back, carried: Carried) -> Flight {
         let pins = self.pins();
         Flight {
             core: self.tag.clone(),
@@ -356,6 +377,9 @@ impl Pinned {
             lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
             stage,
             back: Some(back),
+            carried,
+            pull: None,
+            waits: None,
         }
     }
 }
@@ -464,9 +488,52 @@ struct Flight {
     /// The deploy whose live check failed, when this flight puts the previous release back.
     #[serde(default)]
     back: Option<Back>,
+    /// What its branch takes beside the pins: every action sends it.
+    #[serde(default)]
+    carried: Carried,
+    /// Its pull request, once one was seen open.
+    #[serde(default)]
+    pull: Option<u64>,
+    /// The wait for a person to merge it, until it merges.
+    #[serde(default)]
+    waits: Option<Waits>,
+}
+
+/// A pull request with a green render check that a person must merge.
+#[derive(Clone, Deserialize, Serialize)]
+struct Waits {
+    pull: u64,
+    /// What it changes that is neither the pin file nor in `config_free`.
+    files: Vec<String>,
+    /// Since when, in Unix seconds.
+    since: u64,
+}
+
+impl Waits {
+    fn told(&self, repository: &str) -> String {
+        format!(
+            "waiting for a person to merge pull request {} of {repository}: its render check \
+             passed, and it changes files not in config_free: {}",
+            self.pull,
+            self.files.join(", ")
+        )
+    }
 }
 
 impl Flight {
+    /// Its pull request's merge commit and when it merged, at whatever head; none when it did
+    /// not. An older pull request of the same branch is another deploy's.
+    fn merged(&self, pulls: &[Pull]) -> Option<(String, String)> {
+        let pull = pulls.iter().find(|p| Some(p.number) == self.pull)?;
+        Some((pull.merge_commit_sha.clone()?, pull.merged_at.clone()?))
+    }
+
+    /// Goes on to the live check of `merge`, with `spent` of its time gone.
+    fn live(&mut self, merge: String, since: u64, spent: Duration) {
+        self.waits = None;
+        self.stage = Stage::Live(Live::new(merge, since, spent));
+    }
+
     fn pins<'a>(&'a self, release: &super::Release) -> Pins<'a> {
         let core = self.core.strip_prefix(&release.tag_prefix);
         Pins {
@@ -716,6 +783,7 @@ enum Failure {
         action: Action,
         run: u64,
         conclusion: String,
+        carried: Carried,
     },
     NoPull {
         branch: String,
@@ -752,12 +820,14 @@ impl fmt::Display for Failure {
                 action,
                 run,
                 conclusion,
-            } => write!(f, "the {action} run {run} ended {conclusion}"),
+                carried,
+            } => write!(f, "the {action} run {run} ended {conclusion}{carried}"),
             Self::NoPull { branch } => write!(f, "no pull request is open from {branch}"),
             Self::Render { head, conclusion } => write!(
                 f,
                 "the render check on {head} ended {conclusion}; the release may need a config \
-                 change in the deploy repository"
+                 change in the deploy repository, whose branch a card names on a line `Deploy \
+                 config: <branch>`"
             ),
             Self::RenderLate { head } => write!(
                 f,
@@ -775,12 +845,19 @@ impl fmt::Display for Failure {
     }
 }
 
+/// Why nothing is opened yet.
+enum Hold {
+    /// No released client is known to read what the release serves.
+    Client(String),
+    /// The config the release's cards name is not all there.
+    Config(String),
+}
+
 /// Where a pass stopped.
 enum Step {
-    /// No released client is known to read what the release serves: nothing is opened.
     Held {
         tag: String,
-        why: String,
+        hold: Hold,
     },
     InFlight {
         run: u64,
@@ -807,6 +884,8 @@ enum Step {
     Render {
         head: String,
     },
+    /// Only a person merges the pull request.
+    Person(String),
     Waiting(Unmet),
     /// Argo CD or the forge gave no answer: the pass's time does not count. `others` are the
     /// other checks that do not hold.
@@ -841,11 +920,16 @@ enum Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Held { tag, why } => write!(
-                f,
-                "holding the deploy of {tag}, with nothing opened, until a released client can \
-                 read it: {why}"
-            ),
+            Self::Held { tag, hold } => {
+                write!(
+                    f,
+                    "holding the deploy of {tag}, with nothing opened, until "
+                )?;
+                match hold {
+                    Hold::Client(why) => write!(f, "a released client can read it: {why}"),
+                    Hold::Config(why) => write!(f, "the config its cards need is known: {why}"),
+                }
+            }
             Self::InFlight { run, branch } => write!(
                 f,
                 "deploy run {run} for {branch} is queued or running; waiting for it"
@@ -864,6 +948,7 @@ impl fmt::Display for Step {
             }
             Self::Running { action, run } => write!(f, "waiting for the {action} run {run}"),
             Self::Render { head } => write!(f, "waiting for the render check on {head}"),
+            Self::Person(what) => f.write_str(what),
             Self::Waiting(unmet) => write!(f, "waiting at {unmet}"),
             Self::Unanswered { check, saw, others } => {
                 write!(
@@ -940,11 +1025,17 @@ impl Step {
                 key: "silent",
                 what,
             },
-            // Each client release changes the reason, not the hold.
-            Self::Held { .. } => Stood::Step {
-                key: "held".to_owned(),
+            // Each client release, or branch pushed, changes the reason, not the hold.
+            Self::Held { hold, .. } => Stood::Step {
+                key: match hold {
+                    Hold::Client(_) => "held",
+                    Hold::Config(_) => "config",
+                }
+                .to_owned(),
                 what,
             },
+            // The report says it at once.
+            Self::Person(_) => Stood::Idle,
             _ => Stood::Step {
                 key: what.clone(),
                 what,
@@ -1179,6 +1270,7 @@ struct Contents {
 
 #[derive(Deserialize, Serialize)]
 struct Commit {
+    sha: String,
     parents: Vec<Parent>,
 }
 
@@ -1230,6 +1322,12 @@ impl Gh<'_> {
         let packed: String = contents.content.split_whitespace().collect();
         let bytes = STANDARD.decode(packed).map_err(|e| unread(&e))?;
         String::from_utf8(bytes).map(Some).map_err(|e| unread(&e))
+    }
+
+    /// The commit the tag `tag` comes to.
+    fn tagged(&self, tag: &str) -> Result<Commit, Unread> {
+        let tag = utf8_percent_encode(tag, PART);
+        self.api(&format!("repos/{}/commits/tags/{tag}", self.repo))
     }
 
     /// The first parent of `sha`: `main` before a pull request's merge.
@@ -1824,8 +1922,16 @@ impl Deployer {
                 at: Some(failed.at),
             })
         });
+        let waits = store.kept.flight.as_ref().and_then(|flight| {
+            let waits = flight.waits.as_ref()?;
+            Some(stuck::Waits {
+                what: waits.told(&s.repository),
+                since: waits.since,
+            })
+        });
         Some(Report {
             failed,
+            waits,
             stood,
             version,
         })
@@ -1857,10 +1963,19 @@ impl Deployer {
                 return Ok(None);
             }
             if let Some(why) = self.held(s, &source, store, core, newest.client)? {
-                let tag = core.clone();
-                return Ok(Some(Step::Held { tag, why }));
+                return Ok(Some(Step::Held {
+                    tag: core.clone(),
+                    hold: Hold::Client(why),
+                }));
             }
-            return start(release, s, &source, &gh, store, core, chart).map(Some);
+            return match config::collect(release, s, &source, &gh, core)? {
+                Ok(carried) => start(release, s, &source, &gh, store, core, chart, carried),
+                Err(why) => Ok(Step::Held {
+                    tag: core.clone(),
+                    hold: Hold::Config(why),
+                }),
+            }
+            .map(Some);
         };
         let tag = flight.core.clone();
         // Each stage either moves on, reading only, or stops the pass.
@@ -1878,32 +1993,46 @@ impl Deployer {
                         .iter()
                         .filter(|run| titled(run) == Some(wanted))
                         .max_by_key(|run| run.id);
-                    let Some(run) = run else {
-                        if now().saturating_sub(at) < UNSEEN.as_secs() {
+                    let failure = match run.map(|run| (run.id, run.ended())) {
+                        Some((_, Some("success"))) => None,
+                        Some((run, None)) => return Ok(Some(Step::Running { action, run })),
+                        Some((run, Some(conclusion))) => Some(Failure::Ended {
+                            action,
+                            run,
+                            conclusion: conclusion.to_owned(),
+                            carried: flight.carried.clone(),
+                        }),
+                        None if now().saturating_sub(at) < UNSEEN.as_secs() => {
                             return Ok(Some(Step::Unlisted { action, head }));
                         }
-                        let failure = Failure::Unseen { action, head };
-                        return store.fail(release, &tag, failure).map(Some);
+                        None => Some(Failure::Unseen {
+                            action,
+                            head: head.clone(),
+                        }),
                     };
-                    match run.ended() {
-                        None => {
-                            return Ok(Some(Step::Running {
-                                action,
-                                run: run.id,
-                            }));
-                        }
-                        Some("success") => {}
-                        Some(conclusion) => {
-                            let failure = Failure::Ended {
-                                action,
-                                run: run.id,
-                                conclusion: conclusion.to_owned(),
-                            };
+                    if let Some(failure) = failure {
+                        // A person can merge the pull request while a run for it is queued, and
+                        // then the run finds none open.
+                        let merged = match flight.pull {
+                            Some(_) => flight.merged(&gh.pulls(&flight.branch)?),
+                            None => None,
+                        };
+                        let Some((merge, merged_at)) = merged else {
                             return store.fail(release, &tag, failure).map(Some);
-                        }
+                        };
+                        tracing::info!(
+                            "cm run: deploy: {}: {failure}, and the pull request is merged",
+                            release.repository
+                        );
+                        let since = merged_since(&s.repository, &merged_at);
+                        flight.live(merge, since, self.watch.since_merge(since));
+                        store.keep(flight.clone())?;
+                        continue;
                     }
-                    flight.stage = match action {
-                        Action::Open | Action::Update => Stage::Pull { base, since: now() },
+                    match action {
+                        Action::Open | Action::Update => {
+                            flight.stage = Stage::Pull { base, since: now() };
+                        }
                         Action::Merge => {
                             // The pull request merged at the head the merge was made with.
                             let pulls = gh.pulls(&flight.branch)?;
@@ -1919,9 +2048,9 @@ impl Deployer {
                             };
                             let since = merged_since(&s.repository, merged_at);
                             // This look counts with the live check's own, below.
-                            Stage::Live(Live::new(merge, since, self.watch.since_merge(since)))
+                            flight.live(merge, since, self.watch.since_merge(since));
                         }
-                    };
+                    }
                     store.keep(flight.clone())?;
                 }
                 Stage::Pull { base, since } => {
@@ -1931,11 +2060,22 @@ impl Deployer {
                         .filter(|p| p.state == "open")
                         .max_by_key(|p| p.number);
                     let Some(pull) = open else {
+                        // A person merged it, or it is gone.
+                        if let Some((merge, merged_at)) = flight.merged(&pulls) {
+                            let since = merged_since(&s.repository, &merged_at);
+                            flight.live(merge, since, Duration::ZERO);
+                            store.keep(flight.clone())?;
+                            continue;
+                        }
                         let failure = Failure::NoPull {
                             branch: flight.branch.clone(),
                         };
                         return store.fail(release, &tag, failure).map(Some);
                     };
+                    if flight.pull != Some(pull.number) {
+                        flight.pull = Some(pull.number);
+                        store.keep(flight.clone())?;
+                    }
                     let head = pull.head.sha.clone();
                     let main = gh.main()?;
                     if main != base {
@@ -1973,6 +2113,31 @@ impl Deployer {
                             .then(|| r.conclusion.as_deref().unwrap_or("no conclusion"))
                     }) {
                         Some("success") => {
+                            // The workflow merges at `head` alone, so files read at a later one
+                            // merge nothing.
+                            let files = match flight.carried {
+                                Carried::Config(_) => {
+                                    gh.outside(pull.number, &s.file, &s.config_free)?
+                                }
+                                Carried::Nothing | Carried::Revert(_) => Vec::new(),
+                            };
+                            if !files.is_empty() {
+                                let waits = match flight.waits.take() {
+                                    Some(was) if was.pull == pull.number && was.files == files => {
+                                        was
+                                    }
+                                    _ => Waits {
+                                        pull: pull.number,
+                                        files,
+                                        since: now(),
+                                    },
+                                };
+                                let told = waits.told(&s.repository);
+                                flight.waits = Some(waits);
+                                store.keep(flight)?;
+                                return Ok(Some(Step::Person(told)));
+                            }
+                            flight.waits = None;
                             return dispatch(
                                 release,
                                 s,
@@ -1992,7 +2157,10 @@ impl Deployer {
                             };
                             return store.fail(release, &tag, failure).map(Some);
                         }
-                        None if now().saturating_sub(since) >= DEADLINE.as_secs() => {
+                        // Run again while a person is waited for, it is not late.
+                        None if flight.waits.is_none()
+                            && now().saturating_sub(since) >= DEADLINE.as_secs() =>
+                        {
                             let failure = Failure::RenderLate { head };
                             return store.fail(release, &tag, failure).map(Some);
                         }
@@ -2527,7 +2695,8 @@ fn keep(store: &mut Store<'_>, flight: &mut Flight, live: &Live) -> Result<(), U
 }
 
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
-/// dispatches `open` at `main`'s head.
+/// dispatches `open` at `main`'s head, with `carried`.
+#[allow(clippy::too_many_arguments)]
 fn start(
     release: &super::Release,
     s: &Settings,
@@ -2536,6 +2705,7 @@ fn start(
     store: &mut Store<'_>,
     core: &str,
     chart: Option<&str>,
+    carried: Carried,
 ) -> Result<Step, Problem> {
     let pins = Pins {
         core: core.strip_prefix(&release.tag_prefix).unwrap_or(core),
@@ -2570,6 +2740,9 @@ fn start(
             at: now(),
         },
         back: None,
+        carried,
+        pull: None,
+        waits: None,
     };
     dispatch(
         release,
@@ -2584,7 +2757,8 @@ fn start(
 }
 
 /// After the live check of `flight` failed as `back` says: puts back the release whose pin
-/// lines the merge replaced, by dispatching `open` of it with `rollback` set at `main`'s head.
+/// lines the merge replaced, by dispatching `open` of it with `rollback` set at `main`'s head,
+/// and with `revert` set to the merge when it brought config too.
 /// Opens nothing when `main` no longer pins the failed release, and checks the release it pins
 /// instead; nor when the two releases do not declare the same store schema, or the replaced
 /// lines do not read as a release, and the failed release stays up. Reads only until the one
@@ -2656,7 +2830,8 @@ fn roll_back(
         base: main.clone(),
         at: now(),
     };
-    let rollback = previous.flight(s, opened, back);
+    let carried = flight.carried.back(&back.merge);
+    let rollback = previous.flight(s, opened, back, carried);
     dispatch(
         release,
         s,
@@ -2697,7 +2872,7 @@ fn found(
     };
     let tag = found.tag.clone();
     let live = Stage::Live(Live::new(main.clone(), now(), Duration::ZERO));
-    store.keep(found.flight(s, live, back))?;
+    store.keep(found.flight(s, live, back, Carried::Nothing))?;
     Ok(Step::Found { main, tag })
 }
 
@@ -2840,8 +3015,9 @@ fn dispatch(
     } else {
         "false"
     };
+    let carried = flight.carried.input();
     store.keep(flight)?;
-    let inputs = [
+    let mut inputs = vec![
         ("action", action.as_str()),
         ("file", s.file.as_str()),
         ("branch", branch.as_str()),
@@ -2849,6 +3025,9 @@ fn dispatch(
         ("expected_head", head.as_str()),
         ("rollback", rollback),
     ];
+    if let Some((name, value)) = &carried {
+        inputs.push((name, value));
+    }
     let Err(failed) = gh.dispatch(&s.workflow, &inputs) else {
         return Ok(Step::Dispatched {
             action,
