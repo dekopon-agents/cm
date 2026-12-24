@@ -2757,6 +2757,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
     let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker).await?;
+    // Before the start is recorded: at the push, the build would already be spent. The loop
+    // looked for its own workers. The clone may not exist yet.
+    if !loop_worker {
+        crate::git::resets_push_urls(Path::new("."))?;
+    }
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?

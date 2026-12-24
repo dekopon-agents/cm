@@ -2609,6 +2609,38 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
     }
 }
 
+/// A Git too old to push a pull-request card is refused before the build, not after it.
+#[test]
+fn manual_work_on_git_older_than_2_46_records_no_start_and_no_claim() {
+    for (version, enough) in [("2.43.0", false), ("2.46.0", true)] {
+        for args in MANUAL_ARGS {
+            let op = Operator::new(false, FILES);
+            let api = work_api(op.claim());
+            tool(
+                &op.path("bin"),
+                "git",
+                &format!(
+                    r#"for last; do :; done
+[ "$last" = --version ] && {{ echo 'git version {version}'; exit 0; }}
+PATH="${{PATH#*:}}" exec git "$@""#
+                ),
+            );
+            let out = op.work(&api).args(args).output().unwrap();
+            let err = text(&out).1;
+            assert_eq!(out.status.success(), enough, "{version} {args:?}: {err}");
+            if enough {
+                let seen = api.workflow();
+                assert!(seen.last().unwrap().path.ends_with("/asks"), "{args:?}");
+            } else {
+                let refusal = "a pull-request card's push needs Git 2.46 or newer, and this is \"git version 2.43.0\"";
+                assert!(err.contains(refusal), "{args:?}: {err}");
+                assert!(api.requests().is_empty(), "{args:?}");
+                assert!(!op.path(TREES).exists(), "{args:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn kitless_work_creates_an_unpinned_branch_at_fetched_main() {
     for lane in ["person", "script"] {

@@ -102,6 +102,7 @@ pub(super) async fn run(
     } = &inputs;
     let (every, key) = (*every, key.as_path());
     CardFiles::beside(lanes)?;
+    git::resets_push_urls(Path::new("."))?;
     let dir = setup::state_dir(epoch)?;
     let (mut scope, refreshes) = match work {
         super::Work::Standing { refresh_from_brew } => (Scope::Standing, refresh_from_brew),
@@ -385,6 +386,9 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
         .map_err(|error| problems.push(format!("lanes: {error}")))
         .ok();
     if let Err(error) = CardFiles::beside(lanes) {
+        problems.push(error.to_string());
+    }
+    if let Err(error) = git::resets_push_urls(Path::new(".")) {
         problems.push(error.to_string());
     }
     match read_settings(settings) {

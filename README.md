@@ -352,6 +352,9 @@ cm --epoch demo work --lane build --card A
 If any of the lane's engines has no command or login in the settings, `cm work` names its harness
 and starts nothing. A command given after `--` still runs.
 
+`cm work` needs Git 2.46 or newer, which a pull-request card's push relies on. With an older one
+it ends before it records a start or claims, and so do `cm run --loop` and `cm motorcade`.
+
 To retry a recorded launch, use the command printed when cm began
 recording the start.
 
