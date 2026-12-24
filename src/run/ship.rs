@@ -427,8 +427,8 @@ pub(super) async fn run(
     if gate == Gate::Check {
         return pass.run().await;
     }
-    match pass.granted(target).await {
-        Ok(Some(workflows)) => pass.direct(&workflows, landings.wait_minutes).await,
+    match pass.granted().await {
+        Ok(Some(workflows)) => pass.direct(workflows, landings.wait_minutes).await,
         Ok(None) => pass.run().await,
         Err(halt) => Pass::ended(Err(halt)),
     }
@@ -511,12 +511,17 @@ impl<'a> Pass<'a> {
         Self::ended(end)
     }
 
-    /// The workflows a direct landing waits for, when main grants one; `None` for the queue.
-    async fn granted(&self, target: &types::Target) -> Result<Option<Vec<String>>, Halt> {
+    /// Which way this pass ships, by main's tip now: [`Self::grant`] of it.
+    async fn granted(&self) -> Result<Option<Vec<String>>, Halt> {
         let tip =
             |f: &Forge<'_>| git::main_tip(f.dir).map_err(|error| Failed::Other(error.to_string()));
-        let main = self.patient(tip).await?;
-        match direct_grant(self.forge.dir, target, &main) {
+        self.grant(&self.patient(tip).await?)
+    }
+
+    /// The workflows a direct landing on `main` waits for, when that commit grants one; `None`
+    /// for the queue.
+    fn grant(&self, main: &Oid) -> Result<Option<Vec<String>>, Halt> {
+        match direct_grant(self.forge.dir, &self.forge.repo, main) {
             Ok(workflows) => Ok(Some(workflows)),
             Err(Error::DirectGrant {
                 why: GrantProblem::Missing,

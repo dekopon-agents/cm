@@ -657,13 +657,9 @@ fn direct_target(file: &ClaimFile) -> Result<&types::Target, Error> {
 
 /// Read the grant from the fetched commit's root, before trusting the worktree or its changes:
 /// the workflows it names.
-pub(crate) fn direct_grant(
-    dir: &Path,
-    target: &types::Target,
-    main: &Oid,
-) -> Result<Vec<String>, Error> {
+pub(crate) fn direct_grant(dir: &Path, repository: &str, main: &Oid) -> Result<Vec<String>, Error> {
     let refusal = |why| Error::DirectGrant {
-        repository: target.repository.clone(),
+        repository: repository.to_owned(),
         why,
     };
     let unreadable = |error| refusal(GrantProblem::Read(Box::new(error)));
@@ -689,7 +685,7 @@ pub(crate) fn direct_grant(
     .map_err(unreadable)?;
     let grant: DirectGrant =
         toml::from_slice(&text).map_err(|error| refusal(GrantProblem::Invalid(Box::new(error))))?;
-    if grant.repository != target.repository {
+    if grant.repository != repository {
         return Err(refusal(GrantProblem::OtherRepository(grant.repository)));
     }
     Ok(grant.workflows)
@@ -703,7 +699,7 @@ fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Preparation> 
         Preparation::Verify
     };
     let main = main.and_then(|main| {
-        direct_grant(dir, target, &main)?;
+        direct_grant(dir, &target.repository, &main)?;
         Ok(main)
     });
     let pull = target.pull.map(|pull| Error::DirectPull {
@@ -1516,7 +1512,7 @@ async fn take(
                 let fresh = if manual {
                     Some(direct_setup(dir, target)?)
                 } else {
-                    direct_grant(dir, target, &main).map_err(Preparation::Verify)?;
+                    direct_grant(dir, &target.repository, &main).map_err(Preparation::Verify)?;
                     None
                 };
                 let base = if !already_laid
@@ -1985,7 +1981,7 @@ fn push_to_main(
                 finishing(dir, file, &head, args)
             )).into());
         }
-        direct_grant(dir, direct_target(file)?, &tip)?;
+        direct_grant(dir, &direct_target(file)?.repository, &tip)?;
         git(
             dir,
             &[

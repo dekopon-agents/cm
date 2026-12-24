@@ -22,10 +22,10 @@ use serde_json::{Value, json};
 /// sets, so a call reads as `api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f
 /// id=PR_7 ...` and an enqueue that drops `expectedHeadOid` is a call no rule names. Each
 /// call's answers are given in turn, the last again. A rule ending in `*` names every call that
-/// starts with what comes before it. Every call goes to `log`, and one no rule names to
+/// starts with what comes before it. An answer's `sh` runs before it is given. Every call goes to `log`, and one no rule names to
 /// `refused` as well.
 const GH: &str = r#"#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, subprocess, sys
 d = os.environ["GH_STANDIN"]
 def named(a):
     m = re.match(r"query=\s*(?:query|mutation)\s+(\w+)", a, re.S)
@@ -42,6 +42,8 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
+        if "sh" in a:
+            subprocess.run(["sh", "-ec", a["sh"]], check=True)
         if "requiredStatusCheckContexts" in a.get("out", ""):
             query = "".join(sys.argv[4].split())
             assert "baseRef{branchProtectionRule{requiredStatusCheckContexts}refUpdateRule{requiredStatusCheckContexts}}" in query
@@ -4233,6 +4235,27 @@ fn grant_on(w: &World, parent: &str, grant: &str) -> String {
     sh(c, &["rev-parse", "HEAD"])
 }
 
+/// The script that commits `grant` to origin's main, or the file's removal, as someone else.
+fn regrant(origin: &Path, grant: Option<&str>) -> String {
+    let file = DIRECT_GRANT.0;
+    let change = match grant {
+        Some(grant) => format!("cat > {file} <<'END'\n{grant}\nEND\ngit add {file}"),
+        None => format!("git rm -q {file}"),
+    };
+    format!(
+        "at=$(mktemp -d)\ngit clone -q -b main '{}' \"$at\"\ncd \"$at\"\n{change}\n\
+         git -c user.name=t -c user.email=t@example.invalid commit -qm 'another grant'\n\
+         git push -q origin HEAD:main\nrm -rf \"$at\"\n",
+        origin.display()
+    )
+}
+
+/// `answer`, given once `script` has run.
+fn after(script: String, mut answer: Value) -> Value {
+    answer["sh"] = json!(script);
+    answer
+}
+
 /// Settings that bound a direct landing's wait, and name no repository.
 fn direct_settings(w: &World) -> String {
     let path = w.path("settings.toml");
@@ -4725,12 +4748,111 @@ fn a_pull_request_that_will_not_close_is_asked_about_not_accepted() {
 fn a_grant_that_names_no_workflows_waits_for_none() {
     let (w, origin, before) = granting(DIRECT_GRANT.1);
     let mut calls = landing_calls(&w.r);
-    calls[1] = (RUNS, vec![listed(&[(1, "cm API", "in_progress", "")])]);
+    calls[1] = (RUNS, vec![refused(1, "HTTP 502: bad gateway")]);
     let s = direct(&w, &[], &calls, |_| {});
     let landed = main_of(&origin);
     s.accepted(&landed);
     proves(&origin, &landed, &before, &w.r);
-    assert_eq!(w.count(&runs_on(&landed)), 1, "{:?}", w.log("log"));
+    assert_eq!(w.count(&runs_on(&landed)), 0, "{:?}", w.log("log"));
+}
+
+/// The grant read at the start is gone, or names another repository, by the time the pull
+/// request is read: main as it is then lands nothing.
+#[test]
+fn a_grant_revoked_before_the_push_lands_nothing() {
+    for grant in [None, Some("repository = 'o/other'")] {
+        let (w, origin, before) = direct_world();
+        let read = after(regrant(&origin, grant), ok(pr(&w.r)));
+        let mut calls = landing_calls(&w.r);
+        calls[0] = (READ, vec![read]);
+        let s = direct(&w, &[], &calls, |_| {});
+        match grant {
+            None => s.released("no longer holds .cm-direct.toml, so nothing landed"),
+            Some(_) => s.asked("has a .cm-direct.toml that names \"o/other\""),
+        }
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        let main = main_of(&origin);
+        assert_eq!(sh(&origin, &["rev-parse", &format!("{main}^")]), before);
+        assert_eq!(w.log("log"), [READ]);
+    }
+}
+
+/// The first push loses the race to the commit that revokes the grant.
+#[test]
+fn a_grant_revoked_between_a_landing_s_two_pushes_lands_nothing() {
+    let (w, origin, before) = direct_world();
+    let revoked = grant_on(&w, &before, "repository = 'o/other'\n");
+    sh(&origin, &["update-ref", "refs/heads/main", &before]);
+    let s = direct(&w, &[], &landing_calls(&w.r), |api| {
+        api.moves = Some((origin.clone(), revoked.clone()));
+    });
+    s.asked("has a .cm-direct.toml that names \"o/other\"");
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    assert_eq!(main_of(&origin), revoked);
+    assert_eq!(w.log("log"), [READ]);
+}
+
+#[test]
+fn a_landing_waits_for_the_workflows_its_own_parent_names() {
+    let (w, origin, _) = direct_world();
+    let other = regrant(&origin, Some("repository = 'o/r'\nworkflows = ['later']"));
+    let mut calls = landing_calls(&w.r);
+    calls[0] = (READ, vec![after(other, ok(pr(&w.r))), ok(pr(&w.r))]);
+    let runs = listed(&[
+        (1, "cm API", "in_progress", ""),
+        (3, "later", "completed", "success"),
+    ]);
+    calls[1] = (RUNS, vec![runs]);
+    let s = direct(&w, &[], &calls, |_| {});
+    s.accepted(&main_of(&origin));
+    assert!(
+        s.notes[1].contains("; later: run 3 success; "),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// A red run's revert needs main's grant as the landing did. Once main grants it again, the
+/// next pass reverts.
+#[test]
+fn a_grant_revoked_during_the_runs_reverts_nothing_and_asks() {
+    for (grant, says) in [
+        (None, "has no file .cm-direct.toml"),
+        (
+            Some("repository = 'o/other'"),
+            "has a .cm-direct.toml that names \"o/other\"",
+        ),
+    ] {
+        let (w, origin, before) = direct_world();
+        let red = listed(&[(555, "cm API", "completed", "failure")]);
+        let runs = after(regrant(&origin, grant), red.clone());
+        let read = (READ, vec![ok(pr(&w.r))]);
+        let s = direct(&w, &[], &[read.clone(), (RUNS, vec![runs])], |_| {});
+        let revoked = main_of(&origin);
+        let landed = sh(&origin, &["rev-parse", &format!("{revoked}^")]);
+        proves(&origin, &landed, &before, &w.r);
+        s.asked(&format!(
+            "run 555 of cm API on {landed} ended failure, and nothing was reverted: o/r does not grant direct commits: origin/main {says}"
+        ));
+        assert_eq!(s.notes, [landing(&w.r, &landed, &before)]);
+
+        let restored = grant_on(&w, &fetched(&w, &revoked), GRANT);
+        let again = direct(&w, &s.notes, &[read, (RUNS, vec![red])], |_| {});
+        let revert = main_of(&origin);
+        assert_eq!(sh(&origin, &["rev-parse", &format!("{revert}^")]), restored);
+        again.finding(
+            "conflict",
+            &format!(
+                "the merge with the base fails checks: run 555 of cm API on {landed} ended failure; reverted as {revert}"
+            ),
+        );
+    }
+}
+
+/// `commit` of origin's main, brought into the checkout.
+fn fetched(w: &World, commit: &str) -> String {
+    sh(&w.checkout, &["fetch", "-q", "origin", "main"]);
+    commit.to_owned()
 }
 
 /// The same repository and settings as the direct landings, without the file on main.

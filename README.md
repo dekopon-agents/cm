@@ -669,15 +669,18 @@ force to origin's one URL (once more if main moved), and waits for the named wor
 runs on that commit, up to `direct_wait_minutes` under `[lanes.ship]` (default 45). With
 no `workflows` it waits for none. Without the file, ship uses the merge queue. A file
 that cm can't parse, or that names another repository, stops the ship with a question
-that says which. cm refuses settings that still have `direct` or `workflows`, naming
-each line to delete. An older cm refuses a `.cm-direct.toml` with `workflows`, so
-upgrade cm before adding it. A pull request based on another branch lands nothing. A
-workflow with no run after five minutes counts as passed, since its path filters matched
-nothing. When the runs pass and the forge's own main holds the commit, the pull request
-is closed with a comment naming it. A red run lands a revert as a new commit and ends
-the gate in `conflict`, naming the run and the revert, as a queue's failed checks do; a
-cancelled run asks instead. Each commit is noted on the ship card before its push, so a
-rerun after a crash never lands twice.
+that says which. Ship reads the file again before each push, on the commit it pushes
+onto, and waits for the workflows named there: if the file has gone, nothing lands and
+the next pass takes the queue, and a revert whose main no longer grants it asks instead.
+cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
+An older cm refuses a `.cm-direct.toml` with `workflows`, so upgrade cm before adding
+it. A pull request based on another branch lands nothing. A workflow with no run after
+five minutes counts as passed, since its path filters matched nothing. When the runs
+pass and the forge's own main holds the commit, the pull request is closed with a
+comment naming it. A red run lands a revert as a new commit and ends the gate in
+`conflict`, naming the run and the revert, as a queue's failed checks do; a cancelled
+run asks instead. Each commit is noted on the ship card before its push, so a rerun
+after a crash never lands twice.
 `cm run --once --settings <file>` reads `[lanes.ship]` too.
 Ships use no model or usage gauge. The `logs` path can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
