@@ -5,14 +5,15 @@
 //! or went unanswered, and the deadline's last read all go through it. Before each forge write
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
-//! A repository the settings name direct has no queue: `direct` lands it by a commit of its own.
+//! A repository whose main holds a direct grant needs no queue: `direct` lands it by a commit of
+//! its own.
 //! A check gate, which comes before any review, is judged here too: the same required checks at
 //! the submitted head, the same one re-run and the same wait, and nothing armed or merged.
 
 mod direct;
 mod machine;
 
-pub(crate) use direct::Directs;
+pub(crate) use direct::Landings;
 pub(super) use direct::merged;
 pub(crate) use direct::{Merged, commit_tree, merged_with};
 pub(crate) use machine::machine_wait;
@@ -23,13 +24,13 @@ use std::time::{Duration, Instant};
 
 use super::forge::{self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
-use crate::error::Error;
+use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{self, Oid};
 use crate::id::Id;
 use crate::origins::Origins;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
-use crate::work::Held;
+use crate::work::{Held, direct_grant};
 use crate::worktree;
 
 /// How a pass ends: its report, a give-back, or cancellation without a report.
@@ -375,7 +376,7 @@ pub(super) async fn run(
     claimed: &types::ClaimReplyClaimed,
     source: Source<'_>,
     status: Option<&Path>,
-    directs: &Directs,
+    landings: &Landings,
 ) -> Result<End, Error> {
     let gate = match claimed.card_kind {
         types::CardKind::Ship => Gate::Ship,
@@ -408,7 +409,7 @@ pub(super) async fn run(
         Ok(named) => named,
         Err(why) => return Ok(End::Release(why)),
     };
-    let summary = directs
+    let summary = landings
         .summaries
         .get(&named.repo.to_ascii_lowercase())
         .map(String::as_str);
@@ -423,10 +424,13 @@ pub(super) async fn run(
         return Ok(End::Release(why));
     }
     // Only a ship lands: a check reads the pull request's checks, whatever way it ships.
-    let workflows = directs.workflows(&pass.forge.repo);
-    match workflows.filter(|_| gate == Gate::Ship) {
-        Some(workflows) => pass.direct(workflows, directs.wait_minutes).await,
-        None => pass.run().await,
+    if gate == Gate::Check {
+        return pass.run().await;
+    }
+    match pass.granted(target).await {
+        Ok(Some(workflows)) => pass.direct(&workflows, landings.wait_minutes).await,
+        Ok(None) => pass.run().await,
+        Err(halt) => Pass::ended(Err(halt)),
     }
 }
 
@@ -505,6 +509,30 @@ impl<'a> Pass<'a> {
             Err(halt) => Err(halt),
         };
         Self::ended(end)
+    }
+
+    /// The workflows a direct landing waits for, when main grants one; `None` for the queue.
+    async fn granted(&self, target: &types::Target) -> Result<Option<Vec<String>>, Halt> {
+        let tip =
+            |f: &Forge<'_>| git::main_tip(f.dir).map_err(|error| Failed::Other(error.to_string()));
+        let main = self.patient(tip).await?;
+        match direct_grant(self.forge.dir, target, &main) {
+            Ok(workflows) => Ok(Some(workflows)),
+            Err(Error::DirectGrant {
+                why: GrantProblem::Missing,
+                ..
+            }) => Ok(None),
+            // Another pass would read the same file, so a person decides.
+            Err(
+                error @ Error::DirectGrant {
+                    why: GrantProblem::Invalid(_) | GrantProblem::OtherRepository(_),
+                    ..
+                },
+            ) => Err(Halt::Out(format!(
+                "{error}. Correct that file, or delete it to ship through the merge queue"
+            ))),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn ended(end: Result<End, Halt>) -> Result<End, Error> {
@@ -786,7 +814,7 @@ impl<'a> Pass<'a> {
         }
         if !pull.is_merge_queue_enabled {
             return Next::End(End::NoQueue(format!(
-                "the base branch {} has no merge queue, and 0.1.0 ships only through one",
+                "the base branch {} has no merge queue, and main has no {DIRECT_GRANT} to land without one",
                 pull.base_ref_name
             )));
         }

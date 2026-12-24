@@ -643,6 +643,9 @@ pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
 #[serde(deny_unknown_fields)]
 struct DirectGrant {
     repository: String,
+    /// The workflows whose runs a direct ship waits for.
+    #[serde(default)]
+    workflows: Vec<String>,
 }
 
 fn direct_target(file: &ClaimFile) -> Result<&types::Target, Error> {
@@ -652,8 +655,13 @@ fn direct_target(file: &ClaimFile) -> Result<&types::Target, Error> {
     })
 }
 
-/// Read the grant from the fetched commit's root, before trusting the worktree or its changes.
-fn direct_grant(dir: &Path, target: &types::Target, main: &Oid) -> Result<(), Error> {
+/// Read the grant from the fetched commit's root, before trusting the worktree or its changes:
+/// the workflows it names.
+pub(crate) fn direct_grant(
+    dir: &Path,
+    target: &types::Target,
+    main: &Oid,
+) -> Result<Vec<String>, Error> {
     let refusal = |why| Error::DirectGrant {
         repository: target.repository.clone(),
         why,
@@ -684,7 +692,7 @@ fn direct_grant(dir: &Path, target: &types::Target, main: &Oid) -> Result<(), Er
     if grant.repository != target.repository {
         return Err(refusal(GrantProblem::OtherRepository(grant.repository)));
     }
-    Ok(())
+    Ok(grant.workflows)
 }
 
 fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Preparation> {

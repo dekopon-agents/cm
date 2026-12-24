@@ -2262,13 +2262,20 @@ fn a_merge_this_script_never_armed_is_an_ask() {
     ship(&w, &[], &c).asked("no arming note");
 }
 
-/// S7.4: a fetch that fails is a merge that cannot be read yet, not one that differs.
+/// S7.4: a fetch that fails is a merge that cannot be read yet, not one that differs, nor a
+/// main that grants nothing.
 #[test]
 fn a_fetch_that_fails_once_is_read_again() {
+    for what in ["refs/pull/7/head", "refs/heads/main"] {
+        a_failed_fetch_is_made_again(what);
+    }
+}
+
+fn a_failed_fetch_is_made_again(what: &str) {
     let w = world();
     let git = sh(&w.checkout, &["--exec-path"]);
     let flaky = format!(
-        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = fetch ] && f=1; done\nif [ -n \"$f\" ] && [ ! -e \"{0}\" ]; then : > \"{0}\"; echo 'fatal: unable to access origin' >&2; exit 128; fi\nexec \"{1}/git\" \"$@\"\n",
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *{what}*) f=1 ;; esac; done\nif [ -n \"$f\" ] && [ ! -e \"{0}\" ]; then : > \"{0}\"; echo 'fatal: unable to access origin' >&2; exit 128; fi\nexec \"{1}/git\" \"$@\"\n",
         w.path("fetched-once").display(),
         git
     );
@@ -4198,26 +4205,38 @@ fn runs_on(landed: &str) -> String {
     )
 }
 
+/// Lands `o/r` directly, waiting for `cm API` and `cm API model`.
+const GRANT: &str = "repository = 'o/r'\nworkflows = ['cm API', 'cm API model']\n";
+
 /// The world with origin's main put back to before the card's squash, so main lacks `R`'s
-/// changes: its tip, returned, changed b.txt since `R`'s base.
+/// changes: its tip, returned, changed b.txt since `R`'s base and holds [`GRANT`].
 fn direct_world() -> (World, PathBuf, String) {
+    granting(GRANT)
+}
+
+fn granting(grant: &str) -> (World, PathBuf, String) {
     let w = world();
     let origin = w.path("forge/o/r.git");
-    let before = sh(&origin, &["rev-parse", &format!("{}^", w.merge)]);
-    sh(&origin, &["update-ref", "refs/heads/main", &before]);
+    let before = grant_on(&w, &format!("{}^", w.merge), grant);
     (w, origin, before)
 }
 
-/// Settings that land `repository` directly, waiting for `cm API` and `cm API model`.
-fn direct_settings(w: &World, repository: &str) -> String {
+/// Origin's main made one commit on `parent` that writes `.cm-direct.toml`.
+fn grant_on(w: &World, parent: &str, grant: &str) -> String {
+    let c = &w.checkout;
+    sh(c, &["checkout", "-q", "--detach", parent]);
+    std::fs::write(c.join(DIRECT_GRANT.0), grant).unwrap();
+    sh(c, &["add", DIRECT_GRANT.0]);
+    let ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    sh(c, &[&ident[..], &["commit", "-qm", "the grant"]].concat());
+    sh(c, &["push", "-qf", "origin", "HEAD:refs/heads/main"]);
+    sh(c, &["rev-parse", "HEAD"])
+}
+
+/// Settings that bound a direct landing's wait, and name no repository.
+fn direct_settings(w: &World) -> String {
     let path = w.path("settings.toml");
-    std::fs::write(
-        &path,
-        format!(
-            "[lanes.ship]\ndirect_wait_minutes = 10\n\n[lanes.ship.repositories.\"{repository}\"]\ndirect = true\nworkflows = [\"cm API\", \"cm API model\"]\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&path, "[lanes.ship]\ndirect_wait_minutes = 10\n").unwrap();
     path.to_str().unwrap().to_owned()
 }
 
@@ -4227,7 +4246,7 @@ fn direct(
     calls: &[(&str, Vec<Value>)],
     change: impl FnOnce(&mut Api),
 ) -> Shipped {
-    let settings = direct_settings(w, "o/r");
+    let settings = direct_settings(w);
     ship_args(w, notes, calls, change, &["--settings", &settings])
 }
 
@@ -4299,10 +4318,11 @@ fn on_main(w: &World, parent: &str, file: &str, text: &str) -> String {
     made
 }
 
+/// The file on main is all it takes: no settings, and the wait is its default.
 #[test]
 fn a_direct_landing_whose_runs_pass_ships_one_commit_on_main() {
     let (w, origin, before) = direct_world();
-    let s = direct(
+    let s = ship_with(
         &w,
         &[],
         &[
@@ -4702,16 +4722,45 @@ fn a_pull_request_that_will_not_close_is_asked_about_not_accepted() {
 }
 
 #[test]
-fn a_repository_the_settings_do_not_name_direct_ships_through_the_queue() {
+fn a_grant_that_names_no_workflows_waits_for_none() {
+    let (w, origin, before) = granting(DIRECT_GRANT.1);
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (RUNS, vec![listed(&[(1, "cm API", "in_progress", "")])]);
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &before, &w.r);
+    assert_eq!(w.count(&runs_on(&landed)), 1, "{:?}", w.log("log"));
+}
+
+/// The same repository and settings as the direct landings, without the file on main.
+#[test]
+fn a_repository_whose_main_holds_no_grant_ships_through_the_queue() {
     let w = world();
-    let settings = direct_settings(&w, "o/other");
-    let s = ship_args(
-        &w,
-        &[],
-        &calls(&arms(&w, 2)),
-        |_| {},
-        &["--settings", &settings],
-    );
+    let s = direct(&w, &[], &calls(&arms(&w, 2)), |_| {});
     s.accepted(&w.merge);
     assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+}
+
+/// Neither way: nothing lands, nothing is enqueued, and the forge is not even read.
+#[test]
+fn a_grant_that_is_wrong_stops_the_ship_and_says_why() {
+    for (grant, why) in [
+        ("repository = 'o/other'\n", "that names \"o/other\""),
+        ("repository = [\n", "that cm cannot parse: "),
+        (
+            "repository = 'o/r'\nworkflows = 'cm API'\n",
+            "that cm cannot parse: invalid type: string ",
+        ),
+    ] {
+        let (w, origin, before) = granting(grant);
+        let s = direct(&w, &[], &[], |_| {});
+        s.asked(&format!(
+            "o/r does not grant direct commits: origin/main has a .cm-direct.toml {why}"
+        ));
+        s.asked(". Correct that file, or delete it to ship through the merge queue");
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert_eq!(main_of(&origin), before);
+        assert!(w.log("log").is_empty(), "{:?}", w.log("log"));
+    }
 }

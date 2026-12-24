@@ -1777,6 +1777,29 @@ fn a_malformed_direct_grant_gives_the_claim_back_before_checkout() {
     refuse_direct_grant("repository = 'o/r'\nextra = true\n", "cannot parse");
 }
 
+#[test]
+fn a_direct_grant_that_names_workflows_lets_a_worker_commit_to_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let grant = "repository = 'o/r'\nworkflows = ['CI']\n";
+    let files = [FILES, &[(DIRECT_GRANT.0, grant)]].concat();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", &files);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = forge(dir.path(), "exit 99");
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        MARK_AND_SUBMIT,
+        &[],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let pushed = origin_main(&work);
+    assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), base);
+    assert_eq!(results(&api)[0].json()["revision"]["commit"], pushed);
+}
+
 fn refuse_direct_grant(grant: &str, why: &str) {
     let dir = tempfile::tempdir().unwrap();
     let files = [FILES, &[(DIRECT_GRANT.0, grant)]].concat();
