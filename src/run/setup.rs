@@ -102,17 +102,6 @@ impl History {
 
     /// Keep the locations readable by a one-off pass and across settings changes.
     pub(super) fn register(&self, lane: &str, logs: &Path) -> Result<(), Error> {
-        // The same folder under another spelling of the settings' path. Registered twice, its
-        // logs would each be locked twice, and no worker would ever seem to have ended.
-        if let Ok(folder) = logs.canonicalize() {
-            let known = self.directories(lane)?;
-            if known
-                .iter()
-                .any(|known| known.canonicalize().is_ok_and(|known| known == folder))
-            {
-                return Ok(());
-            }
-        }
         let dirs = self.lane_dirs(lane)?;
         let target = std::path::absolute(logs).map_err(|e| Error::io(logs, e))?;
         fs::create_dir_all(&dirs).map_err(|e| Error::io(&dirs, e))?;
@@ -129,6 +118,8 @@ impl History {
         Ok(self.root.join("setup-logs").join(lane.as_str()))
     }
 
+    /// The lane's registered folders, each once, however many paths it was registered by. Its
+    /// logs would otherwise be locked twice, and no worker would ever seem to have ended.
     fn directories(&self, lane: &str) -> Result<Vec<PathBuf>, Error> {
         let dirs = self.lane_dirs(lane)?;
         let entries = match fs::read_dir(&dirs) {
@@ -136,13 +127,18 @@ impl History {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(Error::io(&dirs, error)),
         };
-        entries
-            .map(|entry| {
-                entry
-                    .map(|entry| entry.path())
-                    .map_err(|e| Error::io(&dirs, e))
-            })
-            .collect()
+        let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
+        for entry in entries {
+            let dir = entry.map_err(|e| Error::io(&dirs, e))?.path();
+            // One that can't be resolved stays: whatever is wrong shows when a log is read.
+            if dir
+                .canonicalize()
+                .map_or(true, |folder| seen.insert(folder))
+            {
+                found.push(dir);
+            }
+        }
+        Ok(found)
     }
 
     pub(super) fn recover(&mut self, events: &[Logged]) {
@@ -840,14 +836,16 @@ mod tests {
     fn a_folder_registered_under_two_paths_is_locked_once() {
         let dir = tempfile::tempdir().unwrap();
         let (real, link) = (dir.path().join("real"), dir.path().join("link"));
-        fs::create_dir_all(real.join("logs/build")).unwrap();
+        fs::create_dir(&real).unwrap();
         symlink(&real, &link).unwrap();
         let history = history(&dir.path().join("state"));
-        let launch: Id = "launch-1".parse().unwrap();
-        fs::write(log_path(&real.join("logs/build"), &launch), "log").unwrap();
+        // Before the lane's first launch makes the folder.
         for root in [&real, &link] {
             history.register("build", &root.join("logs/build")).unwrap();
         }
+        let launch: Id = "launch-1".parse().unwrap();
+        fs::create_dir_all(real.join("logs/build")).unwrap();
+        fs::write(log_path(&real.join("logs/build"), &launch), "log").unwrap();
         assert_eq!(history.directories("build").unwrap().len(), 1);
         assert_eq!(history.lock_logs("build", &launch).unwrap().len(), 1);
     }

@@ -112,7 +112,7 @@ pub(super) async fn run(
     let mut starting = true;
     let mut waiting = named::Waiting::default();
     let mut interrupt = Interrupt::listen()?;
-    let started = image::start(&dir, epoch, refreshes, &mut interrupt).await?;
+    let started = image::start(&dir, epoch, &inputs, refreshes, &mut interrupt).await?;
     let Some((cm, mut refresh)) = started else {
         if interrupt.draining() {
             scope.drained();
@@ -250,7 +250,7 @@ pub(super) async fn run(
                 if registered.contains(&lane.to_ascii_lowercase()) {
                     continue;
                 }
-                match history.register(lane, &config.logs(lane)) {
+                match history.register(lane, &config.folders.logs(lane)) {
                     Ok(()) => {
                         registered.insert(lane.to_ascii_lowercase());
                     }
@@ -487,12 +487,13 @@ impl Folders {
         Self(settings.parent().unwrap_or(Path::new("")).to_owned())
     }
 
+    // A lane is the same in any case, and on some disks a folder is not.
     fn worktrees(&self, lane: &str) -> PathBuf {
-        self.0.join("trees.noindex").join(lane)
+        self.0.join("trees.noindex").join(lane.to_ascii_lowercase())
     }
 
     fn logs(&self, lane: &str) -> PathBuf {
-        self.0.join("logs").join(lane)
+        self.0.join("logs").join(lane.to_ascii_lowercase())
     }
 
     fn adjudicator_logs(&self) -> PathBuf {
@@ -514,21 +515,6 @@ fn runs(row: &types::LaneRow) -> bool {
 }
 
 impl Config {
-    /// The lane as the table spells it, which is how its folders are named.
-    fn spelled<'a>(&'a self, lane: &'a str) -> &'a str {
-        self.table
-            .row(lane)
-            .map_or(lane, |row| row.head().name.as_str())
-    }
-
-    fn worktrees(&self, lane: &str) -> PathBuf {
-        self.folders.worktrees(self.spelled(lane))
-    }
-
-    fn logs(&self, lane: &str) -> PathBuf {
-        self.folders.logs(self.spelled(lane))
-    }
-
     /// Why each lane the settings do not pause, and the adjudicators, could start nothing.
     fn held_lanes(&self, epoch: &Id) -> Vec<String> {
         let mut problems = Vec::new();
@@ -561,7 +547,7 @@ impl Config {
         };
         Ok(Ship {
             origins: &self.origins,
-            logs: self.logs(SHIP),
+            logs: self.folders.logs(SHIP),
             directs: &self.directs,
             capacity: row.limits.capacity as usize,
         })
@@ -2976,14 +2962,14 @@ impl<'a> Model<'a> {
             Ok(engines) if unpriced.is_empty() => Ok(Self {
                 origins: &config.origins,
                 lanes: &config.lanes,
-                worktrees: config.worktrees(lane),
+                worktrees: config.folders.worktrees(lane),
                 attempt_roots: (config.table.body.lanes.iter())
                     .filter(|row| matches!(row, types::LaneRow::ModelLane(_)))
                     .map(|row| row.head().name.as_str())
                     .filter(|name| !same(name, MERGE))
                     .map(|name| config.folders.worktrees(name))
                     .collect(),
-                logs: config.logs(lane),
+                logs: config.folders.logs(lane),
                 engines,
                 direct: row.lane.adopts,
             }),

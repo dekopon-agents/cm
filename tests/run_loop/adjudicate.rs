@@ -970,8 +970,13 @@ fn five_hour_ceiling_holds_adjudication() {
 }
 
 /// Sessions that say which profile they got, for a kit listing `one` and then `two`.
+/// `[run]`'s list is not the kit's, and names no login there is.
 fn listing(rig: &Rig, more: &str) {
-    rig.adjudicating_with("", r#"["unused"]"#, &format!("{PRICES}{more}"));
+    rig.adjudicating_with(
+        "profiles = ['absent']",
+        r#"["unused"]"#,
+        &format!("{PRICES}{more}"),
+    );
     tool(
         &rig.path("bin"),
         "adjudicator",

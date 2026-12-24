@@ -48,9 +48,16 @@ fn a_paused_lane_starts_nothing_while_its_worker_finishes_and_the_others_start()
     let before = rig.basic(vec![build.clone()]);
     let after = rig.basic(vec![build, lane("other", &["card-3"], 1, 0)]);
     let paused = rig.path("home/paused");
-    let api = StandIn::start(move |req, _| match paused.exists() {
-        true => after.answer(req),
-        false => before.answer(req),
+    // Nothing is on offer from the first start until a pass has read the pause.
+    let (between, started) = (rig.basic(vec![]), Cell::new(false));
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.split('?').next().unwrap();
+        started.set(started.get() || path.ends_with("/build/starts"));
+        match paused.exists() {
+            true => after.answer(req),
+            false if path == DEMAND && started.get() => between.answer(req),
+            false => before.answer(req),
+        }
     });
     let runner = rig.run(&api, "1");
     let claim = calls(&api, "/build/claims", 1)[0].json();
@@ -58,6 +65,8 @@ fn a_paused_lane_starts_nothing_while_its_worker_finishes_and_the_others_start()
     let ready = rig.path(&format!("trees.noindex/build/{launch}/worker-ready"));
     until(|| ready.exists().then_some(()));
     rig.settings(&(default_harnesses() + "[lanes.build]\nceiling = 0\n"));
+    // The pass now running may have read the settings before.
+    calls(&api, "/health", requests(&api, "/health").len() + 2);
     fs::write(rig.path("home/paused"), "").unwrap();
     calls(&api, "/other/claims", 1);
     let passes = requests(&api, "/health").len();

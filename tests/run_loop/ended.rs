@@ -116,8 +116,12 @@ fn first_worker_ends(rig: &Rig, lane: &str, api: &StandIn, command: Command) -> 
 
 /// One whole pass of a restarted loop, and what it logged.
 fn one_pass(rig: &Rig, api: &StandIn) -> String {
+    one_pass_on(rig, api, "settings.toml")
+}
+
+fn one_pass_on(rig: &Rig, api: &StandIn, settings: &str) -> String {
     let passes = requests(api, "/health").len();
-    let runner = rig.run(api, "60");
+    let runner = rig.run_with_settings(rig.cmd(api), "60", settings, &[]);
     calls(api, "/health", passes + 1);
     text(&runner.stop()).1
 }
@@ -368,6 +372,29 @@ fn a_saved_report_is_sent_once_a_pass_until_the_api_answers() {
     assert_eq!(requests(&api, "/result").len(), 4);
     assert_eq!(requests(&api, "/claims").len(), 1);
     assert!(requests(&api, "/release").is_empty());
+}
+
+/// Two loops share an epoch, each with its own settings folder and the other's lanes paused. The
+/// one that did not start the worker cannot see the report, so it must not give the card back.
+#[test]
+fn a_loop_with_another_settings_folder_leaves_the_claim_and_its_saved_report() {
+    let rig = Rig::new();
+    let (api, kept) = unsent(&rig);
+    accept(&rig, "result");
+    create(&rig.path("beside"));
+    let paused = default_harnesses() + "[lanes.build]\nceiling = 0\n";
+    fs::write(rig.path("beside/settings.toml"), &paused).unwrap();
+    let stderr = one_pass_on(&rig, &api, "beside/settings.toml");
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
+    assert_eq!(requests(&api, "/result").len(), 1, "{stderr}");
+    assert!(kept.exists());
+
+    // The loop it belongs to sends it, though its own settings pause the lane by now.
+    rig.settings(&paused);
+    let stderr = one_pass(&rig, &api);
+    assert_eq!(requests(&api, "/claim-1/result").len(), 2, "{stderr}");
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
+    assert!(!kept.exists());
 }
 
 #[test]

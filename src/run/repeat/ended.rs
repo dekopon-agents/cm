@@ -10,6 +10,7 @@ use super::{Config, History, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::run::setup;
 use crate::spawn::leftovers;
 use crate::work::Held;
 use crate::work::ended::{self, Closed};
@@ -105,7 +106,9 @@ impl Pass<'_> {
     }
 }
 
-/// Closes the start's claim if its worker has ended here and the claim is still open.
+/// Closes the start's claim if its worker has ended here and the claim is still open. Loops with
+/// settings in different folders find each other's logs, and only the one whose folder has the
+/// worker's knows where to look for a report it saved. The others leave the claim to that one.
 async fn close(
     history: &History,
     config: Result<&Config, &Error>,
@@ -137,7 +140,15 @@ async fn close(
     } else {
         // Without the folder there may be a report nobody has looked for.
         let config = config.map_err(|error| Error::Input(error.to_string()))?;
-        Some(config.worktrees(lane).join(launch.as_str()))
+        let log = setup::log_path(&config.folders.logs(lane), launch);
+        if !log.try_exists().map_err(|error| Error::io(&log, error))? {
+            tracing::debug!(
+                "cm run: another loop started this worker: no {}",
+                log.display()
+            );
+            return Ok(None);
+        }
+        Some(config.folders.worktrees(lane).join(launch.as_str()))
     };
     let held = Held::Bare {
         epoch: epoch.clone(),

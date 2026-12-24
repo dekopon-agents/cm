@@ -76,7 +76,7 @@ impl Pass<'_> {
                 if sweep.over() {
                     return;
                 }
-                let dir = config.worktrees(lane).join(launch.as_str());
+                let dir = config.folders.worktrees(lane).join(launch.as_str());
                 if same(lane, SHIP) || sweep.skips(&dir) {
                     continue;
                 }

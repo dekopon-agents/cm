@@ -546,8 +546,9 @@ checks that the copy reports the formula's version and a commit. It then runs th
 api check`, which compares the API document the release was built from with the live API's
 `/openapi.json` and refuses a release that cannot read every answer the API can send, and the
 copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
-the copy, using the same arguments and the epoch it started with, even if the default epoch in
-your config has changed since. Running workers finish on the version they started with.
+the copy, using the same arguments and the epoch, lane table, settings file and interval it
+started with, even if the defaults in your config have changed since. Running workers finish on
+the version they started with.
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
@@ -615,7 +616,8 @@ needs to know about a repository. To keep a lane quiet, or to leave it to anothe
 `ceiling = 0` in its table: it starts nothing, its running workers finish, and the log says
 once that the settings pause it.
 
-The loop keeps its folders beside the settings file, and makes them as it needs them:
+The loop keeps its folders beside the settings file, and makes them as it needs them. A lane's is
+its name in lower case:
 
 | Folder | What is in it |
 |---|---|
@@ -968,8 +970,10 @@ launch's log is on this machine and no process holds its lock, the worker has en
 sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
 the loop releases the claim with the reason, which spends an attempt, and the card can start
 again on the next pass. If the API doesn't answer, the claim and the report stay for the next
-pass. A launch with no log here is left alone, since another machine may be running it. The loop
-also leaves a claim, and says so on each pass, if it cannot read the saved report or the settings.
+pass. A launch with no log here is left alone, since another machine may be running it. So is a
+model lane's launch whose log is not in this loop's own `logs/<lane>`: the loop that started it,
+with settings in another folder, knows where its clone is. The loop also leaves a claim, and says
+so on each pass, if it cannot read the saved report or the settings.
 
 When a worker's harness ends, on its own, at the lease cutoff or on a cancellation, `cm` ends
 every process the harness started that is still running, in other process groups too. If there
