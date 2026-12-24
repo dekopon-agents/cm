@@ -1219,6 +1219,55 @@ fn a_header_that_names_another_card_is_refused_changing_nothing() {
     assert_eq!(rig.created().len(), 1);
 }
 
+/// The refusal of an Importance that is no level, as `cm card create` and `cm child` print it.
+fn no_level(path: &str, word: &str) -> String {
+    format!(
+        "{path}: its Importance is \"{word}\", and the levels are `must hold`, `should work`, \
+         `cheap guard`, `curiosity` (no Importance line means `should work`, and only the owner \
+         gives `must hold`): nothing was pushed or registered"
+    )
+}
+
+const LEVELS: [&str; 4] = ["must hold", "should work", "cheap guard", "curiosity"];
+
+#[test]
+fn a_new_card_whose_importance_is_no_level_is_refused_changing_nothing() {
+    let rig = Publish::new();
+    let path = "cards/card-2.md";
+    let file = |id: &str, word: &str| format!("{}\nImportance: {word}.\n", child_file(id));
+    for word in ["must work", "nice to have"] {
+        let before = rig.origin_main();
+        rig.write(path, &file("card-2", word));
+        let out = rig.create(path, None);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains(&no_level(path, word)), "{out:?}");
+        assert_eq!(rig.origin_main(), before);
+    }
+    // With another card's name, both are said at once.
+    rig.write(path, &file("card-3", "must work"));
+    let (_, err) = text(&rig.create(path, None));
+    assert!(
+        err.contains("and this card is cmrn:demo:card/card-2; its Importance is"),
+        "{err}"
+    );
+    // From a commit main holds, the same.
+    let at = commit(&rig.work, &[(path, &file("card-2", "must work"))], "add");
+    let out = rig.create_with(path, &["--at", &at]);
+    assert!(
+        text(&out).1.contains(&no_level(path, "must work")),
+        "{out:?}"
+    );
+    assert!(rig.api.requests().is_empty());
+    for (n, word) in LEVELS.iter().enumerate() {
+        let id = format!("level-{n}");
+        let path = format!("cards/{id}.md");
+        rig.write(&path, &file(&id, word));
+        let out = rig.create(&path, None);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(rig.created().len(), LEVELS.len());
+}
+
 #[test]
 fn a_new_card_file_is_refused_off_main_or_ahead_of_origin() {
     let rig = Publish::new();
@@ -1683,6 +1732,37 @@ fn a_child_whose_push_fails_or_whose_lane_has_no_token_is_not_registered() {
     rig.untouched(&before);
 }
 
+#[test]
+fn a_child_whose_importance_is_no_level_is_refused_changing_nothing() {
+    let rig = Publish::new_child();
+    let path = "cards/demo/new.md";
+    let file = |id: &str, word: &str| format!("{}\nImportance: {word}.\n", child_file(id));
+    for word in ["must work", "nice to have"] {
+        let before = rig.origin_main();
+        let draft = rig.write(path, &file("new", word));
+        let out = rig.child(&draft, None, &[]);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains(&no_level(path, word)), "{out:?}");
+        rig.untouched(&before);
+    }
+    // From a commit main holds, the same.
+    let at = commit(&rig.work, &[(path, &file("new", "must work"))], "add");
+    let out = rig.child(&rig.work.join(path), None, &["--at", &at]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains(&no_level(path, "must work")),
+        "{out:?}"
+    );
+    assert!(rig.api.requests().is_empty());
+    for (n, word) in LEVELS.iter().enumerate() {
+        let id = format!("level-{n}");
+        let draft = rig.write(&format!("cards/demo/{id}.md"), &file(&id, word));
+        let out = rig.child(&draft, None, &[]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(rig.api.writes().len(), LEVELS.len());
+}
+
 /// The way on it names registers the file as pushed; a corrected one needs a new id.
 #[test]
 fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
@@ -1732,7 +1812,8 @@ fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
     assert_eq!(rig.api.writes().len(), 2);
 }
 
-/// `--at` reads the file at the commit as it always did: no folder or header is asked for.
+/// `--at` reads the file at the commit as it always did: no folder or header is asked for,
+/// only that an Importance is a level.
 #[test]
 fn a_child_registered_at_a_commit_pushes_nothing_and_needs_no_epoch_folder() {
     let rig = Publish::new_child();

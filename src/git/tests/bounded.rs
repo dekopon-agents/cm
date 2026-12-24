@@ -1,14 +1,13 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::repository;
 use crate::error::Error;
 use crate::git::{
-    Oid, clone_command, command, fetch_reload, git, main_tip, push_to, remote_has, remote_tip_with,
-    run_class, shown,
+    Oid, clone_command, command, git, main_tip, push_to, remote_has, remote_tip_with, run_class,
+    shown,
 };
 use crate::spawn::{Class, Mode, Spec};
 
@@ -116,10 +115,8 @@ fn only_remote(dir: &Path) {
 
     let head = Oid::parse(&"1".repeat(40)).unwrap();
     let carries = |expected: &str| {
-        let never = AtomicBool::new(false);
         for (name, tried) in [
             ("fetch", main_tip(dir).map(drop)),
-            ("reload", fetch_reload(dir, &never).map(drop)),
             ("push", push_to(dir, ORIGIN, ORIGIN, "main", &head, None)),
         ] {
             let why = tried.unwrap_err().to_string();

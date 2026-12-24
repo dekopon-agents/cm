@@ -27,12 +27,12 @@ mod named;
 mod recovery;
 #[path = "run_loop/references.rs"]
 mod references;
+#[path = "run_loop/refresh.rs"]
+mod refresh;
 #[path = "run_loop/refusals.rs"]
 mod refusals;
 #[path = "run_loop/release.rs"]
 mod release;
-#[path = "run_loop/reload.rs"]
-mod reload;
 #[path = "run_loop/repositories.rs"]
 mod repositories;
 #[path = "run_loop/reviews.rs"]
@@ -249,11 +249,21 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         self.run_with_args(command, every, &[])
     }
 
-    fn run_with_args(&self, mut command: Command, every: &str, extra: &[&str]) -> Runner {
+    fn run_with_args(&self, command: Command, every: &str, extra: &[&str]) -> Runner {
+        self.run_with_settings(command, every, "settings.toml", extra)
+    }
+
+    fn run_with_settings(
+        &self,
+        mut command: Command,
+        every: &str,
+        settings: &str,
+        extra: &[&str],
+    ) -> Runner {
         let child = command
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
-            .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
+            .args(["--lanes", "lanes.toml", "--settings", settings])
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2467,13 +2477,13 @@ fn interrupt_logs_the_confirmed_launch_if_clone_fails() {
 #[test]
 fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
     let rig = Rig::new();
-    let exe = rig.path("runner");
-    copy_executable(Path::new(env!("CARGO_BIN_EXE_cm")), &exe);
+    // The loop starts workers from its own copy, whatever becomes of the file it was run from.
+    let kept = rig.path("state/cm/demo/loops/0/a/cm");
     let (api, out) = interrupt_pending_start_with(
         &rig,
         StartReply::Started,
-        |api| rig.command(api, &exe),
-        || fs::remove_file(&exe).unwrap(),
+        |api| rig.cmd(api),
+        || fs::remove_file(&kept).unwrap(),
     );
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
@@ -2538,7 +2548,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         ([loop_flags.as_slice(), &["--once"]].concat(), "--once"),
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
-        (vec!["--once", "--reload-from", "work"], "--loop"),
+        (vec!["--once", "--refresh-from-brew"], "--loop"),
         (vec!["--once", "--card", "A"], "--loop"),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
@@ -2557,7 +2567,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         "--loop",
         "--once",
         "--card <CARD>",
-        "--reload-from",
+        "--refresh-from-brew",
         "--every",
         "--key",
         "--lanes",
@@ -2570,6 +2580,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     ] {
         assert!(help.contains(flag), "{flag}: {help}");
     }
+    assert!(!help.contains("--reload-from"), "{help}");
     for detail in [
         "weekly usage gauge before starts",
         r#"push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }]"#,

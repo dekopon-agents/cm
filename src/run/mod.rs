@@ -26,6 +26,7 @@ pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -85,18 +86,33 @@ pub struct RunArgs {
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
     /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
     /// including by the spend limit or either account ceiling. Wait for capacity and
-    /// hourly ceilings. Incompatible with --reload-from.
+    /// hourly ceilings. Incompatible with --refresh-from-brew.
     #[arg(
         long,
         requires = "loop",
-        conflicts_with = "reload_from",
+        conflicts_with = "refresh_from_brew",
         value_name = "CARD"
     )]
     card: Vec<Id>,
-    /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
-    /// build a locked release and continue as that version. Requires Git and Cargo.
-    #[arg(long, requires = "loop", value_name = "CHECKOUT")]
-    reload_from: Option<PathBuf>,
+    /// Between passes, at most every ten minutes, update Homebrew, upgrade
+    /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
+    ///
+    /// An epoch has at most one such loop on a machine, and a second is refused at start. Needs
+    /// brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
+    /// formula, a version that is not newer, one that fails cm api check or --check with these
+    /// arguments and a Homebrew that fails each keep the running version, with the reason
+    /// logged once. A restart checks a version this loop has not run the same way, and goes
+    /// back to the last that worked. Without this option the loop and its workers keep the
+    /// version they started with.
+    #[arg(long, requires = "loop")]
+    refresh_from_brew: bool,
+    /// Check these arguments, the key, the settings and the lanes as a start does, print what
+    /// this cm refuses and exit. Starts no work and writes nothing.
+    #[arg(long, requires = "loop", conflicts_with = "card")]
+    pub(crate) check: bool,
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
+    #[expect(dead_code, reason = "every value is refused")]
+    reload_from: Option<Infallible>,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -175,16 +191,57 @@ pub struct RunArgs {
     no_ship: bool,
 }
 
+fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
+    Err("--refresh-from-brew replaces --reload-from: \
+         it takes each new release from Homebrew and needs no checkout")
+}
+
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
 pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
     match &args.settings {
+        // The first process of a loop that refreshes only picks the version that runs. That
+        // one reads them, so settings this version refuses do not stop it from going back.
+        Some(_) if args.refresh_from_brew && !repeat::handed_over() => Ok(None),
         Some(settings) if args.loop_mode => repeat::telemetry(settings),
         _ => Ok(None),
     }
 }
 
+/// For a command line this cm refuses: if it starts a loop that refreshes, and another version
+/// last worked there, continues as that one. Otherwise returns, and the refusal stands.
+pub(crate) fn go_back(
+    refused: &clap::Error,
+    epoch: impl FnOnce(Option<Id>) -> Result<Id, Error>,
+) -> Result<(), Error> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let given = |flag: &str| args.iter().any(|arg| arg == flag);
+    let refreshes = given("run") && given("--loop") && given("--refresh-from-brew");
+    if !refused.use_stderr() || !refreshes || given("--check") {
+        return Ok(());
+    }
+    let mut rest = args.iter();
+    let mut named = None;
+    while let Some(arg) = rest.next() {
+        let value = match arg.strip_prefix("--epoch") {
+            Some("") => rest.next().map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => None,
+        };
+        if let Some(value) = value {
+            named = Some(value.parse().map_err(Error::Input)?);
+        }
+    }
+    repeat::go_back(&epoch(named)?, refused)
+}
+
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    if args.check {
+        return repeat::check_start(ctx, epoch, &args);
+    }
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
         // The loop carries the worker and release passes. Keep its future off the

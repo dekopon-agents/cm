@@ -22,6 +22,40 @@
         "title": "AcceptBody",
         "type": "object"
       },
+      "AdmitReading": {
+        "additionalProperties": false,
+        "description": "The usage a permission was judged on. An owner's has no `read_at` and one weekly window.",
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/ConfidenceWord"
+          },
+          "read_at": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaWindow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "confidence",
+          "windows"
+        ],
+        "title": "AdmitReading",
+        "type": "object"
+      },
+      "AdmitWord": {
+        "enum": [
+          "start",
+          "push_through",
+          "hold"
+        ],
+        "type": "string"
+      },
       "BandWord": {
         "enum": [
           "gate",
@@ -113,6 +147,16 @@
         ],
         "title": "CancelBody",
         "type": "object"
+      },
+      "CandidateWord": {
+        "description": "not_read: an account before this one may start, so its usage was not asked for.",
+        "enum": [
+          "start",
+          "push_through",
+          "hold",
+          "not_read"
+        ],
+        "type": "string"
       },
       "CapCause": {
         "additionalProperties": false,
@@ -1130,6 +1174,14 @@
         ],
         "type": "string"
       },
+      "ConfidenceWord": {
+        "description": "exact: the vendor's. owner: a gauge_override stood in.",
+        "enum": [
+          "exact",
+          "owner"
+        ],
+        "type": "string"
+      },
       "ConnectorBody": {
         "additionalProperties": false,
         "description": "A connector to make: when its secret stops being taken, in seconds since 1970.",
@@ -1482,6 +1534,17 @@
         ],
         "title": "CoveredBy",
         "type": "object"
+      },
+      "CredentialWord": {
+        "enum": [
+          "live",
+          "refused",
+          "needs_login",
+          "rotated_unsaved",
+          "vault_unreachable",
+          "none"
+        ],
+        "type": "string"
       },
       "Demand": {
         "additionalProperties": false,
@@ -3217,6 +3280,31 @@
         "title": "GateRow",
         "type": "object"
       },
+      "GaugeOverrideBody": {
+        "additionalProperties": false,
+        "description": "The owner's own reading of an account's week, used only while its usage is unread.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "until": {
+            "description": "RFC 3339.",
+            "type": "string"
+          },
+          "used": {
+            "description": "Percent of the week used, from 0 to 100.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "account",
+          "used",
+          "until"
+        ],
+        "title": "GaugeOverrideBody",
+        "type": "object"
+      },
       "Health": {
         "additionalProperties": false,
         "properties": {
@@ -3257,6 +3345,14 @@
         ],
         "title": "Health",
         "type": "object"
+      },
+      "HeldByWord": {
+        "enum": [
+          "five_hour",
+          "weekly",
+          "unread"
+        ],
+        "type": "string"
       },
       "HoldView": {
         "anyOf": [
@@ -5065,6 +5161,7 @@
             "token_revoked": "#/components/schemas/Problem_Plain",
             "triaging": "#/components/schemas/Problem_Plain",
             "unaccepted": "#/components/schemas/Problem_Plain",
+            "unknown_account": "#/components/schemas/Problem_Plain",
             "unknown_class": "#/components/schemas/Problem_Plain",
             "unknown_row": "#/components/schemas/Problem_Plain",
             "unregistered": "#/components/schemas/Problem_Plain",
@@ -5205,6 +5302,7 @@
               "verdict_exists",
               "no_verdict",
               "provider_mismatch",
+              "unknown_account",
               "no_such_connector",
               "connector_exists",
               "unregistered",
@@ -5300,6 +5398,25 @@
         "title": "Pruned",
         "type": "object"
       },
+      "PushThroughBody": {
+        "additionalProperties": false,
+        "description": "Lets an account start past its weekly reserve until a time.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "until": {
+            "description": "RFC 3339, such as 2026-12-14T12:00:00Z. For codex, within an hour of the reset the\nvendor reports.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "until"
+        ],
+        "title": "PushThroughBody",
+        "type": "object"
+      },
       "QueueLine": {
         "additionalProperties": false,
         "description": "One card in belt order: its place from the front, 1 first, its band and\nplace in the band, whether a claim may take it now and, if not, what holds it.",
@@ -5344,6 +5461,9 @@
           "changed_by": {
             "type": "string"
           },
+          "credential": {
+            "$ref": "#/components/schemas/QuotaCredential"
+          },
           "made": {
             "format": "uint64",
             "type": "integer"
@@ -5368,6 +5488,7 @@
           "account",
           "provider",
           "reserves",
+          "credential",
           "made",
           "made_by",
           "changed",
@@ -5419,6 +5540,113 @@
         "title": "QuotaAccounts",
         "type": "object"
       },
+      "QuotaAdmission": {
+        "additionalProperties": false,
+        "description": "Where the start goes. A hold names no `account`.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "candidates": {
+            "description": "Every account asked about, in the order sent.",
+            "items": {
+              "$ref": "#/components/schemas/QuotaCandidate"
+            },
+            "type": "array"
+          },
+          "permission": {
+            "$ref": "#/components/schemas/AdmitWord"
+          },
+          "until": {
+            "description": "Unix seconds: the permission ends then. Left out when it has no end.",
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "permission",
+          "candidates"
+        ],
+        "title": "QuotaAdmission",
+        "type": "object"
+      },
+      "QuotaAdmitBody": {
+        "additionalProperties": false,
+        "description": "The accounts a start could go to, in the order preferred, and the owner's exceptions as\nthe runner's settings hold them. Send `[]` for no exceptions. One for an account not\nasked about is ignored.",
+        "properties": {
+          "accounts": {
+            "description": "Registered accounts of one provider, each once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gauge_override": {
+            "items": {
+              "$ref": "#/components/schemas/GaugeOverrideBody"
+            },
+            "type": "array"
+          },
+          "push_through": {
+            "items": {
+              "$ref": "#/components/schemas/PushThroughBody"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts",
+          "push_through",
+          "gauge_override"
+        ],
+        "title": "QuotaAdmitBody",
+        "type": "object"
+      },
+      "QuotaCandidate": {
+        "additionalProperties": false,
+        "description": "`reason` is for a person: decide from the other fields.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "held_by": {
+            "$ref": "#/components/schemas/HeldByWord"
+          },
+          "permission": {
+            "$ref": "#/components/schemas/CandidateWord"
+          },
+          "reading": {
+            "$ref": "#/components/schemas/AdmitReading"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "permission",
+          "reason"
+        ],
+        "title": "QuotaCandidate",
+        "type": "object"
+      },
+      "QuotaCredential": {
+        "additionalProperties": false,
+        "description": "The login that reads an account's usage. `cause` comes with vault_unreachable alone.",
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/VaultCauseWord"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CredentialWord"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "QuotaCredential",
+        "type": "object"
+      },
       "QuotaReading": {
         "additionalProperties": false,
         "description": "Only the windows reported together at read_at (Unix seconds).",
@@ -5464,7 +5692,7 @@
         "additionalProperties": false,
         "properties": {
           "resets_at": {
-            "description": "Unix seconds.",
+            "description": "Unix seconds. Left out when the vendor gave no reset.",
             "format": "uint64",
             "type": "integer"
           },
@@ -5479,8 +5707,7 @@
         },
         "required": [
           "window",
-          "used_percent",
-          "resets_at"
+          "used_percent"
         ],
         "title": "QuotaWindow",
         "type": "object"
@@ -7986,6 +8213,17 @@
         "title": "Usage",
         "type": "object"
       },
+      "VaultCauseWord": {
+        "enum": [
+          "pending",
+          "timeout",
+          "auth",
+          "rate_limited",
+          "budget",
+          "other"
+        ],
+        "type": "string"
+      },
       "VerbWord": {
         "description": "A write's verb; or `start` for a worker start, `check` for a draft's check and\n`check_verdict` for its verdict.",
         "enum": [
@@ -8123,7 +8361,7 @@
         "type": "object"
       },
       "YieldWord": {
-        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap; `triage_ask`, a triage worker's ask on the bug card it was triaging;\n`owner`, any other bug card on the owner's lane; `lane_fault`, a lane's bug card.",
+        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap, on the owner's lane; `triage_ask`, a triage worker's ask on the bug card it\nwas triaging; `owner`, any other bug card on the owner's lane; `lane_fault`, a lane's\nbug card. Any other bug card on the triage lane, a rounds cap's too, is triage's.",
         "enum": [
           "round_cap",
           "triage_ask",
@@ -10558,6 +10796,59 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/quota/admit": {
+      "post": {
+        "operationId": "admit_quota",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaAdmitBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaAdmission"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Ask which account may start work now (a read token, or a run, work or adjudicate\ntoken of the epoch). For example,\n{\"accounts\":[\"claude:demo\",\"claude:spare\"],\"push_through\":[],\"gauge_override\":[]}.\nUsage over five minutes old is read again first, so an answer can wait on the\nprovider. The first account in your order that is not held gets the start. One with\na live push_through gets it only when none may start without. It reserves nothing:\nask again just before each start.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/runs": {
       "get": {
         "operationId": "list_runs",
@@ -10783,7 +11074,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card, a triage worker's ask, another bug card on the owner's lane, or a lane's\nfault. One escalated, asked about, claimed, under review, shipped or cancelled is not\nwaiting.",
+        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card on the owner's lane, a triage worker's ask, another bug card on the owner's\nlane, or a lane's fault. One escalated, asked about, claimed, under review, shipped\nor cancelled is not waiting.",
         "tags": [
           "Read"
         ]
@@ -11178,7 +11469,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "List subscription accounts and their latest stored usage (read or admin).\nThis never polls a provider.",
+        "summary": "List subscription accounts, their credential state and their latest stored usage\n(read or admin).\nThis never polls a provider.",
         "tags": [
           "Read"
         ]

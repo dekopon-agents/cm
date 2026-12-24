@@ -5,8 +5,8 @@ mod adjudicate;
 mod check;
 mod cleanup;
 mod ended;
+mod image;
 mod named;
-mod reload;
 
 use named::Scope;
 
@@ -114,8 +114,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload_from = args.reload_from;
-    let mut reload = None;
+    let started = image::start(&dir, epoch, args.refresh_from_brew, &mut interrupt).await?;
+    let Some((cm, mut refresh)) = started else {
+        return Ok(());
+    };
     let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
@@ -179,9 +181,6 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         } else {
             None
         };
-        if let Some(checkout) = reload_from.take() {
-            reload = Some(reload::Reload::start(checkout));
-        }
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
@@ -247,6 +246,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             began: pass_time,
             every,
             key,
+            cm: &cm,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         let overrides = |name: &str| {
@@ -288,8 +288,8 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
         drop(timer);
         drop(pass_lock);
-        let stopped = match &mut reload {
-            Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
+        let stopped = match &mut refresh {
+            Some(refresh) => refresh.between_passes(&mut interrupt, began, every).await,
             None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
         };
         if stopped {
@@ -297,6 +297,56 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Whether this process is a loop's own copy of cm.
+pub(super) fn handed_over() -> bool {
+    image::handed_over()
+}
+
+/// Continues as the version that last worked for `epoch`'s loop, if it is another one.
+pub(super) fn go_back(epoch: &Id, refused: &clap::Error) -> Result<(), Error> {
+    image::refused_arguments(&setup::state_dir(epoch)?, epoch, &refused.to_string())
+}
+
+/// `cm run --loop --check`: everything a start would refuse, and every lane it would hold.
+/// A lane without settings is another loop's.
+pub(super) fn check_start(ctx: &Ctx, epoch: &Id, args: &super::RunArgs) -> Result<(), Error> {
+    let (Some(key), Some(lanes), Some(settings)) = (&args.key, &args.lanes, &args.settings) else {
+        return Err(Error::Input(
+            "--loop requires --every, --key, --lanes and --settings".to_owned(),
+        ));
+    };
+    let mut problems = Vec::new();
+    if let Err(error) = tokens::read_key(key) {
+        problems.push(format!("key: {error}"));
+    }
+    let table = read_lanes(lanes)
+        .map_err(|error| problems.push(format!("lanes: {error}")))
+        .ok();
+    match read_settings(settings) {
+        Err(error) => problems.push(format!("settings: {error}")),
+        Ok(mut runner) => {
+            if let Err(error) = telemetry(settings) {
+                problems.push(error.to_string());
+            }
+            let releases = release::prepare(&setup::state_dir(epoch)?, runner.release.take());
+            if let Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) = releases {
+                problems.push(format!("release: {error}"));
+            }
+            match table.map(|table| Config::read(table, settings, runner)) {
+                Some(Ok(config)) => problems.extend(config.held_lanes(epoch)),
+                Some(Err(error)) => problems.push(error.to_string()),
+                None => {}
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Error::Input(problems.join(". ")));
+    }
+    ctx.show(&serde_json::json!({"accepted": true}), || {
+        "this cm can start the loop with these arguments, settings and lanes".to_owned()
+    })
 }
 
 fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
@@ -350,6 +400,8 @@ pub(super) struct Pass<'a> {
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
     key: &'a Path,
+    /// This loop's own copy of cm, which every worker starts from.
+    cm: &'a Path,
 }
 
 struct Config {
@@ -374,6 +426,30 @@ impl Config {
             }
             _ => None,
         })
+    }
+
+    /// Why each lane that has settings, and the adjudicators, could start nothing.
+    fn held_lanes(&self, epoch: &Id) -> Vec<String> {
+        let mut problems = Vec::new();
+        for row in &self.table.body.lanes {
+            let lane = row.head().name.as_str();
+            if self.runner.lane(lane).is_none() {
+                continue;
+            }
+            if let types::LaneRow::ModelLane(_) = row
+                && let Err(error) = Model::lane(self, lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+            // A ceiling of zero is a pause someone asked for.
+            if self.runner.run.ceiling != 0
+                && let Err(error) = self.runner.ceiling(lane)
+            {
+                problems.push(format!("lane {lane}: {error}"));
+            }
+        }
+        problems.extend(adjudicate::refused(self, epoch));
+        problems
     }
 
     fn ship(&self) -> Option<Ship<'_>> {
@@ -1192,7 +1268,7 @@ impl<'p> Pass<'p> {
                     let _timing = telemetry::Start::finished(&trace).attach();
                     launch_worker(
                         ctx,
-                        epoch,
+                        (epoch, self.cm),
                         (lane, card),
                         worker,
                         (&launch, self.refusals),
@@ -2807,7 +2883,7 @@ impl<'a> Model<'a> {
 
     fn spawn(
         &self,
-        epoch: &Id,
+        (epoch, cm): (&Id, &Path),
         (lane, card): (&str, &str),
         (launch, engine, login, watch): (&Id, &Engine<&str>, &Login<&str>, Watch),
         clone: &Path,
@@ -2827,7 +2903,7 @@ impl<'a> Model<'a> {
                 outcome,
             });
         }
-        let mut command = worker_command(epoch)?;
+        let mut command = worker_command(epoch, cm)?;
         command.arg("work");
         for log in history.pending(lane) {
             let path = std::path::absolute(log).map_err(|error| Error::io(log, error))?;
@@ -2896,8 +2972,7 @@ impl<'a> Model<'a> {
     }
 }
 
-fn worker_command(epoch: &Id) -> Result<Spec, Error> {
-    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
+fn worker_command(epoch: &Id, cm: &Path) -> Result<Spec, Error> {
     let tokens = tokens::root()?;
     let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
     let mut command = Spec::new(cm);
@@ -3060,7 +3135,7 @@ async fn confirm_start(
 
 fn launch_worker(
     ctx: &Ctx,
-    epoch: &Id,
+    (epoch, cm): (&Id, &Path),
     (lane, card): (&str, &str),
     worker: Worker<'_>,
     (launch, refusals): (&Id, &Refusals),
@@ -3074,7 +3149,7 @@ fn launch_worker(
             directs,
         }) => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
-            let mut command = worker_command(epoch)?;
+            let mut command = worker_command(epoch, cm)?;
             command
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
@@ -3132,7 +3207,7 @@ fn launch_worker(
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
     let worker = model.spawn(
-        epoch,
+        (epoch, cm),
         (lane, card),
         (
             launch,
