@@ -64,7 +64,15 @@ impl StandIn {
     pub fn start_with<B: Into<Vec<u8>>>(
         answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at("127.0.0.1:0", answer)
+    }
+
+    /// As `start_with`, on `address`.
+    pub fn start_at<B: Into<Vec<u8>>>(
+        address: &str,
+        answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(address).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();

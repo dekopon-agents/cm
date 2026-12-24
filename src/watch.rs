@@ -306,7 +306,9 @@ impl Args {
                     return Ok(Some(wake(cause)));
                 }
             }
-            Err(error @ (Error::Io { .. } | Error::Input(_))) => return Err(error),
+            Err(error @ (Error::Io { .. } | Error::Input(_) | Error::Address { .. })) => {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::debug!(%epoch, %error, "watch read failed");
                 if let Some(epochs) = state.api.failed(name)
