@@ -109,7 +109,7 @@ pub(super) struct Notices {
     adjudication: Option<DutyHold>,
 }
 
-fn one_line(detail: impl Display) -> String {
+pub(super) fn one_line(detail: impl Display) -> String {
     detail
         .to_string()
         .lines()

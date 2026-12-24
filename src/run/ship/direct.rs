@@ -84,23 +84,38 @@ fn broken(why: &str, revert: &Oid) -> End {
     End::Conflict(format!("{BROKEN}{why}; reverted as {revert}"))
 }
 
-/// `git merge-tree --write-tree` with `args`: the tree, or `None` for a conflict.
-fn merge_tree(dir: &std::path::Path, args: &[&str]) -> Result<Option<String>, Error> {
-    let mut all = vec!["merge-tree", "--write-tree"];
+/// A merge made in memory.
+pub(in crate::run) struct Merged {
+    /// On a conflict, the files in it hold their conflict markers.
+    pub tree: String,
+    /// The files in conflict, or `None` for a clean merge. Git can report a conflict that is
+    /// in no one file, so an empty list is still a conflict.
+    pub conflict: Option<Vec<String>>,
+}
+
+/// `git merge-tree --write-tree` with `args`.
+pub(in crate::run) fn merged(dir: &std::path::Path, args: &[&str]) -> Result<Merged, Error> {
+    let mut all = vec!["merge-tree", "--write-tree", "--name-only", "--no-messages"];
     all.extend_from_slice(args);
     let out = git::run(dir, &all)?;
-    let first = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .map(str::to_owned);
-    match (out.status.code(), first) {
-        (Some(0), Some(tree)) => Ok(Some(tree)),
-        (Some(1), _) => Ok(None),
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::to_owned);
+    match (out.status.code(), lines.next()) {
+        (Some(code @ (0 | 1)), Some(tree)) => Ok(Merged {
+            tree,
+            conflict: (code == 1).then(|| lines.collect()),
+        }),
         _ => Err(Error::Tool {
             command: format!("git merge-tree --write-tree {}", args.join(" ")),
             why: git::stderr(&out),
         }),
     }
+}
+
+/// The merged tree, or `None` for a conflict.
+fn merge_tree(dir: &std::path::Path, args: &[&str]) -> Result<Option<String>, Error> {
+    let Merged { tree, conflict } = merged(dir, args)?;
+    Ok(conflict.is_none().then_some(tree))
 }
 
 fn tree_of(dir: &std::path::Path, commit: &Oid) -> Result<String, Error> {
@@ -117,17 +132,18 @@ fn holds(dir: &std::path::Path, commit: &Oid, tip: &Oid) -> Result<bool, Error> 
     )
 }
 
-/// One commit of `tree` on `parent`.
-fn commit_tree(
+/// One commit of `tree` on `parents`.
+pub(in crate::run) fn commit_tree(
     dir: &std::path::Path,
     tree: &str,
-    parent: &Oid,
+    parents: &[&Oid],
     message: &str,
 ) -> Result<Oid, Error> {
-    let made = git::git(
-        dir,
-        &["commit-tree", tree, "-p", parent.as_str(), "-m", message],
-    )?;
+    let mut args = vec!["commit-tree", tree, "-m", message];
+    for parent in parents {
+        args.extend(["-p", parent.as_str()]);
+    }
+    let made = git::git(dir, &args)?;
     Oid::parse(&made).map_err(|why| Error::Tool {
         command: "git commit-tree".to_owned(),
         why,
@@ -289,7 +305,7 @@ impl Pass<'_> {
                     self.reviewed
                 )));
             }
-            let landed = commit_tree(dir, &tree, &tip, &message)?;
+            let landed = commit_tree(dir, &tree, &[&tip], &message)?;
             self.note(format!(
                 "{LANDING}{} on {MAIN} as {landed} after {tip}",
                 self.reviewed
@@ -411,7 +427,7 @@ impl Pass<'_> {
                     "{why}, and its revert conflicts with {MAIN} at {tip}: nothing was reverted"
                 )));
             };
-            let revert = commit_tree(dir, &tree, &tip, &message)?;
+            let revert = commit_tree(dir, &tree, &[&tip], &message)?;
             self.note(format!("{REVERTING}{landed} as {revert}: {why}"))
                 .await?;
             if self.push(&revert, &tip)? {

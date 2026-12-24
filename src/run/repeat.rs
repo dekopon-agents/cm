@@ -7,6 +7,7 @@ mod cleanup;
 mod ended;
 mod image;
 mod named;
+mod step_over;
 
 use named::Scope;
 
@@ -125,6 +126,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &status)?;
     let mut idle = Idle::default();
+    let mut stepped_over = step_over::SteppedOver::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     let mut cleanup = cleanup::Progress::default();
@@ -254,6 +256,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             config: config.as_ref(),
             notices: &mut notices,
             idle: &mut idle,
+            stepped_over: &mut stepped_over,
             account_holds: BTreeSet::new(),
             named_blocks: BTreeMap::new(),
             targets: &mut targets,
@@ -407,6 +410,7 @@ pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     idle: &'a mut Idle,
+    stepped_over: &'a mut step_over::SteppedOver,
     account_holds: BTreeSet<String>,
     named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
@@ -473,19 +477,21 @@ impl Config {
     }
 
     fn ship(&self) -> Option<Ship<'_>> {
-        let settings = self.runner.lane(SHIP)?;
-        let logs = settings.logs()?;
-        let checkout = settings
-            .checkout
-            .as_deref()
-            .filter(|p| !p.as_os_str().is_empty());
-        let repositories = self.repositories.as_ref();
-        let source = Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)?;
+        let logs = self.runner.lane(SHIP)?.logs()?;
         Some(Ship {
-            source,
+            source: self.source()?,
             logs,
             directs: &self.directs,
         })
+    }
+
+    /// Where ship clones each repository from, whether or not this loop starts its workers.
+    fn source(&self) -> Option<Source<'_>> {
+        let checkout = (self.runner.lane(SHIP))
+            .and_then(|settings| settings.checkout.as_deref())
+            .filter(|p| !p.as_os_str().is_empty());
+        let repositories = self.repositories.as_ref();
+        Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)
     }
 
     fn read(table: crate::lanes::Lanes, settings: &Path, runner: Settings) -> Result<Self, Error> {
@@ -510,7 +516,7 @@ impl Config {
 
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
-    /// On a lane of several engines, every card that may start, to pass over the held ones.
+    /// Every card that may start. A model lane passes over some as it fills its free slots.
     cards: Vec<&'a str>,
     room: usize,
     unknown_target: bool,
@@ -732,15 +738,16 @@ impl<'p> Pass<'p> {
     }
 
     /// Puts each card on its engine, in the lane's order, until the free slots are full. A
-    /// card whose engine's accounts are all held takes no slot. Cards are read only on a lane
-    /// of several engines, and only while one of those can start something. One that can't be
-    /// read waits for the next pass.
+    /// card whose engine's accounts are all held takes no slot, nor does a merge that a change
+    /// about to land would undo. Cards are read only on a lane of several engines, and only
+    /// while one of those can start something. One that can't be read waits for the next pass.
     async fn assign<'c, 'o>(
         &mut self,
         epoch: &Id,
         plan: &mut PlannedLane<'_, 'c>,
         entries: &'o AccountEntries,
         gates: &mut Gates<'c, 'o>,
+        landing: &mut step_over::Landing<'_>,
     ) -> Result<(), Interrupted> {
         let Ready::Model(model) = &plan.ready else {
             plan.starts = plan.cards.iter().map(|&card| (card, 0)).collect();
@@ -788,10 +795,19 @@ impl<'p> Pass<'p> {
                 gates,
             )
             .await?;
-            match plan.picked[index].login() {
-                Some(_) => plan.starts.push((card, index)),
-                None => plan.held.push((card, index)),
+            if plan.picked[index].login().is_none() {
+                plan.held.push((card, index));
+                continue;
             }
+            if self.standing() && same(lane, MERGE) {
+                if self.interrupted().await {
+                    return Err(Interrupted);
+                }
+                if self.stepped_over.steps_over(card, landing) {
+                    continue;
+                }
+            }
+            plan.starts.push((card, index));
         }
         Ok(())
     }
@@ -820,6 +836,7 @@ impl<'p> Pass<'p> {
             }
             self.history.target(launch)
         });
+        self.stepped_over.refresh(lanes);
         self.history.stop_cancelled(&history);
         // Before a pass can return early. A named run does this too: it keeps the standing loop
         // from its passes.
@@ -904,7 +921,7 @@ impl<'p> Pass<'p> {
                     ctx,
                     epoch,
                     lanes,
-                    (events, history, gates),
+                    (events, &board.cards, history, gates),
                     demand,
                     &faulted,
                 )
@@ -1027,7 +1044,12 @@ impl<'p> Pass<'p> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &'a [types::LaneDemand],
-        (events, mut history, gates): (&types::Events, history::History, &mut Gates<'p, 'p>),
+        (events, board, mut history, gates): (
+            &types::Events,
+            &[types::CardLine],
+            history::History,
+            &mut Gates<'p, 'p>,
+        ),
         demand: DemandTime,
         faulted: &[LaneFault],
     ) -> BTreeSet<&'a str> {
@@ -1056,12 +1078,6 @@ impl<'p> Pass<'p> {
                 |id| demand.stopped_before_claim(self.history.stopped(id)),
             );
             in_flight.extend(reserved);
-            let several = self.config.is_ok_and(|config| {
-                model_row(&config.table, lane).is_some_and(|row| !row.kit.also.is_empty())
-            });
-            if !several {
-                cards.truncate(room);
-            }
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
@@ -1101,7 +1117,7 @@ impl<'p> Pass<'p> {
                 let capacity = config
                     .ship_capacity()
                     .unwrap_or(row.capacity_left.unwrap_or(0) as usize);
-                cards.truncate(capacity.saturating_sub(self.history.running_ships()));
+                cards.truncate(room.min(capacity.saturating_sub(self.history.running_ships())));
                 Some(ship)
             } else {
                 None
@@ -1177,8 +1193,12 @@ impl<'p> Pass<'p> {
         let Ok(config) = self.config else {
             return in_flight;
         };
+        let mut landing =
+            step_over::Landing::new(epoch, config, board, &events.entries, demand.received);
         for plan in &mut planned {
-            let assigned = self.assign(epoch, plan, &config.accounts, gates).await;
+            let assigned = self
+                .assign(epoch, plan, &config.accounts, gates, &mut landing)
+                .await;
             if let Err(Interrupted) = assigned {
                 return in_flight;
             }
