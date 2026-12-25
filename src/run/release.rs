@@ -2,7 +2,7 @@
 //! release, of those that change its `paths` if it has them, it cuts the next one through the
 //! repository's dispatch workflow, a preview and then a publish. Nobody chooses when, which
 //! version or whether: the version is the bump the CI on the released commit says it needs, its
-//! configured floor.
+//! configured floor. A row that sets `bump` takes that one always, and waits for no CI.
 //!
 //! Each pass reads where the release stands back from the forge: the workflow's runs, whose
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
@@ -87,8 +87,10 @@ pub(super) type Settings = BTreeMap<String, toml::Value>;
 pub(super) struct Release {
     #[serde(skip)]
     pub(super) name: String,
-    #[serde(default = "default_floor")]
-    floor: String,
+    /// The CI artifact with the bump a release needs, [`FLOOR`] when left out.
+    floor: Option<String>,
+    /// The bump of every release, in place of a floor.
+    bump: Option<Fixed>,
     /// `owner/name` on the forge.
     repository: String,
     /// The card merges that cut a release.
@@ -109,6 +111,8 @@ pub(super) struct Release {
     paths: Option<Paths>,
     /// A file holding a Slack incoming webhook's address.
     webhook_file: Option<PathBuf>,
+    /// Which endings the webhook is told of. Left out, every one.
+    tell: Option<Tell>,
     /// A folder in a checkout of the card files' repository, on its `main`: an owner card the
     /// release files is written there, pushed and registered on the `owner` lane.
     owner_cards: Option<PathBuf>,
@@ -122,6 +126,41 @@ impl Release {
         branch.starts_with(&self.card_prefix)
             || (self.also_counts.iter()).any(|prefix| branch.starts_with(prefix))
     }
+
+    /// The CI artifact its versions go by, when it sets no `bump`.
+    fn floor(&self) -> &str {
+        self.floor.as_deref().unwrap_or(FLOOR)
+    }
+
+    /// Whether the webhook is told of a release or deploy that ended, `failed` or not.
+    fn tells(&self, failed: bool) -> bool {
+        self.webhook_file.is_some()
+            && match self.tell {
+                None => true,
+                Some(Tell::Failures) => failed,
+            }
+    }
+
+    /// The version of the core tag `tag`, without the prefix.
+    fn bare<'a>(&self, tag: &'a str) -> &'a str {
+        tag.strip_prefix(&self.tag_prefix).unwrap_or(tag)
+    }
+}
+
+/// The bump a row can fix. A major is the owner's call, so it is none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Fixed {
+    Patch,
+    Minor,
+}
+
+/// A row's `tell`.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Tell {
+    /// Only a release or deploy that failed, one that was taken back included.
+    Failures,
 }
 
 fn default_floor() -> String {
@@ -161,6 +200,12 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
         if let Some(deploy) = &s.deploy {
             problems.extend(deploy.problems(&name, &rows));
         }
+        if s.bump.is_some() && s.floor.is_some() {
+            problems.push(format!(
+                "[release.{name}]: bump and floor each say what the version goes by: keep bump to \
+                 cut at once with that bump, or floor to wait for CI's"
+            ));
+        }
         for other in entries
             .iter()
             .filter(|o| o.repository.eq_ignore_ascii_case(&s.repository))
@@ -174,7 +219,7 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
             if s.workflow == other.workflow {
                 conflict("workflow");
             }
-            if s.floor == other.floor {
+            if s.bump.is_none() && other.bump.is_none() && s.floor() == other.floor() {
                 conflict("floor");
             }
             if s.tag_prefix == other.tag_prefix {
@@ -482,6 +527,8 @@ enum Basis {
     Floor { bump: Bump, run: u64 },
     /// No floor to read: the next minor.
     Fallback { why: String },
+    /// The row's own `bump`.
+    Settings { bump: Fixed },
 }
 
 /// What the loop does with a basis after the newest release.
@@ -498,17 +545,22 @@ impl Basis {
         match self {
             Self::Floor {
                 bump: Bump::Patch, ..
-            } => Choice::Release(newest.next_patch()),
+            }
+            | Self::Settings { bump: Fixed::Patch } => Choice::Release(newest.next_patch()),
             Self::Floor {
                 bump: Bump::Major,
                 run,
             } if newest.major > 0 => Choice::Owner(*run),
-            Self::Floor { .. } | Self::Fallback { .. } => Choice::Release(newest.next_minor()),
+            Self::Floor { .. } | Self::Fallback { .. } | Self::Settings { bump: Fixed::Minor } => {
+                Choice::Release(newest.next_minor())
+            }
         }
     }
 
     fn describe(&self, floor: &str) -> String {
         match self {
+            Self::Settings { bump: Fixed::Patch } => "the settings say bump = \"patch\"".to_owned(),
+            Self::Settings { bump: Fixed::Minor } => "the settings say bump = \"minor\"".to_owned(),
             Self::Floor {
                 bump: Bump::Major,
                 run,
@@ -1859,6 +1911,7 @@ impl Store<'_> {
             Some(_) => self.kept.flight.take().and_then(|f| f.basis),
             None => None,
         };
+        let told = s.tells(matches!(outcome, Outcome::Failed(_)));
         self.kept.ended.push(Ended {
             version,
             source: source.to_owned(),
@@ -1871,7 +1924,7 @@ impl Store<'_> {
                 Outcome::Released { tags, .. } => Some(tags.clone()),
                 Outcome::Failed(_) => None,
             },
-            untold: s.webhook_file.is_some().then_some(line),
+            untold: told.then_some(line),
             at: Some(now()),
             why: match outcome {
                 Outcome::Released { .. } => None,
@@ -2105,9 +2158,9 @@ impl Releaser {
             return Ok(step);
         }
         // Before any attempt is adopted: a preview of the held source, by hand or not, is no
-        // release until the owner tags a newer one.
+        // release until the owner tags a newer one, or the row goes by its own `bump`.
         match &store.kept.held {
-            Some(held) if newest > held.after => {
+            Some(held) if newest > held.after || s.bump.is_some() => {
                 store.kept.held = None;
                 store.save()?;
             }
@@ -2212,23 +2265,26 @@ impl Releaser {
                 });
             }
         };
-        let basis = if s.paths.is_some() {
-            let read = |commit: &str| gh.seen(commit, commit == source, &s.floor);
+        let floor = s.floor();
+        let basis = if let Some(bump) = s.bump {
+            Basis::Settings { bump }
+        } else if s.paths.is_some() {
+            let read = |commit: &str| gh.seen(commit, commit == source, floor);
             match self.above.floor(&from, now(), read)? {
                 Ok(basis) => basis,
                 Err(why) => {
                     return Ok(Step::Unfloored {
-                        floor: s.floor.clone(),
+                        floor: floor.to_owned(),
                         source,
                         why,
                     });
                 }
             }
         } else {
-            match gh.floor(&source, &s.floor)? {
+            match gh.floor(&source, floor)? {
                 Floored::Running(runs) => {
                     return Ok(Step::Checking {
-                        floor: s.floor.clone(),
+                        floor: floor.to_owned(),
                         source,
                         runs,
                     });
@@ -2241,7 +2297,7 @@ impl Releaser {
             Choice::Release(next) => next,
             Choice::Owner(run) => {
                 let held = Held {
-                    floor: s.floor.clone(),
+                    floor: floor.to_owned(),
                     after: newest,
                     source,
                     run,
@@ -2285,7 +2341,7 @@ impl Releaser {
             version: next,
             chart: chart_next,
             source,
-            basis: basis.describe(&s.floor),
+            basis: basis.describe(floor),
         })
     }
 
@@ -2894,6 +2950,7 @@ mod tests {
     #[test]
     fn the_floor_gives_the_version_and_a_major_from_1_0_is_the_owners() {
         let floor = |bump| Basis::Floor { bump, run: 7 };
+        let fixed = |bump| Basis::Settings { bump };
         let fallback = Basis::Fallback {
             why: "none".to_owned(),
         };
@@ -2907,6 +2964,8 @@ mod tests {
             ("1.4.2", floor(Bump::Minor), release("1.5.0")),
             ("1.4.2", floor(Bump::Major), Choice::Owner(7)),
             ("1.4.2", fallback.clone(), release("1.5.0")),
+            ("1.4.2", fixed(Fixed::Patch), release("1.4.3")),
+            ("1.4.2", fixed(Fixed::Minor), release("1.5.0")),
         ] {
             let newest = Version::parse(newest).unwrap();
             assert_eq!(basis.after(newest), choice, "{newest} {basis:?}");

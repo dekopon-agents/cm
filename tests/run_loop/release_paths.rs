@@ -369,6 +369,66 @@ fn a_row_with_paths_waits_for_a_floor_and_never_takes_the_next_minor() {
 }
 
 #[test]
+fn a_row_with_a_bump_cuts_at_once_with_runs_going_and_reads_none() {
+    for (bump, version) in [("minor", "0.123.0"), ("patch", "0.122.1")] {
+        for paths in ["", OURS] {
+            let (rig, forge) = row(1, &format!("{paths}\nbump = \"{bump}\""));
+            forge.line_of(&[(101, Did::Merged)]);
+            forge.files(101, &["src/main.rs"]);
+            forge.tested(101, 901, None, None);
+            let api = serve(&rig, vec![]);
+            let log = passes(&rig, &api, 1);
+            assert_eq!(writes(&rig), [dispatch(101, version)], "{paths}: {log}");
+            let first = release_lines(&log)[0];
+            let says = format!("version: the settings say bump = \"{bump}\"");
+            assert!(first.ends_with(&says), "{log}");
+            let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+            assert!(!calls.contains("head_sha="), "{calls}");
+            assert_eq!(
+                kept(&rig)["flight"]["basis"],
+                json!({"from": "settings", "bump": bump})
+            );
+        }
+    }
+}
+
+#[test]
+fn merges_during_a_release_are_all_in_the_one_after_it() {
+    for paths in ["", OURS] {
+        let (rig, forge) = row(1, &format!("{paths}\nbump = \"minor\""));
+        for n in 101..=104 {
+            forge.files(n, &["src/main.rs"]);
+        }
+        let landed = [104, 103, 102, 101].map(|n| (n, Did::Merged));
+        forge.line_of(&landed[3..]);
+        let source = sha(101);
+        forge.after().runs(&[preview_run(801, &source, None)]);
+        let api = serve(&rig, vec![]);
+        passes(&rig, &api, 2);
+        forge.line_of(&landed);
+        passes(&rig, &api, 2);
+        assert_eq!(writes(&rig), [dispatch(101, "0.123.0")]);
+
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, Some("success")),
+        ]);
+        forge.preview(&source, &source);
+        forge.tags("v", &[("v0.122.0", &sha(10)), ("v0.123.0", &source)]);
+        forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
+        let jobs = [
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ];
+        forge.jobs(900, &jobs);
+        let log = passes(&rig, &api, 3);
+        has_line(&log, "released v0.123.0");
+        let expected = [dispatch(101, "0.123.0"), dispatch(104, "0.124.0")];
+        assert_eq!(writes(&rig), expected, "{paths}: {log}");
+    }
+}
+
+#[test]
 fn a_red_run_beside_the_floor_holds_it_and_a_run_started_by_hand_does_not() {
     let (rig, forge) = outside_on_top(1);
     let mut other = run(904, "Other tests", Some("failure"), 1);

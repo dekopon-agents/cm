@@ -953,6 +953,7 @@ fn moved(forge: &Forge) -> String {
 #[test]
 fn a_refused_preview_is_told_and_holds_until_main_moves_even_across_a_restart() {
     let (rig, forge, head) = counted(6, &SIX);
+    configure_with(&rig, 6, "webhook_file = \"hook-url\"\ntell = \"failures\"");
     fs::write(
         forge.0.join("write-error"),
         "could not create workflow dispatch event: HTTP 422: Unexpected inputs provided",
@@ -1976,6 +1977,69 @@ fn a_refused_floor_download_is_read_again_not_taken_as_missing() {
     fs::remove_file(&refused).unwrap();
     passes(&rig, &api, 1);
     assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
+}
+
+#[test]
+fn a_row_held_for_a_major_floor_goes_on_once_it_sets_a_bump() {
+    let (rig, _forge, head, _, api) = major_from_1_0(0);
+    passes(&rig, &api, 1);
+    assert_eq!(kept(&rig)["held"]["after"], "1.4.0");
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace("every = 6", "every = 6\nbump = \"minor\""));
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), [dispatch_of(&head, "1.5.0")]);
+    assert_eq!(kept(&rig)["held"], Value::Null);
+}
+
+/// Neither has a floor of its own to be told apart by, and neither needs one.
+#[test]
+fn two_rows_of_one_repository_that_set_a_bump_share_no_floor() {
+    let (rig, forge, head) = counted(6, &SIX);
+    pair(&rig, REPO, None);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &text
+            .replace("floor = \"ci-floor\"", "bump = \"patch\"")
+            .replace("every = 6", "every = 6\nbump = \"minor\""),
+    );
+    pair_tags(&forge, REPO, "0.1.2", "0.4.2", &sha(10));
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 1);
+    let cut = |workflow: &str, version: &str| {
+        format!(
+            "workflow run {workflow} -R {REPO} --ref main -f sha={head} -f version={version} \
+             -f publish_commit="
+        )
+    };
+    assert_eq!(
+        writes(&rig),
+        [cut("release.yml", "0.2.0"), cut("ci.yml", "0.4.3")]
+    );
+}
+
+#[test]
+fn boot_refuses_a_bump_beside_a_floor_and_words_that_bump_and_tell_do_not_take() {
+    let (rig, _, _) = counted(6, &SIX);
+    let api = serve(&rig, vec![]);
+    for (keys, says) in [
+        (
+            "bump = \"minor\"\nfloor = \"semver-floor\"",
+            "[release.dekopon]: bump and floor each say what the version goes by: keep bump to cut \
+             at once with that bump, or floor to wait for CI's",
+        ),
+        (
+            "bump = \"major\"",
+            "unknown variant `major`, expected `patch` or `minor`",
+        ),
+        (
+            "tell = \"all\"",
+            "unknown variant `all`, expected `failures`",
+        ),
+    ] {
+        configure_with(&rig, 6, keys);
+        let why = boot_error(&rig, &api);
+        assert!(why.contains(says), "{why}");
+    }
 }
 
 const OTHER: &str = "example-org/other";

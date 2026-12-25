@@ -36,6 +36,10 @@
 //! release stays up and an owner card says why. A rollback that fails is not tried again, and a
 //! release that was rolled back is never deployed again.
 //!
+//! A deploy that merged and then failed, put back or not, may have a fault the next release
+//! still has. So nothing more is deployed until the settings say `past` that version. One that
+//! failed before its merge holds nothing back.
+//!
 //! Each pass makes at most one write, a dispatch, a refresh, a terminate or the turn, and reads
 //! the rest back. `deploy.json` in the state directory keeps the deploy in flight, each write
 //! recorded before it is made, where each condition stands, and the deploys that ended, with any
@@ -50,8 +54,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::utf8_percent_encode;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
@@ -125,6 +129,9 @@ pub(super) struct Settings {
     /// The file in the release repository, at a core tag, naming the store schema that release
     /// runs on. A rollback crosses no schema move.
     store_schema: Option<String>,
+    /// The version whose deploy merged and failed that later releases may be deployed past.
+    #[serde(default, deserialize_with = "past")]
+    past: Option<Version>,
     /// The live checks after Argo CD's and the pods', in order.
     #[serde(default)]
     after: Vec<After>,
@@ -134,6 +141,17 @@ pub(super) struct Settings {
     /// changes nothing else but the pin file.
     #[serde(default)]
     config_free: Vec<String>,
+}
+
+/// Reads `past`, whose refusal says which key it is and how the version is written.
+fn past<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Version>, D::Error> {
+    let text = String::deserialize(from)?;
+    Version::parse(&text).map(Some).ok_or_else(|| {
+        D::Error::custom(format!(
+            "past takes the version whose deploy failed as X.Y.Z, without a tag's prefix, not \
+             {text:?}"
+        ))
+    })
 }
 
 /// `[release.<name>.deploy.client]`.
@@ -538,6 +556,11 @@ impl Waits {
 }
 
 impl Flight {
+    /// Whether it merged, or puts something back after a deploy that did.
+    fn went_live(&self) -> bool {
+        self.back.is_some() || matches!(self.stage, Stage::Live(_) | Stage::Failed { .. })
+    }
+
     /// Its pull request's merge commit and when it merged, at whatever head; none when it did
     /// not. An older pull request of the same branch is another deploy's.
     fn merged(&self, pulls: &[Pull]) -> Option<(String, String)> {
@@ -560,9 +583,8 @@ impl Flight {
     }
 
     fn pins<'a>(&'a self, release: &super::Release) -> Pins<'a> {
-        let core = self.core.strip_prefix(&release.tag_prefix);
         Pins {
-            core: core.unwrap_or(&self.core),
+            core: release.bare(&self.core),
             chart: self.chart_version.as_deref(),
             digest: &self.digest,
         }
@@ -908,6 +930,13 @@ enum Step {
         tag: String,
         hold: Hold,
     },
+    /// The newest deploy, of the release `failed`, merged and failed, and the settings do not go
+    /// past it.
+    Stopped {
+        tag: String,
+        failed: String,
+        until: String,
+    },
     /// Every release is deployed, and the oldest accepted client stays as it is.
     Unraised(String),
     /// The raise to `client` is open, and the loop has not run that long enough to go on with it.
@@ -989,6 +1018,10 @@ impl fmt::Display for Step {
                     Hold::Config(why) => write!(f, "the config its cards need is known: {why}"),
                 }
             }
+            Self::Stopped { tag, failed, until } => write!(
+                f,
+                "not deploying {tag}: the deploy of {failed} merged and then failed. {until}"
+            ),
             Self::Unraised(why) => write!(f, "not raising the oldest accepted client: {why}"),
             Self::Unsettled { client } => write!(
                 f,
@@ -1109,6 +1142,8 @@ impl Step {
             },
             // The report says it at once.
             Self::Person(_) => Stood::Idle,
+            // The failed deploy is told, with the key to set, for as long as it holds.
+            Self::Stopped { .. } => Stood::Idle,
             // A raise can wait for hours, or for a later release: nothing stands still.
             Self::Unraised(_) => Stood::Idle,
             // The next loop goes on with it.
@@ -1180,6 +1215,22 @@ impl Kept {
     pub(super) fn in_flight(&self) -> bool {
         self.flight.is_some()
     }
+
+    /// The core tag of the newest deploy when it merged and then failed. Nothing is deployed
+    /// after it until the settings go past it, so no newer entry hides it.
+    fn fallen(&self) -> Option<&str> {
+        let last = self.ended.last()?;
+        let fallen = last.failed.as_ref()?;
+        fallen.merged.then_some(last.tag.as_str())
+    }
+}
+
+/// How the row goes on after the deploy of `version` merged and failed.
+fn until(release: &super::Release, version: &str) -> String {
+    format!(
+        "Nothing more is deployed until [release.{}.deploy] says past = \"{version}\".",
+        release.name
+    )
 }
 
 /// An owner card to file in `owner_cards`.
@@ -1215,6 +1266,9 @@ struct Passed {
 struct Fallen {
     line: String,
     at: u64,
+    /// It failed after its merge. False in a journal from before it was kept, too.
+    #[serde(default)]
+    merged: bool,
 }
 
 /// How a deploy ended, for `deploy.json`.
@@ -1259,10 +1313,18 @@ impl Store<'_> {
         release: &super::Release,
         tag: &str,
         ending: Ending,
-        line: String,
+        mut line: String,
     ) -> Result<Step, Problem> {
+        let flight = self.kept.flight.take();
+        let merged = flight.as_ref().is_some_and(Flight::went_live);
+        let raise = flight.and_then(|flight| flight.raise);
+        let failed = matches!(ending, Ending::Failed);
+        // Said once, here: the status file and the webhook show this line as it is.
+        if failed && merged && raise.is_none() {
+            line = format!("{line} {}", until(release, release.bare(tag)));
+        }
         tracing::info!("cm run: deploy: {line}");
-        let raise = self.kept.flight.take().and_then(|flight| flight.raise);
+        let untold = release.tells(failed).then(|| line.clone());
         let (tag, ended) = match raise {
             Some(client) => (client.to_string(), &mut self.kept.raised),
             None => (tag.to_owned(), &mut self.kept.ended),
@@ -1270,14 +1332,14 @@ impl Store<'_> {
         let (passed, failed) = match ending {
             Ending::Deployed(passed) => (Some(passed), None),
             Ending::Failed => {
-                let line = line.clone();
-                (None, Some(Fallen { line, at: now() }))
+                let at = now();
+                (None, Some(Fallen { line, at, merged }))
             }
             Ending::Dropped => (None, None),
         };
         ended.push(Ended {
             tag,
-            untold: release.webhook_file.is_some().then_some(line),
+            untold,
             failed,
             passed,
         });
@@ -2027,10 +2089,7 @@ impl Deployer {
             running: tick.running,
             interrupt,
         };
-        let bare = |tag: &str| {
-            let version = tag.strip_prefix(&release.tag_prefix).unwrap_or(tag);
-            version.to_owned()
-        };
+        let bare = |tag: &str| release.bare(tag).to_owned();
         // A rollback is still the deploy of the release that failed.
         let version = match &store.kept.flight {
             Some(Flight {
@@ -2126,6 +2185,16 @@ impl Deployer {
                     return raise.await;
                 }
             };
+            if let Some(failed) = store.kept.fallen() {
+                let version = release.bare(failed);
+                if s.past.is_none_or(|past| past.to_string() != version) {
+                    return Ok(Some(Step::Stopped {
+                        tag: core.clone(),
+                        failed: failed.to_owned(),
+                        until: until(release, version),
+                    }));
+                }
+            }
             if let Some(why) = self.held(s, &source, store, core, newest.client)? {
                 return Ok(Some(Step::Held {
                     tag: core.clone(),
@@ -2946,7 +3015,7 @@ async fn start(
     carried: Carried,
 ) -> Result<Step, Problem> {
     let pins = Pins {
-        core: core.strip_prefix(&release.tag_prefix).unwrap_or(core),
+        core: release.bare(core),
         chart: chart
             .zip(release.chart_tag_prefix.as_deref())
             .map(|(tag, prefix)| tag.strip_prefix(prefix).unwrap_or(tag)),

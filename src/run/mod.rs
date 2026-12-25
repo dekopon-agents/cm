@@ -176,8 +176,12 @@ pub struct RunArgs {
     /// With --once, only ship settings apply.
     ///
     /// Give each asset its own [release.<name>] with repository, every, workflow, tag_prefix,
-    /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
-    /// for a chart and [release.<name>.deploy] to configure deployment. Set paths, such as
+    /// card_prefix and jobs. Set floor to change its CI artifact name, or bump = "minor" (or
+    /// "patch") in its place to cut at once with that bump, waiting for no CI. With
+    /// webhook_file, tell = "failures" posts only what failed. Add chart_tag_prefix
+    /// for a chart and [release.<name>.deploy] to configure deployment. After a deploy that
+    /// merged and failed, nothing more is deployed until that table says past = "X.Y.Z", the
+    /// version that failed. Set paths, such as
     /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
     /// a leading ! excludes one. Set also_counts, such as ["dependabot/cargo/"], to count pull
     /// requests merged from branches that start with those too, as the cards' are.
