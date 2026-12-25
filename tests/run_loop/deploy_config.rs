@@ -139,7 +139,7 @@ fn a_rollback_whose_revert_conflicts_fails_and_is_not_tried_again() {
         &log,
         &format!(
             "The rollback to v0.122.0 failed: the open run 511 ended failure, with the revert of \
-             {merge}. Nothing more is tried: v0.123.0 stays up and needs the owner."
+             {merge}. Nothing more is tried: v0.123.0 stays up and needs the owner. {UNTIL}"
         ),
     );
     assert_eq!(deploy_writes(&rig).len(), 3);

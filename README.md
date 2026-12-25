@@ -1102,18 +1102,20 @@ every = 6
 workflow = "release.yml"
 tag_prefix = "v"
 chart_tag_prefix = "chart-"       # optional, omit for a single tag
-floor = "semver-floor"           # default CI artifact name
+floor = "semver-floor"           # default CI artifact name; or bump = "minor", to wait for none
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
 also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
+tell = "failures"                # optional, post only what failed; left out, every ending
 owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards, and to read cards from
 ```
 
 Two assets in the same repository (such as `cm` and `cm-ci`) need distinct workflows,
-tag prefixes (including chart prefixes) and floor names. The loop reports conflicts at
-startup. Different repositories may reuse these values.
+tag prefixes (including chart prefixes) and floor names. A row with `bump` reads no floor, so
+it needs no name of its own for one. The loop reports conflicts at startup. Different
+repositories may reuse these values.
 
 Before upgrading, move the old `[release]` table to `[release.<name>]` and its deploy
 to `[release.<name>.deploy]`. The bare form is refused. For Dekopon use the release
@@ -1140,6 +1142,13 @@ When configured, the chart takes the next patch of the newest chart tag.
 `every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
 released at once. Left out, only cards count.
 
+`bump = "minor"`, or `"patch"`, makes every release that bump, from 1.0 on too. The row then reads
+no floor and waits for no CI run: it cuts on the first pass that finds enough merges and no release
+under way, with `paths` or without. Use it where a merge queue has tested `main` already, and `main`
+moves faster than its CI reports. Merges that land during a release are all in the next one. `bump`
+and `floor` in one row are refused at startup, and so is any other word, `"major"` included. A row
+held for a [`major` floor](#the-floor-of-a-release) goes on once it sets `bump`.
+
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
@@ -1149,16 +1158,18 @@ With `paths`:
   has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
-- The floor is the first that a successful run uploaded on that commit or on one above it, since a
+- Without `bump`, the floor is the first that a successful run uploaded on that commit or on one above it, since a
   push of several commits runs CI only on the last. While there is none, or a run on either commit
   is going or red, or that floor does not read, the row waits. It never takes the next minor
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
-loop's cm before adding either.
+A cm older than `paths`, `also_counts`, `bump` or `tell` refuses settings that have it, at startup.
+Upgrade the loop's cm before adding any of them.
 
-Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
+##### The floor of a release
+
+Without `bump` or `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
 Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
@@ -1170,13 +1181,13 @@ appears. Filing needs both `owner_cards` and the plan token. Without either, the
 all the same, nothing is written, and each pass logs why the card was not filed. A file already
 at the card's path is used only when it holds the same text, and otherwise left as it is. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
-log line and `release.json` say where the version came from: the floor and its run, or the
-fallback and why.
+log line and `release.json` say where the version came from: the floor and its run, the
+fallback and why, or the settings' `bump`.
 
 #### Release workflow contract
 
 - CI runs on a commit upload the configured `floor` artifact, one JSON file such as
-  `{"bump": "minor"}`.
+  `{"bump": "minor"}`. A row with `bump` needs none.
 - The release workflow accepts `workflow_dispatch` inputs `sha` (the source commit),
   `version`, `chart_version` only for a chart, and `publish_commit` (empty for preview).
 - Each run's `run-name` contains the word `preview` or `publish`, the version as its
@@ -1208,7 +1219,9 @@ publish, it records the commit, any chart version and the preview run that named
 All tags must peel to that commit. If a listing omits the preview or dispatched publish,
 or shows an older attempt of a re-run, the pass waits. A finished or failed release is
 logged once and posted as one line to the webhook. `release.json` keeps the line until
-the webhook takes it, trying again each pass.
+the webhook takes it, trying again each pass. With `tell = "failures"` only a release or deploy that
+failed is posted, one that was taken back included, and the rest is only logged. A release that is
+out while a job not in `jobs` failed did not fail.
 
 The status file `<settings>.status.json` lists under `releases` each row that needs someone, with
 the row's name, `release` or `deploy`, the version (`unknown` before one is chosen), what is wrong
@@ -1231,7 +1244,8 @@ All are kept across a restart and a handoff to a newer cm.
 
 With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
 ready, as soon as it is, with no one approving it, unless it carries
-[config a person must merge](#config-a-release-needs). It says the release is deployed only once
+[config a person must merge](#config-a-release-needs) or the deploy before it failed live and
+`past` does not name that one yet. It says the release is deployed only once
 the new version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
@@ -1249,6 +1263,7 @@ argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
 argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
 store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
+past = "0.123.0"                 # only after a deploy failed live: go on past this version
 config_free = ["apps/example/policy/"]   # optional: config here merges without a person
 
 [release.dekopon.deploy.client]    # optional: wait for a client that reads this release
@@ -1366,7 +1381,8 @@ deploy in flight, and the wait for a client is `client`. A read that fails is `u
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made, and which releases were deployed or failed: each is tried
-once. The outcome is one line in the log, posted to the release's webhook.
+once. The outcome is one line in the log, posted to the release's webhook, unless the row's `tell`
+leaves it out.
 
 A failed live check puts the previous release back by itself, and the owner is told after: the
 release whose pin lines the deploy's merge replaced, read from the pin file at the merge's first
@@ -1381,16 +1397,35 @@ for, whatever files that changes. It opens nothing:
   release repository at each core tag (a tag without the file, or with a blank one, declares
   none). A release refuses a newer store at start, so a rollback would stop both. The failed
   release stays up, and an owner card in `owner_cards` names it, the failed step and the schema
-  move. The line goes out at once; the card is filed after it, tried again each pass until it is,
-  and the next release does not wait for it.
+  move. The line goes out at once; the card is filed after it, tried again each pass until it is.
+  The next release waits for `past`, below, and not for the card.
 
 A rollback still open when `main` moves off the failed release's pin lines is left as it is, not
 updated: the live check runs on `main`'s head instead.
 
-A rollback that fails, before its merge or at its live check, is not tried again, and nothing more
-is deployed for that release. A release that was rolled back is never deployed again; the next
-release supersedes it. The one line posted names the failed release and step, the release put back,
-the rollback's live check result and both merge commits.
+A rollback that fails, before its merge or at its live check, is not tried again. A release that was
+rolled back is never deployed again. The one line posted names the failed release and step, the
+release put back, the rollback's live check result and both merge commits.
+
+The next release may have the same fault. So after a deploy that merged and then failed, whether it
+was rolled back, could not be, or its rollback failed, the row deploys nothing more until its deploy
+table names the failed version, without the tag's prefix:
+
+```toml
+[release.dekopon.deploy]
+past = "0.123.0"
+```
+
+The line that tells the failure ends with that key and version. The status file lists the deploy as
+`failed` with that line until a later one passes, so `cm watch` tells it, and each pass logs the
+release it does not deploy. Releases go on being cut meanwhile, and the newest is the one deployed
+once `past` is set, on the next pass, without a restart. An older version left in `past` holds
+nothing back and lets nothing through: the next deploy that fails live needs its own.
+
+A deploy that failed before its merge, such as at a red render check, put nothing live and holds
+nothing: the next release is tried as soon as it is ready. Neither does a failed
+[raise](#raising-the-oldest-accepted-client), nor a failure that a cm older than `past` recorded.
+That cm refuses settings that have `past`, so upgrade the loop's cm before adding it.
 
 ##### Raising the oldest accepted client
 

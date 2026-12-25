@@ -24,6 +24,9 @@ const CARD: &str = "deploy-dekopon.v0.123.0-stays-up-across-a-schema-move";
 const IMAGE: &str = "ghcr.io/example-org/example-app:v0.123.0";
 const SECRET: &str = "s3cret";
 const TEXT: &str = "deploy check: answer with one word";
+/// What the line of a deploy that merged and then failed ends with.
+const UNTIL: &str =
+    "Nothing more is deployed until [release.dekopon.deploy] says past = \"0.123.0\".";
 
 fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
@@ -2117,7 +2120,7 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     let line = format!(
         "{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): pod example-app-7c9d runs \
          ghcr.io/example-org/example-app@{}, not {}; it merged as {merge}. Rolled back to \
-         v0.122.0, merged as {back}: its live check passed.",
+         v0.122.0, merged as {back}: its live check passed. {UNTIL}",
         old(),
         new()
     );
@@ -2166,7 +2169,9 @@ fn a_rollback_whose_live_check_fails_stops_and_says_the_app_needs_the_owner() {
     )
     .to_owned();
     assert!(
-        line.ends_with("Nothing more is tried: the app is down and needs the owner."),
+        line.ends_with(&format!(
+            "Nothing more is tried: the app is down and needs the owner. {UNTIL}"
+        )),
         "{line}"
     );
     let told = deploy_told(&api);
@@ -2216,7 +2221,7 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     let line = format!(
         "{REPO}: the deploy of v0.123.0 failed at step 4 (the probe): the probe run 610 ended \
          failure; it merged as {merge}. main had already gone back to v0.122.0, at {reverted}: \
-         its live check passed."
+         its live check passed. {UNTIL}"
     );
     has(&log, &line);
     assert_eq!(deploy_told(&api), vec![line]);
@@ -2288,7 +2293,7 @@ fn stays_up(was: Option<&str>, declared: &str) {
     let line = format!(
         "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
          failed, errorType model; it merged as {merge}. No rollback: {moved}, and a release \
-         refuses a newer store at start. v0.123.0 stays up; owner card {CARD}."
+         refuses a newer store at start. v0.123.0 stays up; owner card {CARD}. {UNTIL}"
     );
     has(&log, &line);
     assert_eq!(deploy_told(&api), vec![line]);
@@ -2328,7 +2333,9 @@ fn a_refused_rollback_is_not_tried_again_and_the_failed_release_stays_up() {
     );
     assert!(line.contains(&format!("it merged as {merge}.")), "{line}");
     assert!(
-        line.ends_with("Nothing more is tried: v0.123.0 stays up and needs the owner."),
+        line.ends_with(&format!(
+            "Nothing more is tried: v0.123.0 stays up and needs the owner. {UNTIL}"
+        )),
         "{line}"
     );
     assert_eq!(deploy_told(&api).len(), 1);
@@ -2342,30 +2349,8 @@ fn a_refused_rollback_is_not_tried_again_and_the_failed_release_stays_up() {
     );
 }
 
-#[test]
-fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() {
-    // No `owner_cards` folder and no plan token: the card cannot be filed yet.
-    let rig = Rig::new();
-    let (forge, _, merge) = ready(&rig);
-    forge.schema("v0.123.0", Some("4"));
-    let (api, scene) = serve_deploy(&rig, live(&merge));
-    *scene.turn.lock().unwrap() = Turn::Failed;
-    let log = passes(&rig, &api, 6);
-    let line = format!(
-        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
-         failed, errorType model; it merged as {merge}. No rollback: v0.122.0 declares store \
-         schema \"3\" and v0.123.0 declares \"4\", and a release refuses a newer store at start. \
-         v0.123.0 stays up; owner card {CARD}."
-    );
-    has(&log, &line);
-    has(
-        &log,
-        &format!("the owner card {CARD} was not filed, trying again next pass"),
-    );
-    assert_eq!(deploy_told(&api), vec![line]);
-    let card = format!("/v1/epochs/demo/cards/{CARD}");
-    assert_eq!(requests(&api, &card).len(), 0);
-    // The next release, v0.124.0, is deployed while the card waits.
+/// v0.124.0 and chart-1.4.2 released after v0.123.0, and ready.
+fn next_released(rig: &Rig) {
     let forge = Forge(rig.path("home/gh"));
     forge.answer(
         &format!("repos/{REPO}/releases/tags/v0.124.0"),
@@ -2381,6 +2366,173 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     next["untold"] = Value::Null;
     ended.push(next);
     fs::write(&path, kept.to_string()).unwrap();
+}
+
+/// What a pass logs while v0.124.0 is ready and the settings do not go past v0.123.0.
+fn holds_the_next() -> String {
+    format!("not deploying v0.124.0: the deploy of v0.123.0 merged and then failed. {UNTIL}")
+}
+
+/// Makes `version` the deploy table's `past`.
+fn go_past(rig: &Rig, version: &str) {
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with("past = ")).collect();
+    let past = format!("enabled = true\npast = \"{version}\"");
+    rig.settings(&(kept.join("\n") + "\n").replace("enabled = true", &past));
+}
+
+#[test]
+fn after_a_rollback_later_releases_are_cut_and_not_deployed_until_past_names_the_failed_one() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let back = rollback(&rig, &merge);
+    passes(&rig, &api, 3);
+    *scene.argo.lock().unwrap() = put_back(&back);
+    passes(&rig, &api, 6);
+    let failed = stuck::status(&rig)["releases"].clone();
+    assert!(failed[0]["what"].as_str().unwrap().ends_with(UNTIL));
+
+    // A card lands: its release is cut.
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("every = 6", "every = 1"));
+    let landed = [(sha(50), "card/demo/next"), (sha(20), "card/demo/z")];
+    let forge = Forge(rig.path("home/gh"));
+    forge.history("", &sha(20), line(&landed, &sha(19)), None);
+    forge.ci(&sha(50), &[]);
+    passes(&rig, &api, 1);
+    let cut = writes(&rig).pop().unwrap();
+    assert!(
+        cut.contains("release.yml") && cut.contains("version=0.124.0"),
+        "{cut}"
+    );
+
+    // Ready, it is not deployed, on any pass or by any loop, nor with an older version in `past`.
+    next_released(&rig);
+    for past in [None, Some("0.122.0")] {
+        if let Some(past) = past {
+            go_past(&rig, past);
+        }
+        let log = passes(&rig, &api, 2);
+        has(&log, &holds_the_next());
+        assert_eq!(deploy_writes(&rig).len(), 4, "{log}");
+        assert_eq!(stuck::status(&rig)["releases"], failed);
+    }
+    assert_eq!(deploy_told(&api).len(), 1);
+
+    // The settings are read on each pass: the loop that held it deploys it.
+    let runner = start(&rig, &api);
+    go_past(&rig, "0.123.0");
+    until(|| (deploy_writes(&rig).len() == 5).then_some(()));
+    let log = text(&runner.stop()).1;
+    has(
+        &log,
+        &format!("dispatched open of pins/example-0.124.0 at {back}"),
+    );
+}
+
+#[test]
+fn a_deploy_that_failed_before_its_merge_holds_no_later_release_back() {
+    // As cm keeps it, and as one before `merged` did.
+    for older in [false, true] {
+        let rig = Rig::new();
+        let (_, opened, _) = ready(&rig);
+        opened.render(&sha(41), "failure");
+        let (api, _) = serve_deploy(&rig, live(&sha(42)));
+        passes(&rig, &api, 3);
+        let mut kept = journal(&rig, "deploy");
+        let failed = kept["dekopon"]["ended"][0]["failed"]
+            .as_object_mut()
+            .unwrap();
+        assert!(!failed["line"].as_str().unwrap().contains("past = "));
+        assert_eq!(failed.remove("merged"), Some(json!(false)));
+        if older {
+            write_journal(&rig, "deploy", &json!({"releases": kept}));
+        }
+        next_released(&rig);
+        let log = passes(&rig, &api, 1);
+        has(&log, "dispatched open of pins/example-0.124.0 at ");
+    }
+}
+
+/// Tells the webhook of failures only.
+fn tell_failures(rig: &Rig) {
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let webhook = "webhook_file = \"hook-url\"";
+    rig.settings(&text.replace(webhook, &format!("{webhook}\ntell = \"failures\"")));
+}
+
+#[test]
+fn a_webhook_told_of_failures_only_hears_of_a_deploy_taken_back_and_of_no_success() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    tell_failures(&rig);
+    let log = passes(&rig, &api, 5);
+    has_line(&log, &format!("{REPO}: released v0.123.0"));
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(told(&api), Vec::<String>::new());
+
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&new(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    tell_failures(&rig);
+    passes(&rig, &api, 4);
+    ends_in(&rig, 0);
+    let back = rollback(&rig, &merge);
+    passes(&rig, &api, 3);
+    *scene.argo.lock().unwrap() = put_back(&back);
+    passes(&rig, &api, 6);
+    let notices = told(&api);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("Rolled back to v0.122.0"),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn boot_refuses_a_past_that_is_no_version() {
+    let rig = Rig::new();
+    Forge::new(&rig);
+    let (api, _) = serve_deploy(&rig, live(&sha(42)));
+    go_past(&rig, "v0.123.0");
+    let why = boot_error(&rig, &api);
+    let says = "[release.dekopon]: past takes the version whose deploy failed as X.Y.Z, without a \
+                tag's prefix, not \"v0.123.0\"";
+    assert!(why.contains(says), "{why}");
+}
+
+#[test]
+fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() {
+    // No `owner_cards` folder and no plan token: the card cannot be filed yet.
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    forge.schema("v0.123.0", Some("4"));
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    *scene.turn.lock().unwrap() = Turn::Failed;
+    let log = passes(&rig, &api, 6);
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
+         failed, errorType model; it merged as {merge}. No rollback: v0.122.0 declares store \
+         schema \"3\" and v0.123.0 declares \"4\", and a release refuses a newer store at start. \
+         v0.123.0 stays up; owner card {CARD}. {UNTIL}"
+    );
+    has(&log, &line);
+    has(
+        &log,
+        &format!("the owner card {CARD} was not filed, trying again next pass"),
+    );
+    assert_eq!(deploy_told(&api), vec![line]);
+    let card = format!("/v1/epochs/demo/cards/{CARD}");
+    assert_eq!(requests(&api, &card).len(), 0);
+    // The next release, v0.124.0, waits for the settings to go past v0.123.0, and not for the card.
+    next_released(&rig);
+    let log = passes(&rig, &api, 1);
+    has(&log, &holds_the_next());
+    assert_eq!(deploy_writes(&rig).len(), 2);
+    go_past(&rig, "0.123.0");
     let log = passes(&rig, &api, 1);
     has(
         &log,
@@ -2897,7 +3049,10 @@ fn every_unmet_check_is_named_with_its_reason() {
     let told = deploy_told(&api);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&failed), "{told:?}");
-    assert!(told[0].ends_with("its live check passed."), "{told:?}");
+    assert!(
+        told[0].ends_with(&format!("its live check passed. {UNTIL}")),
+        "{told:?}"
+    );
 }
 
 #[test]
