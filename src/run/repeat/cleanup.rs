@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{Interrupt, Pass, SHIP, adjudicate, history};
-use crate::api::types::StateView;
+use crate::api::types::{Events, StateView};
 use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::worktree::{self, ClaimFile};
 
-/// Checking many old clones against a slow origin must not hold up a pass's starts.
+/// A pass clears clones after its starts. Checking many against a slow origin must not hold up
+/// the next pass's.
 const BOUND: Duration = Duration::from_secs(30);
 
 enum Stage {
@@ -54,16 +55,12 @@ struct Sweep<'a> {
 }
 
 impl Pass<'_> {
-    pub(super) async fn clear_clones(
-        &mut self,
-        epoch: &Id,
-        lineage: &str,
-        claims: &history::History,
-    ) {
+    pub(in crate::run) async fn clear_clones(&mut self, epoch: &Id, events: &Events) {
         let Ok(config) = self.config else { return };
+        let claims = history::History::read(&events.entries);
         let mut sweep = Sweep {
             epoch,
-            lineage,
+            lineage: &events.lineage,
             finished: BTreeMap::new(),
             interrupt: self.interrupt,
             progress: self.cleanup,
@@ -72,7 +69,7 @@ impl Pass<'_> {
         };
         for step in [Step::Scratch, Step::Delete] {
             sweep.step = step;
-            for (lane, launch, card) in self.history.claimed_starts(claims) {
+            for (lane, launch, card) in self.history.claimed_starts(&claims) {
                 if sweep.over() {
                     return;
                 }

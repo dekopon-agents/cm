@@ -548,6 +548,11 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         if let Some(sessions) = sessions {
             pass.adjudicate(ctx, epoch, sessions, &mut gates).await;
         }
+        // After every start of the pass, which old clones must not hold up, and here because
+        // `work` can return early.
+        if let Ok(events) = &events {
+            pass.clear_clones(epoch, events).await;
+        }
         if pass.interrupted().await {
             return Ok(());
         }
