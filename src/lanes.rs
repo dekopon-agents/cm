@@ -396,12 +396,17 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
         assert!(error.contains("after"), "{error}");
     }
 
-    /// Class H: a row's table written as the array of its values is refused.
+    /// Class H: a row's table written as the array of its values is refused. The array has a value
+    /// for each limit the document gives, because serde refuses any other length by itself.
     #[test]
     fn a_table_written_as_an_array_is_refused() {
+        let document: serde_json::Value = serde_json::from_str(crate::api::DOCUMENT).unwrap();
+        let limits = document["components"]["schemas"]["LimitsRow"]["properties"]
+            .as_object()
+            .unwrap();
         let table = TABLE.replace(
             "limits = { capacity = 1, lease = 3600, attempts = 3 }",
-            "limits = [3, 1, 3600]",
+            &format!("limits = {:?}", vec![3; limits.len()]),
         );
         let error = read(&table).unwrap_err().to_string();
         assert!(error.contains("$.limits is an array"), "{error}");
