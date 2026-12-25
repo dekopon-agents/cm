@@ -3494,7 +3494,7 @@
       },
       "HoldView_FullHold": {
         "additionalProperties": false,
-        "description": "Nothing of its own, but its lane is at capacity: a claim is refused until a lease\nends.",
+        "description": "Nothing of its own, but its lane is full: at capacity until a lease ends, or, for a\nwork card never submitted, at its limit of cards waiting for a review or a ship.",
         "properties": {
           "kind": {
             "enum": [
@@ -3806,7 +3806,7 @@
       },
       "LaneDemand": {
         "additionalProperties": false,
-        "description": "One lane's demand. `capacity_left` is none on a lane a person works.\n`starts_pending` are the starts of the last ten minutes no claim has come from.\n`starts_unclaimed` are the starts in a row, newest back, that passed ten minutes with\nno claim: three are a lane that will not start.",
+        "description": "One lane's demand. `capacity_left` is none on a lane a person works, and 0 while the\nlane's `waiting` holds every card it could otherwise claim.\n`starts_pending` are the starts of the last ten minutes no claim has come from.\n`starts_unclaimed` are the starts in a row, newest back, that passed ten minutes with\nno claim: three are a lane that will not start.",
         "properties": {
           "capacity_left": {
             "format": "uint32",
@@ -4223,7 +4223,7 @@
       },
       "LimitsRow": {
         "additionalProperties": false,
-        "description": "How many leases the lane holds at once, each lease in seconds, and the attempts a card\ngets.",
+        "description": "How many leases the lane holds at once, each lease in seconds, and the attempts a card\ngets. `waiting`, left out for no limit: while that many of the lane's work cards are\nsubmitted and wait for a review or a ship, the lane takes no work card that was never\nsubmitted. One a bug card stops is not counted, and one sent back for a fix may still\nbe claimed.",
         "properties": {
           "attempts": {
             "format": "uint32",
@@ -4235,6 +4235,10 @@
           },
           "lease": {
             "format": "uint64",
+            "type": "integer"
+          },
+          "waiting": {
+            "format": "uint32",
             "type": "integer"
           }
         },
@@ -8680,7 +8684,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.4.7"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -8885,7 +8889,7 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
-        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nOn a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe), the capacity of model and script lanes, the repositories a lane\nlists and `merge.after`. Other changes to kept lanes, and adding or dropping\n`triage` or `merge`, are refused with `epoch_exists`. Keep `owner`, `mac` and all\nreferenced gate and preflight lanes.\n\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\n\nTo replace a lane, add its successor under a new name, move planned cards\nwith `cm card edit --lane`, let work in flight finish, then omit the old lane.\n`lane_holds_cards` names the lanes and live cards still on them, including\ncards on merge whose home would be dropped. Closed cards keep their history.\nA dropped name cannot return in this epoch (`lane_was_dropped`).\n\nNo model is taken off a lane while a live card names it: `model_named`, with the\ncards. No lane's repositories leave out one a live work card on it names:\n`repo_named`, with the cards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
+        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nOn a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe), the capacity and `waiting` of model and script lanes, the\nrepositories a lane lists and `merge.after`. Other changes to kept lanes, and adding or dropping\n`triage` or `merge`, are refused with `epoch_exists`. Keep `owner`, `mac` and all\nreferenced gate and preflight lanes.\n\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\n\nTo replace a lane, add its successor under a new name, move planned cards\nwith `cm card edit --lane`, let work in flight finish, then omit the old lane.\n`lane_holds_cards` names the lanes and live cards still on them, including\ncards on merge whose home would be dropped. Closed cards keep their history.\nA dropped name cannot return in this epoch (`lane_was_dropped`).\n\nNo model is taken off a lane while a live card names it: `model_named`, with the\ncards. No lane's repositories leave out one a live work card on it names:\n`repo_named`, with the cards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
