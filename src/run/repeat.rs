@@ -911,12 +911,9 @@ impl<'p> Pass<'p> {
         // Before a pass can return early. A named run does this too: it keeps the standing loop
         // from its passes.
         self.close_ended(epoch, &events.lineage, &history).await;
-        if self.standing() {
-            self.clear_clones(epoch, &events.lineage, &history).await;
-            if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
-                self.notices.demand(lanes);
-                return Ok(());
-            }
+        if self.standing() && !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
+            self.notices.demand(lanes);
+            return Ok(());
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
         self.read(Read::Board, &board);

@@ -141,6 +141,8 @@ fn exit_clears_ignored_files_before_retry_and_preserves_the_source() {
     let api = serve(service);
     let runner = rig.run(&api, "60");
     calls(&api, "/asks", 1);
+    // The retry starts before the pass clears the source.
+    calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
     for gone in [
         "cache",
@@ -928,7 +930,7 @@ fn gitignore_files_inside_ignored_folders_outlive_the_scratch_beside_them() {
 }
 
 #[test]
-fn a_slow_origin_leaves_the_rest_of_the_clones_to_later_passes() {
+fn a_pass_starts_work_before_clearing_and_a_slow_origin_leaves_clones_to_later_passes() {
     let rig = scene();
     let mut service = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
     let [worker, session] = finished_pair(&rig, &mut service);
@@ -937,11 +939,14 @@ fn a_slow_origin_leaves_the_rest_of_the_clones_to_later_passes() {
         trees.push(claim_clone(&rig, &mut service, "build", name));
     }
     let api = serve(service);
-    // Each check outlasts the 30 seconds until the test says otherwise.
+    // Clearing begins with the first clean, which lists the launch logs there are by then. Each
+    // check outlasts the 30 seconds until the test says otherwise.
     let command = rig.git_wrapper(
         &api,
         r#"
 case " $* " in
+    *" clean -dfqX "*)
+        [ -f "$HOME/logs-then" ] || ls "$HOME/../logs/build" > "$HOME/logs-then" ;;
     *" ls-remote --refs "*)
         n=0
         while [ ! -f "$HOME/fast" ] && [ -d "$HOME" ] && [ $n -lt 31 ]; do
@@ -954,17 +959,48 @@ esac
     let left = || trees.iter().filter(|t| t.join(".git").exists()).count();
     let began = Instant::now();
     let runner = rig.run_with(command, "1");
-    while requests(&api, "/claims").is_empty() {
-        // Checking every clone first would take over two minutes.
-        assert!(began.elapsed() < Duration::from_secs(90), "no start");
+    while requests(&api, "/health").is_empty() {
+        // Checking every clone would take over two minutes.
+        assert!(began.elapsed() < Duration::from_secs(90), "still clearing");
         thread::sleep(Duration::from_millis(10));
     }
     assert!(began.elapsed() >= Duration::from_secs(30));
     assert!(left() >= trees.len() - 1, "the pass did not stop clearing");
     // Scratch waits for no origin, so the first pass already cleared all of it.
     assert!(trees.iter().all(|t| !t.join("cache/output").exists()));
+    let launch = calls(&api, "/claims", 1)[0].json()["launch"].clone();
+    let logs = fs::read_to_string(rig.path("home/logs-then")).unwrap();
+    let started = format!("{}.log", launch.as_str().unwrap());
+    assert!(logs.lines().any(|log| log == started), "{started}: {logs}");
     fs::write(rig.path("home/fast"), "").unwrap();
     until(|| (left() == 0).then_some(()));
     let stderr = text(&runner.stop()).1;
     assert!(!stderr.contains("keeping"), "{stderr}");
+}
+
+#[test]
+fn a_pass_with_nothing_to_start_clears_clones_and_a_stop_ends_the_clearing() {
+    let rig = scene();
+    let mut service = rig.basic(vec![lane("build", &[], 1, 0)]);
+    let trees = ["done", "judged"].map(|name| claim_clone(&rig, &mut service, "build", name));
+    let api = serve(service);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" ls-remote --refs "*)
+        echo check >> "$HOME/checks"
+        while [ ! -f "$HOME/continue" ] && [ -d "$HOME" ]; do sleep .05; done ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    until(|| rig.path("home/checks").is_file().then_some(()));
+    runner.interrupt();
+    fs::write(rig.path("home/continue"), "").unwrap();
+    let stderr = text(&runner.finish()).1;
+    let checks = fs::read_to_string(rig.path("home/checks")).unwrap();
+    assert_eq!(checks.lines().count(), 1, "{stderr}");
+    assert!(trees.iter().all(|t| t.join(".git").is_dir()), "{stderr}");
+    assert!(requests(&api, "/health").is_empty(), "{stderr}");
 }

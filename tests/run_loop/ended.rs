@@ -479,7 +479,8 @@ fn only_a_claim_still_open_whose_worker_provably_ended_here_is_closed() {
 fn a_named_run_gives_back_a_dead_workers_card() {
     let rig = Rig::new();
     let mut service = rig.basic(vec![]);
-    cleanup::open_claim(&rig, &mut service, "build", "A");
+    let tree = cleanup::open_claim(&rig, &mut service, "build", "A");
+    fs::write(tree.join(".git/info/exclude"), "cache/\n").unwrap();
     let released = Cell::new(false);
     let api = StandIn::start(move |req, _| match req.path.as_str() {
         "/health" => named::health("0.2.11"),
@@ -509,4 +510,6 @@ fn a_named_run_gives_back_a_dead_workers_card() {
     let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", "A"]);
     let log = text(&runner.finish()).1;
     assert_eq!(requests(&api, "/release").len(), 1, "{log}");
+    // Clearing clones is the standing loop's.
+    assert!(tree.join("cache/output").is_file(), "{log}");
 }
