@@ -5767,7 +5767,7 @@
             "$ref": "#/components/schemas/ReloadCauseWord"
           },
           "prefix": {
-            "description": "The first 8 hex digits of the SHA-256 of the login read, to compare with the one put\nthere. Left out when none was read.",
+            "description": "The first 8 hex digits of the SHA-256 of the login read, to compare with the one put\nthere. Left out when none was read. Only the first reload after you put a login in\nshows that login's prefix. Each reload renews the login, so a later one shows the\nrenewed login's.",
             "type": "string"
           },
           "state": {
@@ -8684,7 +8684,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.4.7"
+    "version": "0.4.8"
   },
   "openapi": "3.0.0",
   "paths": {
