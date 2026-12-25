@@ -693,6 +693,66 @@ esac
 }
 
 #[test]
+fn a_partial_clone_is_asked_only_for_the_tips_it_has() {
+    let rig = scene();
+    let origin = rig.path("origin.git");
+    sh(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let mut service = rig.basic(vec![]);
+    let [full, session] = finished_pair(&rig, &mut service);
+    let [published, local] = ["published", "local"].map(|name| {
+        let tree = session.with_file_name(name);
+        let (from, to) = (origin.to_str().unwrap(), tree.to_str().unwrap());
+        let filter = "--filter=blob:none";
+        // Git ignores the filter when it copies a local path.
+        sh(&origin, &["clone", "-q", "--no-local", filter, from, to]);
+        assert_eq!(sh(&tree, &["config", "remote.origin.promisor"]), "true");
+        tree
+    });
+    fs::remove_dir_all(&session).unwrap();
+    sh(&local, &["config", "user.email", "t@example.invalid"]);
+    sh(&local, &["config", "user.name", "t"]);
+    sh(&local, &["commit", "--allow-empty", "-qm", "never pushed"]);
+    let unpushed = sh(&local, &["rev-parse", "HEAD"]);
+    // A branch stays at the clones' commit, and origin moves on: main's new tip, then two
+    // pull requests.
+    let work = rig.path("work");
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/stays"]);
+    let tips = ["main", "refs/pull/1/head", "refs/pull/2/head"].map(|name| {
+        sh(&work, &["commit", "--allow-empty", "-qm", name]);
+        sh(&work, &["push", "-q", "origin", &format!("HEAD:{name}")]);
+        sh(&work, &["rev-parse", "HEAD"])
+    });
+    let api = serve(service);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" --batch-check="*) "$CM_TEST_REAL_GIT" "$@" | tee -a "$HOME/probed"; exit ;;
+    *" --no-write-fetch-head "*) tee -a "$HOME/asked" | "$CM_TEST_REAL_GIT" "$@"; exit ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    // A tip Git downloaded to answer would not be missing.
+    let probed = fs::read_to_string(rig.path("home/probed")).unwrap();
+    for tip in &tips {
+        let missing = format!("{tip} missing\n");
+        assert_eq!(probed.matches(&missing).count(), 3, "{probed}{stderr}");
+    }
+    // Only the clone with a commit of its own fetches: branches, then pull requests.
+    let asked = fs::read_to_string(rig.path("home/asked")).unwrap();
+    assert_eq!(asked.lines().collect::<Vec<_>>(), tips, "{stderr}");
+    for tree in [full, published] {
+        assert!(!tree.join(".git").exists(), "{stderr}");
+    }
+    assert!(local.join(".git").is_dir(), "{stderr}");
+    let why = format!("commit {unpushed} is not on origin");
+    assert!(stderr.contains(&why), "{stderr}");
+}
+
+#[test]
 fn deleted_unrelated_branches_and_tracking_reflogs_are_not_local_work() {
     let rig = scene();
     let work = rig.path("work");

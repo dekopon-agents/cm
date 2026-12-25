@@ -804,8 +804,9 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
 
     // A pull request may be the only ref left after a squash merge. First
     // try the advertised tips already here, to avoid downloading the whole
-    // pull request history into every disposable clone.
-    let probe = ["cat-file", "--batch-check=%(objectname)"];
+    // pull request history into every disposable clone. In a partial clone Git
+    // would download each absent tip on its own: ask only what is on disk.
+    let probe = ["--no-lazy-fetch", "cat-file", "--batch-check=%(objectname)"];
     let mut missing = [String::new(), String::new()];
     for line in with_input(dir, &probe, Class::Local, tips.as_bytes())?.lines() {
         if let Some(id) = line.strip_suffix(" missing") {
