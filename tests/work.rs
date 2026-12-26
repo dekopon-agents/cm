@@ -1383,16 +1383,16 @@ fn a_card_named_when_another_is_claimable_claims_nothing() {
         None,
     );
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(
-        text(&out).0.contains("nothing claimable"),
-        "{:?}",
-        text(&out)
+    assert_eq!(
+        text(&out).0,
+        "nothing claimable for card-1 or its descendants on lane-a\n"
     );
     assert!(!work.join("ran").exists(), "the command ran");
     assert!(work.join("target/debug").exists(), "target was deleted");
     let seen = api.requests();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].json()["card"], "card-1");
+    assert_eq!(seen[0].json()["launch"], "launch-1");
 }
 
 /// In a linked worktree, where `.git` is a file, a gate's scratch reset cleans what was left
@@ -1468,6 +1468,18 @@ fn a_report_answered_503_is_sent_again_until_it_is_answered() {
     assert!(!work.join(".cm/unsent.json").exists());
 }
 
+const WORK_USAGE: &str = "Usage: cm work [OPTIONS] --lane <LANE> [-- <COMMAND>...]
+       cm work --resend --worktree <WORKTREE>";
+
+#[test]
+fn work_help_shows_how_to_resend_without_a_lane() {
+    let out = cm_command().args(["work", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = text(&out).0;
+    assert!(help.contains(WORK_USAGE), "{help}");
+    assert!(help.contains("cm work --resend --worktree ."), "{help}");
+}
+
 /// A report that never gets an answer is kept whole in `.cm/unsent.json`, `.cm/result.json`
 /// stays, and the last line starts `unsent:`; `--resend` sends the same body once the API
 /// answers, prints the receipt and removes the file.
@@ -1498,6 +1510,28 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
     let lost = results(&down).last().unwrap().json();
     assert!(results(&down).len() >= 2, "sent again before it was kept");
     let up = StandIn::start(|_, _| (200, receipt("judged")));
+    let out = cm(
+        &up.url,
+        &tokens,
+        &[
+            "work",
+            "--lane",
+            "review",
+            "--resend",
+            "--worktree",
+            work.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("'--resend' cannot be used with:\n  --lane <LANE>"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(WORK_USAGE), "{stderr}");
+    assert!(up.requests().is_empty());
+    assert!(work.join(".cm/unsent.json").exists());
+
     let out = resend(&up.url, &tokens, &work);
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(text(&out).0.contains("judged"), "{:?}", text(&out));

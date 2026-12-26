@@ -638,7 +638,7 @@ pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
             claimed.card_kind,
         );
     }
-    taken.show(ctx, Out::Stdout, &args.lane)
+    taken.show(ctx, Out::Stdout, &args.lane, args.card.as_ref())
 }
 
 #[derive(Deserialize)]
@@ -1322,13 +1322,18 @@ struct Taken {
 }
 
 impl Taken {
-    fn show(&self, ctx: &Ctx, out: Out, lane: &Id) -> Result<(), Error> {
+    fn show(&self, ctx: &Ctx, out: Out, lane: &Id, card: Option<&Id>) -> Result<(), Error> {
         let launch = &self.launch;
         match &self.reply {
             None => ctx.show_on(
                 out,
                 &serde_json::json!({"claimed": null, "launch": launch}),
-                || format!("nothing claimable on {lane}"),
+                || match card {
+                    Some(card) => {
+                        format!("nothing claimable for {card} or its descendants on {lane}")
+                    }
+                    None => format!("nothing claimable on {lane}"),
+                },
             ),
             Some(types::ClaimReply::Capped(capped)) => ctx.show_on(out, capped, || {
                 format!(
@@ -2562,13 +2567,16 @@ fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, 
 }
 
 #[derive(clap::Args)]
+#[command(override_usage = "cm work [OPTIONS] --lane <LANE> [-- <COMMAND>...]
+       cm work --resend --worktree <WORKTREE>")]
 pub struct WorkArgs {
     /// The card's own worktree: one lane's, holding its newest claim in `.cm/claim.json`.
     /// Defaults to trees.noindex/<lane>/<launch> beside the runner settings file.
     #[arg(long)]
     worktree: Option<PathBuf>,
-    /// Send the report kept in the worktree's `.cm/unsent.json`, and nothing else. A receipt
-    /// or a refusal removes the file; with no answer it stays.
+    /// Send the report kept in `.cm/unsent.json` without starting a worker. A receipt
+    /// or a final refusal removes the file. With no answer it stays.
+    /// From the worktree, run `cm work --resend --worktree .`.
     #[arg(long, requires = "worktree", conflicts_with = "worker")]
     resend: bool,
     #[command(flatten)]
@@ -2807,7 +2815,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     }
     let launch = Launch::resolve(worker.launch.take())?;
     match one(ctx, Out::Stdout, &worker, &launch, args.worktree).await? {
-        Turn::Unclaimed(taken) => taken.show(ctx, Out::Stdout, &worker.lane),
+        Turn::Unclaimed(taken) => taken.show(ctx, Out::Stdout, &worker.lane, worker.card.as_ref()),
         Turn::Worked { .. } => Ok(()),
     }
 }
@@ -2885,7 +2893,7 @@ async fn one(
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
         return Ok(Turn::Unclaimed(Box::new(taken)));
     }
-    taken.show(ctx, out, &claim.lane)?;
+    taken.show(ctx, out, &claim.lane, claim.card.as_ref())?;
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
