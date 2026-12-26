@@ -144,26 +144,61 @@ impl Scene {
         commit(&self.work, &[], "correct")
     }
 
-    fn command(&self, url: &str, args: &[&str]) -> std::process::Command {
+    fn command(&self, url: &str) -> std::process::Command {
         let mut command = cm_command();
         command
             .current_dir(&self.work)
             .env("CM_API", url)
             .env("CM_TOKEN_DIR", self.dir.path().join("tokens"))
             .env_remove("CM_CARDS_DIR")
-            .args(["--epoch", "demo", "card", "repin", "--behind"])
-            .args(args);
+            .args(["--epoch", "demo", "card", "repin"]);
         command
     }
 
     fn sweep(&self, api: &StandIn, more: &[&str]) -> Output {
-        let args = [&["--cards", "ledger/cards"], more].concat();
-        self.command(&api.url, &args).output().unwrap()
+        self.command(&api.url)
+            .args(["--behind", "--cards", "ledger/cards"])
+            .args(more)
+            .output()
+            .unwrap()
     }
 }
 
 fn repinned(card: &str, old: &str, new: &str) -> String {
     format!("repinned {card} {old} -> {new} (changed at {new})\n")
+}
+
+#[test]
+fn a_single_repin_refuses_sweep_options_before_any_request() {
+    let scene = scene(&[("demo:one", "planned")]);
+    scene.corrected(&["demo:one"]);
+    let api = scene.api();
+    let single: &[&str] = &[
+        "--card",
+        "one",
+        "--file",
+        "ledger/cards/demo/one.md",
+        "--at",
+        "HEAD",
+        "--reason",
+        "correction",
+    ];
+    let usage = "cm card repin --behind [--cards <FOLDER>] [--dry-run]";
+    for sweep in [
+        &["--dry-run"][..],
+        &["--cards", "ledger/cards"],
+        &["--cards", "ledger/cards", "--dry-run"],
+    ] {
+        for args in [[single, sweep].concat(), [sweep, single].concat()] {
+            let out = scene.command(&api.url).args(&args).output().unwrap();
+            let err = text(&out).1;
+            assert_eq!(out.status.code(), Some(2), "{args:?} {:?}", text(&out));
+            assert!(err.contains(usage), "{args:?} {err}");
+            assert!(api.requests().is_empty(), "{args:?}");
+        }
+    }
+    let help = scene.command(&api.url).arg("--help").output().unwrap();
+    assert!(help.status.success() && text(&help).0.contains(usage));
 }
 
 #[test]
@@ -398,7 +433,8 @@ fn the_cards_folder_is_the_option_or_the_environment_and_must_hold_epochs() {
     let new = scene.corrected(&["demo:a"]);
     let api = scene.api();
     let run = |folder: Option<&str>, args: &[&str]| {
-        let mut command = scene.command(&api.url, args);
+        let mut command = scene.command(&api.url);
+        command.arg("--behind").args(args);
         if let Some(folder) = folder {
             command.env("CM_CARDS_DIR", folder);
         }

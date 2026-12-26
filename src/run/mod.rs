@@ -80,7 +80,10 @@ const AGE: u64 = 24 * 60 * 60;
 const COPY: u64 = 24 * 60 * 60;
 
 #[derive(clap::Args)]
-#[command(group(clap::ArgGroup::new("mode").required(true).args(["once", "loop"])))]
+#[command(
+    group = clap::ArgGroup::new("mode").required(true).args(["once", "loop"]),
+    override_usage = "cm run --once [OPTIONS]\n       cm run --loop --key <KEY> [--check] [OPTIONS]"
+)]
 pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
@@ -114,9 +117,10 @@ pub struct RunArgs {
     /// version they started with.
     #[arg(long, requires = "loop")]
     refresh_from_brew: bool,
-    /// Check these arguments, the key, the settings and the lanes as a start does, print what
-    /// this cm refuses and exit. Starts no work and writes nothing.
-    #[arg(long, requires = "loop")]
+    /// With --loop only, check the arguments, key, settings and lanes as a start does,
+    /// print what this cm refuses and exit. Starts no work and writes nothing.
+    /// For example, cm run --loop --key signing.pem --check.
+    #[arg(long, requires = "loop", conflicts_with = "once")]
     pub(crate) check: bool,
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
     #[expect(dead_code, reason = "every value is refused")]

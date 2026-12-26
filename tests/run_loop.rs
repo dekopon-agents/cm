@@ -2562,6 +2562,32 @@ fn a_running_cm_work_survives_an_interrupt_to_the_loop_group() {
 }
 
 #[test]
+fn once_refuses_check_before_any_request() {
+    let rig = Rig::new();
+    let mut api = rig.basic(Vec::new());
+    api.copy_age = None;
+    let api = api.serve();
+    let usage = "cm run --loop --key <KEY> [--check]";
+    for once in [
+        &["--once", "--key", "missing"][..],
+        &["--once", "--key", "missing", "--no-ship"],
+        &["--once", "--key", "missing", "--worktree", "work"],
+        &["--once", "--key", "missing", "--checkout", "work"],
+        &["--once"],
+    ] {
+        for args in [[once, &["--check"]].concat(), [&["--check"], once].concat()] {
+            let out = rig.cmd(&api).arg("run").args(&args).output().unwrap();
+            let err = text(&out).1;
+            assert_eq!(out.status.code(), Some(2), "{args:?} {:?}", text(&out));
+            assert!(err.contains(usage), "{args:?} {err}");
+            assert!(api.requests().is_empty(), "{args:?}");
+        }
+    }
+    let help = rig.cmd(&api).args(["run", "--help"]).output().unwrap();
+    assert!(help.status.success() && text(&help).0.contains(usage));
+}
+
+#[test]
 fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     let rig = Rig::new();
     let api = rig.basic(Vec::new()).serve();
