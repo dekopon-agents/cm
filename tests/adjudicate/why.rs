@@ -219,6 +219,91 @@ fn waiting_preflight() {
 }
 
 #[test]
+fn a_live_preflight_conflicts_with_a_table_without_one() {
+    let (a, pre) = preflight();
+    let data = explain(
+        vec![a, pre],
+        vec![
+            queue("build", &[("a", json!({"kind":"preflight"}))]),
+            queue("screen", &[("pre", Value::Null)]),
+        ],
+        Some(TABLE),
+        &[
+            "preflight open",
+            "local plan: later stages unknown (preflight conflicts with screen)",
+            "next: wait for the screen worker on pre",
+        ],
+    );
+    assert_eq!(
+        data["local_plan"],
+        json!({"unknown":"preflight conflicts with screen"})
+    );
+}
+
+fn after_move(after: &str, plan: &str) -> Value {
+    let (mut a, mut pre) = preflight();
+    a["line"]["lane"] = json!("draft");
+    a["line"]["waits_on"] = json!([]);
+    a["detail"]["edits"] = json!(1);
+    a["detail"]["role"]["moves"] = json!(1);
+    a["history"] = json!([{"seq":2,"at":90,"actor":"plan","verb":"edit","opened":[],
+        "event":{"verb":"edit","card":"a","edits":0,"reason":"transfer",
+            "change":{"kind":"lane","lane":"draft"}},
+        "receipt":{"kind":"edited","card":"a"}}]);
+    pre["line"]["state"] = json!("cancelled");
+    pre["detail"]["standing"] = json!({"kind":"cancelled"});
+    let table = TABLE.replacen("preflight = false", "preflight = \"screen\"", 1);
+    let table = format!(
+        r#"{table}
+[[lanes]]
+worker = "person"
+kit = false
+lane = {{ name = "draft", asks = 0, preflight = false, after = {after}, adopts = false }}
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lanes.toml");
+    std::fs::write(&file, table).unwrap();
+    let data = explain_with(
+        vec![a, pre],
+        vec![queue("draft", &[("a", Value::Null)])],
+        None,
+        &[
+            "a on draft: planned, claimable",
+            "pre on screen: cancelled, preflight closed",
+            &format!("local plan: {plan}\n"),
+            "next: wait for the draft worker on a",
+        ],
+        &["--lanes", file.to_str().unwrap()],
+        Some(0),
+    );
+    assert_eq!(data["steps"][1]["card"], "pre");
+    assert_eq!(data["steps"][1]["state"], "cancelled");
+    assert_eq!(data["steps"][1]["kind"], "preflight");
+    data["local_plan"].clone()
+}
+
+#[test]
+fn a_move_cancels_preflight_and_keeps_the_destination_review() {
+    let plan = after_move(
+        r#"[[{ name = "peer", lane = "review" }]]"#,
+        "peer on review",
+    );
+    assert_eq!(
+        plan,
+        json!({"later_stages":[[{"name":"peer","lane":"review"}]]})
+    );
+}
+
+#[test]
+fn a_move_cancels_preflight_with_no_later_stages() {
+    assert_eq!(
+        after_move("[]", "no later stages"),
+        json!({"later_stages":[]})
+    );
+}
+
+#[test]
 fn demand_reads_are_facts_not_runner_status() {
     for (age, description, expected) in [
         (Some(2), "demand last read 2s ago", json!({"seconds_ago":2})),
