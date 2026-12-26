@@ -12,7 +12,7 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 
 /// The two stand-in harnesses export an interaction using the context and metadata they
 /// received. Codex writes its attributes on the span, while Claude writes them on the resource.
-const WORKER: &str = r#"#!/usr/bin/env python3
+pub(super) const WORKER: &str = r#"#!/usr/bin/env python3
 import http.client, json, os, signal, socket, subprocess, sys, tomllib, urllib.parse
 from pathlib import Path
 

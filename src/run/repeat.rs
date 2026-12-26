@@ -41,6 +41,7 @@ use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
     refusal::{Refusals, Watch},
     reviews, stamp,
+    traces::Traces,
 };
 use crate::Ctx;
 use crate::api::{self, types};
@@ -126,6 +127,7 @@ pub(super) async fn run(
     let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
+    let mut traces = Traces::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
@@ -294,6 +296,7 @@ pub(super) async fn run(
             cm: &cm,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
+        traces.refresh();
         let overrides = |name: &str| {
             let accounts = &config.as_ref().ok()?.accounts;
             Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
@@ -3181,7 +3184,8 @@ fn detach(
     // the lock too, and the worker would seem to live as long as they do.
     let stderr = open()?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
-    telemetry::runner_child(&mut command, model.map(|(account, _)| account));
+    let account = model.map(|(account, _)| account);
+    telemetry::runner_child(&mut command, account, launch, &log_path);
     let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
         command: name.to_owned(),
         why: e.to_string(),

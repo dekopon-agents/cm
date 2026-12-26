@@ -1058,6 +1058,9 @@ fn a_refused_export_does_not_fail_the_pass() {
     let stderr = text(&out).1;
     assert!(stderr.contains("403"), "{stderr}");
     assert!(!stderr.contains("private collector response"), "{stderr}");
+    // No loop started it, so only the SDK's own word on its shutdown is there.
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("cm: OTLP shutdown: "), "{stderr}");
     assert_eq!(otlp.requests().len(), 1);
 }
 

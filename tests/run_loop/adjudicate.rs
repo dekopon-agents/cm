@@ -1132,3 +1132,15 @@ fn a_bad_list_on_a_kit_stops_only_adjudication() {
         ],
     );
 }
+
+#[test]
+fn an_adjudicators_failed_trace_export_reaches_the_loops_log() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run_with(exports::to_nowhere(&rig, &api), "1");
+    calls(&api, "/v1/epochs/demo/runs", 1);
+    exports::taken(&rig);
+    passes(&api, 2);
+    exports::one_outage(&text(&runner.stop()).1);
+}

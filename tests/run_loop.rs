@@ -15,6 +15,8 @@ mod drain;
 mod ended;
 #[path = "run_loop/engines.rs"]
 mod engines;
+#[path = "run_loop/exports.rs"]
+mod exports;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/idle.rs"]

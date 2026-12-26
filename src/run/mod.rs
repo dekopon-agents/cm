@@ -12,6 +12,7 @@ mod reviews;
 mod setup;
 mod ship;
 mod stuck;
+mod traces;
 mod wait;
 
 pub(crate) use gauge::Account;
