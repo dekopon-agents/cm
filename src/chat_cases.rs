@@ -27,8 +27,10 @@ first. Replace the example IDs. Paths are relative to the TOML file.
 Each case starts a new thread. The limit includes sending, polling every two
 seconds and ten seconds without a change. A step runs now (the default),
 when the bot has begun replying to the previous step, or when it has answered
-(a reply followed by ten quiet seconds). Only bot messages count. Matching
-is case sensitive. min defaults to 1. mention and no_deletions default to false.
+(a reply followed by ten quiet seconds). Checks cover all bot messages in the
+thread. To require a reply to the last step, look for text unique to that reply
+or set min accordingly. Matching is case sensitive. min defaults to 1.
+mention and no_deletions default to false.
 
 Exit 0 for all passed, 1 for any failed, 2 for setup or identity errors.
 Check the channel before rerunning a case with an unconfirmed send.
@@ -226,7 +228,7 @@ impl Play<'_> {
                 Ok(Reply::Shared { id }) => Sent::File(id),
                 Ok(_) => return Err(Problem::Unconfirmed(Failure::Unexpected)),
                 Err(
-                    e @ (Failure::Unconfirmed
+                    e @ (Failure::Unconfirmed(_)
                     | Failure::Decode(_)
                     | Failure::Exit(_)
                     | Failure::Spawn(
@@ -277,10 +279,22 @@ impl Play<'_> {
         loop {
             let since = Instant::now();
             let request = json!({"action":"replies", "ts":self.root});
-            let Reply::Thread { messages } = self.suite.call(person, request, self.left())? else {
-                return Err(Failure::Unexpected.into());
+            let messages = match self.suite.call(person, request, self.left()) {
+                Ok(Reply::Thread { messages }) => messages,
+                Ok(_) => return Err(Failure::Unexpected.into()),
+                Err(e) => {
+                    // The case limit can fall inside the last read just as
+                    // easily as in the sleep. Report the last complete poll.
+                    let expired = matches!(e, Failure::Expired)
+                        || (matches!(e, Failure::Spawn(crate::spawn::Failure::TimedOut { .. }))
+                            && self.left().is_zero());
+                    if expired && let Some((_, problem)) = last {
+                        return Err(problem);
+                    }
+                    return Err(e.into());
+                }
             };
-            if last.as_ref() != Some(&messages) {
+            if last.as_ref().map(|(snapshot, _)| snapshot) != Some(&messages) {
                 changed = Instant::now();
             }
             let quiet = changed.elapsed() >= QUIET;
@@ -318,10 +332,10 @@ impl Play<'_> {
                     Err(problem) => problem,
                 }
             };
-            last = Some(messages);
             if !self.poll_again(since) {
                 return Err(problem);
             }
+            last = Some((messages, problem));
         }
     }
 }
@@ -345,10 +359,8 @@ impl Check {
         for message in bot {
             text.push_str(&message.text);
             text.push('\n');
-            if let Some(blocks) = &message.blocks {
-                block_text(blocks, &mut text);
-                text.push('\n');
-            }
+            block_text(&message.blocks, &mut text);
+            text.push('\n');
         }
         for word in &self.contains {
             if !text.contains(word.get_ref()) {
@@ -401,7 +413,14 @@ fn block_text(value: &Value, out: &mut String) {
             }
             if matches!(
                 kind,
-                Some("raw_text" | "plain_text" | "mrkdwn" | "markdown" | "rich_text_section")
+                Some(
+                    "raw_text"
+                        | "raw_number"
+                        | "plain_text"
+                        | "mrkdwn"
+                        | "markdown"
+                        | "rich_text_section"
+                )
             ) {
                 out.push('\n');
             }

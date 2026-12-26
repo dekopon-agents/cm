@@ -134,7 +134,10 @@ enum Command {
     Auth(auth::Command),
     /// Play written cases in fresh Slack threads and check the bot's replies.
     #[command(after_long_help = chat_cases::HELP)]
-    ChatCases { file: PathBuf },
+    ChatCases {
+        /// TOML file naming the Slack channel, speakers and cases.
+        file: PathBuf,
+    },
     /// Subscription accounts, their usage and the reserve kept back in each usage window.
     #[command(subcommand)]
     Quota(quota::Command),

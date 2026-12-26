@@ -172,7 +172,7 @@ fn answered_waits_for_quiet_and_does_not_reuse_the_first_answer() {
 
 #[test]
 fn identity_and_session_refusals_never_send() {
-    for scenario in ["workspace", "user", "offline", "changed"] {
+    for scenario in ["workspace", "user", "offline", "changed", "send_429"] {
         let run = play(
             scenario,
             &case(if scenario == "changed" { FILE } else { FIRST }, "", 5),
@@ -351,4 +351,117 @@ fn public_file_share_identifies_the_step_even_without_files_in_replies() {
     let run = play("public", &case(&steps, "contains=['done']", 3), 1);
     assert_eq!(run.calls("chat.postMessage").len(), 1);
     assert!(run.out.contains(LINK) && run.out.contains("missing text"));
+}
+
+#[test]
+fn attachment_cells_count_and_edits_restart_the_quiet_period() {
+    let check = "contains=['attached', '1', '2']\nexcludes=['12']";
+    let run = play("attachments", &case(FIRST, check, 20), 0);
+    let polls = run.calls("conversations.replies");
+    assert!(
+        polls.last().unwrap()["time"].as_u64().unwrap() - polls[1]["time"].as_u64().unwrap()
+            >= 9900
+    );
+}
+
+#[test]
+fn attachment_cells_can_be_forbidden() {
+    fails("attachments", "excludes=['attached']", "forbidden text");
+}
+
+#[test]
+fn ambiguous_slack_faults_never_repeat_a_send() {
+    for fault in ["internal_error", "fatal_error"] {
+        for (step, method) in [
+            (FIRST.replace("expected", "fault"), "chat.postMessage"),
+            (
+                FILE.replace("read", "fault"),
+                "files.completeUploadExternal",
+            ),
+        ] {
+            let first = play(fault, &case(&step, "", 5), 1);
+            assert!(
+                first
+                    .out
+                    .starts_with("fail sample: first send unconfirmed, thread link unavailable"),
+                "{}",
+                first.out
+            );
+            assert_eq!(first.calls(method).len(), 1);
+            assert!(first.calls("files.info").is_empty());
+            let later = play(fault, &case(&format!("{FIRST}, {step}"), "", 5), 1);
+            assert!(
+                later.out.contains("send unconfirmed") && later.out.contains(LINK),
+                "{}",
+                later.out
+            );
+            assert_eq!(
+                later.calls(method).len(),
+                if method == "chat.postMessage" { 2 } else { 1 }
+            );
+            assert!(later.calls("conversations.replies").is_empty());
+        }
+    }
+}
+
+#[test]
+fn read_auth_rate_limits_fail_only_the_current_case() {
+    for step in [FIRST, FILE] {
+        let first = case(step, "", 5);
+        let next = case(FIRST, "", 20).replace("sample", "next");
+        let run = play("read_429", &(first + &next), 1);
+        assert!(
+            run.out.contains("auth.test") && run.out.contains("429"),
+            "{}",
+            run.out
+        );
+        assert!(run.out.contains(if step == FILE {
+            "thread link unavailable"
+        } else {
+            LINK
+        }));
+        assert!(run.out.ends_with("pass next\n"));
+        assert_eq!(
+            run.calls("chat.postMessage").len() + run.calls("files.completeUploadExternal").len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn a_deadline_inside_a_poll_preserves_the_last_judgment() {
+    fails("slow", "", "0 bot messages, expected at least 1");
+}
+
+#[test]
+fn a_deadline_inside_a_step_wait_keeps_the_reason() {
+    for (scenario, when, reason) in [
+        ("slow", "begun", "did not begin"),
+        ("expired", "answered", "did not finish"),
+    ] {
+        let steps = format!("{FIRST}, {{who='second', text='stop', when='{when}'}}");
+        let run = play(scenario, &case(&steps, "", 3), 1);
+        assert!(
+            run.out.contains(reason) && run.out.contains(LINK),
+            "{}",
+            run.out
+        );
+        assert_eq!(run.calls("chat.postMessage").len(), 1);
+        assert_eq!(run.calls("conversations.replies").len(), 2);
+    }
+}
+
+#[test]
+fn zero_messages_conflicts_with_required_text_and_files_before_sending() {
+    for required in ["contains=['word']", "file_suffix='.csv'"] {
+        let cases = case(FIRST, &format!("min=0\nmax=0\n{required}"), 2);
+        let run = play("ordinary", &cases, 2);
+        let line = HEADER.lines().count() + cases.lines().position(|l| l == "max=0").unwrap() + 1;
+        assert!(
+            run.err.contains(&format!("line {line}: max")),
+            "{}",
+            run.err
+        );
+        assert!(run.calls.is_empty());
+    }
 }

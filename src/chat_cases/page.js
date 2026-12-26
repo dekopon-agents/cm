@@ -7,6 +7,7 @@ async request => {
         return { kind: "workspace" };
 
     let stage = "login";
+    let status;
     try {
         const token = JSON.parse(localStorage.getItem("localConfig_v2"))?.teams?.[workspace]?.token;
         if (!token) return { kind: stage };
@@ -15,10 +16,18 @@ async request => {
                 method: "POST", credentials: "same-origin", redirect: "error",
                 body: new URLSearchParams({ token, ...fields })
             });
-            if (!response.ok) throw new Error(method);
+            if (!response.ok) {
+                status = response.status;
+                throw new Error(method);
+            }
             return response.json();
         };
+        // A failed read after posting belongs to this case. Only a confirmed
+        // identity problem should stop the suite here. Always gate sends.
+        if (action === "replies" || action === "share") stage = "readauth";
         const auth = await api("auth.test");
+        if (["invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive"]
+            .includes(auth.error)) return { kind: "login" };
         if (!auth.ok) return { kind: stage };
         if (auth.team_id !== workspace) return { kind: "workspace" };
         if (auth.user_id !== user) return { kind: "user" };
@@ -34,7 +43,9 @@ async request => {
                 for (const m of page.messages) {
                     if (m.subtype === "tombstone" || m.subtype === "message_deleted") continue;
                     messages.push({
-                        ts: m.ts, user: m.user ?? null, text: m.text ?? "", blocks: m.blocks ?? null,
+                        ts: m.ts, user: m.user ?? null, text: m.text ?? "",
+                        blocks: [...(m.blocks ?? []),
+                            ...(m.attachments ?? []).flatMap(a => a.blocks ?? [])],
                         edited: m.edited?.ts ?? null,
                         files: (m.files ?? []).map(f => ({ id: f.id ?? null, name: f.name ?? null }))
                     });
@@ -42,7 +53,7 @@ async request => {
                 cursor = page.response_metadata?.next_cursor;
                 if (page.has_more && !cursor) return { kind: stage };
             } while (cursor && Date.now() < deadline);
-            return cursor ? { kind: stage } : { kind: "thread", messages };
+            return cursor ? { kind: "expired" } : { kind: "thread", messages };
         }
 
         if (action === "share") {
@@ -58,12 +69,18 @@ async request => {
         if (action !== "send") return { kind: "rejected" };
         const { text, upload, ts } = request;
         const thread = ts ? { thread_ts: ts } : {};
+        // Both send methods can return a server fault after partial success.
+        const confirmation = (response, success) => {
+            if (response.ok === true) return success;
+            if (response.error === "internal_error") return { kind: "internal" };
+            if (response.error === "fatal_error") return { kind: "fatal" };
+            return { kind: response.ok === false ? "rejected" : "unconfirmed" };
+        };
         if (Date.now() >= deadline) return { kind: "expired" };
         if (!upload) {
             stage = "unconfirmed";
             const post = await api("chat.postMessage", { channel, text, ...thread });
-            if (post.ok === false) return { kind: "rejected" };
-            return post.ok && post.ts ? { kind: "posted", ts: post.ts } : { kind: stage };
+            return confirmation(post, post.ts ? { kind: "posted", ts: post.ts } : { kind: stage });
         }
 
         stage = "upload";
@@ -84,9 +101,8 @@ async request => {
             channel_id: channel, files: JSON.stringify([{ id: slot.file_id, title: upload.name }]),
             initial_comment: text, ...thread
         });
-        if (complete.ok === false) return { kind: "rejected" };
-        return complete.ok ? { kind: "shared", id: slot.file_id } : { kind: stage };
+        return confirmation(complete, { kind: "shared", id: slot.file_id });
     } catch {
-        return { kind: stage };
+        return { kind: stage, status };
     }
 }

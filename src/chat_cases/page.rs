@@ -15,7 +15,7 @@ pub(super) struct Message {
     pub ts: String,
     pub user: Option<String>,
     pub text: String,
-    pub blocks: Option<Value>,
+    pub blocks: Value,
     pub edited: Option<String>,
     pub files: Vec<File>,
 }
@@ -37,11 +37,14 @@ pub(super) enum Reply {
     Workspace,
     User,
     Login,
+    ReadAuth { status: Option<u16> },
     Rejected,
     Upload,
     Info,
     Read,
     Unconfirmed,
+    Internal,
+    Fatal,
     Expired,
 }
 
@@ -52,10 +55,11 @@ pub(super) enum Failure {
     Exit(std::process::ExitStatus),
     Decode(serde_json::Error),
     Identity(&'static str),
+    ReadAuth(Option<u16>),
     Slack(&'static str),
     Unexpected,
     Expired,
-    Unconfirmed,
+    Unconfirmed(&'static str),
 }
 
 impl fmt::Display for Failure {
@@ -67,10 +71,16 @@ impl fmt::Display for Failure {
             Self::Exit(status) => write!(f, "playwright-cli: {status}"),
             // serde errors can quote arbitrary child output.
             Self::Decode(e) => write!(f, "invalid run-code result at {}:{}", e.line(), e.column()),
-            Self::Identity(why) | Self::Slack(why) => f.write_str(why),
+            Self::Identity(why) | Self::Slack(why) | Self::Unconfirmed(why) => f.write_str(why),
+            Self::ReadAuth(status) => {
+                f.write_str("Slack auth.test failed while reading")?;
+                if let Some(code) = status {
+                    write!(f, " (HTTP {code})")?;
+                }
+                Ok(())
+            }
             Self::Unexpected => f.write_str("unexpected run-code result"),
             Self::Expired => f.write_str("case limit reached"),
-            Self::Unconfirmed => f.write_str("no confirmation from Slack"),
         }
     }
 }
@@ -125,11 +135,14 @@ impl Suite {
             Reply::Workspace => Err(Failure::Identity("wrong Slack workspace")),
             Reply::User => Err(Failure::Identity("wrong Slack user")),
             Reply::Login => Err(Failure::Identity("Slack auth.test failed")),
+            Reply::ReadAuth { status } => Err(Failure::ReadAuth(status)),
             Reply::Rejected => Err(Failure::Slack("Slack rejected the send")),
             Reply::Upload => Err(Failure::Slack("file upload failed before sharing")),
             Reply::Info => Err(Failure::Slack("files.info failed")),
             Reply::Read => Err(Failure::Slack("conversations.replies failed")),
-            Reply::Unconfirmed => Err(Failure::Unconfirmed),
+            Reply::Unconfirmed => Err(Failure::Unconfirmed("no confirmation from Slack")),
+            Reply::Internal => Err(Failure::Unconfirmed("Slack internal_error")),
+            Reply::Fatal => Err(Failure::Unconfirmed("Slack fatal_error")),
             Reply::Expired => Err(Failure::Expired),
             reply => Ok(reply),
         }

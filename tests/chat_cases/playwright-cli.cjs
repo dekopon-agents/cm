@@ -40,7 +40,18 @@ const answer = { ...bot, text: "done" };
 function replies(fields) {
     const n = count("conversations.replies");
     switch (scenario) {
-        case "silent": return [root];
+        case "silent":
+        case "slow":
+        case "expired": return [root];
+        case "attachments":
+            return [root, { ...answer, attachments: [{ blocks: [
+                { type: "table", rows: [[
+                    { type: "raw_text", text: "attached" },
+                    { type: "raw_text", text: n ? "changed" : "initial" },
+                    { type: "raw_number", text: "1" },
+                    { type: "raw_number", text: "2" }
+                ]] }
+            ] }] }];
         case "public": return [{ ...root, files: [] }, bot];
         case "pause": return [root, n < 6 ? bot : answer];
         case "too_many": return [root, bot, { ...answer, ts: "12.000001" }];
@@ -76,12 +87,16 @@ global.fetch = async (url, options) => {
     const ok = data => ({ ok: true, json: async () => ({ ok: true, extra: marker, ...data }) });
     switch (method) {
         case "auth.test":
+            if ((scenario === "send_429" && count(method) === 1) ||
+                (scenario === "read_429" && count(method) === 2))
+                return { ok: false, status: 429 };
             return ok({
                 team_id: scenario === "workspace" ? "T1" : "T0",
                 user_id: scenario === "user" || (scenario === "changed" && count(method)) ? "U9" :
                     second ? "U2" : "U1"
             });
         case "chat.postMessage":
+            if (fields.text.includes("fault")) return ok({ ok: false, error: scenario });
             if (scenario === "hang") {
                 console.error(marker);
                 await new Promise(resolve => setTimeout(resolve, 30000));
@@ -99,6 +114,7 @@ global.fetch = async (url, options) => {
         case "files.getUploadURLExternal":
             return ok({ file_id: "F" + (count(method) + 1), upload_url: "https://upload.invalid" });
         case "files.completeUploadExternal":
+            if (fields.initial_comment.includes("fault")) return ok({ ok: false, error: scenario });
             if (scenario === "lost_file") throw new Error(marker);
             return ok({});
         case "files.info":
@@ -108,6 +124,11 @@ global.fetch = async (url, options) => {
                 private: { C0: scenario === "no_share" || !count(method) ? [] : [{ ts: root.ts }] }
             } } });
         case "conversations.replies":
+            if (scenario === "slow") await new Promise(resolve => setTimeout(resolve, 1500));
+            if (scenario === "expired" && count(method)) {
+                Date.now = () => Infinity;
+                return ok({ messages: [], response_metadata: { next_cursor: "more" } });
+            }
             if (scenario === "read_error") return ok({ ok: false, error: marker });
             return ok({ messages: replies(fields), response_metadata: {
                 next_cursor: scenario === "blocks" && !fields.cursor ? "next" : ""

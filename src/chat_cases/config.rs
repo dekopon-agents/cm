@@ -153,10 +153,18 @@ impl Suite {
                 );
             }
             let check = &case.check;
-            if let Some(max) = &check.max
-                && *max.get_ref() < check.minimum()
-            {
-                problem(max.span().start, "max is below min (default 1)");
+            if let Some(max) = &check.max {
+                if *max.get_ref() < check.minimum() {
+                    problem(max.span().start, "max is below min (default 1)");
+                }
+                if *max.get_ref() == 0
+                    && (!check.contains.is_empty() || check.file_suffix.is_some())
+                {
+                    problem(
+                        max.span().start,
+                        "max must allow a bot message for required text or files",
+                    );
+                }
             }
             for word in check
                 .contains
