@@ -1,6 +1,5 @@
 //! `cm`: the cm API's command line. Each command is a thin call on the client generated
-//! from the API's OpenAPI document. `--json` prints one JSON object; without it, short
-//! plain text.
+//! from the API's OpenAPI document. `--json` selects JSON output.
 
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -109,7 +108,7 @@ struct Cli {
     /// The epoch and its token folder. Except for watch, defaults to CM_EPOCH, then the user's cm config.
     #[arg(long, global = true)]
     epoch: Vec<Id>,
-    /// Print one JSON object.
+    /// Print results as JSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -478,6 +477,7 @@ enum SpendCommand {
         settings: Option<PathBuf>,
     },
     /// Reconcile all local harness starts and endings, including draft checks.
+    /// With --json, print a JSON array with one entry per start.
     Attempts,
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
     Reset,
@@ -906,7 +906,7 @@ impl Ctx {
         Ok(self.default_epoch.get_or_init(|| epoch))
     }
 
-    /// Prints `value` as one JSON object with --json, otherwise `plain`.
+    /// Prints `value` as JSON with --json, otherwise `plain`.
     pub fn show(
         &self,
         value: &impl Serialize,
@@ -926,10 +926,7 @@ impl Ctx {
             true => serde_json::to_string(value).map_err(|e| Error::Input(e.to_string()))?,
             false => plain(),
         };
-        match out {
-            Out::Stdout => println!("{text}"),
-            Out::Stderr => eprintln!("{text}"),
-        }
+        out.line(text);
         Ok(())
     }
 
@@ -950,6 +947,15 @@ impl Ctx {
 pub enum Out {
     Stdout,
     Stderr,
+}
+
+impl Out {
+    fn line(self, text: impl std::fmt::Display) {
+        match self {
+            Self::Stdout => println!("{text}"),
+            Self::Stderr => eprintln!("{text}"),
+        }
+    }
 }
 
 /// An answer's scalar fields as `key=value`, nested ones with their path, lists of names by
