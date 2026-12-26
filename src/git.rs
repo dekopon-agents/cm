@@ -236,23 +236,30 @@ fn redact_git_output(text: &str) -> String {
     redacted
 }
 
-/// `text` with no user, query or fragment in its URLs. `gh` prints the whole address of a
-/// download that broke off, and its query is signed: whoever has it can fetch the file.
+/// `text` with no user, query or fragment in its URLs, and no query in its paths. `gh` prints
+/// the whole address of a download that broke off, and with `DEBUG` set the path it asked for:
+/// the query is signed, and whoever has it can fetch the file.
 pub(crate) fn unsigned(text: &str) -> String {
     let text = redact_git_output(text);
+    // Only what no URL holds ends one: a bracket or a quote after a query goes with it.
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
     let mut kept = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some((before, after)) = rest.split_once("://") {
-        // Only what no URL holds ends one: a bracket or a quote after a query goes with it.
-        let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
-        let (url, after) = after.split_at(after.find(ends).unwrap_or(after.len()));
-        kept.push_str(before);
-        kept.push_str("://");
-        kept.push_str(url.split(['?', '#']).next().unwrap_or_default());
-        rest = after;
+    for word in text.split_inclusive(ends) {
+        let bare = word.trim_end_matches(ends);
+        kept.push_str(&bare[..signed_from(bare).unwrap_or(bare.len())]);
+        kept.push_str(&word[bare.len()..]);
     }
-    kept.push_str(rest);
     kept
+}
+
+/// Where the query of the URL or path in `word` begins, or a URL's fragment. A `#` with no
+/// `://` before it stays: `acme/widget#12` names a pull request.
+fn signed_from(word: &str) -> Option<usize> {
+    let after = |start: &str, end: char| {
+        let from = word.find(start)?;
+        Some(from + word[from..].find(end)?)
+    };
+    after("/", '?').into_iter().chain(after("://", '#')).min()
 }
 
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
@@ -1584,7 +1591,19 @@ pub mod tests {
                 "https://a/?to=https://b/?sig=s\nis it? https://a/b.",
                 "https://a/\nis it? https://a/b.",
             ),
-            ("3 of 6; why? #4", "3 of 6; why? #4"),
+            (
+                "> GET /a.zip?se=1&sig=s%2Bx HTTP/1.1\n> Host: files.example.test",
+                "> GET /a.zip HTTP/1.1\n> Host: files.example.test",
+            ),
+            (
+                "Get \"/a.zip?sig=s#x\": EOF, /a?sig=s&to=https://b/",
+                "Get \"/a.zip\": EOF, /a",
+            ),
+            (
+                "is it acme/widget#12? 3 of 6; why? #4",
+                "is it acme/widget#12 3 of 6; why? #4",
+            ),
+            ("why? acme/widget#12 waits", "why? acme/widget#12 waits"),
         ] {
             assert_eq!(unsigned(text), kept);
         }

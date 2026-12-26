@@ -2926,7 +2926,7 @@ async fn tell(settings: &Release, store: &mut Store<'_>) {
 }
 
 /// Posts `line` to the Slack incoming webhook whose address `file` holds. The address is a
-/// secret: no error names it.
+/// secret: no error names it. The line can come from a journal that an older cm wrote.
 async fn post(file: &Path, line: &str) -> Result<(), String> {
     let url = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let http = reqwest::Client::builder()
@@ -2935,7 +2935,7 @@ async fn post(file: &Path, line: &str) -> Result<(), String> {
         .build()
         .map_err(|e| e.without_url().to_string())?;
     http.post(url.trim())
-        .json(&serde_json::json!({ "text": line }))
+        .json(&serde_json::json!({ "text": git::unsigned(line) }))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)

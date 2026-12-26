@@ -340,6 +340,78 @@ fn a_download_refused_is_kept_and_said_without_its_signature() {
     assert_eq!(all.last().unwrap()["releases"][0]["stands"], words);
 }
 
+/// What `gh` with `GH_DEBUG` set printed of a download, as an older cm kept it.
+const ASKED: &str = "> GET /a.zip?se=1&sig=made-up HTTP/1.1\n> Host: files.example.test";
+
+/// A failed release whose `why` and `untold` in the journal hold `saved` is sent with `shown`
+/// there after a restart.
+fn a_saved_failure_is_sent_as(saved: &str, shown: &str) {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    forge.runs(&[preview_run(801, &source, Some("failure"))]);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 1);
+    let journal = rig.path("state/cm/demo/release.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&journal).unwrap()).unwrap();
+    let ended = &mut kept["releases"]["dekopon"]["ended"][0];
+    assert_eq!(ended["ending"], "failed");
+    ended["why"] = json!(format!("not downloaded: {saved}"));
+    ended["untold"] = json!(format!("the release failed: {saved}"));
+    fs::write(&journal, kept.to_string()).unwrap();
+    let (words, lines) = (said(&api).len(), told(&api).len());
+
+    passes(&rig, &api, 2);
+    let words = said(&api).split_off(words);
+    assert_eq!(words.len(), 1, "{words:?}");
+    let one_line = format!("not downloaded: {}", shown.replace('\n', " "));
+    let line = format!("the release failed: {shown}");
+    // Both at once, so a failure shows which of the two was sent the signature.
+    assert_eq!(
+        (
+            &words[0]["releases"][0]["stands"],
+            told(&api).split_off(lines)
+        ),
+        (&json!(one_line), vec![line])
+    );
+    let sent = api.requests();
+    assert!(
+        sent.iter()
+            .all(|req| !String::from_utf8_lossy(&req.body).contains("made-up"))
+    );
+}
+
+#[test]
+fn a_request_an_older_cm_saved_is_sent_without_its_signature_after_a_restart() {
+    a_saved_failure_is_sent_as(ASKED, "> GET /a.zip HTTP/1.1\n> Host: files.example.test");
+}
+
+#[test]
+fn an_address_an_older_cm_saved_is_sent_without_its_signature_after_a_restart() {
+    a_saved_failure_is_sent_as(SIGNED, "https://files.example.test/a.zip");
+}
+
+#[test]
+fn every_gh_the_loop_starts_is_told_to_print_no_requests() {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    forge.after().runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, None),
+    ]);
+    let sees = r#"printf '%s\n' "${GH_DEBUG-unset}." >> "$HOME/gh-debug""#;
+    tool(&rig.path("bin"), "gh", &format!("{sees}\n{GH}"));
+    let api = serve(&rig, vec![]);
+    let mut command = rig.cmd(&api);
+    command.env("GH_DEBUG", "api").env("DEBUG", "api");
+    passes_by(&rig, &api, 2, command);
+    // Reads, the preview's download and the publish's dispatch.
+    assert_eq!(writes(&rig).len(), 1);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(calls.contains("run download 801"), "{calls}");
+    let seen = fs::read_to_string(rig.path("home/gh-debug")).unwrap();
+    assert!(seen.lines().all(|debug| debug == "."), "{seen}");
+}
+
 #[test]
 fn a_word_whose_answer_was_lost_is_replaced_though_all_is_as_it_was_before() {
     let (rig, forge, _) = counted(6, &SIX[..4]);

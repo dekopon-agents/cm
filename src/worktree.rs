@@ -1142,6 +1142,9 @@ fn gh_fed(
         .env_remove("GH_REPO")
         .env_remove("GH_FORCE_TTY")
         .env_remove("CLICOLOR_FORCE")
+        // Set and empty, it also turns off `DEBUG`: with either, `gh` prints its requests,
+        // a download's signed address among them.
+        .env("GH_DEBUG", "")
         .args(args)
         .start(
             &command,
