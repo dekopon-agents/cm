@@ -45,6 +45,9 @@ jobs:
     name: propose the newest document
     if: github.event_name != 'workflow_run'
     runs-on: ubuntu-24.04
+    environment: # the release App's key, given to main alone
+      name: release
+      deployment: false
     outputs:
       waiting: ${{ steps.compare.outputs.waiting }}
     env:
@@ -221,6 +224,9 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
+    environment: # the release App's key, given to main alone
+      name: release
+      deployment: false
     steps:
       - id: queue-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
