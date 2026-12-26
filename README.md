@@ -481,6 +481,22 @@ If cm cannot save either file, it prints the answer on stderr. If only the recei
 fails, `result.json` is already available. Keep those findings for reference and
 use a fresh directory for another run. Only a successful run can approve a merge.
 
+## Checking Slack replies
+
+`cm chat-cases cases.toml` sends real messages and files through signed-in
+`playwright-cli` sessions. Run one suite at a time in the channel. See
+`cm chat-cases --help` for a complete example. Use the folder each session
+was opened from and keep logins out of the file.
+
+Each case starts a fresh thread. cm checks the bot's messages across that
+thread every two seconds and waits for ten quiet seconds before passing it.
+For a multi-step case, choose a message count or text that requires the last
+answer. A failure includes a thread link when cm knows the first timestamp.
+cm never retries a send. Check Slack before repeating an unconfirmed one.
+
+The exit code is 0 if all cases pass, 1 if any fail, or 2 for a setup or
+identity error.
+
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
