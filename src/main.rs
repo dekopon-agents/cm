@@ -24,6 +24,7 @@ mod adjudicate;
 mod api;
 mod auth;
 mod card_files;
+mod chat_cases;
 mod clobber;
 mod compat;
 mod config;
@@ -131,6 +132,9 @@ enum Command {
     /// Subscription logins the API reads usage with, made on this machine (no token or API).
     #[command(subcommand)]
     Auth(auth::Command),
+    /// Play written cases in fresh Slack threads and check the bot's replies.
+    #[command(after_long_help = chat_cases::HELP)]
+    ChatCases { file: PathBuf },
     /// Subscription accounts, their usage and the reserve kept back in each usage window.
     #[command(subcommand)]
     Quota(quota::Command),
@@ -1029,6 +1033,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             })
         }
         Command::Auth(command) => auth::run(&ctx, command).await,
+        Command::ChatCases { file } => return chat_cases::run(&ctx, &file),
         Command::Quota(command) => quota::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
@@ -1242,7 +1247,10 @@ async fn run_main() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> ExitCode {
-    let checking = matches!(cli.command, Command::Card(CardCommand::Check(_)));
+    let checking = matches!(
+        cli.command,
+        Command::Card(CardCommand::Check(_)) | Command::ChatCases { .. }
+    );
     let traced = match &cli.command {
         // A check of a start is not one.
         Command::Run(args) => !args.check,
