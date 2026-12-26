@@ -1224,7 +1224,8 @@ impl Kept {
         self.flight.is_some()
     }
 
-    /// The core tag of the newest deploy that did not fail, which is what runs.
+    /// The core tag of the newest deploy that did not fail. It runs unless a later one failed
+    /// after its merge and could not be rolled back.
     pub(super) fn live(&self) -> Option<&str> {
         let deployed = self.ended.iter().rev().find(|e| e.failed.is_none())?;
         Some(&deployed.tag)

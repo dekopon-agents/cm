@@ -11,7 +11,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::git::Oid;
+use crate::git::{Oid, unsigned};
 use crate::spawn::Class;
 use crate::worktree::gh_output;
 
@@ -568,10 +568,12 @@ pub(super) fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> R
         .map_err(|e| Failed::Other(format!("{what} answered what does not read: {e}")))
 }
 
-/// `gh` with `args`, run in `dir`: its standard output when it exits 0.
+/// `gh` with `args`, run in `dir`: its standard output when it exits 0. What it says of a
+/// failure is kept in journals and told to people, so its URLs are [`unsigned`].
 pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Failed> {
-    let (command, out) = gh_output(dir, class, args).map_err(|e| Failed::Other(e.to_string()))?;
-    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let (command, out) =
+        gh_output(dir, class, args).map_err(|e| Failed::Other(unsigned(&e.to_string())))?;
+    let said = unsigned(String::from_utf8_lossy(&out.stderr).trim());
     match out.status.code() {
         Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),

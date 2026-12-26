@@ -65,6 +65,10 @@ case "$1 $2" in
         exit 0
     fi
     hold "$d/preview"
+    if [ -f "$d/preview.error" ]; then
+        cat "$d/preview.error" >&2
+        exit 1
+    fi
     from="$d/preview-$run.json"
     [ -f "$from" ] || from="$d/preview.json"
     cp "$from" "$to/preview.json"

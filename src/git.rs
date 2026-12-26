@@ -236,6 +236,25 @@ fn redact_git_output(text: &str) -> String {
     redacted
 }
 
+/// `text` with no user, query or fragment in its URLs. `gh` prints the whole address of a
+/// download that broke off, and its query is signed: whoever has it can fetch the file.
+pub(crate) fn unsigned(text: &str) -> String {
+    let text = redact_git_output(text);
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once("://") {
+        // Only what no URL holds ends one: a bracket or a quote after a query goes with it.
+        let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
+        let (url, after) = after.split_at(after.find(ends).unwrap_or(after.len()));
+        kept.push_str(before);
+        kept.push_str("://");
+        kept.push_str(url.split(['?', '#']).next().unwrap_or_default());
+        rest = after;
+    }
+    kept.push_str(rest);
+    kept
+}
+
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
 /// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
 pub(crate) fn clone_into(dir: &Path, origin: &str, reference: Option<&Path>) -> Result<(), Error> {
@@ -1527,7 +1546,9 @@ pub mod tests {
     use std::path::Path;
     use std::process::{Command, ExitStatus, Output};
 
-    use super::{Oid, commit, git, last_change, new_enough, registered, revision, stderr, version};
+    use super::{
+        Oid, commit, git, last_change, new_enough, registered, revision, stderr, unsigned, version,
+    };
 
     #[test]
     fn git_stderr_strips_url_userinfo_and_keeps_paths_and_diagnostics() {
@@ -1546,6 +1567,27 @@ pub mod tests {
              warning: 'file:///dir@rev' and 'http://host/#@ref' are unchanged\n\
              fatal: unable to access 'HTTP:////host/project.git/': URL rejected"
         );
+    }
+
+    #[test]
+    fn unsigned_text_keeps_each_url_up_to_its_query() {
+        for (text, kept) in [
+            (
+                "Get \"https://files.example.test/a.zip?se=1&sig=s%2Bx\": EOF",
+                "Get \"https://files.example.test/a.zip\": EOF",
+            ),
+            (
+                "HTTP 403 (HTTPS://me:pw@files.example.test/a?sig=(s)'x#y) and http://b/#sig=s",
+                "HTTP 403 (HTTPS://files.example.test/a and http://b/",
+            ),
+            (
+                "https://a/?to=https://b/?sig=s\nis it? https://a/b.",
+                "https://a/\nis it? https://a/b.",
+            ),
+            ("3 of 6; why? #4", "3 of 6; why? #4"),
+        ] {
+            assert_eq!(unsigned(text), kept);
+        }
     }
 
     mod bounded;

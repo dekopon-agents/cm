@@ -14,6 +14,7 @@ use crate::api::{
     types::{CardLine, LoopBody, LoopRelease, MachineWait, StateWord},
 };
 use crate::error::Error;
+use crate::git::unsigned;
 use crate::id::{Id, same};
 use crate::plan::call;
 use crate::run::stuck::{Stands, UNKNOWN};
@@ -57,7 +58,8 @@ pub(super) struct Word {
     /// Since when a row was seen to stand where nothing kept says since when.
     seen: BTreeMap<String, u64>,
     waits: Vec<MachineWait>,
-    /// The word the API last took, and when.
+    /// The word the API last took, and when. None once a send began that it did not answer:
+    /// it may hold that word instead.
     sent: Option<(LoopBody, u64)>,
 }
 
@@ -91,20 +93,24 @@ impl Word {
             name: name.to_owned(),
             newest: newest.unwrap_or_else(|| UNKNOWN.to_owned()),
             live,
-            stands: stands.what,
+            // The words can come from a journal that an older cm wrote.
+            stands: unsigned(&stands.what),
             since,
             needs_somebody: stands.needs_somebody,
         };
         self.releases.insert(name.to_owned(), release);
     }
 
-    /// A pass that could reach no row: each stands on why, its versions as last known.
+    /// A pass that could reach no row: `rows` are all there are, and each stands on why, its
+    /// versions as last known. With none, the settings named no row that reads, and what was
+    /// said stands.
     pub(super) fn unprepared(&mut self, rows: Vec<(String, Stands)>, now: u64) {
+        if rows.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        self.keep(&names);
         for (name, stands) in rows {
-            let known = self.rows.get_or_insert_default();
-            if !known.contains(&name) {
-                known.push(name.clone());
-            }
             let was = self.releases.get(&name).cloned();
             let (newest, live) = was.map_or((None, None), |r| (Some(r.newest), r.live));
             self.passed(&name, Some(stands), newest, live, now);
@@ -158,6 +164,7 @@ impl Word {
         if !self.due(&body, again(), now) {
             return;
         }
+        self.sent = None;
         match send(epoch, &body).await {
             Ok(()) => self.sent = Some((body, now)),
             Err(error) => tracing::info!(
@@ -276,5 +283,11 @@ mod tests {
             ("unknown", None)
         );
         assert_eq!(said[0].since, 20);
+        // The settings no longer have the first, though a journal still does not read.
+        word.unprepared(vec![("new".to_owned(), stands(Some(20)).unwrap())], 30);
+        let left = word.body().unwrap().releases;
+        assert_eq!(left, said[1..]);
+        word.unprepared(Vec::new(), 40);
+        assert_eq!(word.body().unwrap().releases, left);
     }
 }

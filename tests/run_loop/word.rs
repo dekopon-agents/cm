@@ -265,3 +265,109 @@ fn a_ship_gate_that_waits_for_a_machine_is_said_until_it_goes_on() {
     let why = "cannot read which ship gates wait for a machine: refused wrong_scope";
     assert!(log.contains(why), "{log}");
 }
+
+/// What the loop says, keeps and logs of a download whose signed address `gh` printed.
+fn nothing_signed(rig: &Rig, api: &StandIn, log: &str) -> String {
+    let words = said(api).pop().unwrap()["releases"][0]["stands"].clone();
+    let words = words.as_str().unwrap().to_owned();
+    assert!(
+        words.contains("https://files.example.test/a.zip"),
+        "{words}"
+    );
+    // The journal is there once a release has begun.
+    let journal = fs::read_to_string(rig.path("state/cm/demo/release.json"));
+    let journal = journal.unwrap_or_default();
+    let status = fs::read_to_string(rig.path("settings.toml.status.json")).unwrap();
+    for text in [&*journal, &*status, log, &*words] {
+        assert!(!text.contains("made-up"), "{text}");
+    }
+    let sent = api.requests();
+    assert!(
+        sent.iter()
+            .all(|req| !String::from_utf8_lossy(&req.body).contains("made-up"))
+    );
+    words
+}
+
+const SIGNED: &str = "https://files.example.test/a.zip?se=1&sig=made-up";
+
+#[test]
+fn a_download_that_broke_off_is_said_without_its_signature_at_once_and_once_stalled() {
+    for floor in [false, true] {
+        let broke = format!("error downloading: Get \"{SIGNED}\": EOF\n");
+        let (rig, error) = if floor {
+            let (rig, forge, head) = counted(6, &SIX);
+            forge.ci(&head, &[run(901, "CI", Some("success"), 1)]);
+            (rig, forge.0.join("floor-901.error"))
+        } else {
+            let rig = Rig::new();
+            let (forge, _, _) = previewed(&rig);
+            (rig, forge.0.join("preview.error"))
+        };
+        fs::write(error, broke).unwrap();
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 2);
+        let words = nothing_signed(&rig, &api, &log);
+        assert!(words.contains("EOF"), "{words}");
+        stuck::two_hours_on(&rig, 0, "error");
+        let log = passes(&rig, &api, 2);
+        assert_eq!(nothing_signed(&rig, &api, &log), words);
+        let last = said(&api).pop().unwrap();
+        assert_eq!(last["releases"][0]["needs_somebody"], true);
+    }
+}
+
+#[test]
+fn a_download_refused_is_kept_and_said_without_its_signature() {
+    let rig = Rig::new();
+    let (forge, _, _) = previewed(&rig);
+    let refused = format!("HTTP 403: Forbidden ({SIGNED})\n");
+    fs::write(forge.0.join("preview.error"), refused).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    let words = nothing_signed(&rig, &api, &log);
+    assert!(words.contains("HTTP 403"), "{words}");
+    // A journal that an older cm wrote still has it.
+    let journal = rig.path("state/cm/demo/release.json");
+    let kept = fs::read_to_string(&journal).unwrap();
+    let old = kept.replace("https://files.example.test/a.zip", SIGNED);
+    assert_ne!(old, kept);
+    fs::write(&journal, old).unwrap();
+    let heard = said(&api).len();
+    passes(&rig, &api, 2);
+    let all = said(&api);
+    assert!(all.len() > heard);
+    assert_eq!(all.last().unwrap()["releases"][0]["stands"], words);
+}
+
+#[test]
+fn a_word_whose_answer_was_lost_is_replaced_though_all_is_as_it_was_before() {
+    let (rig, forge, _) = counted(6, &SIX[..4]);
+    let merged = move |cards: usize| {
+        let mut nodes = line(&merges(100, &SIX[..cards]), &sha(10));
+        nodes.extend(line(&[(sha(10), "card/demo/released")], &sha(9)));
+        forge.history("", &sha(9), nodes, None);
+    };
+    // A fifth card lands once the first word is taken. The API takes that word too, its answer
+    // is lost, and the card is gone again by the next pass.
+    let heard = AtomicUsize::new(0);
+    let api = serve_loop(&rig, vec![], move || {
+        match heard.fetch_add(1, Ordering::SeqCst) {
+            0 => merged(5),
+            1 => {
+                merged(4);
+                return Some(Reply::Disconnect);
+            }
+            _ => {}
+        }
+        None
+    });
+    let runner = start(&rig, &api);
+    calls(&api, LOOP, 3);
+    more(&api, 2);
+    let all = said(&api);
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_ne!(all[1], all[0]);
+    assert_eq!(all[2], all[0]);
+    runner.stop();
+}
