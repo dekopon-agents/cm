@@ -9,6 +9,12 @@ use std::process::Command;
 use common::{RunStore, StandIn, cm_command, commit, problem, repository, sh, text, token, tool};
 use serde_json::{Value, json};
 
+const PERMISSIONS: &str = r#"
+trusted = ["The folder /srv/example is ours."]
+stop = ["Starting a \"release\"."]
+look_at = [["git", "push"]]
+"#;
+
 struct Review {
     home: tempfile::TempDir,
     base: String,
@@ -47,8 +53,8 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
         common::github(root, &root.join("github"), "o/r", &root.join("origin.git"));
         fs::write(config.join("settings.toml"), r#"
 [harnesses]
-codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{model}", "{effort}", "-"]
-claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{model}", "{effort}"]
+codex-exec = ["codex", "exec", "-o", "stale", "--output-schema=earlier", "{permissions}", "{model}", "{effort}", "-"]
+claude-print = ["claude", "-p", "{permissions}", "{model}", "{effort}"]
 [lanes.other]
 profiles = ["test"]
 [prices.sample]
@@ -57,6 +63,7 @@ cached_input = 0.5
 cache_write = 1.5
 output = 2.0
 "#).unwrap();
+        fs::write(root.join("permissions.toml"), PERMISSIONS).unwrap();
         fs::write(root.join("brief"), "Check the new line.").unwrap();
         fs::write(root.join("prior"), "Earlier finding.").unwrap();
         let bin = root.join("bin");
@@ -87,6 +94,8 @@ test ! -e .cm/claim.json
 test -s .cm/result.schema.json
 pwd >> "$HOME/dirs"
 echo "$*" > "$HOME/args"
+git status --porcelain > "$HOME/status"
+if [ -f .codex/rules/cm.rules ]; then cp .codex/rules/cm.rules "$HOME/rules"; fi
 cat > "$HOME/packet"
 case "${LATE:-}" in
     result|receipt) echo existing > "$HOME/out/$LATE.json" ;;
@@ -126,6 +135,7 @@ case "$0" in
         if [ "$RESULT" != none ]; then printf '%s\n' "$RESULT" > .cm/result.json; fi
         if [ -n "${INTERRUPT:-}" ]; then kill -INT "$PPID"; sleep 10; fi
         if [ -n "${EDIT:-}" ]; then echo edited >> a; fi
+        if [ -n "${LEAVE:-}" ]; then echo built > output; fi
         exit "${EXIT:-0}"
         ;;
 esac
@@ -223,7 +233,7 @@ esac
         assert_eq!(last["model"], model);
         assert_eq!(last["effort"], "high");
         assert!(self.read("args").contains("sample high"));
-        assert!(!self.read("args").contains("dangerously"));
+        assert_eq!(self.read("status"), "");
         receipt
     }
 }
@@ -248,13 +258,17 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
         json!({"verdict":"accept","findings":[],"blocked":null})
     );
     for arg in [
-        "--sandbox read-only",
+        "--strict-config -s danger-full-access -c approval_policy=\"on-request\"",
+        "The folder /srv/example is ours.",
         "--json",
         "--output-schema .cm/result.schema.json",
         "--output-last-message .cm/result.json",
     ] {
-        assert!(r.read("args").contains(arg));
+        assert!(r.read("args").contains(arg), "{arg}");
     }
+    assert!(!r.read("args").contains("stale") && !r.read("args").contains("earlier"));
+    let rule = r#"prefix_rule(pattern=["git","push"], decision="prompt")"#;
+    assert!(r.read("rules").contains(rule));
     for part in [
         "Check the new line.",
         "Read it first, cite it directly, and don't fetch the diff again.",
@@ -294,7 +308,9 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
         r.json("pr/result.json")["findings"],
         json!([{"row":"new","text":"missing test"}])
     );
-    assert!(r.read("args").contains("--tools Read,Grep,Glob"));
+    let args = r.read("args");
+    assert!(args.contains("-p --permission-mode auto --setting-sources project --settings {"));
+    assert!(args.contains("The folder /srv/example is ours.") && !args.contains("--tools"));
     let packet = r.read("packet");
     assert!(packet.contains("Earlier finding.") && packet.contains(&r.previous));
     assert!(!packet.contains("diff --git a/a"));
@@ -437,7 +453,7 @@ fn failed_blocked_invalid_or_editing_runs_are_charged_without_a_receipt() {
     let r = Review::new();
     for (key, value, why) in [
         ("EXIT", "2", "harness ended"),
-        ("EDIT", "true", "changed HEAD"),
+        ("EDIT", "true", "changed HEAD or a file Git tracks"),
         ("RESULT", "{}", "invalid review result"),
         (
             "RESULT",
@@ -573,26 +589,40 @@ fn a_late_receipt_is_never_replaced() {
     assert_eq!(r.read("cm/spend.jsonl").lines().count(), 1);
 }
 
+/// A second `--json` or result option would stop Codex, and a wrapper leaves the result itself.
 #[test]
-fn wrapped_codex_gets_the_review_result_paths() {
+fn a_wrapper_of_codex_gets_the_permissions_and_no_second_result_option() {
     let r = Review::new();
-    let path = r.home.path().join("cm/settings.toml");
-    fs::write(
-        path,
-        r.read("cm/settings.toml").replace(
-            r#"["codex", "exec""#,
-            r#"["env", "codex", "exec", "--output-schema=old""#,
-        ),
-    )
-    .unwrap();
+    let root = r.home.path();
+    let codex = root.join("bin/codex");
+    let line = format!(
+        r#"codex-exec = ["sh", "-c", 'm=$1 e=$2; shift 2; "$0" exec "$m" "$e" --json -o .cm/last.txt "$@"', "{}", "{{model}}", "{{effort}}", "{{permissions}}"]"#,
+        codex.display()
+    );
+    let settings: Vec<_> = (r.read("cm/settings.toml").lines())
+        .map(|old| match old.starts_with("codex-exec") {
+            true => line.clone(),
+            false => old.to_owned(),
+        })
+        .collect();
+    fs::write(root.join("cm/settings.toml"), settings.join("\n")).unwrap();
     r.success("wrapped", &["--pull", "7"]);
     let args = r.read("args");
-    assert!(
-        args.contains("--output-schema .cm/result.schema.json"),
-        "{args}"
-    );
-    assert!(args.contains("--output-last-message .cm/result.json"));
-    assert!(!args.contains("stale") && !args.contains("old"));
+    let start = "exec sample high --json -o .cm/last.txt --ignore-user-config --strict-config -s";
+    assert!(args.starts_with(start), "{args}");
+    for once in ["--json", "-o ", "--strict-config"] {
+        assert_eq!(args.matches(once).count(), 1, "{once}: {args}");
+    }
+    assert!(!args.contains("--output-"), "{args}");
+    assert!(r.read("rules").contains("prefix_rule("));
+}
+
+/// A review may build and test, which leaves files behind.
+#[test]
+fn a_file_git_does_not_track_does_not_spoil_a_review() {
+    let r = Review::new();
+    let mut command = r.command("out");
+    r.receipt("out", command.args(["--pull", "7"]).env("LEAVE", "true"));
 }
 
 #[test]

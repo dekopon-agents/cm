@@ -358,7 +358,7 @@ fn a_wrapped_command_keeps_the_shape_of_its_own_run() {
 mkdir -p "$folder/session-1/subagents/group"
 printf '%s\n' '{before}' '{own}' > "$folder/session-1.jsonl"
 echo '{deeper}' > "$folder/session-1/subagents/group/agent-1.jsonl"
-echo '{{"type":"result","session_id":"session-1"}}'"#
+echo '{{"type":"result","session_id":"session-1","permission_denials":[]}}'"#
     );
     rig.wrap("claude", &script);
     let shapes: Vec<_> = (rig.sent().iter_mut())
@@ -373,11 +373,11 @@ echo '{{"type":"result","session_id":"session-1"}}'"#
         shapes,
         [
             json!({"wall_ms":null,"tool_calls":{"command_execution":1},"read_commands":1,
-                "read_commands_output_bytes":2,"files_read":1,"read_paths":["a.rs"],
+                "read_commands_output_bytes":2,"files_read":1,"read_paths":["a.rs"],"refused":0,
                 "left_out":{"model_calls":"the Codex journal holds no token totals"}}),
             json!({"wall_ms":null,"model_calls":2,"tool_calls":{"Read":2},"read_commands":0,
                 "read_commands_output_bytes":0,"read_calls":2,"files_read":1,
-                "read_paths":["a.rs"],"left_out":{"read_calls_output_bytes":read}}),
+                "read_paths":["a.rs"],"refused":0,"left_out":{"read_calls_output_bytes":read}}),
         ]
     );
 }

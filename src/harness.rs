@@ -5,6 +5,7 @@
 pub(crate) mod attempt;
 pub(crate) mod evidence;
 mod reads;
+mod refused;
 mod shape;
 pub(crate) mod stop;
 mod stream;
@@ -23,6 +24,7 @@ use serde_json::{Map, Value};
 use crate::Out;
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
+use crate::permissions::Line;
 use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec, leftovers};
@@ -59,6 +61,8 @@ pub struct Run {
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
     pub(crate) seen: evidence::Seen,
+    /// A line for each command the harness's judge refused.
+    pub(crate) refused: Vec<String>,
 }
 
 impl Run {
@@ -172,24 +176,25 @@ impl<'a> Ends<'a> {
     }
 }
 
-/// Step 5: the command in a process group of its own in `dir`, with the packet and any added
-/// text on its standard input and its standard output passed through. With ten minutes of the
-/// lease left (none on a person's lane) or on cancellation the group gets TERM and a grace
-/// period before KILL. On normal exit, remaining group members are killed. Then everything else
-/// the run started is ended, whatever its group (see [`leftovers`]). Returns how it ended and
-/// step 6's usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. The session is read from the
-/// same lines, and the run's shape from them and what the harness left on disk.
+/// Step 5: the command, its permissions filled in, in a process group of its own in `dir`, with
+/// the packet and any added text on its standard input and its standard output passed through.
+/// With ten minutes of the lease left (none on a person's lane) or on cancellation the group gets
+/// TERM and a grace period before KILL. On normal exit, remaining group members are killed. Then
+/// everything else the run started is ended, whatever its group (see [`leftovers`]). Returns how
+/// it ended and step 6's usage: the last line it printed with counts from Codex or Claude's JSON
+/// output before the cutoff, or before normal completion on an uncut run. The session is read from
+/// the same lines, and the run's shape from them and what the harness left on disk.
 pub fn ran(
     dir: &Path,
-    command: &[String],
+    command: &Line,
     profile: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
     ends: Ends<'_>,
     authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
-    let [program, args @ ..] = command else {
+    let command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
+    let [program, args @ ..] = &command[..] else {
         return Err(Error::Input("no command to run".to_owned()));
     };
     let packet = dir.join(PACKET);
@@ -206,7 +211,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                // Review sets both destinations explicitly, including for wrappers.
+                // Review sets both destinations itself.
                 Ends::Review { .. } => {}
                 Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
@@ -284,6 +289,9 @@ pub fn ran(
         }
     })?;
     run.packet_hash = Some(packet_hash);
+    for line in &run.refused {
+        eprintln!("cm: {line}");
+    }
     Ok(run)
 }
 
@@ -406,6 +414,7 @@ fn supervise(
     let started = Instant::now();
     let mut evidence = evidence::Events::default();
     let mut items = Items::default();
+    let mut refused = refused::Refused::default();
     if let Some(stdin) = child.take_stdin() {
         std::thread::spawn(move || feed(stdin));
     }
@@ -441,6 +450,7 @@ fn supervise(
         }
         evidence.read(line);
         items.read(line);
+        refused.read(line);
         if let Ok(text) = std::str::from_utf8(line)
             && let Ok(event) = whole::<Session>(text)
         {
@@ -514,7 +524,7 @@ fn supervise(
     };
     let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
     let shape = if codex {
-        Shape::new(handed, model_calls, items.tools(dir))
+        Shape::new(handed, model_calls, items.tools(dir), refused.count())
     } else if launch.claude(executable) || session_id.is_some() {
         let transcript = Transcript {
             worktree: dir,
@@ -523,11 +533,11 @@ fn supervise(
             started: since,
         };
         match transcript.read() {
-            Ok((replies, tools)) => Shape::new(handed, Ok(replies), Ok(tools)),
-            Err(why) => Shape::unseen(handed, &why),
+            Ok((replies, tools)) => Shape::new(handed, Ok(replies), Ok(tools), refused.count()),
+            Err(why) => Shape::unseen(handed, &why, refused.count()),
         }
     } else {
-        Shape::unseen(handed, &Unseen::Harness)
+        Shape::unseen(handed, &Unseen::Harness, refused.count())
     };
     let shape = shape.traced(trace).unwrap_or_else(|error| {
         eprintln!("cm: could not keep the run's shape: {error}");
@@ -551,6 +561,7 @@ fn supervise(
         last_line: line,
         used_tokens,
         seen,
+        refused: refused.lines(launch),
     })
 }
 
@@ -666,6 +677,7 @@ mod tests {
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
+            refused: Vec::new(),
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -703,6 +715,7 @@ mod tests {
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
+            refused: Vec::new(),
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
                     .to_string()

@@ -972,7 +972,8 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
     std::fs::write(&path, pretty(file)?).map_err(|e| Error::io(&path, e))
 }
 
-pub(crate) fn lay_out_packet(dir: &Path, kind: CardKind, packet: &str) -> Result<(), Error> {
+/// Has Git ignore `line` in every worktree of the clone `dir` is in, unless it does already.
+pub(crate) fn exclude(dir: &Path, line: &str) -> Result<(), Error> {
     let exclude = PathBuf::from(git(
         dir,
         &[
@@ -987,20 +988,29 @@ pub(crate) fn lay_out_packet(dir: &Path, kind: CardKind, packet: &str) -> Result
         _ => Err(Error::io(&exclude, e)),
     })?;
     let lines = listed.split_inclusive(|b| *b == b'\n');
-    if !lines.clone().any(|line| line.trim_ascii() == b"/.cm/") {
-        let mut kept = Vec::new();
-        for line in lines.filter(|line| line.trim_ascii() != b".cm/") {
-            kept.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
-            kept.push(b'\n');
-        }
-        kept.extend_from_slice(b"/.cm/\n");
-        if let Some(parent) = exclude.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        let fresh = exclude.with_extension(format!("cm-{}", std::process::id()));
-        std::fs::write(&fresh, kept).map_err(|e| Error::io(&fresh, e))?;
-        std::fs::rename(&fresh, &exclude).map_err(|e| Error::io(&exclude, e))?;
+    if lines
+        .clone()
+        .any(|listed| listed.trim_ascii() == line.as_bytes())
+    {
+        return Ok(());
     }
+    let mut kept = Vec::new();
+    for line in lines.filter(|line| line.trim_ascii() != b".cm/") {
+        kept.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+        kept.push(b'\n');
+    }
+    kept.extend_from_slice(line.as_bytes());
+    kept.push(b'\n');
+    if let Some(parent) = exclude.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    let fresh = exclude.with_extension(format!("cm-{}", std::process::id()));
+    std::fs::write(&fresh, kept).map_err(|e| Error::io(&fresh, e))?;
+    std::fs::rename(&fresh, &exclude).map_err(|e| Error::io(&exclude, e))
+}
+
+pub(crate) fn lay_out_packet(dir: &Path, kind: CardKind, packet: &str) -> Result<(), Error> {
+    exclude(dir, "/.cm/")?;
     let cm = dir.join(".cm");
     std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
     let put = |name: &str, text: String| {

@@ -113,7 +113,7 @@ fn a_codex_review_keeps_its_calls_and_the_files_its_commands_read() {
             "packet_bytes": 13, "added_bytes": 0,
             "model_calls": 3, "tool_calls": {"command_execution": 1},
             "read_commands": 1, "read_commands_output_bytes": 12, "files_read": 4,
-            "read_paths": ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"],
+            "read_paths": ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"], "refused": 0,
         })
     );
 }
@@ -208,6 +208,8 @@ fn claude(transcript: &str) -> (Value, Value) {
     let profile = op.claude();
     op.gauge("claude:testing", Some(&profile), &operator::weekly(0, None));
     let result = json!({"type": "result", "session_id": "session-1", "total_cost_usd": 0.5,
+        "permission_denials": [{"tool_name": "Bash", "tool_use_id": "call-9",
+            "tool_input": {"command": "git push"}}],
         "usage": {"input_tokens": 1, "cache_creation_input_tokens": 5,
             "cache_read_input_tokens": 3, "output_tokens": 4}});
     tool(
@@ -309,7 +311,7 @@ END"#,
             "model_calls": 3, "tool_calls": {"Bash": 1, "Grep": 1, "Read": 2},
             "read_commands": 1, "read_commands_output_bytes": 4,
             "read_calls": 2, "read_calls_output_bytes": 8, "files_read": 3,
-            "read_paths": ["src/a.rs", "src/b.rs", "src/c.rs"],
+            "read_paths": ["src/a.rs", "src/b.rs", "src/c.rs"], "refused": 1,
         })
     );
     for (key, count) in [
@@ -322,6 +324,7 @@ END"#,
         ("read_calls", "2"),
         ("read_calls_output_bytes", "8"),
         ("files_read", "3"),
+        ("refused", "1"),
     ] {
         let value = common::telemetry::attribute(&span, &format!("cm.shape.{key}"));
         assert_eq!(value["intValue"], count, "{key}: {span}");
@@ -376,7 +379,10 @@ fn a_claude_run_without_a_transcript_says_why() {
     ] {
         let (mut shape, span) = claude(transcript);
         let left_out = shape.as_object_mut().unwrap().remove("left_out").unwrap();
-        assert_eq!(shape, json!({"packet_bytes": 13, "added_bytes": 0}));
+        assert_eq!(
+            shape,
+            json!({"packet_bytes": 13, "added_bytes": 0, "refused": 1})
+        );
         assert_eq!(left_out.as_object().unwrap().len(), 3);
         for part in ["model_calls", "tool_calls", "reads"] {
             let said = left_out[part].as_str().unwrap();
@@ -399,6 +405,11 @@ fn a_command_of_no_known_harness_keeps_its_time_and_bytes() {
     assert_eq!(
         shape["left_out"]["reads"],
         "cm can't tell which harness the command ran"
+    );
+    assert_eq!(shape.get("refused"), None);
+    assert_eq!(
+        shape["left_out"]["refused"],
+        "the command printed no word of what was refused"
     );
 }
 

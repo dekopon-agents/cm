@@ -17,6 +17,7 @@ use crate::api::{
 };
 use crate::git::{self, Oid};
 use crate::harness::{self, Ends, Outcome, Ran};
+use crate::permissions::{self, Line};
 use crate::plan::{Header, call, with};
 use crate::telemetry::{Launch, Span};
 use crate::{Ctx, Error, Id, setup, worktree};
@@ -34,8 +35,8 @@ pub(crate) struct CheckDraft {
     /// Target commit SHA. Defaults to the tip of main of the card's repo.
     #[arg(long, value_parser = Oid::parse)]
     base: Option<Oid>,
-    /// Runner settings. cm fills {model} and {effort} in the [harnesses] command selected by
-    /// the API, and clones the card's repo from GitHub unless [repositories] says it lives
+    /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
+    /// command selected by the API, and clones the card's repo from GitHub unless [repositories] says it lives
     /// somewhere else.
     /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
     /// and weekly windows.
@@ -49,7 +50,7 @@ struct Judge {
     engine: EngineRow,
     pins: Vec<Pin>,
     lane: Id,
-    command: Vec<String>,
+    command: Line,
     logins: Vec<Login<String>>,
     overrides: AccountEntries,
 }
@@ -182,17 +183,20 @@ impl CheckDraft {
         } else {
             "preflight".parse().map_err(Error::Input)?
         };
-        let command = settings.command(&engine.harness, &engine.model, &engine.effort);
+        let permissions = (ctx.config())
+            .and_then(|config| config.lanes())
+            .and_then(|lanes| permissions::File::above(&lanes));
+        let command =
+            settings.command(&engine.harness, &engine.model, &engine.effort, &permissions);
         let logins = logins(&engine.harness, settings.profiles(lane.as_str()));
         let overrides = settings.overrides(&self.settings);
         let (command, logins, overrides) = match (command, logins, overrides) {
-            (Some(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
+            (Ok(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
             (command, logins, overrides) => {
                 return Err(Error::WorkerSettings {
                     lane,
-                    problems: command
-                        .is_none()
-                        .then(|| format!("harness {} has no command in settings", engine.harness))
+                    problems: (command.err())
+                        .map(|why| why.to_string())
                         .into_iter()
                         .chain(logins.err().into_iter().flatten())
                         .chain(overrides.err().map(|e| e.to_string()))

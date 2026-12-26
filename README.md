@@ -452,10 +452,13 @@ with those settings before cloning, but `[reserve]` applies only when you give
 cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
-The reviewer runs in a temporary detached checkout. Codex gets a read-only
-sandbox and Claude gets only Read, Grep and Glob. Claude's output format is `json`
-unless the kit's command asks for `stream-json`. Configured wrappers must
-honor those options. The packet includes the brief, the diff and whole numbered
+The reviewer runs in a temporary detached clone with its harness line as a lane's reviewer
+has it, [permissions](#what-workers-may-do) included, so it can build and test there. cm sets
+only where the result goes. A line that starts `codex` itself gets `--output-last-message`,
+`--output-schema` and `--json`, in place of its own. A wrapper around Codex gets no option, and
+leaves the answer in `.cm/result.json` itself. Claude's output format is `json` unless the
+line asks for `stream-json`. A reviewer that moves HEAD or changes a file Git tracks fails the
+review. The packet includes the brief, the diff and whole numbered
 files at the head under a 120,000-byte limit for the diff and files together.
 Files that do not fit are listed. An empty, oversized or non-text diff stops
 the review. Rounds above one need the previous full head and findings, and
@@ -600,8 +603,10 @@ the version they started with.
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
-adjudicators, that could start nothing with these settings, but not a lane they pause. It starts
-no work, calls no API and writes nothing, so you can run it on an edited settings file too:
+adjudicators, that could start nothing with these settings, but not a lane they pause. It also
+tries the [permissions](#what-workers-may-do) on the installed harnesses, without a model. It
+starts no work, calls no API and keeps nothing it writes, so you can run it on an edited settings
+file too:
 
 ```text
 cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
@@ -1093,6 +1098,59 @@ The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
+
+### What workers may do
+
+Workers run without a sandbox, and a model of the harness's own judges what looks risky. One file,
+`permissions.toml` in the folder above the lane table's, tells the judges of both harnesses what
+is ours and what is fine. cm reads it whenever it reads the lane table, so an edit reaches the
+next worker without a restart. Each list may be left out, and any other key is an error:
+
+```toml
+trusted = ["Every repository in github.com/example belongs to the owner."]
+allow = ["Building and testing in the worker's own clone."]
+stop = ["Starting a release."]   # unless the worker's task asks for exactly that
+look_at = [["git", "push"], ["kubectl"]]   # the first words of commands Codex shows its judge
+```
+
+A harness line asks for it with `{permissions}` as an argument of its own, which cm replaces with
+as many as that harness needs:
+
+```toml
+[harnesses]
+codex-exec = ["codex", "exec", "--json", "--model", "{model}", "{permissions}", "-"]
+claude-print = ["claude", "-p", "--model", "{model}", "{permissions}"]
+```
+
+- **`claude-print`** gets `--permission-mode auto --setting-sources project --settings <JSON>`. The
+  JSON is `claude-settings.json` from beside `permissions.toml`, if there is one, with `autoMode`
+  added: `trusted` as `environment`, `allow` as `allow` and `stop` as `soft_deny`, each after
+  Claude's own list. Claude's judge sees every command, so it gets no `look_at`.
+- **`codex-exec`** gets `--ignore-user-config --strict-config -s danger-full-access`, so the
+  settings in your own `config.toml` don't count, and `-c` settings that turn on its reviewer for
+  approvals, make `auto_review.policy` from the three lists and trust the worker's folder. Codex
+  shows its judge only `rm -f` and what a rule names, so cm writes a rule for each prefix of
+  `look_at` to `.codex/rules/cm.rules` in that folder. Git ignores that one file. If the repository
+  has a file of that name, the start fails and the file stays.
+
+This holds for every start whose command comes from the settings: lanes, adjudicators, `cm work`,
+`cm review` and `cm card check`. A line without `{permissions}` runs as it is written. A line with
+it and no usable file starts nothing, and the reason names the file.
+
+`cm run --loop --check` has each installed program read the settings: the argument of the line whose
+file name is `codex` or `claude`. If one doesn't take them, the check fails with the program, its
+version and what it said:
+
+```text
+cm: harness codex-exec: codex (codex-cli 1.2.3) does not take the settings from permissions.toml: unknown field `auto_review.policy` (exit status: 1)
+```
+
+Each command a judge refused is a line in the loop's log, with the command's first 200 characters,
+once the worker has ended. If the refusal was in the way, add a sentence to `allow` or `trusted`:
+
+```text
+cm run: lane build, card card-1: refused `git push origin main`. permissions.toml is the place to allow it
+```
 
 ### Releases every N cards
 
@@ -1591,7 +1649,9 @@ had already written. The API stores it with the run:
   tool. Codex has none.
 - `files_read` counts the different files of the worktree both kinds of read named, and
   `read_paths` lists the first 500 of them.
-- `left_out` gives the reason for each of `model_calls`, `tool_calls` and `reads` that cm
+- `refused` counts the calls the harness's own judge refused: Codex's items with the status
+  `declined`, and Claude's `permission_denials`.
+- `left_out` gives the reason for each of `model_calls`, `tool_calls`, `reads` and `refused` that cm
   could not see. If a read has no recorded output, as when the run was cut during it, the
   total that would hold it is left out too. A missing count is never written as 0.
 

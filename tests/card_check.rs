@@ -124,6 +124,7 @@ cat > "$OUT/stdin"
 cmp .cm/packet.md "$OUT/stdin"
 cp .cm/result.schema.json "$OUT/schema"
 echo "$@" > "$OUT/args"
+if test -d .codex; then cat .codex/rules/cm.rules > "$OUT/rules"; fi
 if test -n "$RESULT"; then echo "$RESULT" > .cm/result.json; fi
 echo "$SESSION"
 echo "$COUNTS"
@@ -304,6 +305,34 @@ fn accepts_disk_bytes_at_the_requested_base() {
         schema["required"],
         json!(["verdict", "findings", "blocked"])
     );
+}
+
+#[test]
+fn the_judge_gets_the_permissions_of_the_configured_lane_table() {
+    let (draft, api) = (Draft::new(), api());
+    let dir = draft.root.path();
+    let settings = draft
+        .read("settings.toml")
+        .replace("'effort={effort}'", "'effort={effort}', '{permissions}'");
+    fs::write(dir.join("settings.toml"), settings).unwrap();
+    let missing = draft.command(&api, ACCEPT).output().unwrap();
+    let error = text(&missing).1;
+    assert!(
+        error.contains("harness codex-exec asks for {permissions}: "),
+        "{error}"
+    );
+    fs::create_dir_all(dir.join("config/cm")).unwrap();
+    fs::write(
+        dir.join("config/permissions.toml"),
+        "allow = ['Running the tests.']\nlook_at = [['git', 'push']]\n",
+    )
+    .unwrap();
+    let api = self::api();
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let args = draft.read("args");
+    assert!(args.contains("- Running the tests."), "{args}");
+    assert!(draft.read("rules").contains("[\"git\",\"push\"]"));
 }
 
 #[test]

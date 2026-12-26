@@ -1,5 +1,6 @@
 //! A detached worker can outlive the loop. Keep a record per refused launch,
-//! including adjudicators (which have no API start), before reporting to the API.
+//! including adjudicators (which have no API start), before reporting to the API. The lines on
+//! the commands a worker's own judge refused reach the loop's log through the same folder.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +15,9 @@ use crate::id::Id;
 use crate::setup;
 
 const RETRY: Duration = Duration::from_secs(30 * 60);
+
+/// The extension of a worker's lines on refused commands.
+const COMMANDS: &str = "commands";
 
 /// Passed only to loop children. Keep the windows the loop saw at launch
 /// in case the next read fails, or the loop restarts before it sees the refusal.
@@ -41,6 +45,34 @@ impl Watch {
         if let Err(error) = setup::write(&self.path, &record) {
             super::logging::diagnostic!("cm: cannot record usage refusal: {error}");
         }
+    }
+
+    /// Leaves the loop a line for each command refused. One launch can make several attempts.
+    pub(crate) fn commands(&self, lines: &[String], attempt: Option<&Id>) {
+        if lines.is_empty() {
+            return;
+        }
+        let path = match attempt {
+            Some(attempt) => (self.path).with_extension(format!("{attempt}.{COMMANDS}")),
+            None => self.path.with_extension(COMMANDS),
+        };
+        if let Err(error) = setup::write(&path, &lines) {
+            eprintln!("cm: cannot leave the loop what was refused: {error}");
+        }
+    }
+}
+
+/// Logs the lines a worker left on refused commands, and takes them, so no later pass or loop
+/// logs them again. It holds up no start.
+fn log_commands(path: &Path) {
+    let taken = setup::read::<Vec<String>>(path).and_then(|lines| {
+        for line in lines.into_iter().flat_map(|(_, lines)| lines) {
+            tracing::info!("cm run: {line}");
+        }
+        fs::remove_file(path).map_err(|error| Error::io(path, error))
+    });
+    if let Err(error) = taken {
+        super::logging::diagnostic!("cm run: cannot take what a worker was refused: {error}");
     }
 }
 
@@ -192,6 +224,10 @@ impl Refusals {
         let io = |error| Error::io(&self.dir, error);
         for entry in fs::read_dir(&self.dir).map_err(io)? {
             let path = entry.map_err(io)?.path();
+            if path.extension().is_some_and(|ext| ext == COMMANDS) {
+                log_commands(&path);
+                continue;
+            }
             if self.ended.contains(&path) || path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }

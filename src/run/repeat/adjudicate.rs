@@ -27,7 +27,7 @@ use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{
     Config, Folders, Gates, Login, Pass, Pick, Refusals, RunSettings, Watch, all_held, detach,
-    fill, logins, note, worker_command,
+    logins, note, worker_command,
 };
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
@@ -36,6 +36,7 @@ use crate::error::Error;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
 use crate::lanes;
+use crate::permissions::{self, Line, Permissions};
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
@@ -128,7 +129,7 @@ struct Duty<'a> {
     kit: &'a EpochKit,
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
-    command: Vec<String>,
+    command: Line,
     logins: Vec<Login<&'a str>>,
     tries: usize,
     ceiling: usize,
@@ -148,13 +149,8 @@ impl<'a> Duty<'a> {
             });
         let command = config
             .runner
-            .harness(&kit.harness)
-            .map(|args| {
-                args.iter()
-                    .map(|arg| fill(arg, &kit.model, &kit.effort))
-                    .collect()
-            })
-            .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
+            .command(&kit.harness, &kit.model, &kit.effort, &config.permissions)
+            .map_err(|why| why.to_string());
         let logins = logins(&kit.harness, kit.profiles(&config.runner.run));
         // An alias is to be replaced, so its missing price is not worth a word.
         let model = lanes::alias(&kit.harness, &kit.model)
@@ -633,7 +629,8 @@ fn start(
     if let Some(opened) = line.opened {
         command.arg("--opened").arg(opened.to_string());
     }
-    command.arg("--").args(&duty.command);
+    permissions::hand_over(&duty.command, &mut command)?;
+    command.arg("--").args(&duty.command.args);
     login.give(&mut command);
     let account = login.account().to_string();
     detach(
@@ -787,6 +784,9 @@ pub(crate) struct AdjudicateWorker {
     logs: PathBuf,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
     refusal: Watch,
+    /// What fills the command's `{permissions}`.
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<Permissions>>(s))]
+    permissions: Option<Box<Permissions>>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -830,9 +830,13 @@ impl AdjudicateWorker {
         let trace = Span::new("cm.adjudicator", launch);
         let ends = tokens::now() + SESSION + harness::LEFT;
         let pins = built.pins();
+        let command = Line {
+            args: self.command.clone(),
+            permissions: self.permissions.as_deref().cloned(),
+        };
         let mut run = harness::ran(
             &dir,
-            &self.command,
+            &command,
             None,
             &trace,
             launch,
@@ -845,6 +849,7 @@ impl AdjudicateWorker {
             },
             || Ok(()),
         )?;
+        (self.refusal).commands(&run.refused, run.attempt_id.as_ref());
         if account
             .as_deref()
             .and_then(|name| run.usage_refusal(name))
@@ -872,7 +877,7 @@ impl AdjudicateWorker {
             pins: Some(&pins),
         };
         let kit = Some((*self.kit).clone());
-        if let Err(error) = spend::record(whose, kit, &self.command, &mut run, &trace).await {
+        if let Err(error) = spend::record(whose, kit, &command.args, &mut run, &trace).await {
             eprintln!("cm adjudicate-worker: could not record spend: {error}");
         }
         match run.status {

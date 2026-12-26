@@ -36,6 +36,7 @@ mod id;
 mod lanes;
 mod line;
 mod origins;
+mod permissions;
 mod plan;
 mod promises;
 mod quota;
