@@ -100,6 +100,7 @@ ps -ww -o args= -p "$PPID" > "$HOME/cm-args"
 git status --porcelain > "$HOME/status"
 if [ -f .codex/rules/cm.rules ]; then cp .codex/rules/cm.rules "$HOME/rules"; fi
 cat > "$HOME/packet"
+quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
 case "${LATE:-}" in
     result|receipt) echo existing > "$HOME/out/$LATE.json" ;;
     git) mv .git .git-away ;;
@@ -121,7 +122,6 @@ case "$0" in
             esac
             previous=$arg
         done
-        quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
         reply='{"type":"result","session_id":"session-a","result":"'$quoted'","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3},"total_cost_usd":0.25}'
         # LAST stands in for whatever a wrapper or a stopped run prints last.
         if [ -n "${LAST:-}" ]; then printf '%s\n' "$LAST"
@@ -136,10 +136,34 @@ case "$0" in
         exit "${EXIT:-0}"
         ;;
     *)
-        echo '{"type":"thread.started","thread_id":"sample-thread"}'
-        echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
-        if [ "${INTERRUPT:-}" = early ]; then kill -INT "$PPID"; sleep 10; fi
-        if [ "$RESULT" != none ]; then printf '%s\n' "$RESULT" > .cm/result.json; fi
+        # As Codex does, it takes each option once and leaves its last message only where told.
+        given=" " to= json= previous=
+        for arg; do
+            case "$previous" in -o|--output-last-message) to=$arg ;; esac
+            case "$arg" in
+                -o|--output-last-message) option=-o ;;
+                --output-schema|--json) option=$arg ;;
+                *) option= ;;
+            esac
+            case "$given" in *" ${option:-none} "*) echo "$arg given twice" >&2; exit 2 ;; esac
+            given="$given$option "
+            if [ "$arg" = --json ]; then json=1; fi
+            previous=$arg
+        done
+        events() { if [ -n "$json" ]; then printf '%s\n' "$@"; fi; }
+        events '{"type":"thread.started","thread_id":"sample-thread"}'
+        if [ "${INTERRUPT:-}" != early ]; then
+            events '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Reading it."}}'
+        fi
+        # Without an answer the turn never completes.
+        if [ "$RESULT" != none ]; then
+            if [ "${INTERRUPT:-}" != early ]; then
+                events '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"'"$quoted"'"}}'
+            fi
+            events '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
+            if [ "${INTERRUPT:-}" = early ]; then kill -INT "$PPID"; sleep 10; fi
+            if [ -n "$to" ]; then printf '%s\n' "$RESULT" > "$to"; fi
+        fi
         if [ -n "${INTERRUPT:-}" ]; then kill -INT "$PPID"; sleep 10; fi
         if [ -n "${EDIT:-}" ]; then echo edited >> a; fi
         if [ -n "${LEAVE:-}" ]; then echo built > output; fi
@@ -209,6 +233,18 @@ esac
         );
         assert_ne!(given, settings);
         fs::write(self.home.path().join("cm/settings.toml"), given).unwrap();
+    }
+
+    /// Give Codex another harness line.
+    fn codex_line(&self, line: &str) {
+        let settings = self.read("cm/settings.toml");
+        let lines: Vec<_> = (settings.lines())
+            .map(|old| match old.starts_with("codex-exec") {
+                true => format!("codex-exec = {line}"),
+                false => old.to_owned(),
+            })
+            .collect();
+        fs::write(self.home.path().join("cm/settings.toml"), lines.join("\n")).unwrap();
     }
 
     fn success(&self, folder: &str, args: &[&str]) -> Value {
@@ -614,32 +650,68 @@ fn a_late_receipt_is_never_replaced() {
     assert_eq!(r.read("cm/spend.jsonl").lines().count(), 1);
 }
 
-/// A second `--json` or result option would stop Codex, and a wrapper leaves the result itself.
+/// The stand-in Codex refuses an option given twice, and leaves its answer only where told.
 #[test]
-fn a_wrapper_of_codex_gets_the_permissions_and_no_second_result_option() {
-    let r = Review::new();
-    let root = r.home.path();
-    let codex = root.join("bin/codex");
-    let line = format!(
-        r#"codex-exec = ["sh", "-c", 'm=$1 e=$2; shift 2; "$0" exec "$m" "$e" --json -o .cm/last.txt "$@"', "{}", "{{model}}", "{{effort}}", "{{permissions}}"]"#,
-        codex.display()
-    );
-    let settings: Vec<_> = (r.read("cm/settings.toml").lines())
-        .map(|old| match old.starts_with("codex-exec") {
-            true => line.clone(),
-            false => old.to_owned(),
-        })
-        .collect();
-    fs::write(root.join("cm/settings.toml"), settings.join("\n")).unwrap();
-    r.success("wrapped", &["--pull", "7"]);
-    let args = r.read("args");
-    let start = "exec sample high --json -o .cm/last.txt --ignore-user-config --strict-config -s";
-    assert!(args.starts_with(start), "{args}");
-    for once in ["--json", "-o ", "--strict-config"] {
-        assert_eq!(args.matches(once).count(), 1, "{once}: {args}");
+fn a_program_that_passes_codex_its_arguments_gets_the_result_options() {
+    for start in [
+        r#""env", "codex", "exec", "--json""#,
+        r#""env", "codex", "exec", "-o", "stale", "--output-schema=earlier""#,
+        // Options of the program's own look like Codex's.
+        r#""buffered", "-oL", "-", "codex", "exec""#,
+    ] {
+        let r = Review::new();
+        let root = r.home.path();
+        let passes_on = r#"test "$1 $2" = "-oL -"; shift 2; exec "$@""#;
+        tool(
+            &root.join("bin"),
+            "buffered",
+            &format!("set -eu\n{passes_on}"),
+        );
+        r.codex_line(&format!(
+            r#"[{start}, "{{permissions}}", "{{model}}", "{{effort}}", "-"]"#
+        ));
+        let mut command = r.command("out");
+        command
+            .args(["--pull", "7"])
+            .env("RESULT", fix().to_string());
+        assert_eq!(r.receipt("out", &mut command)["verdict"], "FIX REQUIRED");
+        assert_eq!(r.json("out/result.json"), fix(), "{start}");
+        let args = r.read("args");
+        let end = "--output-last-message .cm/result.json --output-schema .cm/result.schema.json";
+        assert!(args.contains(end), "{args}");
+        assert!(!args.contains("stale") && !args.contains("earlier"));
     }
-    assert!(!args.contains("--output-"), "{args}");
-    assert!(r.read("rules").contains("prefix_rule("));
+}
+
+/// cm can't see the options a script gives Codex, so it adds none and reads Codex's events.
+#[test]
+fn a_script_around_codex_gets_the_permissions_and_keeps_its_result_options() {
+    for (options, prose) in [("--json -o .cm/last.txt", false), ("--json", true)] {
+        let r = Review::new();
+        let codex = r.home.path().join("bin/codex");
+        r.codex_line(&format!(
+            r#"["sh", "-c", 'm=$1 e=$2; shift 2; "$0" exec "$m" "$e" {options} "$@"', "{}", "{{model}}", "{{effort}}", "{{permissions}}"]"#,
+            codex.display()
+        ));
+        let mut command = r.command("out");
+        command.args(["--pull", "7"]);
+        if prose {
+            let out = command.env("RESULT", "Looks wrong.").output().unwrap();
+            assert!(!out.status.success());
+            let files = r.files("out");
+            assert_eq!(files.len(), 1, "{:?}", text(&out));
+            assert_eq!(r.read(&format!("out/{}", files[0])), "Looks wrong.");
+        } else {
+            command.env("RESULT", fix().to_string());
+            assert_eq!(r.receipt("out", &mut command)["verdict"], "FIX REQUIRED");
+            assert_eq!(r.json("out/result.json"), fix());
+        }
+        let args = r.read("args");
+        let start = format!("exec sample high {options} --ignore-user-config --strict-config -s");
+        assert!(args.starts_with(&start), "{args}");
+        assert!(!args.contains("--output-"), "{args}");
+        assert!(r.read("rules").contains("prefix_rule("));
+    }
 }
 
 /// A review may build and test, which leaves files behind.

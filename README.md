@@ -454,9 +454,10 @@ cm clones the repository from the same address the runner uses. Pull requests ne
 
 The reviewer runs in a temporary detached clone with its harness line as a lane's reviewer
 has it, [permissions](#what-workers-may-do) included, so it can build and test there. cm sets
-only where the result goes. A line that starts `codex` itself gets `--output-last-message`,
-`--output-schema` and `--json`, in place of its own. A wrapper around Codex gets no option, and
-leaves the answer in `.cm/result.json` itself. Claude's output format is `json` unless the
+only where the result goes. `codex exec` gets `--output-last-message`, `--output-schema` and
+`--json`, in place of its own, also behind a program that passes them on, such as `env codex exec`.
+A script that writes the command itself gets no option: cm reads the answer from `.cm/result.json`
+or, if the script leaves none, from the last message in Codex's `--json` output. Claude's output format is `json` unless the
 line asks for `stream-json`. A reviewer that moves HEAD or changes a file Git tracks fails the
 review. The packet includes the brief, the diff and whole numbered
 files at the head under a 120,000-byte limit for the diff and files together.

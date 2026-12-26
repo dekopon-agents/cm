@@ -59,6 +59,8 @@ pub struct Run {
     /// What the run did, as counted from what its harness wrote.
     pub(crate) shape: Map<String, Value>,
     pub(crate) last_line: Vec<u8>,
+    /// The last message of a turn Codex completed, from its events.
+    pub(crate) answer: Option<String>,
     pub(crate) used_tokens: bool,
     pub(crate) seen: evidence::Seen,
     /// How many commands the harness's judge refused.
@@ -526,6 +528,7 @@ fn supervise(
         wall_ms: ended.duration_since(started).as_millis() as u64,
         sent,
     };
+    let answer = items.answer.take();
     let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
     let shape = if codex {
         Shape::new(handed, model_calls, items.tools(dir), refused.count())
@@ -563,6 +566,7 @@ fn supervise(
         session_id,
         shape,
         last_line: line,
+        answer,
         used_tokens,
         seen,
         refused: refused.seen(),
@@ -678,6 +682,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            answer: None,
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
@@ -716,6 +721,7 @@ mod tests {
             record: serde_json::Value::Null,
             meter: None,
             session_id: None,
+            answer: None,
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),

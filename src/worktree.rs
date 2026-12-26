@@ -1050,12 +1050,12 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Before a push of `head`: no commit beyond main's `tip` holds a file cm laid out for the
-/// claim. Git ignores them, but `git add --force` takes them, and a push can't be undone.
+/// Before a push of `head`: no commit beyond main's `tip` holds a file from `.cm/`, where cm puts
+/// the claim's own and Claude's settings, which can hold a secret. Git ignores the folder, but
+/// `git add --force` takes any file of it, and a push can't be undone.
 pub(crate) fn unleaked(dir: &Path, tip: &Oid, head: &Oid) -> Result<(), Error> {
     let range = format!("{tip}..{head}");
-    let mut args = vec!["rev-list", "--full-history", &range, "--"];
-    args.extend([CLAIM, PACKET, SCHEMA, RESULT, UNSENT]);
+    let args = ["rev-list", "--full-history", &range, "--", ".cm"];
     match git(dir, &args)?.lines().next() {
         None => Ok(()),
         Some(commit) => Err(Error::Input(format!(

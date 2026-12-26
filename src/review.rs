@@ -235,18 +235,33 @@ fn packet(repo: &str, pull: Option<NonZeroU64>, brief: &str, round: &Round, trun
     )
 }
 
+/// Where the arguments of `codex exec` start in the line, also behind a program that passes them
+/// on, such as `env`. None for a script that writes the command itself.
+fn codex_exec(line: &[String]) -> Option<usize> {
+    let codex = (line.iter()).position(|arg| {
+        Path::new(arg)
+            .file_name()
+            .is_some_and(|name| name == "codex")
+    })?;
+    let exec = line[codex..].iter().any(|arg| arg == "exec" || arg == "e");
+    exec.then_some(codex)
+}
+
 /// Sets where the review's result goes, in place of what the harness line says. The rest of the
 /// line stays, so a review may do what a lane's reviewer may.
-fn result_to_cm(command: &mut Vec<String>, claude: bool) {
-    let direct = (command.first())
-        .is_some_and(|program| Path::new(program).file_name().is_some_and(|f| f == "codex"));
-    // Codex takes each of these options once, and a wrapper can already give them. It leaves
-    // the result file itself.
-    if !claude && !direct {
-        return;
-    }
+fn result_to_cm(line: &mut Vec<String>, claude: bool) {
+    let start = match claude {
+        true => 0,
+        false => match codex_exec(line) {
+            Some(codex) => codex,
+            // Codex takes each of these options once, and the script can already give them, out
+            // of cm's sight. [`answer`] then reads the result from Codex's events.
+            None => return,
+        },
+    };
     let mut stream = false;
-    let mut args = std::mem::take(command).into_iter();
+    let mut args = line.split_off(start).into_iter();
+    let mut command = Vec::new();
     while let Some(arg) = args.next() {
         let (key, inline) = arg
             .split_once('=')
@@ -296,6 +311,7 @@ fn result_to_cm(command: &mut Vec<String>, claude: bool) {
         }
     }
     command.splice(at..at, flags.into_iter().map(String::from));
+    line.append(&mut command);
 }
 
 #[derive(Serialize)]
@@ -331,7 +347,8 @@ enum Answer {
 }
 
 /// The reviewer's answer, or why there is none.
-fn answer(dir: &Path, claude: bool, last: &[u8]) -> Result<Answer, Error> {
+fn answer(dir: &Path, claude: bool, run: &harness::Run) -> Result<Answer, Error> {
+    let last = &run.last_line;
     let path = dir.join(worktree::RESULT);
     let invalid = |e| Error::Review(Failure::Invalid(e));
     let text = match fs::read(&path) {
@@ -353,7 +370,13 @@ fn answer(dir: &Path, claude: bool, last: &[u8]) -> Result<Answer, Error> {
                 Err(_) => last.to_vec(),
             }
         }
-        Err(e) => return Err(Error::io(&path, e)),
+        Err(e) => match &run.answer {
+            // A script around Codex can send the last message elsewhere, or nowhere.
+            Some(message) if e.kind() == std::io::ErrorKind::NotFound => {
+                message.clone().into_bytes()
+            }
+            _ => return Err(Error::io(&path, e)),
+        },
     };
     match strict::from_slice(&text) {
         Ok(judged) => Ok(Answer::Judged(judged)),
@@ -554,7 +577,7 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
         Ran::Exited(status) => Some(Failure::Failed(status)),
         Ran::Cancelled | Ran::Cut { .. } => Some(Failure::Interrupted),
     };
-    let completed = match (answer(dir, claude, &run.last_line), ended) {
+    let completed = match (answer(dir, claude, &run), ended) {
         (Ok(Answer::Judged(judged)), ended) => match ended.map_or_else(|| verdict(&judged), Err) {
             Ok(verdict) => Ok((judged, verdict)),
             Err(why) => {

@@ -180,6 +180,10 @@ impl Shape {
 pub(super) struct Items {
     seen: bool,
     items: BTreeMap<String, Item>,
+    /// The newest message of a turn that has not completed.
+    message: Option<String>,
+    /// The last message of the newest completed turn that had one.
+    pub(super) answer: Option<String>,
 }
 
 struct Item {
@@ -202,6 +206,7 @@ impl Items {
             r#type: String,
             command: Option<String>,
             aggregated_output: Option<String>,
+            text: Option<String>,
         }
         let Ok(text) = std::str::from_utf8(line) else {
             return;
@@ -212,8 +217,12 @@ impl Items {
         };
         match (line.r#type.as_str(), line.item) {
             ("thread.started", _) => self.seen = true,
+            ("turn.completed", _) => self.answer = self.message.take().or(self.answer.take()),
             (event @ ("item.started" | "item.updated" | "item.completed"), Some(item)) => {
                 self.seen = true;
+                if event == "item.completed" && item.r#type == "agent_message" {
+                    self.message = item.text;
+                }
                 let output = item.aggregated_output.map(|text| text.len() as u64);
                 let id = item.id;
                 let item = Item {
