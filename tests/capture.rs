@@ -106,6 +106,14 @@ impl Rig {
         write_lines(&dir.join(format!("rollout-date-{thread}.jsonl")), &lines);
     }
 
+    fn price(&self, model: &str) {
+        std::fs::write(
+            self.path("config/cm/settings.toml"),
+            format!("[prices.{model}]\ninput = 2\ncached_input = 1\ncache_write = 3\noutput = 8\n"),
+        )
+        .unwrap();
+    }
+
     /// A session of two models and a subagent, in Claude Code's shape.
     fn session(&self) -> PathBuf {
         let file = self.path(&format!("project/{SESSION}.jsonl"));
@@ -275,6 +283,7 @@ fn what_the_output_does_not_give_is_sent_empty_and_said() {
     let one = result(json!({"model-a":{"inputTokens":3}}));
     let said = text(&rig.wrap("claude", &format!("echo '{one}'"))).1;
     assert!(said.contains("without its effort,"), "{said}");
+    assert!(!said.contains("price") && !said.contains("cost"), "{said}");
     let two = result(json!({"model-a":{"inputTokens":3},"model-b":{"inputTokens":1}}));
     let said = text(&rig.wrap("claude", &format!("echo '{two}'"))).1;
     assert!(said.contains("without its model, effort,"), "{said}");
@@ -303,30 +312,49 @@ fn what_the_output_does_not_give_is_sent_empty_and_said() {
 }
 
 #[test]
-fn a_resumed_threads_total_is_not_counted() {
+fn a_counted_codex_run_warns_when_its_model_has_no_price() {
     let rig = Rig::new();
     let run = |thread: &str| {
-        rig.wrap(
+        let started = json!({"type":"thread.started","thread_id":thread});
+        let out = rig.wrap(
             "codex",
-            &format!("echo '{{\"type\":\"thread.started\",\"thread_id\":\"{thread}\"}}'\necho '{COMPLETED}'"),
-        )
+            &format!("echo '{started}'\necho '{COMPLETED}'\nexit 3"),
+        );
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(text(&out).0, format!("{started}\n{COMPLETED}\n"));
+        text(&out).1
     };
+    rig.price("other");
     rig.journal("fresh", &["one"]);
-    assert_eq!(text(&run("fresh")).1, "");
+    let warning = run("fresh");
     rig.journal("resumed", &["one", "two"]);
-    let said = text(&run("resumed")).1;
+    let said = run("resumed");
     assert!(
         said.contains("counts") && said.contains("other turns"),
         "{said}"
     );
+    assert!(!said.contains("price"), "{said}");
+    rig.price("actual");
+    rig.journal("priced", &["one"]);
+    assert_eq!(run("priced"), "");
     let sent = rig.sent();
     assert_eq!(sent[0]["input_tokens"], 1_000_000);
+    assert_eq!(sent[0]["cached_input_tokens"], 0);
+    assert_eq!(sent[0]["cache_write_input_tokens"], 0);
+    assert_eq!(sent[0]["output_tokens"], 0);
+    assert!(sent[0]["cost_usd"].is_null());
     assert_eq!(
         (&sent[0]["model"], &sent[0]["effort"]),
         (&json!("actual"), &json!("high"))
     );
     assert!(sent[1]["input_tokens"].is_null() && sent[1]["output_tokens"].is_null());
     assert_eq!(sent[1]["session"], "resumed");
+    assert_eq!(sent[2]["cost_usd"], 2.0);
+    let id = sent[0]["id"].as_str().unwrap();
+    assert_eq!(
+        warning,
+        format!("cm capture: run {id}: cost unknown because model actual has no [prices] row\n")
+    );
 }
 
 #[test]
@@ -515,6 +543,7 @@ fn a_closed_standard_error_changes_neither_the_record_nor_the_exit() {
     assert_eq!(closed(rig.capture(&["--", "claude", "-p"])), Some(3));
     assert_eq!(rig.lines().len(), 1);
     // A run that lacks nothing has only the later word.
+    rig.price("actual");
     tool(
         &rig.path("bin"),
         "codex",
