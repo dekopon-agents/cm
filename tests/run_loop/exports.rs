@@ -6,11 +6,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Nothing listens there.
 const NOWHERE: &str = "http://127.0.0.1:1";
 
-/// Waits for the test to name its lane, then sends a span through the relay.
+/// Waits for the test to name its lane, then sends a span through the relay. It keeps only the names
+/// of the loop's trace variables: whoever runs the tests can have secrets in the environment.
 const HELD: &str = r#"#!/bin/sh
-env > env-seen
+env | sed -n 's/^\(CM_TRACES[A-Z_]*\)=.*/\1/p; /^OTEL_LOGS_EXPORTER=none$/p' > env-seen
 lane=$(basename "$(dirname "$PWD")")
-until [ -e "$HOME/go-$lane" ]; do sleep .05; done
+until [ -e "$HOME/go-$lane" ]; do
+  # The test has ended without it.
+  [ -d "$HOME" ] || exit 1
+  sleep .05
+done
 exec worker "$@"
 "#;
 
@@ -140,8 +145,7 @@ fn three_refused_exports_of_several_workers_and_one_that_arrives_are_two_lines()
         let (card, launch) = (body["card"].as_str(), body["launch"].as_str());
         let tree = format!("trees.noindex/{}/{}", card.unwrap(), launch.unwrap());
         let env = fs::read_to_string(rig.path(&tree).join("env-seen")).unwrap();
-        assert!(env.contains("OTEL_LOGS_EXPORTER=none"), "{env}");
-        assert!(!env.contains("CM_TRACES"), "{env}");
+        assert_eq!(env, "OTEL_LOGS_EXPORTER=none\n");
     }
 }
 
