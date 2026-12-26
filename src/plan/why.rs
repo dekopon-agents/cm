@@ -272,13 +272,15 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
         ));
     }
     for child in children {
-        if let RoleView::PreflightView(_) = child.detail.role
-            && !head
-                .preflight
-                .as_ref()
-                .is_some_and(|lane| same(lane, &child.line.lane))
-        {
-            return Plan::Unknown(format!("preflight conflicts with {}", child.line.lane));
+        if let RoleView::PreflightView(_) = child.detail.role {
+            let agrees = match &head.preflight {
+                Some(lane) => same(lane, &child.line.lane),
+                // A move can cancel the old preflight but leave it in the work view.
+                None => child.line.state == StateWord::Cancelled,
+            };
+            if !agrees {
+                return Plan::Unknown(format!("preflight conflicts with {}", child.line.lane));
+            }
         }
     }
     let opened = match &card.detail.standing {
