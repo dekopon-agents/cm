@@ -4513,6 +4513,115 @@
         "title": "Logged",
         "type": "object"
       },
+      "LoopBody": {
+        "additionalProperties": false,
+        "description": "What only the runner's loop knows, all of it each time: `[]` for none. The API keeps the\nlast one in memory and shows it on the owner's page with its age.",
+        "properties": {
+          "releases": {
+            "items": {
+              "$ref": "#/components/schemas/LoopRelease"
+            },
+            "type": "array"
+          },
+          "waits": {
+            "items": {
+              "$ref": "#/components/schemas/MachineWait"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "releases",
+          "waits"
+        ],
+        "title": "LoopBody",
+        "type": "object"
+      },
+      "LoopKept": {
+        "additionalProperties": false,
+        "description": "What the loop said was kept, and when.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "epoch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "epoch",
+          "at"
+        ],
+        "title": "LoopKept",
+        "type": "object"
+      },
+      "LoopRelease": {
+        "additionalProperties": false,
+        "description": "Where one release stands.",
+        "properties": {
+          "live": {
+            "description": "The version that is live. Leave it out for a release that is not deployed.",
+            "type": "string"
+          },
+          "name": {
+            "description": "What is released, such as `api`.",
+            "type": "string"
+          },
+          "needs_somebody": {
+            "description": "Whether it goes no further until somebody acts.",
+            "type": "boolean"
+          },
+          "newest": {
+            "description": "The newest version, such as `1.4.0`.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Unix seconds: since when it stands there.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "stands": {
+            "description": "What it stands at, for a person: `waits for its checks`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "newest",
+          "stands",
+          "since",
+          "needs_somebody"
+        ],
+        "title": "LoopRelease",
+        "type": "object"
+      },
+      "MachineWait": {
+        "additionalProperties": false,
+        "description": "A card whose work waits for a machine: one no worker is started for yet, or a ship gate\nthat keeps its claim while a required check waits. It is shown until the next word or\nuntil the card is finished.",
+        "properties": {
+          "card": {
+            "description": "The id of the card that waits: `card-1`, or for a ship gate's check the gate card's,\n`card-1~ship~1`. The id of the card that gate judges says the same.",
+            "type": "string"
+          },
+          "machine": {
+            "description": "The machine, such as `mini`.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Unix seconds: since when it waits.",
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "card",
+          "machine",
+          "since"
+        ],
+        "title": "MachineWait",
+        "type": "object"
+      },
       "MaturityView": {
         "anyOf": [
           {
@@ -8684,7 +8793,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.4.8"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -8797,7 +8906,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Make a connector: one read-only secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route yet.",
+        "summary": "Make a connector: one read-only secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route of this\ndocument: it reads `/mcp`, and opens the owner's page at `/progress`.",
         "tags": [
           "Admin"
         ]
@@ -11105,6 +11214,59 @@
           }
         },
         "summary": "Record a worker start with its launch id: the runner's, or a work token's on its own\nlane, so `cm claim` records its start and claims under one token.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/loop": {
+      "put": {
+        "operationId": "put_loop",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/LoopBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoopKept"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Say what only the loop knows: where each release stands, and the cards that wait for\na machine. It takes the place of what the loop said of this epoch before, and is kept\nin memory: after the API restarts, the owner's page has none until the next one.",
         "tags": [
           "Run"
         ]

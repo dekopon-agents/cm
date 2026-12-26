@@ -2,6 +2,7 @@
 //! send an interrupted request, but only against the same completed attempt.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -69,9 +70,29 @@ impl Request {
     }
 }
 
+/// A ship gate's wait for a machine.
+pub(crate) struct MachineWait {
+    /// The names of the checks that wait.
+    pub(crate) checks: String,
+    /// Seconds since 1970, when its first note says.
+    pub(crate) since: Option<u64>,
+    tries: u64,
+}
+
+impl fmt::Display for MachineWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let at = (self.since).map_or_else(|| "an unknown time".to_owned(), crate::run::stamp);
+        write!(
+            f,
+            "waiting for a machine since {at}: {}, asked for {} times",
+            self.checks, self.tries
+        )
+    }
+}
+
 /// A release leaves the note last. A result, a new head or a closed gate ends
 /// the wait. Keep the first note's timestamp through retries and takeovers.
-pub(crate) fn machine_wait(card: &CardView) -> Option<String> {
+pub(crate) fn machine_wait(card: &CardView) -> Option<MachineWait> {
     if !same(&card.line.lane, crate::run::SHIP)
         || !matches!(card.detail.role, RoleView::AfterView(_))
         || !matches!(card.line.state, StateWord::Planned | StateWord::Working)
@@ -95,12 +116,11 @@ pub(crate) fn machine_wait(card: &CardView) -> Option<String> {
         }
         since = note.at;
     }
-    let at = since.map_or_else(|| "an unknown time".to_owned(), crate::run::stamp);
-    Some(format!(
-        "waiting for a machine since {at}: {}, asked for {} times",
-        request.names(),
-        request.tries
-    ))
+    Some(MachineWait {
+        checks: request.names(),
+        since,
+        tries: request.tries,
+    })
 }
 
 impl Pass<'_> {

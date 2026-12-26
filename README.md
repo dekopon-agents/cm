@@ -725,8 +725,9 @@ ship ends in a conflict that names it. Any other second drop asks, naming both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
-`cm why` and `cm board --web` show the check, when the wait began and how many times
-ship has asked. If GitHub keeps refusing the re-run, ship asks for help.
+`cm why` shows the check, when the wait began and how many times ship has asked, and the
+[owner's page](#the-owners-page) shows the wait. If GitHub keeps refusing the re-run, ship
+asks for help.
 
 ```toml
 [lanes.ship.repositories."dekopon-agents/dekopon"]
@@ -1767,24 +1768,25 @@ default). Neither ends the watch. Run the command again after a wake. It keeps
 the conditions already reported and the ship cursor beside the token folder
 in `<token-folder>.watch.json`. A condition can wake again once it clears.
 
-### Every epoch on one page
+### The owner's page
 
-`cm board --web` prints an address such as `http://127.0.0.1:52814/` and serves a page there until
-you stop it with Ctrl-C. Open the address in a browser on the same machine and leave it open.
+The API serves a page of its own at `/progress`, such as `https://cm.example.test/progress`: how
+far each epoch is, what waits for a person, and where the releases stand. It opens with the secret
+that `cm connector add progress --for 90d` writes, from any device.
 
-The page shows every epoch with a `read.jwt` in the token folder, whatever `--epoch` says. Each
-has its progress, then its lanes with their live cards, `owner` and `mac` first. Progress counts
-the cards people asked for. The gates and bugs cm makes are counted apart and shown under the card
-they belong to, and those on `owner` or `mac` on that lane too.
+Where the releases stand only the loop knows, so `cm run --loop` tells the API at the end of a pass,
+with its `run` token (`PUT /v1/epochs/{epoch}/loop`). For each `[release.<name>]` it sends:
 
-It refreshes every 30 seconds while it is on screen and not at all while hidden. The first read of
-a large epoch takes longer, because cm reads each finished card once to learn whether it shipped or
-was cancelled. Until that is done the page says how many are not counted yet and refreshes without
-the wait. If an epoch, the API or cm itself can't be read, the page keeps the last answer and says
-how old it is. A pruned epoch can't be counted.
+- the newest version tagged, and the live one if the row deploys;
+- what it stands at and since when: what the status file's `releases` says of it, else the step of
+  its deploy, else that of its release;
+- whether the status file's `releases` lists it, so whether it needs somebody.
 
-The tokens stay in cm, and nothing can be changed from the page. cm listens on `127.0.0.1` only and
-answers only a GET whose `Host` is the address it printed, so `localhost` doesn't work.
+With it go the ship gates that wait for a machine, as `cm why` shows them. The loop sends it when
+something changed, and otherwise every ten minutes, behind a motorcade too, so that the page can
+tell a quiet loop from a dead one. An API that restarted hears it again within ten minutes. A send
+that fails is one line in the log, holds up nothing, and is made again on the next pass. A motorcade
+and `cm run --once` send nothing.
 
 ### Work per card
 

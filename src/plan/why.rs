@@ -338,7 +338,7 @@ async fn snapshot(
     let mut local_plan = None;
     let mut pending = vec![(0, None, view(epoch, card).await?)];
     while let Some((depth, for_card, card)) = pending.pop() {
-        let machine_wait = crate::run::machine_wait(&card);
+        let machine_wait = crate::run::machine_wait(&card).map(|w| w.to_string());
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
             RoleView::BugView(b) => Role::Bug { why: b.why },

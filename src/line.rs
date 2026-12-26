@@ -14,12 +14,14 @@ use crate::api::types::{
     self, CardView, EventView, FileBody, FormView, LineAnswer, LineCard, LineView, Logged, Problem,
     ProblemPlainCode, Receipt, RestartWord, RoleView, StateView, StateWord, VerdictWord, WhyWord,
 };
-use crate::board::PEOPLE;
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::{Id, same};
 use crate::plan::{Header, call, view, with};
 use crate::reason::one_line;
+
+/// The lanes where a card waits for a person.
+const PEOPLE: [&str; 2] = ["owner", "mac"];
 
 /// The refusals since the line last shipped or was answered that stop it.
 const STOPS_AT: usize = 2;

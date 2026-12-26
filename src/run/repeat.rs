@@ -9,6 +9,7 @@ mod image;
 mod interrupt;
 mod named;
 mod step_over;
+mod word;
 
 pub(super) use interrupt::Interrupt;
 use named::Scope;
@@ -134,6 +135,7 @@ pub(super) async fn run(
     let mut cleanup = cleanup::Progress::default();
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
+    let mut word = word::Word::default();
     let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
         // Counts a held pass too: a release watches only from one pass to the next.
@@ -153,6 +155,8 @@ pub(super) async fn run(
                     break;
                 }
                 let left = waiting.look(&dir, epoch, || notices.waiting(&status))?;
+                // A long motorcade must not look like a dead loop.
+                word.say(epoch, None, &mut interrupt).await;
                 if interrupt.rest(every.min(left)).await {
                     break;
                 }
@@ -266,6 +270,7 @@ pub(super) async fn run(
             family.begin_pass();
         }
         let mut setup_holds = BTreeSet::new();
+        let mut ship_gates = None;
         let pass = Pass {
             scope: &mut scope,
             config: config.as_ref(),
@@ -281,6 +286,7 @@ pub(super) async fn run(
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
             cleanup: &mut cleanup,
+            ship_gates: &mut ship_gates,
             began: pass_time,
             every,
             key,
@@ -303,6 +309,7 @@ pub(super) async fn run(
             if let Some((settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
+                word.keep(&names);
                 for release in &settings {
                     if interrupt.wait(Duration::ZERO).await {
                         break;
@@ -311,7 +318,7 @@ pub(super) async fn run(
                     if interrupt.draining() && !files.in_flight(&release.name) {
                         continue;
                     }
-                    let row = releasers
+                    let passed = releasers
                         .entry(release.name.clone())
                         .or_default()
                         .pass(
@@ -326,18 +333,26 @@ pub(super) async fn run(
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
                     let now = tokens::now();
-                    notices.status.releases.observe(&release.name, row, now);
+                    let release::Passed { row, newest, live } = passed;
+                    let stands = (notices.status.releases).observe(&release.name, row, now);
+                    word.passed(&release.name, stands, newest, live, now);
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);
+                word.keep(&[]);
             } else if let Some(why) = unprepared {
                 let now = tokens::now();
-                notices.status.releases.unprepared(named, &why, now);
+                let rows = notices.status.releases.unprepared(named, &why, now);
+                word.unprepared(rows, now);
             }
             notices.publish(&status, overrides)?;
         }
         drop(timer);
         drop(pass_lock);
+        // Last, so it holds up nothing of the pass.
+        if matches!(scope, Scope::Standing) && !interrupt.stopped() {
+            word.say(epoch, ship_gates, &mut interrupt).await;
+        }
         if last && !interrupt.stopped() {
             scope.drained();
             break;
@@ -464,6 +479,8 @@ pub(super) struct Pass<'a> {
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
     cleanup: &'a mut cleanup::Progress,
+    /// The ship gates on the board, once a pass read it.
+    ship_gates: &'a mut Option<Vec<String>>,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -922,6 +939,7 @@ impl<'p> Pass<'p> {
         }
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
+            *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
                 .lanes

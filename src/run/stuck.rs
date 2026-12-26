@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 const STALL: u64 = 2 * 60 * 60;
 
 /// The version told before the release has chosen one.
-const UNKNOWN: &str = "unknown";
+pub(super) const UNKNOWN: &str = "unknown";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,8 +64,9 @@ pub(super) struct Waits {
 /// Where a pass left a release or a deploy.
 pub(super) enum Stood {
     /// Nothing to do: it counts merges, waits for a newer commit after a failure or for a
-    /// person ([`Report::waits`]), or is done.
-    Idle,
+    /// person ([`Report::waits`]), or is done. With its words, when those say more than the
+    /// row's other part does.
+    Idle(Option<String>),
     /// At a step. Two passes stood at the same one when `key` is the same.
     Step { key: String, what: String },
     /// On an error, which says nothing about the step it was at. Errors of one `key` are the
@@ -89,6 +90,18 @@ pub(super) struct Report {
 pub(super) struct Row {
     pub release: Report,
     pub deploy: Option<Report>,
+    /// When the newest release attempt ended.
+    pub ended: Option<u64>,
+}
+
+/// Where a row stands, in one line for a person.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Stands {
+    pub what: String,
+    /// Seconds since 1970; none when nothing kept says since when.
+    pub since: Option<u64>,
+    /// It is in the status file's `releases`.
+    pub needs_somebody: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -141,7 +154,7 @@ impl Clock {
         now: u64,
     ) -> impl Iterator<Item = &Standing> {
         match stood {
-            Stood::Idle => *self = Self::default(),
+            Stood::Idle(_) => *self = Self::default(),
             Stood::Stopping => {}
             Stood::Step { key, what } => {
                 self.step = Some(Standing::go_on(
@@ -168,6 +181,16 @@ impl Clock {
             .flatten()
             .filter(move |standing| standing.ripe(now))
     }
+
+    /// The error it stands on, else its step.
+    fn stands(&self) -> Option<Stands> {
+        let standing = self.error.as_ref().or(self.step.as_ref())?;
+        Some(Stands {
+            what: standing.what.clone(),
+            since: Some(standing.since),
+            needs_somebody: false,
+        })
+    }
 }
 
 /// The status file's two fields on releases.
@@ -193,7 +216,10 @@ impl Releases {
         self.clocks.retain(|name, _| rows.contains(&name.as_str()));
     }
 
-    pub(super) fn observe(&mut self, name: &str, row: Row, now: u64) {
+    /// Returns where the row stands: what the status file tells of it, else its deploy, else its
+    /// release. None when a loop told to stop did not come to know.
+    pub(super) fn observe(&mut self, name: &str, row: Row, now: u64) -> Option<Stands> {
+        let mut stands = None;
         let (was, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stuck)
             .into_iter()
             .partition(|s| s.release == name);
@@ -229,6 +255,14 @@ impl Releases {
                 self.stuck
                     .push(stuck(State::Failed, &failed.version, &what, since));
             }
+            let idle = match &report.stood {
+                Stood::Idle(Some(what)) => Some(Stands {
+                    what: one_line(what),
+                    since: row.ended.filter(|_| part == Part::Release),
+                    needs_somebody: false,
+                }),
+                _ => None,
+            };
             let version = report.version.as_deref().unwrap_or(UNKNOWN);
             if let Some(Waits { what, since }) = report.waits {
                 let what = one_line(&what);
@@ -239,13 +273,34 @@ impl Releases {
                 self.stuck
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
             }
+            // The deploy comes second, and goes before the release.
+            stands = idle.or_else(|| clock.stands()).or(stands);
         }
+        self.told(name).or(stands)
+    }
+
+    /// What the status file tells of a row, all of it, since the oldest.
+    fn told(&self, name: &str) -> Option<Stands> {
+        let told = || self.stuck.iter().filter(|s| s.release == name);
+        let since = told().map(|s| s.since).min()?;
+        let what: Vec<&str> = told().map(|s| s.what.as_str()).collect();
+        Some(Stands {
+            what: what.join("; "),
+            since: Some(since),
+            needs_somebody: true,
+        })
     }
 
     /// A pass that could not reach any row, for an error of the settings or a journal: their
     /// releases stand on it, and what failed stays told. `rows` are those the settings name;
-    /// when they name none that reads, the rows known.
-    pub(super) fn unprepared(&mut self, mut rows: Vec<String>, why: &str, now: u64) {
+    /// when they name none that reads, the rows known. Returns where each stands.
+    pub(super) fn unprepared(
+        &mut self,
+        mut rows: Vec<String>,
+        why: &str,
+        now: u64,
+    ) -> Vec<(String, Stands)> {
+        let mut all = Vec::new();
         if rows.is_empty() {
             rows.extend(self.clocks.keys().cloned());
         }
@@ -268,7 +323,12 @@ impl Releases {
                     since: ripe.since,
                 });
             }
+            let error = release.stands();
+            if let Some(stands) = self.told(&name).or(error) {
+                all.push((name, stands));
+            }
         }
+        all
     }
 }
 
@@ -285,6 +345,7 @@ mod tests {
                 version: version.map(str::to_owned),
             },
             deploy: None,
+            ended: None,
         }
     }
 
@@ -348,7 +409,7 @@ mod tests {
                 stood,
                 version: Some("0.2.0".to_owned()),
             }),
-            ..row(Stood::Idle, None)
+            ..row(Stood::Idle(None), None)
         };
         let mut releases = Releases::default();
         for now in [0, STALL] {
@@ -360,6 +421,73 @@ mod tests {
         assert!(releases.stuck.iter().all(|s| s.part == Part::Deploy));
         let both = [("0.2.0", "waiting at a", 0), ("0.2.0", "down", STALL + 1)];
         assert_eq!(told(&releases), both);
+    }
+
+    #[test]
+    fn a_row_stands_at_what_is_told_then_its_deploy_then_its_release() {
+        let mut releases = Releases::default();
+        let stands = |what: &str, since, needs_somebody| {
+            let what = what.to_owned();
+            Some(Stands {
+                what,
+                since,
+                needs_somebody,
+            })
+        };
+        let counting = |deploy: Option<Stood>| Row {
+            deploy: deploy.map(|stood| Report {
+                failed: Vec::new(),
+                waits: None,
+                stood,
+                version: None,
+            }),
+            ended: Some(3),
+            ..row(Stood::Idle(Some("2 of 6\nmerges".to_owned())), None)
+        };
+        // The release's own words, since its newest attempt ended.
+        assert_eq!(
+            releases.observe("app", counting(None), 10),
+            stands("2 of 6 merges", Some(3), false)
+        );
+        let done = counting(Some(Stood::Idle(None)));
+        assert_eq!(
+            releases.observe("app", done, 20),
+            stands("2 of 6 merges", Some(3), false)
+        );
+        for now in [30, 40] {
+            let deploying = counting(Some(step("a").release.stood));
+            let at = stands("waiting at a", Some(30), false);
+            assert_eq!(releases.observe("app", deploying, now), at);
+        }
+        // Its own words say nothing of since when.
+        let unasked = counting(Some(Stood::Idle(Some("the next loop asks".to_owned()))));
+        let at = stands("the next loop asks", None, false);
+        assert_eq!(releases.observe("app", unasked, 50), at);
+        // Told to stop before it knew: nothing known, then the step that was.
+        assert_eq!(
+            releases.observe("new", row(Stood::Stopping, None), 60),
+            None
+        );
+        releases.observe("new", step("b"), 70);
+        assert_eq!(
+            releases.observe("new", row(Stood::Stopping, None), 80),
+            stands("waiting at b", Some(70), false)
+        );
+        // All that is told, since the oldest of it.
+        let mut failed = counting(Some(Stood::Idle(None)));
+        failed.release.failed.push(Failed {
+            version: "0.2.0".to_owned(),
+            what: "refused".to_owned(),
+            at: Some(90),
+        });
+        failed.deploy.as_mut().unwrap().waits = Some(Waits {
+            what: "waiting for a person".to_owned(),
+            since: 85,
+        });
+        assert_eq!(
+            releases.observe("app", failed, 100),
+            stands("refused; waiting for a person", Some(85), true)
+        );
     }
 
     #[test]
@@ -397,7 +525,7 @@ mod tests {
             releases.observe("app", error(&format!("request {n}")), now);
             assert_eq!(told(&releases), [("unknown", "request 2 refused", 0)]);
         }
-        releases.observe("app", row(Stood::Idle, None), STALL + 120);
+        releases.observe("app", row(Stood::Idle(None), None), STALL + 120);
         releases.observe("app", error("request 5"), STALL + 180);
         assert!(told(&releases).is_empty());
     }
@@ -406,7 +534,7 @@ mod tests {
     fn a_failure_an_older_cm_recorded_keeps_the_time_it_was_first_told() {
         let mut releases = Releases::default();
         for now in [10, 20] {
-            let mut failed = row(Stood::Idle, None);
+            let mut failed = row(Stood::Idle(None), None);
             failed.release.failed.push(Failed {
                 version: "0.2.0".to_owned(),
                 what: "refused".to_owned(),

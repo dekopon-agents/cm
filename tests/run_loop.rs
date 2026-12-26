@@ -72,6 +72,7 @@ const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
+const LOOP: &str = "/v1/epochs/demo/loop";
 const WAIT: Duration = Duration::from_secs(30);
 const CODEXBAR: &str = r#"
 if read -r unused; then
@@ -512,6 +513,7 @@ impl Api {
                 }
                 health
             }
+            LOOP => json!({"epoch": "demo", "at": 1}),
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
             "/openapi.json" => return (200, DOCUMENT.to_owned()),
             p if p.ends_with("/starts") => {
@@ -2218,7 +2220,7 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     calls(&api, "/stalls", 1);
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
-    assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
+    assert_eq!(&paths[..5], [DEMAND, "/health", "/v1/copies", LOOP, DEMAND]);
     assert!(
         text(&out)
             .1
@@ -2285,8 +2287,8 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         .map(|req| req.path.split('?').next().unwrap().to_owned())
         .collect();
     assert_eq!(
-        &paths[..5],
-        [DEMAND, EVENTS, "/health", "/v1/copies", DEMAND]
+        &paths[..6],
+        [DEMAND, EVENTS, "/health", "/v1/copies", LOOP, DEMAND]
     );
 }
 
