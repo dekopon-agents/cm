@@ -213,8 +213,8 @@ fn finished(
     trace.text("cm.harness", &harness);
     trace.text("gen_ai.response.model", &model);
     trace.text("cm.effort", &effort);
+    let id = run.attempt_id.as_ref().map_or("", Id::as_str);
     if !lacks.is_empty() {
-        let id = run.attempt_id.as_ref().map_or("", Id::as_str);
         eprintln!(
             "cm capture: run {id} goes without its {}, which cm could not tell{}",
             lacks.join(", "),
@@ -222,6 +222,9 @@ fn finished(
         );
     }
     let price = prices.get(&model).copied();
+    if matches!(run.meter, Some(Meter::Codex(_))) && !model.is_empty() && price.is_none() {
+        eprintln!("cm capture: run {id}: cost unknown because model {model} has no [prices] row");
+    }
     let kit = Kit {
         harness,
         model,
