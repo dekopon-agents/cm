@@ -1020,9 +1020,6 @@ async fn shipped(
 /// The loop has already recorded the start and reserved this card.
 #[derive(clap::Args)]
 pub(crate) struct ShipWorker {
-    /// Release a gate without filing epoch-wide lane faults.
-    #[arg(long)]
-    named: bool,
     #[arg(long)]
     launch: Id,
     #[arg(long)]
@@ -1050,7 +1047,6 @@ impl ShipWorker {
             self.launch,
             ShipStart::Loop {
                 card: self.card,
-                named: self.named,
                 status: &self.setup_status,
             },
             &self.landings,
@@ -1073,11 +1069,7 @@ impl ShipWorker {
 
 enum ShipStart<'a> {
     Once(Start),
-    Loop {
-        card: Id,
-        status: &'a Path,
-        named: bool,
-    },
+    Loop { card: Id, status: &'a Path },
 }
 
 async fn claim_ship(
@@ -1097,9 +1089,9 @@ async fn claim_ship(
         },
         launch: launch.to_string(),
     };
-    let (start, status, file_faults) = match start {
-        ShipStart::Once(start) => (Some(start), None, true),
-        ShipStart::Loop { status, named, .. } => (Start::inherited(), Some(status), !named),
+    let (start, status) = match start {
+        ShipStart::Once(start) => (Some(start), None),
+        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
     };
     let trace = telemetry::Claim::new(start);
     let reply = trace
@@ -1173,57 +1165,18 @@ async fn claim_ship(
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::Waiting(why) => (Report::setup_release(why, None), None),
-        End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some((why, false))),
-        End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
-        End::NoQueue(why) => {
-            if !file_faults {
-                crate::setup::publish(
-                    status,
-                    &crate::setup::Outcome::NoQueue {
-                        reason: why.clone(),
-                    },
-                );
-            }
-            (
-                Report::release(closing(why.clone())),
-                Some((why, file_faults)),
-            )
-        }
+        End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some(why)),
+        End::Release(why) => (Report::release(closing(why.clone())), Some(why)),
     };
     // Synchronous forge and Git commands can finish the script before the
-    // timer gets another turn. Check again before any fault or report.
-    // When filing, the fault goes first, so a pass that dies after it still leaves the lane
-    // paused, and the release after it makes the gate claimable again.
-    let filed = match &stop {
-        Some((why, true)) => {
-            if ship::cancelled(status)? {
-                return Ok(());
-            }
-            let body = types::Reason {
-                reason: why.clone(),
-            };
-            let sent = call!(
-                with(epoch, "run")?,
-                report_fault,
-                epoch.as_str(),
-                SHIP,
-                &body
-            );
-            sent.map_err(|e| format!("; the fault on {SHIP} was not filed: {e}"))
-                .and_then(|written| ctx.answer(&written).map_err(|e| format!("; {e}")))
-        }
-        _ => Ok(()),
-    };
+    // timer gets another turn. Check again before any report.
     if ship::cancelled(status)? {
         return Ok(());
     }
     ctx.answer(&work::deliver_ship(&held, report, &claimed.card).await?)?;
     match stop {
         None => Ok(()),
-        Some((why, _)) => Err(Error::Input(format!(
-            "the claim was given back: {why}{}",
-            filed.err().unwrap_or_default()
-        ))),
+        Some(why) => Err(Error::Input(format!("the claim was given back: {why}"))),
     }
 }
 

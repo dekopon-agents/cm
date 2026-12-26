@@ -6,7 +6,8 @@
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 //! A repository whose main holds a direct grant needs no queue: `direct` lands it by a commit of
-//! its own.
+//! its own. With neither, a person merges: the script judges the checks, asks for the merge, and
+//! accepts it by the same proof.
 //! A check gate, which comes before any review, is judged here too: the same required checks at
 //! the submitted head, the same one re-run and the same wait, and nothing armed or merged. In a
 //! repository that can't have branch rules, it judges every check the head reported.
@@ -49,8 +50,6 @@ pub enum End {
     Release(String),
     SetupFailed(String),
     Waiting(String),
-    /// The base branch has no merge queue: only an epoch-wide run files a fault.
-    NoQueue(String),
 }
 
 /// Why the steps stopped short of a report. Only an uncertain outcome
@@ -811,12 +810,6 @@ impl<'a> Pass<'a> {
         if moved {
             return Next::End(End::Fix(MOVED.to_owned()));
         }
-        if !pull.is_merge_queue_enabled {
-            return Next::End(End::NoQueue(format!(
-                "the base branch {} has no merge queue, and main has no {DIRECT_GRANT} to land without one",
-                pull.base_ref_name
-            )));
-        }
         if let Some((after, named)) = self.arming() {
             match pull.removal().filter(|r| r.id != after) {
                 Some(removal) => return self.dropped(pull, removal),
@@ -1046,10 +1039,11 @@ impl<'a> Pass<'a> {
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
-    /// they are `R`'s; then the arm, the one re-run, a fix or an ask. That read decides on all it
-    /// holds, as any read does, and the checks count only when it still calls for them. Its
-    /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
-    /// still show one, and only step 8 decides what the ask closes.
+    /// they are `R`'s; then the arm, or with no queue the ask for a merge by hand, the one
+    /// re-run, a fix or an ask. That read decides on all it holds, as any read does, and the
+    /// checks count only when it still calls for them. Where there is a queue, its ask is step
+    /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
+    /// and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
         let rules = self.patient(|f| f.rules(before)).await?;
         let checks = self.classify(&rules).await?;
@@ -1090,7 +1084,8 @@ impl<'a> Pass<'a> {
             Checks::Passed => {
                 self.over("passed").await?;
                 match self.gate {
-                    Gate::Ship => self.arm(&pull).await,
+                    Gate::Ship if pull.is_merge_queue_enabled => self.arm(&pull).await,
+                    Gate::Ship => Ok(Flow::End(self.by_hand(&pull))),
                     Gate::Check => Ok(Flow::End(End::Passed)),
                 }
             }
@@ -1168,6 +1163,14 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// The ask for a head that is ready where this script has no way to land it.
+    fn by_hand(&self, pull: &Pull) -> End {
+        End::Ask(format!(
+            "{}#{} at {} is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch {} has no merge queue, and main has no {DIRECT_GRANT} to land without one",
+            self.forge.repo, self.forge.number, self.reviewed, pull.base_ref_name
+        ))
+    }
+
     /// Step 5: a note first, naming the newest removal, then `cm/ship` on `R`, then the one
     /// call that enqueues only while the head is `R`, then a note naming the entry.
     async fn arm(&mut self, pull: &Pull) -> Result<Flow, Halt> {
@@ -1195,8 +1198,9 @@ impl<'a> Pass<'a> {
     }
 
     /// Step 7: the merge is accepted only when an open arming note names `R`, its first
-    /// parent is on the base branch, and its tree is `R` put on that parent. A Git command
-    /// that fails is a merge that cannot be read yet, not one that differs.
+    /// parent is on the base branch, and its tree is `R` put on that parent. A base with no
+    /// queue needs no arming note: a person merges there. A Git command that fails is a merge
+    /// that cannot be read yet, not one that differs.
     fn accept(&self, pull: &Pull) -> Result<End, String> {
         let merge = pull.merge_commit.as_ref().map(|c| c.oid.as_str());
         let ask = |why: &str| {
@@ -1206,7 +1210,7 @@ impl<'a> Pass<'a> {
                 self.reviewed
             ))
         };
-        if self.arming().is_none() {
+        if pull.is_merge_queue_enabled && self.arming().is_none() {
             return Ok(ask("no arming note of this script names the reviewed head"));
         }
         let Some(merge) = merge.map(Oid::parse).and_then(Result::ok) else {

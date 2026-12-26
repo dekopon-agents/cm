@@ -334,14 +334,8 @@ impl History {
             .retain(|_, (_, outcome)| !matches!(outcome, Outcome::Reading));
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
-        self.running_ships.retain(|launch, log| {
-            // A ship can publish NoQueue while its release is still in flight.
-            // Re-read Ready below even while the worker holds the log lock.
-            if matches!(self.outcomes.get(launch), Some((_, Outcome::Ready))) {
-                self.outcomes.remove(launch);
-            }
-            worker_running(log, super::SHIP, launch)
-        });
+        self.running_ships
+            .retain(|launch, log| worker_running(log, super::SHIP, launch));
         let mut dirs = BTreeMap::new();
         for (key, start) in &self.starts {
             if self.outcomes.contains_key(key) {
@@ -412,28 +406,6 @@ impl History {
         self.running_ships.len()
     }
 
-    /// A missing queue blocks only the gate this process tried, until this named run ends.
-    pub(super) fn blocked_ships(
-        &self,
-        claims: &super::history::History,
-    ) -> BTreeMap<String, String> {
-        self.outcomes
-            .iter()
-            .filter_map(|(launch, (_, outcome))| {
-                let reason = match outcome {
-                    Outcome::NoQueue { reason }
-                        if matches!(self.starts.get(launch)?.source, Source::Confirmed { .. }) =>
-                    {
-                        reason.clone()
-                    }
-                    _ => return None,
-                };
-                let card = ship_card(claims, &self.starts, launch)?;
-                Some((card.to_ascii_lowercase(), reason))
-            })
-            .collect()
-    }
-
     pub(super) fn pending(&self, lane: &str) -> &[PathBuf] {
         self.pending
             .get(&lane.to_ascii_lowercase())
@@ -490,13 +462,7 @@ impl History {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
             (at, Outcome::NotInOrigin { .. }) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
-            (
-                _,
-                Outcome::Reading
-                | Outcome::Ready
-                | Outcome::NoQueue { .. }
-                | Outcome::Blocked { .. },
-            ) => None,
+            (_, Outcome::Reading | Outcome::Ready | Outcome::Blocked { .. }) => None,
         }
     }
 
@@ -520,7 +486,7 @@ impl History {
                 Outcome::Unclaimed | Outcome::Reading | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
-                Outcome::Ready | Outcome::NoQueue { .. } => {
+                Outcome::Ready => {
                     streaks.failing.remove(&key);
                 }
                 Outcome::Failed { reason, .. } | Outcome::Blocked { reason } => {
@@ -1019,31 +985,6 @@ mod tests {
             lanes.starts(&history, "ship", next + every),
             Starts::Retry
         ));
-    }
-
-    #[test]
-    fn running_ship_blocks_a_gate_as_soon_as_it_reports_no_queue() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = history(dir.path());
-        let launch = "ship-start".parse().unwrap();
-        history.confirm("ship", &launch, dir.path(), "gate");
-        let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
-        log.try_lock().unwrap();
-        let path = setup::path(dir.path(), &launch);
-        setup::write(&path, &Outcome::Ready).unwrap();
-        history.refresh();
-        assert_eq!(history.running_ships(), 1);
-        setup::write(
-            &path,
-            &Outcome::NoQueue {
-                reason: "no queue".into(),
-            },
-        )
-        .unwrap();
-        history.refresh();
-        assert_eq!(history.running_ships(), 1);
-        let claims = super::super::history::History::default();
-        assert!(history.blocked_ships(&claims).contains_key("gate"));
     }
 
     #[test]

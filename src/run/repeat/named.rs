@@ -306,7 +306,6 @@ impl Family {
         lanes: &[LaneDemand],
         faulted: &[LaneFault],
         config: &Config,
-        blocked_ships: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
         let mut blocked = BTreeMap::new();
         for line in cards.iter().filter(|line| self.includes(&line.card)) {
@@ -325,10 +324,6 @@ impl Family {
                 }) {
                     reasons.push(format!("lane fault {}", bug.card));
                 }
-            } else if same(&line.lane, SHIP)
-                && let Some(reason) = blocked_ships.get(&line.card.to_ascii_lowercase())
-            {
-                reasons.push(reason.clone());
             } else if let Some(reason) = unavailable(config, &line.lane) {
                 reasons.push(format!("{} settings: {reason}", line.lane));
             }

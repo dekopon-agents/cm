@@ -2069,19 +2069,95 @@ fn a_failed_status_with_no_actions_job_is_a_fix_at_once() {
     assert_eq!(w.log("log"), [READ, RULES, CHECKS, READ, RULES]);
 }
 
-/// S2.7 and R2's P4: no queue is read at the first read, before any note or forge write, and
-/// the fault is filed before the release.
+/// The pull request on a base that has no merge queue.
+fn no_queue(pull: Value) -> Value {
+    set(pull, "isMergeQueueEnabled", json!(false))
+}
+
+/// The ask for a merge by hand. Nothing is armed, enqueued or filed against the lane.
+fn asked_for_a_merge_by_hand(w: &World, s: &Shipped) {
+    let ask = format!(
+        "o/r#7 at {} is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch main has no merge queue, and main has no .cm-direct.toml to land without one",
+        w.r
+    );
+    s.asked(&ask);
+    assert_eq!(s.report.1["reason"], ask);
+    assert_eq!(s.notes.last(), Some(&format!("closed: {ask}")));
+    assert!(!s.notes.iter().any(|n| n.starts_with("arming")));
+    assert_eq!(w.count(&status(&w.r)), 0);
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+    assert!(!s.requests.iter().any(|r| r.path.ends_with("/faults")));
+}
+
 #[test]
-fn a_base_with_no_merge_queue_gives_back_and_files_a_fault_first() {
+fn a_green_head_on_a_base_with_no_merge_queue_asks_for_a_merge_by_hand() {
     let w = world();
-    let no_queue = set(pr(&w.r), "isMergeQueueEnabled", json!(false));
-    let s = ship(&w, &[], &[(READ, vec![ok(no_queue)])]);
-    s.released("has no merge queue");
-    assert_eq!(w.log("log"), [READ]);
-    assert!(s.notes.is_empty());
-    let at = |end: &str| s.requests.iter().position(|r| r.path.ends_with(end));
-    let (fault, release) = (at("/lanes/ship/faults"), at("/release"));
-    assert!(fault.is_some() && fault < release, "{fault:?} {release:?}");
+    let c = [
+        (READ, vec![ok(no_queue(pr(&w.r)))]),
+        (
+            CHECKS,
+            vec![check("IN_PROGRESS", "pending", 9), timed_out(9), passed()],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    asked_for_a_merge_by_hand(&w, &s);
+    assert_eq!(w.count(RERUN), 1, "the checks had their one re-run");
+}
+
+/// The checks and a conflict are judged as they are on a base with a queue.
+#[test]
+fn a_red_or_conflicting_head_on_a_base_with_no_merge_queue_is_not_asked_about() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(no_queue(pr(&w.r)))]),
+        (
+            CHECKS,
+            vec![check("FAILURE", "fail", 9), check("FAILURE", "fail", 11)],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    s.finding("fix", &format!("the required check test on {} failed", w.r));
+    assert_eq!(w.count(RERUN), 1);
+
+    let w = world();
+    let conflicting = set(no_queue(pr(&w.r)), "mergeable", json!("CONFLICTING"));
+    let s = ship(&w, &[], &[(READ, vec![ok(conflicting)])]);
+    s.finding("conflict", "conflicts with the base");
+}
+
+/// With no queue the script arms nothing, so a merge by hand needs no note: it is accepted when
+/// it is the reviewed head put on its first parent, and asked about when it is anything else.
+#[test]
+fn a_merge_by_hand_on_a_base_with_no_merge_queue_is_accepted_by_its_tree() {
+    let w = world();
+    let by_hand = |merge: &str| vec![ok(no_queue(merged(&w.r, merge)))];
+    let s = ship(&w, &[], &[(READ, by_hand(&w.merge))]);
+    s.accepted(&w.merge);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    for (merge, why) in [
+        (&w.other, "its tree is not the reviewed head"),
+        (&w.side, "its first parent is not on main"),
+    ] {
+        let s = ship(&w, &[], &[(READ, by_hand(merge))]);
+        s.asked(why);
+    }
+}
+
+#[test]
+fn a_merge_by_hand_while_the_checks_run_is_accepted() {
+    let w = world();
+    let c = [
+        (
+            READ,
+            vec![ok(no_queue(pr(&w.r))), ok(no_queue(merged(&w.r, &w.merge)))],
+        ),
+        (CHECKS, vec![check("IN_PROGRESS", "pending", 9)]),
+    ];
+    ship(&w, &[], &c).accepted(&w.merge);
 }
 
 #[test]
@@ -3345,7 +3421,7 @@ fn the_read_after_green_checks_decides_on_every_field() {
         let w = world();
         let then = match case {
             "conflict" => set(pr(&w.r), "mergeable", json!("CONFLICTING")),
-            "no queue" => set(pr(&w.r), "isMergeQueueEnabled", json!(false)),
+            "no queue" => no_queue(pr(&w.r)),
             "removal" => removed(&w.r, "M9", None, "someone"),
             "moved" => pr(&w.merge),
             _ => set(pr(&w.r), "mergeQueueEntry", entry("E9", "someone", &w.r)),
@@ -3355,7 +3431,7 @@ fn the_read_after_green_checks_decides_on_every_field() {
         let s = ship(&w, &[arming(&w.r, "none")], &calls(&c));
         match case {
             "conflict" => s.finding("conflict", "conflicts with the base"),
-            "no queue" => s.released("has no merge queue"),
+            "no queue" => s.asked("to be merged by hand"),
             "removal" => s.asked("by someone"),
             "moved" => s.fixed("the branch changed after review"),
             _ => s.asked("which this script did not make"),

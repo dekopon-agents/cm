@@ -524,9 +524,10 @@ outside work, or cannot start because of a paused lane, a detected fault, missin
 the spend limit or either account ceiling, once every account the lane lists is at one. It
 waits for running workers, pending starts, lane capacity, hourly ceilings and unreadable
 gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
-It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate
-needs a missing merge queue, the named run returns the claim and skips that gate for the
-rest of the run. SIGTERM drains it as it does a loop, and it logs the cards it left unfinished.
+It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate's
+repository has no merge queue and takes no direct commits, the named run asks for a merge by
+hand once the checks pass, as the loop does. SIGTERM drains it as it does a loop, and it logs
+the cards it left unfinished.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
@@ -695,8 +696,12 @@ The loop fills the ship capacity in the lane table as demand allows. Each ship
 uses the ship token and the target repository's merge queue, writes to
 `logs/ship/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
-Enable the merge queue on every target branch, except in a repository that takes direct
-commits (below). A missing queue pauses all shipping.
+Ship lands a card only through a merge queue on the target branch, or in a repository that
+takes direct commits (below). Anywhere else it judges the checks the same way, and once they
+pass it asks about that card alone, naming the pull request and the reviewed head to merge by
+hand. Other cards go on shipping. Merge it as a squash or a merge commit, then settle the
+question: ship claims the card again and accepts the merge if it is the reviewed head put on
+its first parent. It asks about any other merge, and asks again if nothing is merged yet.
 
 When a lane's first stage is a check, the ship lane judges that too, before any review reads
 the change. It reads the required checks at the submitted head and gives `accept` once all
