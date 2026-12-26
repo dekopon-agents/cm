@@ -9,6 +9,12 @@ use std::process::Command;
 use common::{RunStore, StandIn, cm_command, commit, problem, repository, sh, text, token, tool};
 use serde_json::{Value, json};
 
+const PERMISSIONS: &str = r#"
+trusted = ["The folder /srv/example is ours."]
+stop = ["Starting a \"release\"."]
+look_at = [["git", "push"]]
+"#;
+
 struct Review {
     home: tempfile::TempDir,
     base: String,
@@ -47,8 +53,8 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
         common::github(root, &root.join("github"), "o/r", &root.join("origin.git"));
         fs::write(config.join("settings.toml"), r#"
 [harnesses]
-codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{model}", "{effort}", "-"]
-claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{model}", "{effort}"]
+codex-exec = ["codex", "exec", "-o", "stale", "--output-schema=earlier", "{permissions}", "{model}", "{effort}", "-"]
+claude-print = ["claude", "-p", "{permissions}", "{model}", "{effort}"]
 [lanes.other]
 profiles = ["test"]
 [prices.sample]
@@ -57,6 +63,9 @@ cached_input = 0.5
 cache_write = 1.5
 output = 2.0
 "#).unwrap();
+        fs::write(root.join("permissions.toml"), PERMISSIONS).unwrap();
+        let settings = json!({"env": {"TOKEN": "made-up-secret-7"}});
+        fs::write(root.join("claude-settings.json"), settings.to_string()).unwrap();
         fs::write(root.join("brief"), "Check the new line.").unwrap();
         fs::write(root.join("prior"), "Earlier finding.").unwrap();
         let bin = root.join("bin");
@@ -87,7 +96,11 @@ test ! -e .cm/claim.json
 test -s .cm/result.schema.json
 pwd >> "$HOME/dirs"
 echo "$*" > "$HOME/args"
+ps -ww -o args= -p "$PPID" > "$HOME/cm-args"
+git status --porcelain > "$HOME/status"
+if [ -f .codex/rules/cm.rules ]; then cp .codex/rules/cm.rules "$HOME/rules"; fi
 cat > "$HOME/packet"
+quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
 case "${LATE:-}" in
     result|receipt) echo existing > "$HOME/out/$LATE.json" ;;
     git) mv .git .git-away ;;
@@ -99,13 +112,16 @@ case "$0" in
         format=text verbose= previous=
         for arg; do
             if [ "$previous" = --output-format ]; then format=$arg; fi
+            if [ "$previous" = --settings ]; then
+                cat "$arg" > "$HOME/settings"
+                ls -l "$arg" | cut -c1-10 > "$HOME/mode"
+            fi
             case "$arg" in
                 --output-format=*) format=${arg#*=} ;;
                 --verbose) verbose=1 ;;
             esac
             previous=$arg
         done
-        quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
         reply='{"type":"result","session_id":"session-a","result":"'$quoted'","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3},"total_cost_usd":0.25}'
         # LAST stands in for whatever a wrapper or a stopped run prints last.
         if [ -n "${LAST:-}" ]; then printf '%s\n' "$LAST"
@@ -120,12 +136,37 @@ case "$0" in
         exit "${EXIT:-0}"
         ;;
     *)
-        echo '{"type":"thread.started","thread_id":"sample-thread"}'
-        echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
-        if [ "${INTERRUPT:-}" = early ]; then kill -INT "$PPID"; sleep 10; fi
-        if [ "$RESULT" != none ]; then printf '%s\n' "$RESULT" > .cm/result.json; fi
+        # As Codex does, it takes each option once and leaves its last message only where told.
+        given=" " to= json= previous=
+        for arg; do
+            case "$previous" in -o|--output-last-message) to=$arg ;; esac
+            case "$arg" in
+                -o|--output-last-message) option=-o ;;
+                --output-schema|--json) option=$arg ;;
+                *) option= ;;
+            esac
+            case "$given" in *" ${option:-none} "*) echo "$arg given twice" >&2; exit 2 ;; esac
+            given="$given$option "
+            if [ "$arg" = --json ]; then json=1; fi
+            previous=$arg
+        done
+        events() { if [ -n "$json" ]; then printf '%s\n' "$@"; fi; }
+        events '{"type":"thread.started","thread_id":"sample-thread"}'
+        if [ "${INTERRUPT:-}" != early ]; then
+            events '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Reading it."}}'
+        fi
+        # Without an answer the turn never completes.
+        if [ "$RESULT" != none ]; then
+            if [ "${INTERRUPT:-}" != early ]; then
+                events '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"'"$quoted"'"}}'
+            fi
+            events '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
+            if [ "${INTERRUPT:-}" = early ]; then kill -INT "$PPID"; sleep 10; fi
+            if [ -n "$to" ]; then printf '%s\n' "$RESULT" > "$to"; fi
+        fi
         if [ -n "${INTERRUPT:-}" ]; then kill -INT "$PPID"; sleep 10; fi
         if [ -n "${EDIT:-}" ]; then echo edited >> a; fi
+        if [ -n "${LEAVE:-}" ]; then echo built > output; fi
         exit "${EXIT:-0}"
         ;;
 esac
@@ -194,6 +235,18 @@ esac
         fs::write(self.home.path().join("cm/settings.toml"), given).unwrap();
     }
 
+    /// Give Codex another harness line.
+    fn codex_line(&self, line: &str) {
+        let settings = self.read("cm/settings.toml");
+        let lines: Vec<_> = (settings.lines())
+            .map(|old| match old.starts_with("codex-exec") {
+                true => format!("codex-exec = {line}"),
+                false => old.to_owned(),
+            })
+            .collect();
+        fs::write(self.home.path().join("cm/settings.toml"), lines.join("\n")).unwrap();
+    }
+
     fn success(&self, folder: &str, args: &[&str]) -> Value {
         self.receipt(folder, self.command(folder).args(args))
     }
@@ -223,7 +276,7 @@ esac
         assert_eq!(last["model"], model);
         assert_eq!(last["effort"], "high");
         assert!(self.read("args").contains("sample high"));
-        assert!(!self.read("args").contains("dangerously"));
+        assert_eq!(self.read("status"), "");
         receipt
     }
 }
@@ -248,13 +301,17 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
         json!({"verdict":"accept","findings":[],"blocked":null})
     );
     for arg in [
-        "--sandbox read-only",
+        "--strict-config -s danger-full-access -c approval_policy=\"on-request\"",
+        "The folder /srv/example is ours.",
         "--json",
         "--output-schema .cm/result.schema.json",
         "--output-last-message .cm/result.json",
     ] {
-        assert!(r.read("args").contains(arg));
+        assert!(r.read("args").contains(arg), "{arg}");
     }
+    assert!(!r.read("args").contains("stale") && !r.read("args").contains("earlier"));
+    let rule = r#"prefix_rule(pattern=["git","push"], decision="prompt")"#;
+    assert!(r.read("rules").contains(rule));
     for part in [
         "Check the new line.",
         "Read it first, cite it directly, and don't fetch the diff again.",
@@ -294,7 +351,27 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
         r.json("pr/result.json")["findings"],
         json!([{"row":"new","text":"missing test"}])
     );
-    assert!(r.read("args").contains("--tools Read,Grep,Glob"));
+    let args = r.read("args");
+    let folder = r.read("dirs").lines().last().unwrap().to_owned();
+    let folder = folder.strip_prefix("/private").unwrap_or(&folder);
+    let (before, file) = args.split_once(" --settings ").unwrap();
+    assert!(before.ends_with("-p --permission-mode auto --setting-sources project"));
+    let file = file.split(' ').next().unwrap();
+    let file = file.strip_prefix("/private").unwrap_or(file);
+    assert_eq!(file, format!("{folder}/.cm/claude-settings.json"));
+    let settings = r.json("settings");
+    assert_eq!(settings["env"]["TOKEN"], "made-up-secret-7");
+    assert_eq!(
+        settings["autoMode"]["environment"],
+        json!(["$defaults", "The folder /srv/example is ours."])
+    );
+    assert_eq!(r.read("mode"), "-rw-------\n");
+    for args in [&args, &r.read("cm-args")] {
+        assert!(
+            !args.contains("secret") && !args.contains("--tools"),
+            "{args}"
+        );
+    }
     let packet = r.read("packet");
     assert!(packet.contains("Earlier finding.") && packet.contains(&r.previous));
     assert!(!packet.contains("diff --git a/a"));
@@ -437,7 +514,7 @@ fn failed_blocked_invalid_or_editing_runs_are_charged_without_a_receipt() {
     let r = Review::new();
     for (key, value, why) in [
         ("EXIT", "2", "harness ended"),
-        ("EDIT", "true", "changed HEAD"),
+        ("EDIT", "true", "changed HEAD or a file Git tracks"),
         ("RESULT", "{}", "invalid review result"),
         (
             "RESULT",
@@ -573,26 +650,76 @@ fn a_late_receipt_is_never_replaced() {
     assert_eq!(r.read("cm/spend.jsonl").lines().count(), 1);
 }
 
+/// The stand-in Codex refuses an option given twice, and leaves its answer only where told.
 #[test]
-fn wrapped_codex_gets_the_review_result_paths() {
+fn a_program_that_passes_codex_its_arguments_gets_the_result_options() {
+    for start in [
+        r#""env", "codex", "exec", "--json""#,
+        r#""env", "codex", "exec", "-o", "stale", "--output-schema=earlier""#,
+        // Options of the program's own look like Codex's.
+        r#""buffered", "-oL", "-", "codex", "exec""#,
+    ] {
+        let r = Review::new();
+        let root = r.home.path();
+        let passes_on = r#"test "$1 $2" = "-oL -"; shift 2; exec "$@""#;
+        tool(
+            &root.join("bin"),
+            "buffered",
+            &format!("set -eu\n{passes_on}"),
+        );
+        r.codex_line(&format!(
+            r#"[{start}, "{{permissions}}", "{{model}}", "{{effort}}", "-"]"#
+        ));
+        let mut command = r.command("out");
+        command
+            .args(["--pull", "7"])
+            .env("RESULT", fix().to_string());
+        assert_eq!(r.receipt("out", &mut command)["verdict"], "FIX REQUIRED");
+        assert_eq!(r.json("out/result.json"), fix(), "{start}");
+        let args = r.read("args");
+        let end = "--output-last-message .cm/result.json --output-schema .cm/result.schema.json";
+        assert!(args.contains(end), "{args}");
+        assert!(!args.contains("stale") && !args.contains("earlier"));
+    }
+}
+
+/// cm can't see the options a script gives Codex, so it adds none and reads Codex's events.
+#[test]
+fn a_script_around_codex_gets_the_permissions_and_keeps_its_result_options() {
+    for (options, prose) in [("--json -o .cm/last.txt", false), ("--json", true)] {
+        let r = Review::new();
+        let codex = r.home.path().join("bin/codex");
+        r.codex_line(&format!(
+            r#"["sh", "-c", 'm=$1 e=$2; shift 2; "$0" exec "$m" "$e" {options} "$@"', "{}", "{{model}}", "{{effort}}", "{{permissions}}"]"#,
+            codex.display()
+        ));
+        let mut command = r.command("out");
+        command.args(["--pull", "7"]);
+        if prose {
+            let out = command.env("RESULT", "Looks wrong.").output().unwrap();
+            assert!(!out.status.success());
+            let files = r.files("out");
+            assert_eq!(files.len(), 1, "{:?}", text(&out));
+            assert_eq!(r.read(&format!("out/{}", files[0])), "Looks wrong.");
+        } else {
+            command.env("RESULT", fix().to_string());
+            assert_eq!(r.receipt("out", &mut command)["verdict"], "FIX REQUIRED");
+            assert_eq!(r.json("out/result.json"), fix());
+        }
+        let args = r.read("args");
+        let start = format!("exec sample high {options} --ignore-user-config --strict-config -s");
+        assert!(args.starts_with(&start), "{args}");
+        assert!(!args.contains("--output-"), "{args}");
+        assert!(r.read("rules").contains("prefix_rule("));
+    }
+}
+
+/// A review may build and test, which leaves files behind.
+#[test]
+fn a_file_git_does_not_track_does_not_spoil_a_review() {
     let r = Review::new();
-    let path = r.home.path().join("cm/settings.toml");
-    fs::write(
-        path,
-        r.read("cm/settings.toml").replace(
-            r#"["codex", "exec""#,
-            r#"["env", "codex", "exec", "--output-schema=old""#,
-        ),
-    )
-    .unwrap();
-    r.success("wrapped", &["--pull", "7"]);
-    let args = r.read("args");
-    assert!(
-        args.contains("--output-schema .cm/result.schema.json"),
-        "{args}"
-    );
-    assert!(args.contains("--output-last-message .cm/result.json"));
-    assert!(!args.contains("stale") && !args.contains("old"));
+    let mut command = r.command("out");
+    r.receipt("out", command.args(["--pull", "7"]).env("LEAVE", "true"));
 }
 
 #[test]

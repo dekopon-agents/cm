@@ -20,6 +20,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::origins::Origins;
+use crate::permissions::Line;
 use crate::plan::{Remedy, call, with};
 use crate::reason::{Decision, Flag, Reason, one_line};
 use crate::review::trunk;
@@ -2606,6 +2607,9 @@ pub struct Worker {
     /// The runner's kit is one of the lane's `also` engines, not its first.
     #[arg(long, hide = true, requires = "runner_kit")]
     also_engine: bool,
+    /// The lane table `{permissions}` in the runner's command goes by.
+    #[arg(long, hide = true, requires = "runner_kit")]
+    permissions: Option<PathBuf>,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2683,10 +2687,16 @@ async fn plan(
     // configuration even if the user's default lane table differs or cannot be read.
     if let Checkout::Existing(dir) | Checkout::Missing(dir) = &checkout
         && loop_worker
+        && let Some(kit) = worker.runner_kit.as_deref()
         && !worker.command.is_empty()
     {
-        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
-        plan.kit = worker.runner_kit.as_deref().cloned();
+        let command = Line::handed(
+            &kit.harness,
+            worker.command.clone(),
+            worker.permissions.as_deref(),
+        )?;
+        let mut plan = WorkerPlan::explicit(dir.clone(), command);
+        plan.kit = Some(kit.clone());
         plan.also = worker.also_engine;
         return Ok((plan, None));
     }
@@ -2698,7 +2708,7 @@ async fn plan(
         && (matches!(table, Err(Error::MissingConfigDirectory))
             || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
     {
-        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
+        let mut plan = WorkerPlan::explicit(dir.clone(), Line::given(worker.command.clone()));
         plan.meter_supplied_command(worker.settings.as_deref())?;
         // Only a model command can use --settings for account limits without a table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
@@ -2994,6 +3004,9 @@ async fn one(
         );
         let ran = match ran {
             Ok(mut run) => {
+                if loop_worker && let Some(watch) = &worker.refusal {
+                    watch.commands(run.refused, launch, run.attempt_id.as_ref());
+                }
                 let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
                 // The final event can refuse the account even after a valid result was written.
                 // Save that before the run is sent: the loop must not start another worker on
@@ -3013,7 +3026,7 @@ async fn one(
                     let recorded = async {
                         let whose = crate::spend::Whose::claimed(file, hash.as_deref())?;
                         let kit = plan.kit.clone();
-                        crate::spend::record(whose, kit, &plan.command, &mut run, &trace).await
+                        crate::spend::record(whose, kit, &plan.command.args, &mut run, &trace).await
                     };
                     if let Err(error) = recorded.await {
                         eprintln!("cm work: could not record spend: {error}");

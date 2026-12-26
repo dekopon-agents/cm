@@ -50,6 +50,7 @@ use crate::git::{self, References};
 use crate::id::{Id, same};
 use crate::lanes;
 use crate::origins::Origins;
+use crate::permissions::{self, Line, Unfilled};
 use crate::plan::{call, with};
 use crate::setup;
 use crate::spawn::{self, Spec};
@@ -417,7 +418,14 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
                 problems.push(format!("release: {error}"));
             }
             match table.map(|table| Config::read((lanes, table), settings, runner)) {
-                Some(Ok(config)) => problems.extend(config.held_lanes(epoch)),
+                Some(Ok(config)) => {
+                    let held = config.held_lanes(epoch);
+                    // A lane already says what is wrong with the file.
+                    let unfit = config.unfit_harnesses().into_iter();
+                    let unfit = unfit.filter(|why| !held.iter().any(|held| held.contains(why)));
+                    problems.extend(unfit.collect::<Vec<_>>());
+                    problems.extend(held);
+                }
                 Some(Err(error)) => problems.push(error.to_string()),
                 None => {}
             }
@@ -494,6 +502,8 @@ struct Config {
     lanes: PathBuf,
     table: crate::lanes::Lanes,
     runner: Settings,
+    /// Read with the table. Only a harness line that asks for it needs it to be right.
+    permissions: Result<permissions::File, Error>,
     folders: Folders,
     landings: Landings,
     origins: Origins,
@@ -562,6 +572,25 @@ impl Config {
         problems
     }
 
+    /// Why an installed harness would not take the permissions its line asks for.
+    fn unfit_harnesses(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, args) in &self.runner.harnesses {
+            if !args.iter().any(|arg| arg == permissions::ARGUMENT) {
+                continue;
+            }
+            match self
+                .runner
+                .command(name, "{model}", "{effort}", &self.permissions)
+            {
+                Ok(line) => problems
+                    .extend((line.check().err()).map(|why| format!("harness {name}: {why}"))),
+                Err(why) => problems.push(why.to_string()),
+            }
+        }
+        problems
+    }
+
     fn ship(&self) -> Result<Ship<'_>, Error> {
         let Some(types::LaneRow::ScriptLane(row)) = self.table.row(SHIP) else {
             return Err(Error::Input("no script row in the lane table".to_owned()));
@@ -585,6 +614,7 @@ impl Config {
         let landings = runner.landings().map_err(invalid)?;
         Ok(Self {
             lanes: lanes.to_owned(),
+            permissions: permissions::File::above(lanes),
             table,
             folders: Folders::beside(settings),
             landings,
@@ -1749,9 +1779,18 @@ impl Settings {
             .map(Vec::as_slice)
     }
 
-    fn command(&self, harness: &str, model: &str, effort: &str) -> Option<Vec<String>> {
-        self.harness(harness)
-            .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+    fn command(
+        &self,
+        harness: &str,
+        model: &str,
+        effort: &str,
+        permissions: &Result<permissions::File, Error>,
+    ) -> Result<Line, Unfilled> {
+        let args = self.harness(harness).ok_or_else(|| Unfilled::NoCommand {
+            harness: harness.to_owned(),
+        })?;
+        let args = args.iter().map(|arg| fill(arg, model, effort)).collect();
+        Line::configured(harness, args, permissions)
     }
 
     fn ceiling(&self, lane: &str) -> Result<Hourly, Error> {
@@ -2404,7 +2443,7 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
 
 pub(crate) struct ReviewPlan {
     pub(crate) kit: Kit,
-    pub(crate) command: Vec<String>,
+    pub(crate) command: Line,
     pub(crate) account: String,
     pub(crate) profile: Option<PathBuf>,
     pub(crate) origin: String,
@@ -2444,12 +2483,13 @@ pub(crate) fn review_plan(
         model_row(&table, lane.as_str()).ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
     let runner = read_settings(settings)?;
     let kit = &row.kit;
-    let command = runner.command(&kit.harness, &kit.model, &kit.effort);
+    let permissions = permissions::File::above(lanes);
+    let command = runner.command(&kit.harness, &kit.model, &kit.effort, &permissions);
     let logins = logins::<String>(&kit.harness, runner.profiles(lane.as_str()));
     let entries = runner.overrides(settings);
     let origins = runner.origins();
     match (command, logins, entries, origins) {
-        (Some(command), Ok(logins), Ok(mut entries), Ok(origins)) => {
+        (Ok(command), Ok(logins), Ok(mut entries), Ok(origins)) => {
             if !use_reserves {
                 entries.reserves.clear();
             }
@@ -2466,12 +2506,7 @@ pub(crate) fn review_plan(
         }
         (command, logins, entries, origins) => {
             let mut problems = Vec::new();
-            if command.is_none() {
-                problems.push(format!(
-                    "harness {} has no command in settings",
-                    kit.harness
-                ));
-            }
+            problems.extend(command.err().map(|e| e.to_string()));
             problems.extend(logins.err().into_iter().flatten());
             problems.extend(entries.err().map(|e| e.to_string()));
             problems.extend(origins.err().map(|e| e.to_string()));
@@ -2486,7 +2521,7 @@ pub(crate) fn review_plan(
 pub(crate) struct WorkerPlan {
     pub(crate) dir: PathBuf,
     pub(crate) clone: Option<WorkerClone>,
-    pub(crate) command: Vec<String>,
+    pub(crate) command: Line,
     pub(crate) kit: Option<Kit>,
     /// The kit is one of its lane's `also` engines, not the lane's first.
     pub(crate) also: bool,
@@ -2526,7 +2561,7 @@ fn command_profile() -> Result<Profile<String>, Error> {
 }
 
 impl WorkerPlan {
-    pub(crate) fn explicit(dir: PathBuf, command: Vec<String>) -> Self {
+    pub(crate) fn explicit(dir: PathBuf, command: Line) -> Self {
         Self {
             dir,
             clone: None,
@@ -2564,6 +2599,7 @@ impl WorkerPlan {
     pub(crate) fn meter_supplied_command(&mut self, settings: Option<&Path>) -> Result<(), Error> {
         let program = self
             .command
+            .args
             .first()
             .and_then(|arg| Path::new(arg).file_name());
         // On case-insensitive volumes, these spellings run the same executable.
@@ -2788,8 +2824,11 @@ pub(crate) fn manual(
     };
     // Any engine that can't start is the lane's fault, whichever one this worker runs on.
     let chosen = match configured {
-        true => engines::<String>(runner.as_ref(), lane.as_str(), &rows)
-            .map(|engines| engines.into_iter().nth(engine)),
+        true => {
+            let permissions = permissions::File::above(lanes);
+            engines::<String>(runner.as_ref(), lane.as_str(), &rows, &permissions)
+                .map(|engines| engines.into_iter().nth(engine))
+        }
         false => Ok(None),
     };
     let accounts = match runner.as_ref().zip(settings) {
@@ -2814,7 +2853,7 @@ pub(crate) fn manual(
                         picked: OnceCell::new(),
                     },
                 ),
-                None => (command, None, false, ManualStart::Unmetered),
+                None => (Line::given(command), None, false, ManualStart::Unmetered),
             };
             Ok(WorkerPlan {
                 clone: match origins {
@@ -2911,7 +2950,7 @@ struct Engine<T> {
     kit: Kit,
     /// One of the lane's `also` engines, not its first.
     also: bool,
-    command: Vec<String>,
+    command: Line,
     logins: Vec<Login<T>>,
 }
 
@@ -2927,6 +2966,7 @@ fn engines<'a, T: From<&'a str>>(
     settings: Option<&'a Settings>,
     lane: &str,
     rows: &[types::EngineRow],
+    permissions: &Result<permissions::File, Error>,
 ) -> Result<Vec<Engine<T>>, EngineProblems> {
     let profiles = settings.and_then(|settings| settings.profiles(lane));
     let mut engines = Vec::new();
@@ -2939,23 +2979,24 @@ fn engines<'a, T: From<&'a str>>(
     };
     for (index, engine) in rows.iter().enumerate() {
         let harness = &engine.harness;
-        let command = settings.and_then(|settings| {
-            let command = settings.command(harness, &engine.model, &engine.effort)?;
-            Some((settings.engine_kit(engine), command))
-        });
+        let command = match settings {
+            Some(settings) => settings
+                .command(harness, &engine.model, &engine.effort, permissions)
+                .map(|command| (settings.engine_kit(engine), command)),
+            None => Err(Unfilled::NoCommand {
+                harness: harness.clone(),
+            }),
+        };
         match (command, logins(harness, profiles)) {
-            (Some((kit, command)), Ok(logins)) => engines.push(Engine {
+            (Ok((kit, command)), Ok(logins)) => engines.push(Engine {
                 kit,
                 also: index > 0,
                 command,
                 logins,
             }),
             (command, logins) => {
-                if command.is_none() {
-                    once(
-                        &mut problems.commands,
-                        format!("harness {harness} has no command in settings"),
-                    );
+                if let Err(why) = command {
+                    once(&mut problems.commands, why.to_string());
                 }
                 for problem in logins.err().into_iter().flatten() {
                     let problem = match rows.len() {
@@ -2982,7 +3023,7 @@ impl<'a> Model<'a> {
         };
         let settings = &config.runner;
         let rows = table_row.engines();
-        let engines = engines(Some(settings), lane, &rows);
+        let engines = engines(Some(settings), lane, &rows, &config.permissions);
         let models: BTreeSet<&str> = rows.iter().map(|engine| engine.model.as_str()).collect();
         let unpriced = models
             .into_iter()
@@ -3073,6 +3114,7 @@ impl<'a> Model<'a> {
         if engine.also {
             command.arg("--also-engine");
         }
+        permissions::hand_over(&engine.command, self.lanes, &mut command)?;
         command
             .arg("--refusal")
             .arg(watch.argument()?)
@@ -3089,7 +3131,7 @@ impl<'a> Model<'a> {
                 card,
                 "--",
             ])
-            .args(&engine.command);
+            .args(&engine.command.args);
         login.give(&mut command);
         detach(
             command,
@@ -3319,7 +3361,7 @@ fn launch_worker(
             launch,
             engine,
             login,
-            refusals.watch(launch, login.account()),
+            refusals.watch(launch, login.account(), &model.logs)?,
         ),
         &clone,
         note,

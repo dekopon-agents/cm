@@ -36,6 +36,8 @@ pub(super) enum Unseen {
     Transcript,
     Transcripts(usize),
     TranscriptUnread(io::Error),
+    /// Neither Codex's events nor Claude's list of refused calls were printed.
+    Refusals,
     /// The run ended before a read did, or its output was not recorded.
     Output,
 }
@@ -64,6 +66,7 @@ impl fmt::Display for Unseen {
             Self::TranscriptUnread(error) => {
                 write!(f, "the Claude transcript could not be read: {error}")
             }
+            Self::Refusals => f.write_str("the command printed no word of what was refused"),
             Self::Output => f.write_str("a read has no recorded output"),
         }
     }
@@ -96,6 +99,9 @@ pub(super) struct Shape {
     tool_calls: Option<BTreeMap<String, u64>>,
     #[serde(flatten)]
     reads: Option<Counted>,
+    /// The calls the harness's judge refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     left_out: BTreeMap<&'static str, String>,
 }
@@ -107,6 +113,7 @@ impl Shape {
         handed: Handed,
         model_calls: Result<u64, Unseen>,
         tools: Result<Tools, Unseen>,
+        refused: Result<u64, Unseen>,
     ) -> Self {
         let mut left_out = BTreeMap::new();
         let model_calls = model_calls
@@ -122,24 +129,34 @@ impl Shape {
         for key in reads.iter().flat_map(Counted::unmeasured) {
             left_out.insert(key, Unseen::Output.to_string());
         }
+        let refused = refused
+            .map_err(|why| left_out.insert("refused", why.to_string()))
+            .ok();
         Self {
             handed,
             model_calls,
             tool_calls,
             reads,
+            refused,
             left_out,
         }
     }
 
-    /// Everything one source would have shown is left out for the one reason.
-    pub(super) fn unseen(handed: Handed, why: &Unseen) -> Self {
+    /// Everything one source would have shown is left out for the one reason. What was refused
+    /// is in what the command printed.
+    pub(super) fn unseen(handed: Handed, why: &Unseen, refused: Result<u64, Unseen>) -> Self {
         let left_out = ["model_calls", "tool_calls", "reads"].map(|key| (key, why.to_string()));
+        let mut left_out = BTreeMap::from(left_out);
+        let refused = refused
+            .map_err(|why| left_out.insert("refused", why.to_string()))
+            .ok();
         Self {
             handed,
             model_calls: None,
             tool_calls: None,
             reads: None,
-            left_out: left_out.into(),
+            refused,
+            left_out,
         }
     }
 
@@ -163,6 +180,10 @@ impl Shape {
 pub(super) struct Items {
     seen: bool,
     items: BTreeMap<String, Item>,
+    /// The newest message of a turn that has not completed.
+    message: Option<String>,
+    /// The last message of the newest completed turn that had one.
+    pub(super) answer: Option<String>,
 }
 
 struct Item {
@@ -185,6 +206,7 @@ impl Items {
             r#type: String,
             command: Option<String>,
             aggregated_output: Option<String>,
+            text: Option<String>,
         }
         let Ok(text) = std::str::from_utf8(line) else {
             return;
@@ -195,8 +217,12 @@ impl Items {
         };
         match (line.r#type.as_str(), line.item) {
             ("thread.started", _) => self.seen = true,
+            ("turn.completed", _) => self.answer = self.message.take().or(self.answer.take()),
             (event @ ("item.started" | "item.updated" | "item.completed"), Some(item)) => {
                 self.seen = true;
+                if event == "item.completed" && item.r#type == "agent_message" {
+                    self.message = item.text;
+                }
                 let output = item.aggregated_output.map(|text| text.len() as u64);
                 let id = item.id;
                 let item = Item {

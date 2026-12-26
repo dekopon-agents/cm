@@ -17,6 +17,7 @@ use crate::api::{
 };
 use crate::git::{self, Oid};
 use crate::harness::{self, Ends, Outcome, Ran};
+use crate::permissions::{self, Line};
 use crate::plan::{Header, call, with};
 use crate::telemetry::{Launch, Span};
 use crate::{Ctx, Error, Id, setup, worktree};
@@ -34,9 +35,13 @@ pub(crate) struct CheckDraft {
     /// Target commit SHA. Defaults to the tip of main of the card's repo.
     #[arg(long, value_parser = Oid::parse)]
     base: Option<Oid>,
-    /// Runner settings. cm fills {model} and {effort} in the [harnesses] command selected by
-    /// the API, and clones the card's repo from GitHub unless [repositories] says it lives
-    /// somewhere else.
+    /// Lane table, as for cm work. It names the destination's preflight, and permissions.toml
+    /// is in the folder above its own.
+    #[arg(long)]
+    lanes: Option<PathBuf>,
+    /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
+    /// command selected by the API, and clones the card's repo from GitHub unless
+    /// [repositories] says it lives somewhere else.
     /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
     /// and weekly windows.
     /// push_through affects only the weekly limit.
@@ -49,7 +54,7 @@ struct Judge {
     engine: EngineRow,
     pins: Vec<Pin>,
     lane: Id,
-    command: Vec<String>,
+    command: Line,
     logins: Vec<Login<String>>,
     overrides: AccountEntries,
 }
@@ -134,6 +139,27 @@ impl CheckDraft {
     async fn launch(self, ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<Attempt, Error> {
         let plan = with(epoch, "plan")?;
         let settings = read_settings(&self.settings)?;
+        // All that can be wrong here is said before the API counts a check.
+        let permissions = self
+            .lane_table(ctx)
+            .and_then(|t| permissions::File::above(&t));
+        if let Err(why) = &permissions
+            && (settings.harnesses.iter()).any(|(name, args)| permissions::needed(name, args))
+        {
+            return Err(Error::Input(format!(
+                "{} asks for {}, which come from {} in the folder above the lane table's: {why}. \
+                 Name the lane table with --lanes <file>",
+                self.settings.display(),
+                permissions::ARGUMENT,
+                permissions::FILE
+            )));
+        }
+        let preflight = self.preflight(ctx);
+        if self.lanes.is_some()
+            && let Err(why) = preflight
+        {
+            return Err(why);
+        }
         let file = git::draft_body(&self.file, &self.at)?;
         let repo = Header::read(&file.text)
             .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
@@ -178,21 +204,21 @@ impl CheckDraft {
             });
         }
         let lane = if engine.harness == "claude-print" {
-            self.preflight(ctx)?
+            preflight?
         } else {
             "preflight".parse().map_err(Error::Input)?
         };
-        let command = settings.command(&engine.harness, &engine.model, &engine.effort);
+        let command =
+            settings.command(&engine.harness, &engine.model, &engine.effort, &permissions);
         let logins = logins(&engine.harness, settings.profiles(lane.as_str()));
         let overrides = settings.overrides(&self.settings);
         let (command, logins, overrides) = match (command, logins, overrides) {
-            (Some(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
+            (Ok(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
             (command, logins, overrides) => {
                 return Err(Error::WorkerSettings {
                     lane,
-                    problems: command
-                        .is_none()
-                        .then(|| format!("harness {} has no command in settings", engine.harness))
+                    problems: (command.err())
+                        .map(|why| why.to_string())
                         .into_iter()
                         .chain(logins.err().into_iter().flatten())
                         .chain(overrides.err().map(|e| e.to_string()))
@@ -234,14 +260,16 @@ impl CheckDraft {
         })
     }
 
+    fn lane_table(&self, ctx: &Ctx) -> Result<PathBuf, Error> {
+        (self.lanes.clone()).map_or_else(|| ctx.config()?.lanes(), Ok)
+    }
+
     // CheckMade names the engine but not its lane. Only Claude needs a lane-specific account.
     fn preflight(&self, ctx: &Ctx) -> Result<Id, Error> {
-        let config = ctx.config()?;
-        let path = config.lanes()?;
+        let path = self.lane_table(ctx)?;
+        let named = self.lanes.is_some() || ctx.config()?.lanes.is_some();
         let table = match read_lanes(&path) {
-            Err(Error::Io { why, .. })
-                if config.lanes.is_none() && why.kind() == std::io::ErrorKind::NotFound =>
-            {
+            Err(Error::Io { why, .. }) if !named && why.kind() == std::io::ErrorKind::NotFound => {
                 return "preflight".parse().map_err(Error::Input);
             }
             other => other?,

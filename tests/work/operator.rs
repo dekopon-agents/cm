@@ -260,6 +260,48 @@ pub(super) fn weekly(used: u64, reset: Option<&str>) -> String {
 }
 
 #[test]
+fn a_manual_start_gets_the_permissions_from_above_its_lane_table() {
+    let op = Operator::new(false, FILES);
+    let command = r#"["codex", "exec", "{permissions}", "-"]"#;
+    op.settings(command);
+    let record = format!(
+        "printf '%s\\n' \"$@\" > \"$HOME/args\"\ncp .codex/rules/cm.rules \"$HOME/rules\"\n\
+         git status --porcelain > \"$HOME/status\"\n{ASK}"
+    );
+    tool(&op.path("bin"), "codex", &record);
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    let error = text(&out).1;
+    assert!(!out.status.success());
+    assert!(
+        error.contains("harness codex-exec asks for {permissions}: "),
+        "{error}"
+    );
+    assert!(error.contains("permissions.toml"), "{error}");
+    assert!(api.requests().is_empty());
+
+    std::fs::write(
+        op.path("config/permissions.toml"),
+        "look_at = [['git', 'push']]\n",
+    )
+    .unwrap();
+    let out = op.work(&api).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let read = |name: &str| std::fs::read_to_string(op.path(name)).unwrap();
+    let args = read("args");
+    assert!(
+        args.contains("\n--ignore-user-config\n--strict-config\n"),
+        "{args}"
+    );
+    let clone = std::fs::read_dir(op.path(TREES)).unwrap().next().unwrap();
+    let clone = clone.unwrap().path().canonicalize().unwrap();
+    let trusted = format!("projects={{{clone:?}={{trust_level=\"trusted\"}}}}");
+    assert!(args.lines().any(|arg| arg == trusted), "{trusted}: {args}");
+    assert!(read("rules").contains("[\"git\",\"push\"]"));
+    assert_eq!(read("status"), "");
+}
+
+#[test]
 fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() {
     for (account, ceiling) in [("codex", 95), ("claude:testing", 90)] {
         let op = Operator::new(false, FILES);

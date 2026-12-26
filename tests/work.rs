@@ -349,14 +349,20 @@ fn a_direct_cards_fetch_and_an_unreadable_forge_answer_stop_at_once() {
 /// A worker can force past Git's ignore rules. Neither push takes the claim's own files.
 #[test]
 fn a_commit_of_the_claims_own_files_is_given_back_before_either_push() {
-    for more in [&["--direct"][..], &[]] {
+    let settings = r#"echo '{"env":{"TOKEN":"made-up"}}' > .cm/claude-settings.json"#;
+    for (more, make, file) in [
+        (&["--direct"][..], ":", "packet.md"),
+        (&[], ":", "packet.md"),
+        (&["--direct"], settings, "claude-settings.json"),
+        (&[], settings, "claude-settings.json"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
         let refs = || sh(&work, &["ls-remote", "origin"]);
         let before = refs();
         let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
         let bin = forge(dir.path(), OPENS_ONE);
-        let script = format!("git add --force .cm/packet.md && {CHANGES}");
+        let script = format!("{make} && git add --force .cm/{file} && {CHANGES}");
         let api_at = (api.url.as_str(), tokens.as_path());
         let out = run(api_at, &work, "lane-a", more, &script, &[], Some(&bin));
         let sent = results(&api);
@@ -364,7 +370,7 @@ fn a_commit_of_the_claims_own_files_is_given_back_before_either_push() {
         let body = sent[0].json();
         let reason = body["reason"].as_str().unwrap();
         assert!(reason.contains("holds the claim's own files"), "{reason}");
-        assert_eq!(refs(), before, "{more:?}");
+        assert_eq!(refs(), before, "{more:?} {file}");
     }
 }
 
