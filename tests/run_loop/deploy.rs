@@ -3013,7 +3013,8 @@ fn an_http_check_with_no_answer_is_unknown_read_again_and_its_time_counts() {
     assert_eq!(stands(&rig)[3][1], "unknown");
     assert!(requests(&api, "/health/0.123.0").len() > 1);
     let before = spent(&rig);
-    passes(&rig, &api, 2);
+    // No more counts than the whole seconds since the merge, so the passes must span one.
+    whole_second_passes(&rig, &api, 2);
     assert!(spent(&rig) > before);
     // An answer that is not a 200 says nothing either, whatever it holds.
     *scene.health.lock().unwrap() = Some((503, json!({"version": "0.123.0"})));
