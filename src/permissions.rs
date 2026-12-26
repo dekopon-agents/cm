@@ -480,3 +480,37 @@ impl Line {
         permissions.check(program, scratch.path())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::git;
+
+    /// A second attempt runs in the folder the first one left.
+    #[test]
+    fn a_later_start_replaces_cms_rules_and_leaves_git_one_line_to_ignore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]).unwrap();
+        let prefix = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+        for look_at in [prefix(&["git", "push"]), prefix(&["example-deploy"])] {
+            lay_rules(dir.path(), &[look_at], true).unwrap();
+            let seen = git(
+                dir.path(),
+                &["status", "--porcelain", "--untracked-files=all"],
+            );
+            assert_eq!(seen.unwrap(), "");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(RULES)).unwrap(),
+            format!("{HEADER}prefix_rule(pattern=[\"example-deploy\"], decision=\"prompt\")\n")
+        );
+        let ignored = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
+        assert_eq!(ignored.matches(RULES).count(), 1, "{ignored}");
+
+        // Another's file, even one Git doesn't track, stays.
+        fs::write(dir.path().join(RULES), "# ours\n").unwrap();
+        assert!(lay_rules(dir.path(), &[], true).is_err());
+        let kept = fs::read_to_string(dir.path().join(RULES)).unwrap();
+        assert_eq!(kept, "# ours\n");
+    }
+}

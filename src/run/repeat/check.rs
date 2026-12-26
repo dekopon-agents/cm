@@ -36,8 +36,8 @@ pub(crate) struct CheckDraft {
     #[arg(long, value_parser = Oid::parse)]
     base: Option<Oid>,
     /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
-    /// command selected by the API, and clones the card's repo from GitHub unless [repositories] says it lives
-    /// somewhere else.
+    /// command selected by the API, and clones the card's repo from GitHub unless
+    /// [repositories] says it lives somewhere else.
     /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
     /// and weekly windows.
     /// push_through affects only the weekly limit.
