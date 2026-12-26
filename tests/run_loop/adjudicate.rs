@@ -177,7 +177,7 @@ effort = "medium"
         ));
     }
 
-    /// Each start's launch, in the order the records were written.
+    /// Each start's launch, by the second its record holds: two of one second come in any order.
     fn sessions(&self) -> Vec<(String, Value)> {
         let Ok(entries) = fs::read_dir(self.path("adjudicate/logs")) else {
             return Vec::new();
@@ -390,7 +390,11 @@ kill -KILL "$PPID"
     until(|| (rig.sessions().len() == 2).then_some(()));
     let log = text(&runner.stop()).1;
     assert!(!left.signal("-KILL"), "{log}");
-    let launch = &rig.sessions()[0].0;
+    // The first by the log: two records of one second have no order.
+    let launch = run_lines(&log)
+        .find_map(|line| line.strip_prefix("cm run: adjudicate: started "))
+        .and_then(|line| line.split(' ').next())
+        .unwrap();
     let line = format!("launch {launch}, card {YIELD}: ended 1 process the worker left running: ");
     assert_eq!(log.matches(&line).count(), 1, "{log}");
 }
