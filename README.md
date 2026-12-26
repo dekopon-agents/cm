@@ -717,7 +717,8 @@ runs, so raise that lane's `capacity` when you add one. Name the gate `check` an
 For a queued repository, set `summary` to the required check that reports the results of
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
-as its own job.
+as its own job. A `fix` for a failed summary names the jobs behind it that failed, five at
+most: `CI result (docs, test)`.
 When the queue drops a pull request because a required check failed, timed out or was
 cancelled, and it doesn't conflict with its base, ship puts the same reviewed head in once
 more, and the card's note names the checks and where they ran. If a check fails after that,
