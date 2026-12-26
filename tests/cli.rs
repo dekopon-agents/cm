@@ -1980,15 +1980,32 @@ fn nothing_claimable_exits_zero_and_says_so() {
     let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing on lane-a")));
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "work", Some("lane-a"));
-    let out = cm(
-        &api.url,
-        dir.path(),
-        &[
-            "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "l1",
-        ],
-    );
+    let mut args = vec![
+        "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "l1",
+    ];
+    let out = cm(&api.url, dir.path(), &args);
     assert!(out.status.success());
-    assert!(text(&out).0.contains("nothing claimable"));
+    assert_eq!(text(&out).0, "nothing claimable on lane-a\n");
+
+    args.extend(["--card", "two"]);
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success());
+    assert_eq!(
+        text(&out).0,
+        "nothing claimable for two or its descendants on lane-a\n"
+    );
+
+    args.push("--json");
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        json!({"claimed": null, "launch": "l1"})
+    );
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].json()["card"], "two");
+    assert_eq!(seen[1].json()["launch"], "l1");
 }
 
 #[test]
