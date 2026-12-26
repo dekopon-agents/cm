@@ -573,6 +573,10 @@ enum LimboCommand {
     List,
 }
 
+// Clap can waive a required argument when it conflicts with one already given.
+// Each sweep option must therefore conflict with the single-card arguments itself.
+const SINGLE_REPIN: [&str; 3] = ["card", "file", "at"];
+
 #[derive(Subcommand)]
 enum CardCommand {
     /// Move connected planned work cards together (read and plan, or admin after submission).
@@ -710,6 +714,7 @@ enum CardCommand {
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
     #[command(
+        override_usage = "cm card repin --card <CARD> --file <FILE> --at <AT> --reason <REASON> [OPTIONS]\n       cm card repin --behind [--cards <FOLDER>] [--dry-run] [OPTIONS]",
         after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\"\n  cm card repin --behind --cards cards --dry-run"
     )]
     Repin {
@@ -725,13 +730,13 @@ enum CardCommand {
         #[arg(long)]
         reason: Option<String>,
         /// Re-pin every planned work card whose file on origin/main differs from its pin.
-        #[arg(long, conflicts_with_all = ["card", "file", "at"])]
+        #[arg(long, conflicts_with_all = SINGLE_REPIN)]
         behind: bool,
-        /// Cards folder containing <epoch>/<card>.md. Defaults to CM_CARDS_DIR.
-        #[arg(long, value_name = "FOLDER", requires = "behind")]
+        /// With --behind only, the folder containing <epoch>/<card>.md. Defaults to CM_CARDS_DIR.
+        #[arg(long, value_name = "FOLDER", requires = "behind", conflicts_with_all = SINGLE_REPIN)]
         cards: Option<PathBuf>,
-        /// Print the same lines and send nothing (read).
-        #[arg(long, requires = "behind")]
+        /// With --behind only, fetch main and print the same lines without re-pinning (read).
+        #[arg(long, requires = "behind", conflicts_with_all = SINGLE_REPIN)]
         dry_run: bool,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
