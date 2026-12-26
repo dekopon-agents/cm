@@ -236,7 +236,8 @@ enum Checks {
     Resume(BTreeMap<String, u64>),
     /// Timed out or cancelled with no Actions job its link names: the first one's name.
     Late(String),
-    /// Failed with no re-run left to make: every check that shows a failure.
+    /// Failed with no re-run left to make: every check that shows a failure, as [`red`]
+    /// names it.
     Failed(Vec<String>),
 }
 
@@ -268,6 +269,25 @@ impl Missed {
             "{}: {} in {jobs}, first run {}",
             self.name, self.state, self.link
         )
+    }
+}
+
+/// How many of the jobs behind a failed summary a finding names.
+const NAMED: usize = 5;
+
+/// A failed check as the finding names it: a summary with the jobs behind it that failed or
+/// timed out, and any other check, whose one job is itself, by its name alone. A cancelled job
+/// is left out: it is usually another's failure that stopped it.
+fn red(check: &str, jobs: &[forge::Unpassed]) -> String {
+    let behind: Vec<&str> = (jobs.iter())
+        .filter(|j| j.conclusion != "cancelled" && j.name != check)
+        .map(|j| j.name.as_str())
+        .collect();
+    let named = behind[..behind.len().min(NAMED)].join(", ");
+    match behind.len() {
+        0 => check.to_owned(),
+        1..=NAMED => format!("{check} ({named})"),
+        all => format!("{check} ({named} and {} more)", all - NAMED),
     }
 }
 
@@ -968,8 +988,9 @@ impl<'a> Pass<'a> {
                                 jobs = behind;
                                 needs_machine = true;
                             }
-                            forge::Summary::Failed(_) if !timed && self.retry().is_some() => {
+                            forge::Summary::Failed(behind) if !timed && self.retry().is_some() => {
                                 failed = true;
+                                jobs = behind;
                             }
                             forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
                                 needs_machine = false;
@@ -983,7 +1004,7 @@ impl<'a> Pass<'a> {
                     failed = true;
                 }
                 if !timed && !needs_machine {
-                    failing.push(check.name.clone());
+                    failing.push(red(&check.name, &jobs));
                 }
             }
             if !needs_machine {

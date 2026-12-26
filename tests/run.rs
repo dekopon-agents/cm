@@ -1312,14 +1312,16 @@ fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix()
             vec![
                 summary_jobs(9, "cancelled", None),
                 summary_jobs(9, "cancelled", Some("failure")),
-                summary_jobs(10, "success", Some("failure")),
+                summary_jobs(10, "cancelled", Some("failure")),
             ],
         ),
         (RUN, vec![run_is("completed")]),
         (RERUN, vec![ok(json!({}))]),
     ];
     let s = ship_with_summary(&w, &[], &c);
-    s.fixed("the required check CI result");
+    // The cancelled macOS job is not named beside the one that failed.
+    let why = format!("the required check CI result (test) on {} failed", w.r);
+    s.finding("fix", &why);
     assert_eq!(w.count(JOBS), 3);
     assert_eq!(w.count(RERUN), 1);
     let summary = told(
@@ -1332,12 +1334,79 @@ fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix()
         s.notes,
         [
             retry(&w.r, "9", std::slice::from_ref(&summary)),
-            format!(
-                "rerun for {0} did not pass: the required check CI result on {0} failed; {summary}",
-                w.r
-            ),
+            format!("rerun for {} did not pass: {why}; {summary}", w.r),
         ]
     );
+}
+
+/// The first red is a fix at once when a check beside it has no re-run to make. The summary
+/// names its job, and the checks that are no summary keep their names alone.
+#[test]
+fn a_summary_that_fails_beside_a_check_nothing_can_rerun_names_its_job() {
+    for (macos, test, named) in [
+        ("cancelled", "failure", "CI result (test)"),
+        ("cancelled", "timed_out", "CI result (test)"),
+        ("cancelled", "success", "CI result"),
+        ("success", "success", "CI result"),
+    ] {
+        let w = world();
+        let red = ok(json!([
+            {"name": "status", "state": "FAILURE", "bucket": "fail", "link": ""},
+            {"name": "lint", "state": "FAILURE", "bucket": "fail", "link": first_run(5)},
+            {"name": "CI result", "state": "FAILURE", "bucket": "fail", "link": first_run(9)},
+        ]));
+        let c = [
+            (READ, vec![ok(pr(&w.r))]),
+            (CHECKS, vec![red]),
+            (JOBS, vec![summary_jobs(9, macos, Some(test))]),
+        ];
+        let s = ship_with_summary(&w, &[], &c);
+        s.finding(
+            "fix",
+            &format!(
+                "the required checks status, lint, {named} on {} failed",
+                w.r
+            ),
+        );
+        assert_eq!(w.count(RERUN), 0);
+    }
+}
+
+/// After a restart with the retry spent, the jobs are read again: up to five are named, and
+/// the rest counted. A summary with no failed job behind it is named alone.
+#[test]
+fn a_failed_summary_names_five_jobs_and_counts_the_rest() {
+    for (failed, named) in [
+        (0, "CI result"),
+        (2, "CI result (job 1, job 2)"),
+        (5, "CI result (job 1, job 2, job 3, job 4, job 5)"),
+        (
+            6,
+            "CI result (job 1, job 2, job 3, job 4, job 5 and 1 more)",
+        ),
+        (
+            7,
+            "CI result (job 1, job 2, job 3, job 4, job 5 and 2 more)",
+        ),
+    ] {
+        let w = world();
+        let notes = [format!("retry used for {}: rerun of runs 123, jobs 9", w.r)];
+        let mut jobs = vec![json!({"id": 10, "name": "CI result", "conclusion": "failure"})];
+        jobs.extend(
+            (1..=failed).map(
+                |n| json!({"id": 20 + n, "name": format!("job {n}"), "conclusion": "failure"}),
+            ),
+        );
+        let c = [
+            (READ, vec![ok(pr(&w.r))]),
+            (CHECKS, vec![failed_summary(10)]),
+            (JOBS, vec![ok(json!([{"jobs": jobs}]))]),
+        ];
+        let s = ship_with_summary(&w, &notes, &c);
+        let why = format!("the required check {named} on {} failed", w.r);
+        s.finding("fix", &why);
+        assert_eq!(w.count(RERUN), 0);
+    }
 }
 
 #[test]
