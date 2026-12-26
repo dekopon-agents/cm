@@ -236,6 +236,32 @@ fn redact_git_output(text: &str) -> String {
     redacted
 }
 
+/// `text` with no user, query or fragment in its URLs, and no query in its paths. `gh` prints
+/// the whole address of a download that broke off, and with `DEBUG` set the path it asked for:
+/// the query is signed, and whoever has it can fetch the file.
+pub(crate) fn unsigned(text: &str) -> String {
+    let text = redact_git_output(text);
+    // Only what no URL holds ends one: a bracket or a quote after a query goes with it.
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
+    let mut kept = String::with_capacity(text.len());
+    for word in text.split_inclusive(ends) {
+        let bare = word.trim_end_matches(ends);
+        kept.push_str(&bare[..signed_from(bare).unwrap_or(bare.len())]);
+        kept.push_str(&word[bare.len()..]);
+    }
+    kept
+}
+
+/// Where the query of the URL or path in `word` begins, or a URL's fragment. A `#` with no
+/// `://` before it stays: `acme/widget#12` names a pull request.
+fn signed_from(word: &str) -> Option<usize> {
+    let after = |start: &str, end: char| {
+        let from = word.find(start)?;
+        Some(from + word[from..].find(end)?)
+    };
+    after("/", '?').into_iter().chain(after("://", '#')).min()
+}
+
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
 /// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
 pub(crate) fn clone_into(dir: &Path, origin: &str, reference: Option<&Path>) -> Result<(), Error> {
@@ -1527,7 +1553,9 @@ pub mod tests {
     use std::path::Path;
     use std::process::{Command, ExitStatus, Output};
 
-    use super::{Oid, commit, git, last_change, new_enough, registered, revision, stderr, version};
+    use super::{
+        Oid, commit, git, last_change, new_enough, registered, revision, stderr, unsigned, version,
+    };
 
     #[test]
     fn git_stderr_strips_url_userinfo_and_keeps_paths_and_diagnostics() {
@@ -1546,6 +1574,39 @@ pub mod tests {
              warning: 'file:///dir@rev' and 'http://host/#@ref' are unchanged\n\
              fatal: unable to access 'HTTP:////host/project.git/': URL rejected"
         );
+    }
+
+    #[test]
+    fn unsigned_text_keeps_each_url_up_to_its_query() {
+        for (text, kept) in [
+            (
+                "Get \"https://files.example.test/a.zip?se=1&sig=s%2Bx\": EOF",
+                "Get \"https://files.example.test/a.zip\": EOF",
+            ),
+            (
+                "HTTP 403 (HTTPS://me:pw@files.example.test/a?sig=(s)'x#y) and http://b/#sig=s",
+                "HTTP 403 (HTTPS://files.example.test/a and http://b/",
+            ),
+            (
+                "https://a/?to=https://b/?sig=s\nis it? https://a/b.",
+                "https://a/\nis it? https://a/b.",
+            ),
+            (
+                "> GET /a.zip?se=1&sig=s%2Bx HTTP/1.1\n> Host: files.example.test",
+                "> GET /a.zip HTTP/1.1\n> Host: files.example.test",
+            ),
+            (
+                "Get \"/a.zip?sig=s#x\": EOF, /a?sig=s&to=https://b/",
+                "Get \"/a.zip\": EOF, /a",
+            ),
+            (
+                "is it acme/widget#12? 3 of 6; why? #4",
+                "is it acme/widget#12 3 of 6; why? #4",
+            ),
+            ("why? acme/widget#12 waits", "why? acme/widget#12 waits"),
+        ] {
+            assert_eq!(unsigned(text), kept);
+        }
     }
 
     mod bounded;

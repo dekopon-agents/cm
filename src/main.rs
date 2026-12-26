@@ -23,7 +23,6 @@ macro_rules! eprintln {
 mod adjudicate;
 mod api;
 mod auth;
-mod board;
 mod card_files;
 mod clobber;
 mod compat;
@@ -339,12 +338,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
     /// Every live card, the lanes, the costs (read token).
-    Board {
-        /// Serve a page showing every epoch that has a read token, on this machine only,
-        /// and print its address. The page refreshes itself. Stop it with Ctrl-C.
-        #[arg(long)]
-        web: bool,
-    },
+    Board,
     /// What holds a card, its gates and the next action (read token).
     ///
     /// Later stages come from the local lane table configured for cm work.
@@ -1140,8 +1134,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
         Command::Watch(args) => args.run(&ctx, cli.epoch).await,
-        Command::Board { web: false } => plan::board(&ctx).await,
-        Command::Board { web: true } => board::serve::serve(&ctx).await,
+        Command::Board => plan::board(&ctx).await,
         Command::Packet {
             card,
             generation: Some(generation),

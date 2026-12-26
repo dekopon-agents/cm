@@ -184,11 +184,12 @@ impl StandIn {
         self.seen.lock().unwrap().clone()
     }
 
-    /// The start, claim and report sequence apart from independent spend delivery.
+    /// The start, claim and report sequence apart from independent spend delivery and what the
+    /// loop says of itself.
     pub fn workflow(&self) -> Vec<Request> {
         self.requests()
             .into_iter()
-            .filter(|r| !r.path.ends_with("/runs"))
+            .filter(|r| !r.path.ends_with("/runs") && !r.path.ends_with("/loop"))
             .collect()
     }
 
@@ -803,7 +804,7 @@ pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, 
     })
 }
 
-/// The ship note read by a takeover, why and the web board.
+/// The ship note read by a takeover, why and the loop.
 pub fn machine_request(head: &str, tries: u32, job: u32) -> String {
     format!(
         r#"waiting for a machine: {{"head":"{head}","tries":{tries},"runs":{{"123":{tries}}},"checks":[{{"name":"CI result","run":"123","job":"{job}","behind":["macOS"]}}]}}"#

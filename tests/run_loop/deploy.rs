@@ -723,6 +723,40 @@ fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
 }
 
 #[test]
+fn the_loop_says_which_version_is_live_and_where_the_deploy_stands_until_then() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    let runner = start(&rig, &api);
+    let release = |word: &Value| word["releases"][0].clone();
+    // The pods still run the old image, and no deploy of this loop ended before.
+    let waits = until(|| {
+        let last = release(word::said(&api).last()?);
+        let stands = last["stands"].as_str()?;
+        stands.starts_with("waiting at step 3").then_some(last)
+    });
+    assert_eq!(waits["newest"], "0.123.0");
+    assert_eq!(waits.get("live"), None);
+    assert_eq!(waits["needs_somebody"], false);
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    let done = until(|| {
+        let last = release(word::said(&api).last()?);
+        last.get("live").is_some().then_some(last)
+    });
+    runner.stop();
+    assert_eq!(done["live"], "0.123.0");
+    assert_eq!(done["newest"], "0.123.0");
+    assert_eq!(done["needs_somebody"], false);
+    // Nothing is under way, so it counts since the release that ended last.
+    let stands = done["stands"].as_str().unwrap();
+    assert!(stands.contains("card merges since v0.123.0"), "{stands}");
+    let ended = &journal(&rig, "release")["dekopon"]["ended"][0]["at"];
+    assert_eq!(done["since"], *ended);
+}
+
+#[test]
 fn a_drain_goes_on_with_the_deploy_in_flight() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);

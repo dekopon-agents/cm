@@ -1141,14 +1141,22 @@ impl Step {
                 what,
             },
             // The report says it at once.
-            Self::Person(_) => Stood::Idle,
+            Self::Person(_) => Stood::Idle(None),
             // The failed deploy is told, with the key to set, for as long as it holds.
-            Self::Stopped { .. } => Stood::Idle,
+            Self::Stopped { .. } => Stood::Idle(None),
             // A raise can wait for hours, or for a later release: nothing stands still.
-            Self::Unraised(_) => Stood::Idle,
+            Self::Unraised(_) => Stood::Idle(None),
             // The next loop goes on with it.
-            Self::Unasked => Stood::Idle,
+            Self::Unasked => Stood::Idle(Some(what)),
             Self::Stopping => Stood::Stopping,
+            // The seconds since it was sent are for the log: the step is the same one.
+            Self::Answering { .. } => {
+                let what = "waiting for the check's answer".to_owned();
+                Stood::Step {
+                    key: what.clone(),
+                    what,
+                }
+            }
             _ => Stood::Step {
                 key: what.clone(),
                 what,
@@ -1214,6 +1222,13 @@ pub(super) struct Kept {
 impl Kept {
     pub(super) fn in_flight(&self) -> bool {
         self.flight.is_some()
+    }
+
+    /// The core tag of the newest deploy that did not fail. It runs unless a later one failed
+    /// after its merge and could not be rolled back.
+    pub(super) fn live(&self) -> Option<&str> {
+        let deployed = self.ended.iter().rev().find(|e| e.failed.is_none())?;
+        Some(&deployed.tag)
     }
 
     /// The core tag of the newest deploy when it merged and then failed. Nothing is deployed
@@ -2118,7 +2133,7 @@ impl Deployer {
         });
         self.watch.end(tick, !silent, merging);
         let stood = match stopped {
-            Ok(Some(Step::Ended) | None) => Stood::Idle,
+            Ok(Some(Step::Ended) | None) => Stood::Idle(None),
             Ok(Some(step)) => {
                 tracing::info!("cm run: deploy: {repo}: {step}");
                 step.stood()
@@ -3399,6 +3414,8 @@ async fn tell(release: &super::Release, store: &mut Store<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -3691,6 +3708,34 @@ mod tests {
             pins.fill("app: {core} chart: {chart} image: {digest}"),
             "app: 0.123.0 chart: 1.4.1 image: sha256:ab"
         );
+    }
+
+    #[test]
+    fn after_a_rollback_the_release_before_is_the_live_one() {
+        let ended = |tag: &str, failed: bool| {
+            let line = json!({"line": "it failed", "at": 5, "merged": true});
+            json!({"tag": tag, "untold": null, "failed": failed.then_some(line)})
+        };
+        let live = |ended: Vec<serde_json::Value>| {
+            // A raise names a client's version, never the app's.
+            let raised = json!([{"tag": "9.9.9", "untold": null}]);
+            let kept = json!({"flight": null, "ended": ended, "raised": raised});
+            let kept: Kept = serde_json::from_value(kept).unwrap();
+            kept.live().map(str::to_owned)
+        };
+        assert_eq!(live(vec![]), None);
+        assert_eq!(live(vec![ended("v0.1.0", true)]), None);
+        let both = vec![ended("v0.1.0", false), ended("v0.2.0", true)];
+        assert_eq!(live(both).as_deref(), Some("v0.1.0"));
+    }
+
+    #[test]
+    fn a_turn_waited_for_is_one_step_however_long_ago_it_was_sent() {
+        let stood = |seconds| match (Step::Answering { seconds }).stood() {
+            Stood::Step { key, what } => (key, what),
+            _ => panic!("not a step"),
+        };
+        assert_eq!(stood(1), stood(61));
     }
 
     #[test]

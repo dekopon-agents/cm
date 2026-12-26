@@ -1127,7 +1127,9 @@ impl Step {
     /// Where the release stands, for the status file.
     fn stood(&self) -> Stood {
         let key = match self {
-            Self::Counting { .. } | Self::Blocked { .. } => return Stood::Idle,
+            Self::Counting { .. } | Self::Blocked { .. } => {
+                return Stood::Idle(Some(self.to_string()));
+            }
             Self::Stopping => return Stood::Stopping,
             // `main` moving on changes the commit it waits on, not the wait.
             Self::Checking { .. } | Self::Unfloored { .. } => "floor".to_owned(),
@@ -2025,15 +2027,26 @@ pub(super) struct Releaser {
     known: BTreeMap<String, Node>,
     /// The commits above the source that showed no floor.
     above: Above,
+    /// The newest version tagged, as last read.
+    newest: Option<Version>,
     deployer: deploy::Deployer,
+}
+
+/// Where a pass left a row, and its versions as `X.Y.Z`.
+pub(super) struct Passed {
+    pub(super) row: Row,
+    /// The newest version that is out, when one is known.
+    pub(super) newest: Option<String>,
+    /// The version that is live, when the row deploys and a deploy of it ended well.
+    pub(super) live: Option<String>,
 }
 
 impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
-    /// `rows` are every release in the settings. Returns where both stand. Once `interrupt` says
-    /// to stop, it goes on with what is in flight and begins nothing.
+    /// `rows` are every release in the settings. Returns where both stand, and what is out.
+    /// Once `interrupt` says to stop, it goes on with what is in flight and begins nothing.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn pass(
         &mut self,
@@ -2044,7 +2057,7 @@ impl Releaser {
         rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
-    ) -> Row {
+    ) -> Passed {
         let repo = &settings.repository;
         let gh = Gh { dir, repo };
         let name = &settings.name;
@@ -2087,9 +2100,13 @@ impl Releaser {
             stood,
             version: version.map(|v| v.to_string()),
         };
+        let kept = store.kept;
+        let ended = kept.ended.last().and_then(|e| e.at);
+        let ready = || Some(settings.bare(kept.ready()?.core()).to_owned());
+        let tagged = self.newest.map(|v| v.to_string()).or_else(ready);
         let mut deploy_report = None;
+        let mut live = None;
         if let Some(file) = &mut files.deploys {
-            let kept = store.kept;
             let client = (settings.deploy.as_ref()).and_then(deploy::Settings::client_row);
             let newest = deploy::Newest {
                 released: kept.ready(),
@@ -2106,10 +2123,18 @@ impl Releaser {
             let deployer = &mut self.deployer;
             let pass = deployer.pass(tick, interrupt, epoch, settings, dir, newest, file);
             deploy_report = pass.await;
+            let deployed = file.get(name).filter(|_| deploy_report.is_some());
+            let tag = deployed.and_then(deploy::Kept::live);
+            live = tag.map(|tag| settings.bare(tag).to_owned());
         }
-        Row {
-            release,
-            deploy: deploy_report,
+        Passed {
+            row: Row {
+                release,
+                deploy: deploy_report,
+                ended,
+            },
+            newest: tagged,
+            live,
         }
     }
 
@@ -2140,6 +2165,7 @@ impl Releaser {
         let Some((&newest, newest_tag)) = core.last_key_value() else {
             return Err(Problem::NoTag(s.tag_prefix.clone()));
         };
+        self.newest = Some(newest);
         let (chart, charted) = match &s.chart_tag_prefix {
             Some(prefix) => {
                 let tags = gh.tags(prefix)?;
@@ -2900,7 +2926,7 @@ async fn tell(settings: &Release, store: &mut Store<'_>) {
 }
 
 /// Posts `line` to the Slack incoming webhook whose address `file` holds. The address is a
-/// secret: no error names it.
+/// secret: no error names it. The line can come from a journal that an older cm wrote.
 async fn post(file: &Path, line: &str) -> Result<(), String> {
     let url = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let http = reqwest::Client::builder()
@@ -2909,7 +2935,7 @@ async fn post(file: &Path, line: &str) -> Result<(), String> {
         .build()
         .map_err(|e| e.without_url().to_string())?;
     http.post(url.trim())
-        .json(&serde_json::json!({ "text": line }))
+        .json(&serde_json::json!({ "text": git::unsigned(line) }))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)

@@ -622,6 +622,8 @@ card_prefix = "card/"
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, "POST");
     assert_eq!(sent[0].json()["card"], "A");
+    // It would replace what the standing loop said of the releases.
+    assert!(requests(&api, LOOP).is_empty());
     for req in api.workflow() {
         assert!(
             matches!(

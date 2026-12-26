@@ -189,6 +189,17 @@ fn the_board_shows_the_lanes_setup_release_count() {
 }
 
 #[test]
+fn board_serves_no_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--epoch", "demo", "board", "--web"];
+    let out = cm("http://127.0.0.1:9", dir.path(), &args);
+    assert_eq!(out.status.code(), Some(2));
+    let (stdout, err) = text(&out);
+    assert!(err.contains("unexpected argument '--web'"), "{err}");
+    assert_eq!(stdout, "");
+}
+
+#[test]
 fn upgrade_required_prints_the_exact_upgrade_line() {
     let refusal = json!({"code": "upgrade_required", "sentence": "this cm is older than 0.20.3: run `cm upgrade 0.20.3`", "min_client": "0.20.3"});
     let api = StandIn::start(move |_, _| (426, refusal.to_string()));
@@ -358,8 +369,8 @@ fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_i
         }
     }
 
-    // The commands that read the address with no token, or before they serve, get it too.
-    for args in [&["health"][..], &["upgrade"], &["board", "--web"]] {
+    // The commands that read the address with no token get it too.
+    for args in [&["health"][..], &["upgrade"]] {
         let out = command(args)
             .env("CM_API", "http://cm.example.test")
             .output()

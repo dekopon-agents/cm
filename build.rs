@@ -164,6 +164,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
         );
     }
+    // The loop sends what it says again only when it differs from what it last said.
+    for name in ["LoopBody", "LoopRelease", "MachineWait"] {
+        settings.with_patch(
+            name,
+            progenitor::TypePatch::default().with_derive("PartialEq"),
+        );
+    }
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
     std::fs::write(out.join("api.rs"), code)?;
