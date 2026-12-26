@@ -36,7 +36,7 @@ use crate::error::Error;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
 use crate::lanes;
-use crate::permissions::{self, Line, Permissions};
+use crate::permissions::{self, Line};
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
@@ -130,6 +130,8 @@ struct Duty<'a> {
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
     command: Line,
+    /// The lane table, which the command's `{permissions}` go by.
+    lanes: &'a Path,
     logins: Vec<Login<&'a str>>,
     tries: usize,
     ceiling: usize,
@@ -166,6 +168,7 @@ impl<'a> Duty<'a> {
                 kit,
                 priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
                 command,
+                lanes: &config.lanes,
                 logins,
                 tries: config.runner.run.adjudicate_tries,
                 ceiling: config.runner.run.ceiling,
@@ -616,7 +619,11 @@ fn start(
         .arg("--logs")
         .arg(absolute(duty.logs.clone())?)
         .arg("--refusal")
-        .arg(refusals.watch(&launch, login.account()).argument()?)
+        .arg(
+            refusals
+                .watch(&launch, login.account(), &duty.logs)?
+                .argument()?,
+        )
         .arg("--skill")
         .arg(&duty.skill)
         .args([
@@ -629,7 +636,7 @@ fn start(
     if let Some(opened) = line.opened {
         command.arg("--opened").arg(opened.to_string());
     }
-    permissions::hand_over(&duty.command, &mut command)?;
+    permissions::hand_over(&duty.command, duty.lanes, &mut command)?;
     command.arg("--").args(&duty.command.args);
     login.give(&mut command);
     let account = login.account().to_string();
@@ -784,9 +791,9 @@ pub(crate) struct AdjudicateWorker {
     logs: PathBuf,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
     refusal: Watch,
-    /// What fills the command's `{permissions}`.
-    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<Permissions>>(s))]
-    permissions: Option<Box<Permissions>>,
+    /// The lane table the command's `{permissions}` go by.
+    #[arg(long, hide = true)]
+    permissions: Option<PathBuf>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -830,10 +837,11 @@ impl AdjudicateWorker {
         let trace = Span::new("cm.adjudicator", launch);
         let ends = tokens::now() + SESSION + harness::LEFT;
         let pins = built.pins();
-        let command = Line {
-            args: self.command.clone(),
-            permissions: self.permissions.as_deref().cloned(),
-        };
+        let command = Line::handed(
+            &self.kit.harness,
+            self.command.clone(),
+            self.permissions.as_deref(),
+        )?;
         let mut run = harness::ran(
             &dir,
             &command,
@@ -849,7 +857,7 @@ impl AdjudicateWorker {
             },
             || Ok(()),
         )?;
-        (self.refusal).commands(&run.refused, run.attempt_id.as_ref());
+        (self.refusal).commands(run.refused, launch, run.attempt_id.as_ref());
         if account
             .as_deref()
             .and_then(|name| run.usage_refusal(name))

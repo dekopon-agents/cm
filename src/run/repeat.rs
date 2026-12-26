@@ -3114,7 +3114,7 @@ impl<'a> Model<'a> {
         if engine.also {
             command.arg("--also-engine");
         }
-        permissions::hand_over(&engine.command, &mut command)?;
+        permissions::hand_over(&engine.command, self.lanes, &mut command)?;
         command
             .arg("--refusal")
             .arg(watch.argument()?)
@@ -3361,7 +3361,7 @@ fn launch_worker(
             launch,
             engine,
             login,
-            refusals.watch(launch, login.account()),
+            refusals.watch(launch, login.account(), &model.logs)?,
         ),
         &clone,
         note,

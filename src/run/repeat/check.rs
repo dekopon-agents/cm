@@ -35,6 +35,10 @@ pub(crate) struct CheckDraft {
     /// Target commit SHA. Defaults to the tip of main of the card's repo.
     #[arg(long, value_parser = Oid::parse)]
     base: Option<Oid>,
+    /// Lane table, as for cm work. It names the destination's preflight, and permissions.toml
+    /// is in the folder above its own.
+    #[arg(long)]
+    lanes: Option<PathBuf>,
     /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
     /// command selected by the API, and clones the card's repo from GitHub unless
     /// [repositories] says it lives somewhere else.
@@ -135,6 +139,27 @@ impl CheckDraft {
     async fn launch(self, ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<Attempt, Error> {
         let plan = with(epoch, "plan")?;
         let settings = read_settings(&self.settings)?;
+        // All that can be wrong here is said before the API counts a check.
+        let permissions = self
+            .lane_table(ctx)
+            .and_then(|t| permissions::File::above(&t));
+        if let Err(why) = &permissions
+            && (settings.harnesses.iter()).any(|(name, args)| permissions::needed(name, args))
+        {
+            return Err(Error::Input(format!(
+                "{} asks for {}, which come from {} in the folder above the lane table's: {why}. \
+                 Name the lane table with --lanes <file>",
+                self.settings.display(),
+                permissions::ARGUMENT,
+                permissions::FILE
+            )));
+        }
+        let preflight = self.preflight(ctx);
+        if self.lanes.is_some()
+            && let Err(why) = preflight
+        {
+            return Err(why);
+        }
         let file = git::draft_body(&self.file, &self.at)?;
         let repo = Header::read(&file.text)
             .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
@@ -179,13 +204,10 @@ impl CheckDraft {
             });
         }
         let lane = if engine.harness == "claude-print" {
-            self.preflight(ctx)?
+            preflight?
         } else {
             "preflight".parse().map_err(Error::Input)?
         };
-        let permissions = (ctx.config())
-            .and_then(|config| config.lanes())
-            .and_then(|lanes| permissions::File::above(&lanes));
         let command =
             settings.command(&engine.harness, &engine.model, &engine.effort, &permissions);
         let logins = logins(&engine.harness, settings.profiles(lane.as_str()));
@@ -238,14 +260,16 @@ impl CheckDraft {
         })
     }
 
+    fn lane_table(&self, ctx: &Ctx) -> Result<PathBuf, Error> {
+        (self.lanes.clone()).map_or_else(|| ctx.config()?.lanes(), Ok)
+    }
+
     // CheckMade names the engine but not its lane. Only Claude needs a lane-specific account.
     fn preflight(&self, ctx: &Ctx) -> Result<Id, Error> {
-        let config = ctx.config()?;
-        let path = config.lanes()?;
+        let path = self.lane_table(ctx)?;
+        let named = self.lanes.is_some() || ctx.config()?.lanes.is_some();
         let table = match read_lanes(&path) {
-            Err(Error::Io { why, .. })
-                if config.lanes.is_none() && why.kind() == std::io::ErrorKind::NotFound =>
-            {
+            Err(Error::Io { why, .. }) if !named && why.kind() == std::io::ErrorKind::NotFound => {
                 return "preflight".parse().map_err(Error::Input);
             }
             other => other?,

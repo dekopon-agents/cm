@@ -1122,8 +1122,9 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "{permissions}", 
 claude-print = ["claude", "-p", "--model", "{model}", "{permissions}"]
 ```
 
-- **`claude-print`** gets `--permission-mode auto --setting-sources project --settings <JSON>`. The
-  JSON is `claude-settings.json` from beside `permissions.toml`, if there is one, with `autoMode`
+- **`claude-print`** gets `--permission-mode auto --setting-sources project --settings <path>`. The
+  path is `.cm/claude-settings.json` in the worker's folder, which only its owner can read. It
+  holds `claude-settings.json` from beside `permissions.toml`, if there is one, with `autoMode`
   added: `trusted` as `environment`, `allow` as `allow` and `stop` as `soft_deny`, each after
   Claude's own list. Claude's judge sees every command, so it gets no `look_at`.
 - **`codex-exec`** gets `--ignore-user-config --strict-config -s danger-full-access`, so the
@@ -1135,7 +1136,12 @@ claude-print = ["claude", "-p", "--model", "{model}", "{permissions}"]
 
 This holds for every start whose command comes from the settings: lanes, adjudicators, `cm work`,
 `cm review` and `cm card check`. A line without `{permissions}` runs as it is written. A line with
-it and no usable file starts nothing, and the reason names the file.
+it and no usable file starts nothing, and the reason names the file. `cm card check` says so
+before it calls the API, so no check is used up:
+
+```text
+cm: settings.toml asks for {permissions}, which come from permissions.toml in the folder above the lane table's: /home/me/.config/permissions.toml: No such file or directory (os error 2). Name the lane table with --lanes <file>
+```
 
 `cm run --loop --check` has each installed program read the settings: the argument of the line whose
 file name is `codex` or `claude`. If one doesn't take them, the check fails with the program, its
@@ -1145,11 +1151,13 @@ version and what it said:
 cm: harness codex-exec: codex (codex-cli 1.2.3) does not take the settings from permissions.toml: unknown field `auto_review.policy` (exit status: 1)
 ```
 
-Each command a judge refused is a line in the loop's log, with the command's first 200 characters,
-once the worker has ended. If the refusal was in the way, add a sentence to `allow` or `trusted`:
+A run whose judge refused commands is one line in the loop's log once it has ended. The line
+quotes none of them, since a command can have a secret typed on it. Read them in the launch's own
+log, where Codex printed each as an item with the status `declined` and Claude in its result's
+`permission_denials`. If a refusal was in the way, add a sentence to `allow` or `trusted`:
 
 ```text
-cm run: lane build, card card-1: refused `git push origin main`. permissions.toml is the place to allow it
+cm run: lane build, card card-1: its harness refused 2 commands, printed in /srv/loop/logs/build/launch-1.log. permissions.toml is the place to allow them
 ```
 
 ### Releases every N cards

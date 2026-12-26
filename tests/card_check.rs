@@ -316,11 +316,17 @@ fn the_judge_gets_the_permissions_of_the_configured_lane_table() {
         .replace("'effort={effort}'", "'effort={effort}', '{permissions}'");
     fs::write(dir.join("settings.toml"), settings).unwrap();
     let missing = draft.command(&api, ACCEPT).output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
     let error = text(&missing).1;
-    assert!(
-        error.contains("harness codex-exec asks for {permissions}: "),
-        "{error}"
-    );
+    for said in [
+        "settings.toml asks for {permissions}, ",
+        "config/permissions.toml: No such file",
+        "with --lanes <file>",
+    ] {
+        assert!(error.contains(said), "{said}: {error}");
+    }
+    assert!(api.requests().is_empty());
+    draft.cleaned();
     fs::create_dir_all(dir.join("config/cm")).unwrap();
     fs::write(
         dir.join("config/permissions.toml"),
@@ -333,6 +339,60 @@ fn the_judge_gets_the_permissions_of_the_configured_lane_table() {
     let args = draft.read("args");
     assert!(args.contains("- Running the tests."), "{args}");
     assert!(draft.read("rules").contains("[\"git\",\"push\"]"));
+}
+
+/// No user config, as on a machine that only drafts cards.
+#[test]
+fn the_named_lane_table_gives_the_permissions_and_the_preflight_lane() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    let settings = (draft.read("settings.toml"))
+        .replace("'effort={effort}'", "'effort={effort}', '{permissions}'")
+        .replace("lanes.preflight", "lanes.inspect");
+    fs::write(dir.join("settings.toml"), settings).unwrap();
+    fs::create_dir_all(dir.join("cards/lanes")).unwrap();
+    let permissions = dir.join("cards/permissions.toml");
+    fs::write(&permissions, "allow = ['Running the tests.']\n").unwrap();
+    let table = |lane: &str| {
+        format!(
+            "[files]\n[[lanes]]\nworker = 'person'\nkit = false\nlane = {{ name = '{lane}', \
+             asks = 1, preflight = 'inspect', after = [], adopts = false }}\n"
+        )
+    };
+    let check = |harness| {
+        let api = engine_api(harness);
+        let mut command = draft.command(&api, ACCEPT);
+        let out = command.args(["--lanes", "cards/lanes/lanes.toml"]).output();
+        (out.unwrap(), api)
+    };
+    // What is wrong with the table is said before a check is used up, whatever the judge.
+    let refused = |said: &str| {
+        let (out, api) = check("codex-exec");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out).1.contains(said), "{said}: {:?}", text(&out));
+        assert!(api.requests().is_empty());
+        draft.cleaned();
+    };
+    refused("cards/lanes/lanes.toml: No such file");
+    fs::write(dir.join("cards/lanes/lanes.toml"), table("elsewhere")).unwrap();
+    refused("no row for lane destination");
+    fs::write(dir.join("cards/lanes/lanes.toml"), table("destination")).unwrap();
+
+    let (out, api) = check("codex-exec");
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(draft.read("args").contains("- Running the tests."));
+    draft.sent(&api, &draft.tip);
+    let (out, api) = check("claude-print");
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        draft.read("profile").trim(),
+        dir.join(".claude-judge").to_str().unwrap()
+    );
+    draft.sent(&api, &draft.tip);
+    assert!(!dir.join("config").exists());
+
+    fs::remove_file(&permissions).unwrap();
+    refused("cards/permissions.toml: No such file");
 }
 
 #[test]
@@ -507,6 +567,7 @@ fn help_explains_the_required_destination_and_reuse() {
         .join(" ");
     for phrase in [
         "--lane <LANE>",
+        "--lanes <LANES>",
         "newest check",
         "bytes and lane",
         "recipe revision",

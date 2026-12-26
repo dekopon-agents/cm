@@ -64,6 +64,8 @@ cache_write = 1.5
 output = 2.0
 "#).unwrap();
         fs::write(root.join("permissions.toml"), PERMISSIONS).unwrap();
+        let settings = json!({"env": {"TOKEN": "made-up-secret-7"}});
+        fs::write(root.join("claude-settings.json"), settings.to_string()).unwrap();
         fs::write(root.join("brief"), "Check the new line.").unwrap();
         fs::write(root.join("prior"), "Earlier finding.").unwrap();
         let bin = root.join("bin");
@@ -94,6 +96,7 @@ test ! -e .cm/claim.json
 test -s .cm/result.schema.json
 pwd >> "$HOME/dirs"
 echo "$*" > "$HOME/args"
+ps -ww -o args= -p "$PPID" > "$HOME/cm-args"
 git status --porcelain > "$HOME/status"
 if [ -f .codex/rules/cm.rules ]; then cp .codex/rules/cm.rules "$HOME/rules"; fi
 cat > "$HOME/packet"
@@ -108,6 +111,10 @@ case "$0" in
         format=text verbose= previous=
         for arg; do
             if [ "$previous" = --output-format ]; then format=$arg; fi
+            if [ "$previous" = --settings ]; then
+                cat "$arg" > "$HOME/settings"
+                ls -l "$arg" | cut -c1-10 > "$HOME/mode"
+            fi
             case "$arg" in
                 --output-format=*) format=${arg#*=} ;;
                 --verbose) verbose=1 ;;
@@ -309,8 +316,26 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
         json!([{"row":"new","text":"missing test"}])
     );
     let args = r.read("args");
-    assert!(args.contains("-p --permission-mode auto --setting-sources project --settings {"));
-    assert!(args.contains("The folder /srv/example is ours.") && !args.contains("--tools"));
+    let folder = r.read("dirs").lines().last().unwrap().to_owned();
+    let folder = folder.strip_prefix("/private").unwrap_or(&folder);
+    let (before, file) = args.split_once(" --settings ").unwrap();
+    assert!(before.ends_with("-p --permission-mode auto --setting-sources project"));
+    let file = file.split(' ').next().unwrap();
+    let file = file.strip_prefix("/private").unwrap_or(file);
+    assert_eq!(file, format!("{folder}/.cm/claude-settings.json"));
+    let settings = r.json("settings");
+    assert_eq!(settings["env"]["TOKEN"], "made-up-secret-7");
+    assert_eq!(
+        settings["autoMode"]["environment"],
+        json!(["$defaults", "The folder /srv/example is ours."])
+    );
+    assert_eq!(r.read("mode"), "-rw-------\n");
+    for args in [&args, &r.read("cm-args")] {
+        assert!(
+            !args.contains("secret") && !args.contains("--tools"),
+            "{args}"
+        );
+    }
     let packet = r.read("packet");
     assert!(packet.contains("Earlier finding.") && packet.contains(&r.previous));
     assert!(!packet.contains("diff --git a/a"));

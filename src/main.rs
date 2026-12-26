@@ -598,9 +598,14 @@ enum CardCommand {
     /// and the line's refusals and limit.
     ///
     /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
-    /// looks up the destination's preflight in the configured lane table and uses that
+    /// looks up the destination's preflight in the lane table and uses that
     /// judge's profiles in settings, or [run]'s: the first with room. Without a lane
     /// table it uses [lanes.preflight].
+    ///
+    /// Give --lanes where cm's config names no lane table. A harness line that says
+    /// {permissions} needs permissions.toml, in the folder above the lane table's:
+    ///
+    /// cm card check drafts/topic.md --lane build --at <SHA> --lanes lanes/lanes.toml --settings settings.toml
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict
     /// without running the judge again. An incomplete run can leave findings there too.

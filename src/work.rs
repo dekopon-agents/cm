@@ -20,7 +20,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::origins::Origins;
-use crate::permissions::{Line, Permissions};
+use crate::permissions::Line;
 use crate::plan::{Remedy, call, with};
 use crate::reason::{Decision, Flag, Reason, one_line};
 use crate::review::trunk;
@@ -2607,9 +2607,9 @@ pub struct Worker {
     /// The runner's kit is one of the lane's `also` engines, not its first.
     #[arg(long, hide = true, requires = "runner_kit")]
     also_engine: bool,
-    /// What fills `{permissions}` in the runner's command.
-    #[arg(long, hide = true, requires = "runner_kit", value_parser = |s: &str| serde_json::from_str::<Box<Permissions>>(s))]
-    permissions: Option<Box<Permissions>>,
+    /// The lane table `{permissions}` in the runner's command goes by.
+    #[arg(long, hide = true, requires = "runner_kit")]
+    permissions: Option<PathBuf>,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2687,14 +2687,16 @@ async fn plan(
     // configuration even if the user's default lane table differs or cannot be read.
     if let Checkout::Existing(dir) | Checkout::Missing(dir) = &checkout
         && loop_worker
+        && let Some(kit) = worker.runner_kit.as_deref()
         && !worker.command.is_empty()
     {
-        let command = Line {
-            args: worker.command.clone(),
-            permissions: worker.permissions.as_deref().cloned(),
-        };
+        let command = Line::handed(
+            &kit.harness,
+            worker.command.clone(),
+            worker.permissions.as_deref(),
+        )?;
         let mut plan = WorkerPlan::explicit(dir.clone(), command);
-        plan.kit = worker.runner_kit.as_deref().cloned();
+        plan.kit = Some(kit.clone());
         plan.also = worker.also_engine;
         return Ok((plan, None));
     }
@@ -3003,7 +3005,7 @@ async fn one(
         let ran = match ran {
             Ok(mut run) => {
                 if loop_worker && let Some(watch) = &worker.refusal {
-                    watch.commands(&run.refused, run.attempt_id.as_ref());
+                    watch.commands(run.refused, launch, run.attempt_id.as_ref());
                 }
                 let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
                 // The final event can refuse the account even after a valid result was written.

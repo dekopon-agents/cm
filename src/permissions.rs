@@ -5,13 +5,14 @@
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::error::Error;
 use crate::reason::one_line;
+use crate::setup;
 use crate::spawn::{Class, Mode, Spec};
 use crate::worktree;
 
@@ -21,6 +22,9 @@ const CLAUDE_SETTINGS: &str = "claude-settings.json";
 pub(crate) const ARGUMENT: &str = "{permissions}";
 /// Codex reads command rules only from a file, in a folder it trusts.
 const RULES: &str = ".codex/rules/cm.rules";
+/// The settings can hold a secret, and any user of the machine can read a program's arguments. So
+/// Claude gets them in this file, in the folder Git already ignores.
+const SETTINGS: &str = ".cm/claude-settings.json";
 const HEADER: &str = "# cm writes this file at each start, from its permissions.toml.\n";
 /// Claude's own list, which ours goes after.
 const DEFAULTS: &str = "$defaults";
@@ -45,7 +49,7 @@ impl File {
     /// The file in the folder above the one the lane table `lanes` is in.
     pub(crate) fn above(lanes: &Path) -> Result<Self, Error> {
         let lanes = std::path::absolute(lanes).map_err(|e| Error::io(lanes, e))?;
-        let folder = (lanes.parent().and_then(Path::parent)).ok_or_else(|| {
+        let folder = above(&lanes).ok_or_else(|| {
             Error::Input(format!(
                 "{} has no folder above its own for {FILE}",
                 lanes.display()
@@ -121,6 +125,34 @@ impl File {
     }
 }
 
+/// The folder above the one `file` is in, also when its path ends that one in `..`.
+fn above(file: &Path) -> Option<PathBuf> {
+    let folder = file.parent()?;
+    match folder.components().next_back() {
+        Some(Component::ParentDir) => Some(folder.join("..")),
+        _ => folder.parent().map(Path::to_owned),
+    }
+}
+
+/// How many commands, in words.
+pub(crate) fn commands(count: u64) -> String {
+    format!("{count} command{}", if count == 1 { "" } else { "s" })
+}
+
+/// What makes a harness's permissions from the file, for the harnesses cm knows the settings of.
+fn filler(harness: &str) -> Option<fn(&File) -> Permissions> {
+    match harness {
+        "claude-print" => Some(File::claude),
+        "codex-exec" => Some(File::codex),
+        _ => None,
+    }
+}
+
+/// Whether the line `args` of `harness` can't start without the file.
+pub(crate) fn needed(harness: &str, args: &[String]) -> bool {
+    filler(harness).is_some() && args.iter().any(|arg| arg == ARGUMENT)
+}
+
 /// Why a harness of the settings gives no command to start.
 pub(crate) enum Unfilled {
     NoCommand {
@@ -154,9 +186,8 @@ impl fmt::Display for Unfilled {
     }
 }
 
-/// One harness's permissions. The loop hands them to its worker, which has the folder they are for.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// One harness's permissions.
+#[derive(Clone)]
 pub(crate) enum Permissions {
     Claude {
         settings: Map<String, Value>,
@@ -269,20 +300,35 @@ fn lay_rules(dir: &Path, look_at: &[Vec<String>], checkout: bool) -> Result<(), 
     fs::write(&path, rules(look_at)).map_err(|e| Error::io(&path, e))
 }
 
+/// Puts Claude's settings in `dir`, in place of an earlier start's, and gives the file's path.
+/// Only the owner can read it, from before anything is in it.
+fn lay_settings(dir: &Path, settings: &Map<String, Value>) -> Result<String, Error> {
+    let path = dir.join(SETTINGS);
+    let argument = (path.to_str())
+        .ok_or_else(|| Error::Input(format!("{} is not UTF-8", path.display())))?
+        .to_owned();
+    let folder = path.parent().unwrap_or(dir);
+    fs::create_dir_all(folder).map_err(|e| Error::io(folder, e))?;
+    setup::prepared(folder, settings)?
+        .persist(&path)
+        .map_err(|e| Error::io(&path, e.error))?;
+    Ok(argument)
+}
+
 impl Permissions {
-    fn arguments(&self, folder: &Path) -> Result<Vec<String>, Error> {
+    /// The harness's arguments for a start in `folder`, once the file it reads is there.
+    /// `checkout` says whether that is a Git checkout, whose Git must then ignore Codex's rules.
+    fn lay(&self, folder: &Path, checkout: bool) -> Result<Vec<String>, Error> {
         let mut arguments: Vec<String> = Vec::new();
         match self {
             Self::Claude { settings } => {
                 arguments.extend(
                     ["--permission-mode", "auto", "--setting-sources", "project"].map(String::from),
                 );
-                arguments.extend([
-                    "--settings".to_owned(),
-                    Value::from(settings.clone()).to_string(),
-                ]);
+                arguments.extend(["--settings".to_owned(), lay_settings(folder, settings)?]);
             }
-            Self::Codex { policy, .. } => {
+            Self::Codex { policy, look_at } => {
+                lay_rules(folder, look_at, checkout)?;
                 arguments.extend(
                     [
                         "--ignore-user-config",
@@ -344,7 +390,7 @@ impl Permissions {
                 let mut args = ["--setting-sources", "project", "--settings"]
                     .map(String::from)
                     .to_vec();
-                args.push(Value::from(settings.clone()).to_string());
+                args.push(lay_settings(scratch, settings).map_err(Unfit::Scratch)?);
                 args.extend(["auto-mode", "config"].map(String::from));
                 let answer = say(&args)?;
                 let kept: Value = serde_json::from_str(&answer).map_err(|why| {
@@ -391,12 +437,12 @@ fn said(program: &str, args: &[String], scratch: &Path) -> Result<String, String
     Err(format!("{text} ({})", output.status))
 }
 
-/// Gives the loop's worker, a cm of the same version, what fills its `{permissions}`.
-pub(crate) fn hand_over(line: &Line, worker: &mut Spec) -> Result<(), Error> {
-    if let Some(permissions) = &line.permissions {
-        let json = serde_json::to_string(permissions)
-            .map_err(|e| Error::Input(format!("passing the permissions to the worker: {e}")))?;
-        worker.arg("--permissions").arg(json);
+/// Tells the loop's worker which lane table its `{permissions}` go by. The worker reads the file
+/// itself: what it holds is not for an argument.
+pub(crate) fn hand_over(line: &Line, lanes: &Path, worker: &mut Spec) -> Result<(), Error> {
+    if line.permissions.is_some() {
+        let lanes = std::path::absolute(lanes).map_err(|e| Error::io(lanes, e))?;
+        worker.arg("--permissions").arg(lanes);
     }
     Ok(())
 }
@@ -417,6 +463,19 @@ impl Line {
         }
     }
 
+    /// The line the loop gave its worker, with the lane table [`hand_over`] named.
+    pub(crate) fn handed(
+        harness: &str,
+        args: Vec<String>,
+        lanes: Option<&Path>,
+    ) -> Result<Self, Error> {
+        match lanes {
+            Some(lanes) => Self::configured(harness, args, &File::above(lanes))
+                .map_err(|why| Error::Input(why.to_string())),
+            None => Ok(Self::given(args)),
+        }
+    }
+
     /// The line of `harness` in the settings, whose model and effort are filled in.
     pub(crate) fn configured(
         harness: &str,
@@ -427,10 +486,8 @@ impl Line {
             return Ok(Self::given(args));
         }
         let harness = harness.to_owned();
-        let fill = match harness.as_str() {
-            "claude-print" => File::claude,
-            "codex-exec" => File::codex,
-            _ => return Err(Unfilled::Unknown { harness }),
+        let Some(fill) = filler(&harness) else {
+            return Err(Unfilled::Unknown { harness });
         };
         match file {
             Ok(file) => Ok(Self {
@@ -444,18 +501,15 @@ impl Line {
         }
     }
 
-    /// The command to run in `dir`, with its permissions, and Codex's rules laid out there.
-    /// `checkout` says whether `dir` is a Git checkout, whose Git must then ignore them.
+    /// The command to run in `dir`, with its permissions, and the file its harness reads laid out
+    /// there. `checkout` is as for [`Permissions::lay`].
     pub(crate) fn laid(&self, dir: &Path, checkout: bool) -> Result<Vec<String>, Error> {
         let Some(permissions) = &self.permissions else {
             return Ok(self.args.clone());
         };
         // Codex knows the folder by its real path.
         let folder = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
-        let filled = permissions.arguments(&folder)?;
-        if let Permissions::Codex { look_at, .. } = permissions {
-            lay_rules(&folder, look_at, checkout)?;
-        }
+        let filled = permissions.lay(&folder, checkout)?;
         let mut command = Vec::new();
         for arg in &self.args {
             match arg == ARGUMENT {
@@ -485,6 +539,40 @@ impl Line {
 mod tests {
     use super::*;
     use crate::git::git;
+
+    #[test]
+    fn the_file_is_above_the_tables_folder_however_its_path_is_written() {
+        for (table, folder) in [
+            ("/cards/lanes/lanes.toml", "/cards"),
+            (
+                "/cards/lanes/drafts/../lanes.toml",
+                "/cards/lanes/drafts/../..",
+            ),
+            ("/lanes.toml", ""),
+        ] {
+            let above = above(Path::new(table)).unwrap_or_default();
+            assert_eq!(above, Path::new(folder), "{table}");
+        }
+    }
+
+    /// A second attempt runs in the folder the first one left.
+    #[test]
+    fn a_later_start_replaces_claudes_settings_and_only_the_owner_reads_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS);
+        fs::create_dir(dir.path().join(".cm")).unwrap();
+        fs::write(&path, "an earlier start's").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let settings = Map::from_iter([("a".to_owned(), json!(1))]);
+        let argument = lay_settings(dir.path(), &settings).unwrap();
+        assert_eq!(Path::new(&argument), path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"a":1}"#);
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let left = fs::read_dir(dir.path().join(".cm")).unwrap().count();
+        assert_eq!(left, 1);
+    }
 
     /// A second attempt runs in the folder the first one left.
     #[test]

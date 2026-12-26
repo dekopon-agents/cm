@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 use crate::Out;
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
-use crate::permissions::Line;
+use crate::permissions::{self, Line};
 use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec, leftovers};
@@ -61,8 +61,8 @@ pub struct Run {
     pub(crate) last_line: Vec<u8>,
     pub(crate) used_tokens: bool,
     pub(crate) seen: evidence::Seen,
-    /// A line for each command the harness's judge refused.
-    pub(crate) refused: Vec<String>,
+    /// How many commands the harness's judge refused.
+    pub(crate) refused: u64,
 }
 
 impl Run {
@@ -289,8 +289,12 @@ pub fn ran(
         }
     })?;
     run.packet_hash = Some(packet_hash);
-    for line in &run.refused {
-        eprintln!("cm: {line}");
+    if run.refused > 0 {
+        eprintln!(
+            "cm: the harness refused {}. {} is the place to allow them",
+            permissions::commands(run.refused),
+            permissions::FILE
+        );
     }
     Ok(run)
 }
@@ -561,7 +565,7 @@ fn supervise(
         last_line: line,
         used_tokens,
         seen,
-        refused: refused.lines(launch),
+        refused: refused.seen(),
     })
 }
 
@@ -677,7 +681,7 @@ mod tests {
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
-            refused: Vec::new(),
+            refused: 0,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -715,7 +719,7 @@ mod tests {
             shape: serde_json::Map::new(),
             used_tokens: false,
             seen: Default::default(),
-            refused: Vec::new(),
+            refused: 0,
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
                     .to_string()

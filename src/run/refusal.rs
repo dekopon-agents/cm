@@ -1,6 +1,6 @@
 //! A detached worker can outlive the loop. Keep a record per refused launch,
 //! including adjudicators (which have no API start), before reporting to the API. The lines on
-//! the commands a worker's own judge refused reach the loop's log through the same folder.
+//! how many commands a worker's own judge refused reach the loop's log through the same folder.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,13 +10,16 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::gauge::{Account, VendorWindow as Window, Windows};
+use super::setup::log_path;
 use crate::error::Error;
 use crate::id::Id;
+use crate::permissions;
 use crate::setup;
+use crate::telemetry::Launch;
 
 const RETRY: Duration = Duration::from_secs(30 * 60);
 
-/// The extension of a worker's lines on refused commands.
+/// The extension of a worker's line on refused commands.
 const COMMANDS: &str = "commands";
 
 /// Passed only to loop children. Keep the windows the loop saw at launch
@@ -26,6 +29,8 @@ pub(crate) struct Watch {
     path: PathBuf,
     account: String,
     windows: Windows,
+    /// The launch's own log, where its harness prints what was refused.
+    log: PathBuf,
 }
 
 impl Watch {
@@ -47,26 +52,36 @@ impl Watch {
         }
     }
 
-    /// Leaves the loop a line for each command refused. One launch can make several attempts.
-    pub(crate) fn commands(&self, lines: &[String], attempt: Option<&Id>) {
-        if lines.is_empty() {
+    /// Leaves the loop a line on a run with refused commands, and no part of a command: one can
+    /// have a secret typed on it. One launch can make several attempts, each a run.
+    pub(crate) fn commands(&self, count: u64, launch: Launch<'_>, attempt: Option<&Id>) {
+        if count == 0 {
             return;
         }
+        let card = launch.card.map(|card| format!(", card {card}"));
+        let line = format!(
+            "lane {}{}: its harness refused {}, printed in {}. {} is the place to allow them",
+            launch.lane,
+            card.unwrap_or_default(),
+            permissions::commands(count),
+            self.log.display(),
+            permissions::FILE
+        );
         let path = match attempt {
             Some(attempt) => (self.path).with_extension(format!("{attempt}.{COMMANDS}")),
             None => self.path.with_extension(COMMANDS),
         };
-        if let Err(error) = setup::write(&path, &lines) {
-            eprintln!("cm: cannot leave the loop what was refused: {error}");
+        if let Err(error) = setup::write(&path, &line) {
+            eprintln!("cm: cannot leave the loop how many commands were refused: {error}");
         }
     }
 }
 
-/// Logs the lines a worker left on refused commands, and takes them, so no later pass or loop
-/// logs them again. It holds up no start.
+/// Logs the line a worker left on refused commands, and takes it, so no later pass or loop
+/// logs it again. It holds up no start.
 fn log_commands(path: &Path) {
-    let taken = setup::read::<Vec<String>>(path).and_then(|lines| {
-        for line in lines.into_iter().flat_map(|(_, lines)| lines) {
+    let taken = setup::read::<String>(path).and_then(|line| {
+        if let Some((_, line)) = line {
             tracing::info!("cm run: {line}");
         }
         fs::remove_file(path).map_err(|error| Error::io(path, error))
@@ -191,9 +206,16 @@ impl Refusals {
         })
     }
 
-    pub(super) fn watch(&self, launch: &Id, account: Account<'_>) -> Watch {
+    pub(super) fn watch(
+        &self,
+        launch: &Id,
+        account: Account<'_>,
+        logs: &Path,
+    ) -> Result<Watch, Error> {
         let account = account.to_string();
-        Watch {
+        let log = log_path(logs, launch);
+        Ok(Watch {
+            log: std::path::absolute(&log).map_err(|e| Error::io(&log, e))?,
             path: self.dir.join(format!("{launch}.json")),
             windows: self
                 .readings
@@ -201,7 +223,7 @@ impl Refusals {
                 .map(|(_, windows)| *windows)
                 .unwrap_or_default(),
             account,
-        }
+        })
     }
 
     pub(super) fn observe(&mut self, account: Account<'_>, windows: Windows) {
