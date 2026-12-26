@@ -2,7 +2,7 @@ name: Release
 
 # Pushing a cm-X.Y.Z tag releases it. The tag must match Cargo.toml's version and point at a commit
 # on main, or at one that only puts that version on top of a commit on main, as dispatch-release.yml
-# makes it. A release created with GITHUB_TOKEN fires no workflow, so this run also pushes the tap formula.
+# makes it. A release created with GITHUB_TOKEN fires no workflow, so this run also starts homebrew-tap.yml.
 
 on:
   push:
@@ -142,43 +142,11 @@ jobs:
     name: update the Homebrew tap
     needs: [version, release]
     runs-on: ubuntu-24.04
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
+    permissions:
+      actions: write
     steps:
-      - id: tap-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
-          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
-          owner: dekopon-agents
-          repositories: homebrew-tap
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: source
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: dekopon-agents/homebrew-tap
-          token: ${{ steps.tap-token.outputs.token }}
-          path: tap
-      - name: Render and push Formula/cm.rb
-        env:
+      # The tap's key is for main's workflows alone, and this run is a tag's.
+      - env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release download "cm-$VERSION" --repo "$GITHUB_REPOSITORY" \
-            --pattern "cm-$VERSION-*.tar.gz.sha256" --dir checksums
-          python3 source/.github/scripts/render-homebrew-formula.py \
-            --repository "$GITHUB_REPOSITORY" --tag "cm-$VERSION" \
-            --checksums checksums --output tap/Formula/cm.rb
-          cd tap
-          git add Formula/cm.rb
-          if git diff --cached --quiet; then
-            echo "::notice::Formula/cm.rb already matches cm-$VERSION."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: update cm to $VERSION"
-          git push origin HEAD:main
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh workflow run homebrew-tap.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="$VERSION"
