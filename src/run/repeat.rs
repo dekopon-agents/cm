@@ -899,7 +899,7 @@ impl<'p> Pass<'p> {
         if self.interrupted().await {
             return Ok(());
         }
-        let mut history = history::History::read(&events.entries);
+        let history = history::History::read(&events.entries);
         self.targets.refresh(events, demand.received, |launch| {
             if history.claimed_card(launch).is_some() {
                 return None;
@@ -942,7 +942,6 @@ impl<'p> Pass<'p> {
                 &mut faulted,
                 Some(self.history),
             );
-            history.blocked_ships = self.history.blocked_ships(&history);
             if let Scope::Named(family) = self.scope {
                 let read = family.select(epoch, &events.lineage, &board.cards).await;
                 self.notices.read(Read::Ancestry, &read);
@@ -954,13 +953,7 @@ impl<'p> Pass<'p> {
                 let Ok(config) = self.config else {
                     return Ok(());
                 };
-                self.named_blocks = family.blockers(
-                    &board.cards,
-                    lanes,
-                    &faulted,
-                    config,
-                    &history.blocked_ships,
-                );
+                self.named_blocks = family.blockers(&board.cards, lanes, &faulted, config);
                 if family
                     .finished(epoch, &board.cards, &mut self.named_blocks, false)
                     .await
@@ -1394,7 +1387,6 @@ impl<'p> Pass<'p> {
                         worker,
                         (&launch, self.refusals),
                         (&events.entries, self.history),
-                        self.scope,
                     )
                     .map(Some)
                 }
@@ -3264,7 +3256,6 @@ fn launch_worker(
     worker: Worker<'_>,
     (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
-    scope: &Scope,
 ) -> Result<(), Error> {
     let (model, engine, login) = match worker {
         Worker::Ship(Ship {
@@ -3279,9 +3270,6 @@ fn launch_worker(
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
                 .arg(setup::path(logs, launch));
-            if matches!(scope, Scope::Named(_)) {
-                command.arg("--named");
-            }
             let arg = serde_json::to_string(landings)
                 .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
             command.arg("--landings").arg(arg);

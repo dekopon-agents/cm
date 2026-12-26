@@ -26,13 +26,11 @@ pub(crate) enum Outcome {
     /// because its settings did not list the repository.
     #[serde(alias = "retry_base", alias = "unlisted")]
     Unclaimed,
+    /// An older cm wrote the alias when a named run's ship found no merge queue.
+    #[serde(alias = "no_queue")]
     Ready,
     Reading,
     Blocked {
-        reason: String,
-    },
-    /// A named ship released its gate without pausing the whole lane.
-    NoQueue {
         reason: String,
     },
     /// The claim's commit is not in the origin it was cloned from. Set up again, the claim
@@ -261,5 +259,14 @@ mod tests {
                 "{record}"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_queue_an_older_cm_recorded_reads_as_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.setup.json");
+        fs::write(&path, r#"{"setup":"no_queue","reason":"no merge queue"}"#).unwrap();
+        let read = read::<Outcome>(&path);
+        assert!(matches!(read, Ok(Some((_, Outcome::Ready)))));
     }
 }

@@ -977,6 +977,99 @@ fn a_pass_during_release_cannot_spend_the_ship_skip() {
     assert_eq!(starts, [3], "{stderr}");
 }
 
+/// A `gh` whose repository `r` has a green pull request at `head` and no merge queue, and whose
+/// every other repository has a closed one.
+pub(super) fn no_queue(rig: &Rig, head: &str) {
+    for (file, state) in [("open", "OPEN"), ("closed", "CLOSED")] {
+        let pull = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":{
+            "id":"PR","state":state,"mergeable":"MERGEABLE","baseRefName":"main",
+            "headRefOid":head,"isMergeQueueEnabled":false,"mergeCommit":null,
+            "mergeQueueEntry":null,"timelineItems":{"nodes":[]}}}}});
+        fs::write(rig.path(&format!("home/{file}")), pull.to_string()).unwrap();
+    }
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$*" in
+  *"query Pull"*"name=r "*) cat "$HOME/open" ;;
+  *"query Pull"*) cat "$HOME/closed" ;;
+  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
+  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+}
+
+pub(super) fn noted(card: &str) -> (u16, String) {
+    let receipt = json!({"kind":"noted","card":card});
+    let reply = json!({"repeated":false,"receipt":receipt,"opened":[]});
+    (200, reply.to_string())
+}
+
+/// A card in a repository with no way to land is asked about, and the lane's one slot goes to
+/// the card behind it.
+#[test]
+fn a_repository_with_no_queue_holds_its_own_card_and_not_the_lane() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    ship_capacity(&rig, 1);
+    rig.github("o/two", "origin.git");
+    let state = rig.basic(Vec::new());
+    no_queue(&rig, &state.base);
+    let settled = RefCell::new(BTreeSet::new());
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.as_str();
+        let card = path
+            .split("/claim-")
+            .nth(1)
+            .and_then(|p| p.split('/').next());
+        if path == DEMAND {
+            let settled = settled.borrow();
+            let left: Vec<_> = ["one", "two"]
+                .into_iter()
+                .filter(|card| !settled.contains(*card))
+                .collect();
+            return (
+                200,
+                json!({"lanes":[lane("ship", &left, 1, 0)]}).to_string(),
+            );
+        }
+        if path.ends_with(CLAIM) {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            let repo = if card == "one" { "o/r" } else { "o/two" };
+            return ship_claim(card, card, repo, &state.base);
+        }
+        if path.contains("/cards/") {
+            return gate(path.rsplit('/').next().unwrap());
+        }
+        if path.ends_with("/notes") {
+            return noted(card.unwrap());
+        }
+        if path.ends_with("/asks") || path.ends_with("/result") {
+            settled.borrow_mut().insert(card.unwrap().to_owned());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let result = calls(&api, "claim-two/result", 1)[0].json();
+    let log = text(&runner.stop()).1;
+    assert_eq!(result["verdict"], "fix", "{log}");
+    let asks = requests(&api, "claim-one/asks");
+    assert_eq!(asks.len(), 1, "{log}");
+    let reason = asks[0].json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("to be merged by hand"), "{reason}");
+    assert!(requests(&api, "/faults").is_empty(), "{log}");
+    assert!(requests(&api, "/release").is_empty(), "{log}");
+    let claims: Vec<_> = requests(&api, CLAIM)
+        .iter()
+        .map(|r| r.json()["card"].clone())
+        .collect();
+    assert_eq!(claims, ["one", "two"], "{log}");
+}
+
 /// The settings name no direct repository: the ship worker reads the grant on main, lands the
 /// reviewed head as one commit there and waits for the named workflow, with no queue.
 #[test]

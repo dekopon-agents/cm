@@ -29,7 +29,6 @@ pub(super) struct History {
     launches: BTreeMap<String, Claim>,
     outcomes: BTreeMap<Claim, Outcome>,
     latest: BTreeMap<String, u64>,
-    pub(super) blocked_ships: BTreeMap<String, String>,
 }
 
 impl History {
@@ -291,9 +290,6 @@ impl History {
             let key = card.to_ascii_lowercase();
             if reserved.contains(key.as_str()) {
                 in_flight.push(card);
-            } else if same(&lane.lane, super::SHIP) && self.blocked_ships.contains_key(&key) {
-                // A blocked gate can still need an owner stall.
-                continue;
             } else if unknown > 0 {
                 unknown -= 1;
                 in_flight.push(card);
