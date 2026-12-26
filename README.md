@@ -1068,6 +1068,8 @@ finds pending changes, untracked files, nested checkouts, saved submodule reposi
 or commits it cannot verify on origin. The loop checks origin's current branches,
 tags and pull request heads, so a squash merge can leave proof of publication
 even after the branch is deleted. Remote-tracking refs alone prove nothing.
+A clone whose scratch it cannot clear, such as one Git cannot read, also stays on disk.
+The loop logs either kind once, then leaves that clone alone until it starts again.
 The same cleanup applies to individual clones in an adjudicator session. Session
 notes and records stay. Ship clones and hand-launched workers are exempt.
 A pass cleans up after it has started its workers, and clears every clone's scratch before it

@@ -187,9 +187,17 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
         "restored",
         "unreadable",
     ];
-    for name in gone.into_iter().chain(kept) {
+    // Git cannot read the first, and cannot remove a file from the second.
+    let uncleared = [("broken", "rev-parse"), ("stuck", "clean")];
+    let names = uncleared.map(|(name, _)| name);
+    for name in gone.into_iter().chain(kept).chain(names) {
         claim_clone(&rig, &mut service, "build", name);
     }
+    fs::remove_file(tree("broken/.git/HEAD")).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(tree("stuck/cache"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
     fs::write(tree("edit/source"), "changed").unwrap();
     fs::write(tree("untracked/extra"), "new").unwrap();
     sh(
@@ -243,20 +251,35 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
         sh(&tree("commit"), &["log", "-1", "--format=%s"]),
         "only here"
     );
-    for (name, reason) in [
+    let keeping = |stderr: &str, name: &str| -> Vec<String> {
+        let start = format!("keeping trees.noindex/build/{name}:");
+        let lines = stderr.lines().filter(|l| l.contains(&start));
+        lines.map(str::to_owned).collect()
+    };
+    let reported = [
         ("edit", "uncommitted"),
         ("untracked", "untracked files"),
         ("commit", "not on origin"),
         ("offline", "ls-remote"),
-    ] {
-        let lines: Vec<_> = stderr
-            .lines()
-            .filter(|l| l.contains(&format!("keeping trees.noindex/build/{name}:")))
-            .collect();
-        assert_eq!(lines.len(), 1, "{stderr}");
+    ];
+    for (name, reason) in reported.into_iter().chain(uncleared) {
+        let lines = keeping(&stderr, name);
+        assert_eq!(lines.len(), 1, "{name}: {stderr}");
         assert!(lines[0].contains(reason), "{stderr}");
     }
+    // A card that could not be read is asked for again.
+    assert!(keeping(&stderr, "unreadable").len() > 1, "{stderr}");
     assert_eq!(requests(&api, "/cards/later").len(), 2);
+    let restarted = pass(&rig, &api, requests(&api, "/health").len() + 1);
+    mode(0o755);
+    for (name, reason) in uncleared {
+        let lines = keeping(&restarted, name);
+        assert_eq!(lines.len(), 1, "{name}: {restarted}");
+        assert!(lines[0].contains(reason), "{restarted}");
+        assert!(tree(name).join("cache/output").is_file(), "{restarted}");
+        assert!(tree(name).join("source").is_file(), "{restarted}");
+        assert!(tree(name).join(".git").is_dir(), "{restarted}");
+    }
 }
 
 #[test]

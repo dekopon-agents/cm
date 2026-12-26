@@ -20,6 +20,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 enum Stage {
     WaitingForCard,
+    /// Deleted, or kept and reported. Either way it is left alone until the loop starts again.
     Finished,
 }
 
@@ -157,6 +158,12 @@ impl Sweep<'_> {
         }
         self.progress.visited.insert((self.step, dir.to_owned()));
         if let Err(error) = self.clear(dir, card, owner).await {
+            // Trying again would log the same failure on every pass. A failed `Delete` may only
+            // have missed the card, and settles its own stage once it has read it.
+            if self.step == Step::Scratch {
+                let stages = &mut self.progress.stages;
+                stages.insert(dir.to_owned(), Stage::Finished);
+            }
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
         }
     }
