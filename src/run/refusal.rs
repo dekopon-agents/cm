@@ -182,6 +182,13 @@ impl Record {
     }
 }
 
+/// Where the workers of a loop with these settings leave it what `kind` names.
+pub(super) fn folder(root: &Path, kind: &str, settings: &Path) -> Result<PathBuf, Error> {
+    let settings = std::path::absolute(settings).map_err(|e| Error::io(settings, e))?;
+    let key = format!("{}\0{}", crate::api::base()?, settings.display());
+    Ok(root.join(kind).join(crate::git::sha256(key.as_bytes())))
+}
+
 pub(super) struct Refusals {
     dir: PathBuf,
     // Never apply an old low reading to a newer refusal.
@@ -192,11 +199,7 @@ pub(super) struct Refusals {
 
 impl Refusals {
     pub(super) fn open(root: &Path, settings: &Path) -> Result<Self, Error> {
-        let settings = std::path::absolute(settings).map_err(|e| Error::io(settings, e))?;
-        let key = crate::git::sha256(
-            format!("{}\0{}", crate::api::base()?, settings.display()).as_bytes(),
-        );
-        let dir = root.join("refusals").join(key);
+        let dir = folder(root, "refusals", settings)?;
         fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
         Ok(Self {
             dir,

@@ -2,6 +2,7 @@
 //! never packets, command lines, report bodies or error messages. Worker
 //! spans retain their original attributes except for runner-owned labels.
 
+mod exports;
 mod relay;
 
 use std::cell::Cell;
@@ -37,6 +38,8 @@ use crate::error::Error;
 use crate::id::Id;
 use crate::setup;
 use crate::spawn::Spec;
+
+pub(crate) use exports::Exported;
 
 const TRACEPARENT_HEADER: &str = "traceparent";
 const TRACESTATE_HEADER: &str = "tracestate";
@@ -356,12 +359,24 @@ impl Target {
         }))
     }
 
-    fn provider(&self) -> Result<SdkTracerProvider, ConfigError> {
+    /// The address as a log may show it: a query can hold a token.
+    fn shown(&self) -> String {
+        let mut shown = self.endpoint.to_string();
+        shown.truncate(shown.find('?').unwrap_or(shown.len()));
+        shown
+    }
+
+    fn provider(&self, reader: &exports::Reader) -> Result<SdkTracerProvider, ConfigError> {
+        let report = exports::Report {
+            address: self.shown(),
+            reader: Arc::clone(reader),
+        };
         // Both SDK builders import OTLP headers from the environment, even with
         // explicit metadata or client defaults. Use the relay's transport for a
         // settings endpoint so that only its file can supply headers.
         if let Source::Settings { .. } = self.source {
-            return relay::settings_exporter(self).map(tracer_provider);
+            return relay::settings_exporter(self)
+                .map(|exporter| tracer_provider(exporter, report));
         }
         let builder = SpanExporter::builder();
         match self.transport {
@@ -392,7 +407,7 @@ impl Target {
                     .build()
             }
         }
-        .map(tracer_provider)
+        .map(|exporter| tracer_provider(exporter, report))
         .map_err(ConfigError::Exporter)
     }
 }
@@ -425,6 +440,7 @@ struct Tracing {
     root: OnceLock<SpanContext>,
     runtime: tokio::runtime::Handle,
     target: Arc<Target>,
+    reader: exports::Reader,
 }
 
 impl Tracing {
@@ -436,6 +452,7 @@ impl Tracing {
             root: OnceLock::new(),
             runtime: self.runtime.clone(),
             target: Arc::clone(&self.target),
+            reader: Arc::clone(&self.reader),
         }
     }
 
@@ -508,7 +525,9 @@ struct Export {
 
 fn tracer_provider(
     exporter: impl opentelemetry_sdk::trace::SpanExporter + 'static,
+    report: exports::Report,
 ) -> SdkTracerProvider {
+    let exporter = exports::Reported { exporter, report };
     SdkTracerProvider::builder()
         .with_resource(
             Resource::builder_empty()
@@ -532,9 +551,10 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
         .enable_all()
         .build()
         .map_err(ConfigError::Runtime)?;
+    let reader = exports::reader(env::var_os(exports::RESULTS));
     let provider = {
         let _runtime = runtime.enter();
-        target.provider()
+        target.provider(&reader)
     };
     let provider = match provider {
         Ok(provider) => provider,
@@ -551,6 +571,7 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
             root: OnceLock::new(),
             runtime: runtime.handle().clone(),
             target: Arc::new(target),
+            reader,
         },
         Export { runtime, provider },
     )))
@@ -589,6 +610,12 @@ pub async fn run<T>(configured: Option<Configured>, future: impl Future<Output =
         Err(error) => crate::run::logging::diagnostic!("cm: OTLP shutdown task: {error}"),
     }
     result
+}
+
+/// Turns this process into a loop that reads how each export ended: its own from what this
+/// returns, its workers' from the files they leave in `dir`. None when it sends no traces.
+pub(crate) fn listen(dir: &Path) -> Option<tokio::sync::mpsc::UnboundedReceiver<Exported>> {
+    exports::listen(&Context::current().get::<Tracing>()?.reader, dir)
 }
 
 pub fn enabled() -> bool {
@@ -1153,7 +1180,8 @@ impl Span {
             .env_remove(ACCOUNT)
             .env_remove(START)
             .env_remove(SETTINGS_ENDPOINT)
-            .env_remove(SETTINGS_HEADERS);
+            .env_remove(SETTINGS_HEADERS)
+            .env_remove(exports::RESULTS);
         // Strip all runner exporter settings even if tracing failed to start.
         let mut configured = enabled() || env::var_os(SETTINGS_ENDPOINT).is_some();
         for (key, _) in env::vars_os() {
@@ -1259,8 +1287,11 @@ impl Span {
     }
 }
 
-pub fn runner_child(command: &mut Spec, account: Option<&str>) {
+pub fn runner_child(command: &mut Spec, account: Option<&str>, launch: &Id, log: &Path) {
     let context = Context::current();
+    if let Some(tracing) = context.get::<Tracing>() {
+        exports::hand_over(&tracing.reader, command, launch, log);
+    }
     if context.get::<TracesDisabled>().is_some() {
         command.env("OTEL_TRACES_EXPORTER", "none");
     } else if let Some(tracing) = context.get::<Tracing>()

@@ -2002,6 +2002,17 @@ bad line without printing values. The loop reads `[telemetry]` at startup and at
 Workers receive the endpoint and file path and read the file again. If it has become
 unusable, the worker reports the error and continues without traces.
 
+When an export of cm's own spans fails, in the loop or in a worker it started, the loop's log
+says so once, by its next pass. When one succeeds after that, it says how many failed:
+
+```text
+cm run: traces don't arrive at https://collector.example/v1/traces: Operation failed: 503 Service Unavailable
+cm run: traces arrive at https://collector.example/v1/traces again, 3 exports failed in between
+```
+
+The address is printed without its query. The loop forgets an outage when it restarts, so it can
+say one again. The spans cm passes on for a harness don't count.
+
 Search `cm.work_card` for a work card across loops. A child keeps its full work
 ID. For example, the build of `parent~child` and its gate `parent~child~review~1`
 both carry `cm.work_card=parent~child`. Each span records the full claimed piece in

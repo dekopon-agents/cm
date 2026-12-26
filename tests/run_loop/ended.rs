@@ -513,3 +513,22 @@ fn a_named_run_gives_back_a_dead_workers_card() {
     // Clearing clones is the standing loop's.
     assert!(tree.join("cache/output").is_file(), "{log}");
 }
+
+/// The first loop sends no traces, so the span the second closes the claim in is its own.
+#[test]
+fn the_loops_own_failed_trace_export_is_logged_by_a_later_pass() {
+    let rig = Rig::new();
+    dies_once(&rig, "");
+    // The card is given back and not offered again.
+    let api = work_desk(&rig);
+    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    fs::write(rig.path("home/refuse-starts"), "409").unwrap();
+    let mut command = exports::to_nowhere(&rig, &api);
+    command.env("OTEL_BSP_SCHEDULE_DELAY", "50");
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/claim-1/release", 1);
+    let passes = requests(&api, "/health").len();
+    calls(&api, "/health", passes + 4);
+    exports::one_outage(&text(&runner.stop()).1);
+    assert_eq!(requests(&api, "/claims").len(), 1);
+}
