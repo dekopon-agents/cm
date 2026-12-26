@@ -34,7 +34,6 @@ use std::time::{Duration, SystemTime};
 
 use tracing::Instrument;
 
-use crate::Ctx;
 use crate::api::{self, types};
 use crate::config::Config;
 use crate::error::Error;
@@ -44,6 +43,7 @@ use crate::plan::{call, with};
 use crate::setup::Stage;
 use crate::telemetry::{self, Launch, Start};
 use crate::work::{self, Held, Report};
+use crate::{Ctx, Out};
 use ship::End;
 
 /// The one script lane 0.1.0 has. It judges ship gates and check gates.
@@ -85,7 +85,8 @@ const COPY: u64 = 24 * 60 * 60;
     override_usage = "cm run --once [OPTIONS]\n       cm run --loop --key <KEY> [--check] [OPTIONS]"
 )]
 pub struct RunArgs {
-    /// One pass, then exit.
+    /// One pass, then exit. With --json, print one JSON object per line on stdout
+    /// for each model lane and each receipt. Status messages go to stderr.
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted.
@@ -576,26 +577,24 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         ..
     } = mode
     {
+        let out = once_status(ctx);
         let ship = lanes.iter().find(|l| same(&l.lane, SHIP));
         let room = ship.is_some_and(|l| l.capacity_left.unwrap_or(0) >= 1)
             && !faulted.iter().any(|fault| same(&fault.lane, SHIP));
         match (no_ship, checkout, &demand, ship) {
             (true, _, _, _) => {}
-            (false, None, _, _) => println!("no --worktree: the pass works no script lane"),
+            (false, None, _, _) => out.line("no --worktree: the pass works no script lane"),
             (false, Some(_), None, _) => {
                 fail("ship", unread(&"the demand could not be read".to_owned()))
             }
-            (false, Some(_), Some(_), Some(lane)) if !lane.claimable.is_empty() && !room => {
-                println!("{SHIP}: no room on the lane");
-            }
-            (false, Some(dir), Some(_), Some(lane)) => {
-                if lane.claimable.is_empty() {
-                    println!("{SHIP}: nothing claimable");
+            (false, Some(dir), Some(_), Some(lane)) if !lane.claimable.is_empty() => {
+                if !room {
+                    out.line(format_args!("{SHIP}: no room on the lane"));
                 } else if let Err(error) = shipped(ctx, epoch, dir, landings).await {
                     fail("ship", error);
                 }
             }
-            (false, Some(_), Some(_), _) => println!("{SHIP}: nothing claimable"),
+            (false, Some(_), Some(_), _) => out.line(format_args!("{SHIP}: nothing claimable")),
         }
     } else {
         // The loop already printed each failed duty and can try again next pass.
@@ -992,6 +991,10 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "run")?, write_copy)?)
 }
 
+fn once_status(ctx: &Ctx) -> Out {
+    if ctx.json { Out::Stderr } else { Out::Stdout }
+}
+
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
 async fn shipped(
     ctx: &Ctx,
@@ -1094,9 +1097,9 @@ async fn claim_ship(
         },
         launch: launch.to_string(),
     };
-    let (start, status) = match start {
-        ShipStart::Once(start) => (Some(start), None),
-        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
+    let (start, status, out) = match start {
+        ShipStart::Once(start) => (Some(start), None, once_status(ctx)),
+        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status), Out::Stdout),
     };
     let trace = telemetry::Claim::new(start);
     let reply = trace
@@ -1120,21 +1123,24 @@ async fn claim_ship(
     let claimed = match reply {
         Ok(types::ClaimReply::Claimed(claimed)) => claimed,
         Ok(types::ClaimReply::Capped(capped)) => {
-            println!(
+            out.line(format_args!(
                 "{SHIP}: only cards at their attempt cap, filed {}",
                 capped.bugs.join(" ")
-            );
+            ));
             return Ok(());
         }
         Err(Error::Refused(types::Problem::Plain(p)))
             if p.code == types::ProblemPlainCode::NothingClaimable =>
         {
-            println!("{SHIP}: nothing claimable");
+            out.line(format_args!("{SHIP}: nothing claimable"));
             return Ok(());
         }
         Err(error) => return Err(error),
     };
-    println!("{SHIP}: claimed {} as launch {launch}", claimed.card);
+    out.line(format_args!(
+        "{SHIP}: claimed {} as launch {launch}",
+        claimed.card
+    ));
     let held = Held::Bare {
         epoch: epoch.clone(),
         lane,

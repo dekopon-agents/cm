@@ -373,6 +373,8 @@ struct Api {
     events: Vec<Value>,
     histories: Vec<(String, Value)>,
     claim: Value,
+    /// Another worker claimed the card after the demand read.
+    claim_taken: bool,
     /// Every note is answered 503.
     notes_fail: bool,
     /// A stall on this card is refused: it is not claimable.
@@ -444,6 +446,7 @@ impl Api {
                 "target": {"repository": "o/r", "branch": "card/demo/card-1"},
                 "judges": {"kind": "pull", "patch": "0".repeat(40), "head": r,
                     "pull": "https://forge.example.invalid/o/r/pull/7"}}),
+            claim_taken: false,
             notes_fail: false,
             unstallable: None,
             unfaultable: None,
@@ -504,6 +507,9 @@ impl Api {
                 200,
                 json!({"lane": "ship", "launch": req.json()["launch"]}).to_string(),
             ),
+            ("POST", "/v1/epochs/demo/lanes/ship/claims") if self.claim_taken => {
+                (409, problem("nothing_claimable", "already taken"))
+            }
             ("POST", "/v1/epochs/demo/lanes/ship/claims") => (200, self.claim.to_string()),
             ("POST", p) if p.ends_with("/notes") && self.notes_fail => {
                 (503, problem("unavailable", "down"))
@@ -3725,6 +3731,140 @@ fn only_the_starts_the_loop_recorded_fault_a_lane() {
     }
 }
 
+fn json_lines(out: &Output) -> Vec<Value> {
+    assert!(out.status.success(), "{:?}", text(out));
+    std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{line:?}: {e}")))
+        .collect()
+}
+
+#[test]
+fn once_json_keeps_counts_and_receipts_in_order_without_a_checkout() {
+    let w = world();
+    for args in [&["--json"][..], &["--json", "--no-ship"]] {
+        let mut api = dead_lane();
+        api.demand = json!({"lanes": [lane("build", &[], Some(2), 0, 3),
+            lane("review", &["card-3"], Some(1), 0, 0), lane("ship", &[CARD], Some(1), 0, 0)]});
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, args);
+        let rows = json_lines(&out);
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert_eq!(rows[0], json!({"lane":"build", "start":0, "cards":[]}));
+        assert_eq!(
+            rows[1],
+            json!({"lane":"review", "start":1, "cards":["card-3"]})
+        );
+        assert_eq!(
+            rows[2]["receipt"],
+            json!({"kind":"filed", "bug":"bug-fault"})
+        );
+        // Both review and ship have a stalled card.
+        for row in &rows[3..5] {
+            assert_eq!(row["receipt"], json!({"kind":"filed", "bug":"bug-stall"}));
+        }
+        assert_eq!(rows[5]["copy"], "copy-1");
+        assert!(rows[5]["at"].is_u64());
+        let status = "no --worktree: the pass works no script lane";
+        assert_eq!(text(&out).1.contains(status), !args.contains(&"--no-ship"));
+        assert!(posted(&standin, "/lanes/ship/starts").is_empty());
+        assert!(posted(&standin, "/lanes/ship/claims").is_empty());
+    }
+}
+
+#[test]
+fn once_json_sends_idle_and_full_ship_status_to_stderr() {
+    let w = world();
+    for (ship, status) in [
+        (
+            Some(lane("ship", &[], Some(1), 0, 0)),
+            "ship: nothing claimable",
+        ),
+        (None, "ship: nothing claimable"),
+        (
+            Some(lane("ship", &[CARD], Some(0), 0, 0)),
+            "ship: no room on the lane",
+        ),
+    ] {
+        let mut lanes = vec![lane("build", &["c1"], Some(1), 0, 0)];
+        lanes.extend(ship);
+        let (standin, _) = serve(Api::plain(json!({"lanes": lanes})), &w.path("tokens"));
+        let checkout = w.checkout.to_str().unwrap();
+        let out = run(&w, &standin.url, &["--json", "--worktree", checkout]);
+        assert_eq!(
+            json_lines(&out),
+            [json!({"lane":"build", "start":1, "cards":["c1"]})]
+        );
+        assert!(text(&out).1.contains(status), "{:?}", text(&out));
+        let plain = run(&w, &standin.url, &["--worktree", checkout]);
+        assert!(plain.status.success(), "{:?}", text(&plain));
+        assert!(text(&plain).0.contains(status), "{:?}", text(&plain));
+        assert!(posted(&standin, "/lanes/ship/starts").is_empty());
+    }
+}
+
+#[test]
+fn once_json_leaves_stdout_empty_after_a_capped_or_lost_claim() {
+    let w = world();
+    for (taken, status) in [
+        (false, "ship: only cards at their attempt cap, filed bug-1"),
+        (true, "ship: nothing claimable"),
+    ] {
+        let s = ship_args(
+            &w,
+            &[],
+            &[],
+            |api| {
+                api.claim_taken = taken;
+                api.claim = json!({"kind":"capped", "repeated":false, "bugs":["bug-1"]});
+            },
+            &["--json"],
+        );
+        assert!(json_lines(&s.out).is_empty());
+        assert!(s.said().1.contains(status), "{:?}", s.said());
+        assert!(s.requests.iter().any(|r| r.path.ends_with("/claims")));
+        assert!(s.report.0.is_empty());
+    }
+}
+
+#[test]
+fn once_json_keeps_the_ship_receipt_after_the_copy() {
+    let w = world();
+    let s = ship_args(
+        &w,
+        &[],
+        &calls(&arms(&w, 0)),
+        |api| {
+            api.demand = json!({"lanes": [lane("build", &["c1"], Some(1), 0, 0),
+                lane("ship", &[CARD], Some(1), 0, 0)]});
+            api.copy_age = None;
+        },
+        &["--json"],
+    );
+    s.accepted(&w.merge);
+    let rows = json_lines(&s.out);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0], json!({"lane":"build", "start":1, "cards":["c1"]}));
+    assert_eq!(rows[1]["copy"], "copy-1");
+    assert_eq!(
+        rows[2]["receipt"],
+        json!({"kind":"judged", "card":CARD, "verdict":"accept"})
+    );
+    let claim = s
+        .requests
+        .iter()
+        .find(|r| r.path.ends_with("/claims"))
+        .unwrap()
+        .json();
+    let launch = claim["launch"].as_str().unwrap();
+    assert!(
+        s.said()
+            .1
+            .contains(&format!("ship: claimed {CARD} as launch {launch}"))
+    );
+}
+
 #[test]
 fn with_no_ship_every_other_duty_runs_and_no_script_card_is_claimed() {
     let w = world();
@@ -4118,6 +4258,24 @@ fn a_refusal_for_the_epoch_fails_the_duty_and_one_for_a_card_does_not() {
         .map(|s| s["card"].clone())
         .collect();
     assert_eq!(cards, [json!("held")]);
+}
+
+#[test]
+fn once_json_and_spend_attempts_help_describe_their_formats() {
+    for (args, format) in [
+        (&["run", "--help"][..], "one JSON object per line"),
+        (&["spend", "attempts", "--help"][..], "JSON array"),
+    ] {
+        let out = cm_command().args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let help = text(&out)
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(help.contains(format), "{help}");
+        assert!(help.contains("--json Print results as JSON"), "{help}");
+    }
 }
 
 #[test]
