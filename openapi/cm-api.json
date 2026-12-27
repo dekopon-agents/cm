@@ -56,6 +56,13 @@
         ],
         "type": "string"
       },
+      "AgainWord": {
+        "enum": [
+          "every-round",
+          "if-it-refused"
+        ],
+        "type": "string"
+      },
       "BandWord": {
         "enum": [
           "gate",
@@ -3403,8 +3410,11 @@
       },
       "GateRow": {
         "additionalProperties": false,
-        "description": "A gate and the lane that judges it.",
+        "description": "A gate and the lane that judges it. Reviews default to `every-round`.\nSet `again` to `if-it-refused` to keep an accept across changed submissions\nuntil a refusal, re-pin or move. At least one review must read the final\nchange. Omit `again` on scripts and on the merge lane.",
         "properties": {
+          "again": {
+            "$ref": "#/components/schemas/AgainWord"
+          },
           "lane": {
             "type": "string"
           },
@@ -6148,7 +6158,7 @@
             "$ref": "#/components/schemas/ReadView_ReadResult"
           }
         ],
-        "description": "What a submission's gates read: an accept counts only for the same.",
+        "description": "What a submission's gates read.",
         "discriminator": {
           "mapping": {
             "adoption": "#/components/schemas/ReadView_ReadAdoption",
@@ -7429,6 +7439,13 @@
             "description": "For an outside clear, send this with lineage, generation and submissions\nfrom this same read. Sent only when marked and the ship gate is idle.",
             "format": "uint64",
             "type": "integer"
+          },
+          "skipped_reviews": {
+            "description": "Earlier accepts used in completed review stages, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/SkippedReviewView"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -7940,6 +7957,30 @@
           "commit"
         ],
         "title": "SelectorBody_ByTemplate",
+        "type": "object"
+      },
+      "SkippedReviewView": {
+        "additionalProperties": false,
+        "description": "The gate was not asked again on `submission`. Its accept of submission\n`accepted` counted instead.",
+        "properties": {
+          "accepted": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "gate": {
+            "type": "string"
+          },
+          "submission": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gate",
+          "submission",
+          "accepted"
+        ],
+        "title": "SkippedReviewView",
         "type": "object"
       },
       "StallBody": {
@@ -8983,7 +9024,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.4.10"
   },
   "openapi": "3.0.0",
   "paths": {
