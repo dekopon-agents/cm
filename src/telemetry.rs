@@ -1176,36 +1176,11 @@ impl Span {
         args: &[String],
         launch: Launch<'_>,
     ) -> Option<relay::Relay> {
-        command
-            .env_remove(ACCOUNT)
-            .env_remove(START)
-            .env_remove(SETTINGS_ENDPOINT)
-            .env_remove(SETTINGS_HEADERS)
-            .env_remove(exports::RESULTS);
-        // Strip all runner exporter settings even if tracing failed to start.
-        let mut configured = enabled() || env::var_os(SETTINGS_ENDPOINT).is_some();
-        for (key, _) in env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"OTEL_") {
-                configured = true;
-                if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_") {
-                    command.env_remove(key);
-                }
-            }
-        }
-        if !configured {
+        if !strip_exporters(command) {
             command.args(args);
             return None;
         }
-        command.env_remove("OTEL_TRACES_EXPORTER");
-        command
-            .env("OTEL_LOGS_EXPORTER", "none")
-            .env("OTEL_METRICS_EXPORTER", "none")
-            .env("OTEL_LOG_USER_PROMPTS", "0")
-            .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
-            .env("OTEL_LOG_TOOL_DETAILS", "0")
-            .env("OTEL_LOG_TOOL_CONTENT", "0")
-            .env("OTEL_LOG_RAW_API_BODIES", "0")
-            .env("ENABLE_BETA_TRACING_DETAILED", "0");
+        disable_content_logging(command);
         let codex = launch.account.or(executable) == Some("codex");
         let claude = launch.claude(executable);
         // Codex accepts options even after the stdin prompt (`-`). Read and
@@ -1285,6 +1260,41 @@ impl Span {
         command.args(prompt);
         relay
     }
+}
+
+/// Remove the parent's export destinations and credentials even when its
+/// telemetry failed to start. Return whether a harness needs overrides.
+fn strip_exporters(command: &mut Spec) -> bool {
+    command
+        .env_remove(ACCOUNT)
+        .env_remove(START)
+        .env_remove(SETTINGS_ENDPOINT)
+        .env_remove(SETTINGS_HEADERS)
+        .env_remove(exports::RESULTS);
+    // Strip all runner exporter settings even if tracing failed to start.
+    let mut configured = enabled() || env::var_os(SETTINGS_ENDPOINT).is_some();
+    for (key, _) in env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"OTEL_") {
+            configured = true;
+            if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_") {
+                command.env_remove(key);
+            }
+        }
+    }
+    configured
+}
+
+pub(crate) fn disable_content_logging(command: &mut Spec) {
+    command.env_remove("OTEL_TRACES_EXPORTER");
+    command
+        .env("OTEL_LOGS_EXPORTER", "none")
+        .env("OTEL_METRICS_EXPORTER", "none")
+        .env("OTEL_LOG_USER_PROMPTS", "0")
+        .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
+        .env("OTEL_LOG_TOOL_DETAILS", "0")
+        .env("OTEL_LOG_TOOL_CONTENT", "0")
+        .env("OTEL_LOG_RAW_API_BODIES", "0")
+        .env("ENABLE_BETA_TRACING_DETAILED", "0");
 }
 
 pub fn runner_child(command: &mut Spec, account: Option<&str>, launch: &Id, log: &Path) {

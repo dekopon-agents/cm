@@ -52,10 +52,17 @@ impl Mode<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BaseEnv {
+    Inherit,
+    Empty,
+}
+
 #[derive(Clone)]
 pub(crate) struct Spec {
     program: OsString,
     args: Vec<OsString>,
+    base: BaseEnv,
     env: Vec<(OsString, Option<OsString>)>,
     dir: Option<PathBuf>,
 }
@@ -66,9 +73,14 @@ pub(crate) struct Spec {
 )]
 impl Spec {
     pub(crate) fn new(program: impl Into<OsString>) -> Self {
+        Self::with_env(program, BaseEnv::Inherit)
+    }
+
+    pub(crate) fn with_env(program: impl Into<OsString>, base: BaseEnv) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),
+            base,
             env: Vec::new(),
             dir: None,
         }
@@ -111,6 +123,9 @@ impl Spec {
         command.args(&self.args);
         if let Some(dir) = &self.dir {
             command.current_dir(dir);
+        }
+        if matches!(self.base, BaseEnv::Empty) {
+            command.env_clear();
         }
         for (key, value) in &self.env {
             match value {
@@ -175,6 +190,26 @@ impl Spec {
         Ok(spawn_detached(command)?.id())
     }
 
+    /// A long-lived interactive program. Keep stdin open even with no caller's tty.
+    /// The group watcher also owns cleanup if cm itself is killed.
+    pub(crate) fn terminal(&self) -> io::Result<Terminal> {
+        let (master, slave) = terminal_pair()?;
+        let (watch, group) = Watcher::start(self.base)?;
+        let mut command = self.command();
+        command
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave);
+        watch.arm(&mut command, group)?;
+        let child = command.spawn()?;
+        Ok(Terminal {
+            master,
+            child,
+            watch,
+            group,
+        })
+    }
+
     /// With a `run`, what the command leaves running in any group ends when it does.
     pub(crate) fn supervised(
         &mut self,
@@ -182,8 +217,8 @@ impl Spec {
         run: Option<leftovers::Run>,
         authorize: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Supervised, Error> {
-        let (watch, group) =
-            Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
+        let (watch, group) = Watcher::start(self.base)
+            .map_err(|cause| tool_error("the process group's watcher", cause))?;
         if let Some(run) = &run {
             run.mark(self);
         }
@@ -280,6 +315,79 @@ done
 exit 1
 "#;
 
+pub(crate) struct Terminal {
+    master: File,
+    child: Child,
+    watch: Watcher,
+    group: ProcessGroup,
+}
+
+impl Terminal {
+    pub(crate) fn drain(&mut self, mut observe: impl FnMut(&[u8])) -> io::Result<()> {
+        let mut bytes = [0; 8192];
+        // Give the supervisor a turn even if output never stops.
+        for _ in 0..64 {
+            match self.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => observe(&bytes[..n]),
+                Err(e) if pending(&e) || e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        self.group.reach(Signal::Term).map(drop)
+    }
+
+    /// Keep the group reserved until the last live process is gone.
+    pub(crate) fn finish(&mut self, force: bool) -> io::Result<Option<ExitStatus>> {
+        if !force && peek(&self.child)?.is_none() {
+            return Ok(None);
+        }
+        self.watch.shutdown()?;
+        reap_before(&mut self.child, Instant::now() + REAP).map(Some)
+    }
+}
+
+#[allow(
+    unsafe_code,
+    reason = "open a pseudo-terminal for an interactive child"
+)]
+fn terminal_pair() -> io::Result<(File, File)> {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 48,
+        ws_col: 180,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two distinct owned descriptors on success. No
+    // name or termios buffer is requested. Only stdio duplicates survive exec.
+    unsafe {
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        ) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let pair = (File::from_raw_fd(master), File::from_raw_fd(slave));
+        for fd in [master, slave] {
+            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        nonblocking(pair.0.as_fd())?;
+        Ok(pair)
+    }
+}
+
 struct Watcher {
     child: Child,
     // cm owns the leader, so the PGID stays reserved if the watcher dies.
@@ -291,8 +399,8 @@ impl Watcher {
         clippy::disallowed_methods,
         reason = "start the group leader and watcher"
     )]
-    fn start() -> io::Result<(Self, ProcessGroup)> {
-        let mut leader = Spec::new("/bin/cat")
+    fn start(base: BaseEnv) -> io::Result<(Self, ProcessGroup)> {
+        let mut leader = Spec::with_env("/bin/cat", base)
             .command()
             .process_group(0)
             .stdin(Stdio::piped())
@@ -304,7 +412,7 @@ impl Watcher {
             .take()
             .ok_or(io::ErrorKind::BrokenPipe.into())
             .and_then(|hold| {
-                Spec::new("/bin/sh")
+                Spec::with_env("/bin/sh", base)
                     .args(["-c", WATCH_GROUP, "group-watcher"])
                     .arg(group.0.to_string())
                     .env("LC_ALL", "C")

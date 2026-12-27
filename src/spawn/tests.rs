@@ -621,7 +621,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
 
 #[test]
 fn a_failed_harness_start_reaps_the_watcher_and_leader() {
-    let (mut watch, group) = Watcher::start().unwrap();
+    let (mut watch, group) = Watcher::start(BaseEnv::Inherit).unwrap();
     let watcher = watch.child.id().to_string();
     let mut command = Spec::new("/no-such-harness").command();
     watch.arm(&mut command, group).unwrap();
@@ -659,7 +659,7 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
     const TEST: &str = "spawn::tests::cm_killed_before_authorization_cannot_start_the_harness";
     const MARKER: &str = "CM_TEST_HARNESS_MARKER";
     if let Some(marker) = std::env::var_os(MARKER) {
-        let (watch, group) = Watcher::start().unwrap();
+        let (watch, group) = Watcher::start(BaseEnv::Inherit).unwrap();
         let mut command = shell("echo ran > \"$1\"")
             .args([OsString::from("sh"), marker])
             .command();

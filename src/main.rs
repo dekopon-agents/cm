@@ -98,7 +98,7 @@ A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
 the lane for a work command, --as for `cm card note` (default plan, admin with --answer), and otherwise \
 the scope \
-(plan, run, read, admin, adjudicate, label).\n\n\
+(plan, run, read, operate, admin, adjudicate, label).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -140,6 +140,12 @@ enum Command {
     /// Subscription accounts, their order, usage and reserves.
     #[command(subcommand, after_help = quota::EXAMPLE)]
     Quota(quota::Command),
+    /// Run or control an independent Claude Remote Control chat. Messages spend subscription usage.
+    #[command(
+        subcommand,
+        after_help = "Example: cm operator start desk --profile blue"
+    )]
+    Operator(run::operator::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -1118,6 +1124,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::ChatCases { file } => return chat_cases::run(&ctx, &file),
+        Command::Operator(command) => run::operator::run(&ctx, command).await,
         Command::Quota(command) => quota::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,

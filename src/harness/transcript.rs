@@ -15,6 +15,20 @@ use super::stream::{At, Block, Content, Told};
 use crate::spend::Counts;
 use crate::{Error, Id};
 
+pub(crate) fn project(worktree: &Path, config: &Path) -> io::Result<PathBuf> {
+    // Claude names the folder after the real path of the one it runs in.
+    let real = worktree.canonicalize()?;
+    let mut folder = String::new();
+    for c in real.to_string_lossy().chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() => folder.push(c),
+            c => folder.extend(std::iter::repeat_n('-', c.len_utf16())),
+        }
+    }
+    // A relative config directory is Claude's, so it starts from the worktree.
+    Ok(worktree.join(config).join("projects").join(folder))
+}
+
 /// The model Claude Code names on a reply it wrote itself, which no model was asked for.
 pub(super) const SYNTHETIC: &str = "<synthetic>";
 

@@ -204,10 +204,24 @@ impl Logins {
     fn clean_since(&self, name: &str, at: SystemTime) -> bool {
         self.clean.get(name).is_some_and(|taken| *taken > at)
     }
+}
 
-    pub(super) fn report(&self, name: &str, at: SystemTime) -> bool {
-        !old_enough(at) || !self.clean_since(name, at)
-    }
+// Report a refusal for at least thirty minutes and until a later clean reading.
+pub(super) fn refused_at(
+    account: &str,
+    latest: Option<SystemTime>,
+    clean: Option<SystemTime>,
+) -> Option<u64> {
+    latest
+        .filter(|at| !old_enough(*at) || clean.is_none_or(|taken| taken <= *at))
+        .map(|at| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .inspect_err(
+                    |error| tracing::debug!(%account, %error, "refusal predates Unix epoch"),
+                )
+                .unwrap_or_default()
+                .as_secs()
+        })
 }
 
 pub(super) struct Refusals {

@@ -358,17 +358,8 @@ impl Session<'_> {
                 .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
                 .ok_or(Unseen::ConfigDir)?,
         };
-        // Claude names the folder after the real path of the one it runs in.
-        let real = self.worktree.canonicalize().map_err(Unseen::Worktree)?;
-        let mut folder = String::new();
-        for c in real.to_string_lossy().chars() {
-            match c {
-                c if c.is_ascii_alphanumeric() => folder.push(c),
-                c => folder.extend(std::iter::repeat_n('-', c.len_utf16())),
-            }
-        }
-        // A relative config directory is Claude's, so it starts from the worktree.
-        let folder = self.worktree.join(config).join("projects").join(folder);
+        let folder =
+            super::transcript::project(self.worktree, &config).map_err(Unseen::Worktree)?;
         let session = match self.id {
             Some(id) if id.contains('/') => return Err(Unseen::SessionName),
             Some(id) => folder.join(format!("{id}.jsonl")),

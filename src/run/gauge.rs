@@ -195,8 +195,7 @@ impl fmt::Display for Failure {
     }
 }
 
-fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
-    let mut command = Spec::new("codexbar");
+fn read(mut command: Spec, profile_dir: Option<&Path>) -> Result<Reading, Failure> {
     let args: &[_] = match profile_dir {
         None => {
             command.env_remove("CLAUDE_CONFIG_DIR");
@@ -253,7 +252,11 @@ pub(super) fn retry(dir: Option<&Path>, first: Failure) -> Result<QuotaSample, B
 }
 
 pub(super) fn sample(dir: Option<&Path>) -> Result<QuotaSample, Failure> {
-    let reading = read(dir)?;
+    sample_with(Spec::new("codexbar"), dir)
+}
+
+pub(super) fn sample_with(command: Spec, dir: Option<&Path>) -> Result<QuotaSample, Failure> {
+    let reading = read(command, dir)?;
     let windows = [
         reading.five_hour.map(|u| u.window("five_hour")),
         reading.weekly.map(|u| u.window("weekly")),

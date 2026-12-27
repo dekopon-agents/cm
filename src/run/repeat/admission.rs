@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::id::Id;
 use crate::plan::{call, with};
 use crate::run::login::{Sample, Status, hostname};
-use crate::run::refusal::{SignOut, Snapshot, folder};
+use crate::run::refusal::{SignOut, Snapshot, folder, refused_at};
 use crate::run::wait::{Notices, Read};
 use crate::tokens;
 
@@ -35,6 +35,15 @@ impl Provider {
         match self {
             Self::Codex => "openai-chatgpt-subscription",
             Self::Claude => "anthropic-subscription",
+        }
+    }
+
+    pub(in crate::run) fn request(self, logins: Vec<QuotaLogin>) -> QuotaAdmitBody {
+        static MACHINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(hostname);
+        QuotaAdmitBody {
+            provider: self.name().into(),
+            machine: MACHINE.clone(),
+            logins,
         }
     }
 
@@ -304,14 +313,11 @@ async fn ask(
                 .get(&account)
                 .filter(|_| !signed_out)
                 .map(|sample| sample.reading.clone());
-            let refused_at = latest(&account)
-                .filter(|at| history.report(&account, *at))
-                .map(|at| {
-                    at.duration_since(SystemTime::UNIX_EPOCH)
-                        .inspect_err(|error| tracing::debug!(%account, %error, "refusal predates Unix epoch"))
-                        .unwrap_or_default()
-                        .as_secs()
-                });
+            let refused_at = refused_at(
+                &account,
+                latest(&account),
+                history.clean.get(&account).copied(),
+            );
             QuotaLogin {
                 account,
                 signed_out,
@@ -320,12 +326,7 @@ async fn ask(
             }
         })
         .collect();
-    static MACHINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(hostname);
-    let body = QuotaAdmitBody {
-        provider: provider.name().into(),
-        machine: MACHINE.clone(),
-        logins,
-    };
+    let body = provider.request(logins);
     let answer = call!(with(epoch, "read")?, admit_quota, epoch.as_str(), &body)?;
     if matches!(answer.permission, AdmitWord::Hold) {
         let ceiling = !answer.candidates.is_empty()

@@ -6,6 +6,7 @@ mod gauge;
 mod history;
 pub(crate) mod logging;
 mod login;
+pub(crate) mod operator;
 mod refusal;
 mod release;
 mod repeat;

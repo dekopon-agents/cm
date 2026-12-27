@@ -547,6 +547,102 @@ cm never retries a send. Check Slack before repeating an unconfirmed one.
 The exit code is 0 if all cases pass, 1 if any fail, or 2 for a setup or
 identity error.
 
+## A Claude operator
+
+For a chat you can use while restarting the runner, run `cm operator run` as a separate
+service on the machine that stays awake. Use the same local settings file as `cm run --loop`.
+Here is one operator with two choices, in default order.
+
+```toml
+[operator.desk]
+directory = "/srv/desk"
+instructions = "/srv/desk/operator.md"
+permission_mode = "plan"
+model = "sonnet"
+effort = "high"
+profiles = [
+  { label = "blue", config_dir = "/srv/logins/desk-blue", account = "claude:first" },
+  { label = "gold", config_dir = "/srv/logins/desk-gold", account = "claude:second" },
+]
+```
+
+Use absolute paths and keep login data and instruction text out of TOML. Each
+`config_dir` holds a Claude subscription login. Give `account` the same name the loop
+uses for that subscription, even with separate login folders. Claude and `codexbar`
+inherit only `HOME` and `PATH` from the service. cm sets `CLAUDE_CONFIG_DIR` for the
+selected profile and disables content logging.
+
+Before each launch cm checks `claude auth status`, reads the selected login's
+`codexbar` gauge and asks the quota API about that account alone. Set its
+[reserves with `cm quota set`](#subscription-accounts-and-their-reserves).
+Use the same epoch, API address, state directory and settings path as the loop so
+the service sees its saved account holds. Restart the service for changes to the
+operator table. An unread gauge, a hold or missing permission prevents launch.
+At `weekly_limit`, check
+the reported reset if available, wait or pick another profile yourself. The labels show
+what's configured and carry no promise of remaining capacity. Messages use the chosen
+subscription. The service declines paid push-through. While held, it checks usage once
+a minute and still polls for instructions every 15 seconds. Launch readings disappear
+after a minute or at their reset, whichever comes first.
+
+```sh
+cm operator run --settings settings.toml
+```
+
+The service uses a run token. From another shell, use a read token for list and log, and
+an operate token for changes (`cm token mint --key signing.pem --scope operate --for 1h`).
+Start also uses read to check for a link.
+
+```sh
+cm operator list
+cm operator start desk
+cm operator restart desk
+cm operator fresh desk
+cm operator restart desk --profile gold
+cm operator log desk
+cm operator stop desk
+```
+
+The service reports its profiles even before the first start. It polls every 15 seconds
+and keeps the last instructions and chat through an API outage. List shows wanted and
+observed state separately. After two minutes of silence the API omits the observation.
+A successful request only establishes what the service should do. Start leaves a running
+chat alone and waits up to 25 seconds for a link. Check `cm operator list` again if
+Remote Control is pending. Open the link in the signed-in browser or phone. For a login
+or first approval prompt, the service prints the command to run locally for that folder.
+Log shows up to 50 supervisor events. Claude's terminal and chat stay private.
+
+Restart and start after stop use Claude's saved session ID. Until Claude writes the first
+message, cm reuses the reserved ID with the instructions file. It checks the session
+file's size without opening it. Once cm sees a saved chat it only asks Claude to resume
+that chat, even if the file disappears. Fresh and changes of profile use a new ID and
+the instructions file. Start, restart and fresh accept `--profile`. Keep the
+`.cm-operators` folder next to the settings file across service restarts. It holds a lock,
+the last request, applied counters, local session ID and retry state for each name.
+Run one service for a given name. After an unexpected exit cm backs off and retries the
+same chat up to five times in an hour. Check log before requesting a restart. If Claude
+cannot resume that chat, only request fresh if you want to start over. On stop, look for
+`stopping` in log. Claude gets up to 30 seconds to exit and cm cleans up its process group
+before reporting stopped.
+
+### Remote Control verification
+
+A Linux terminal probe with Claude Code 2.1.358 and an empty configuration reached the
+theme chooser and then the login chooser. `claude auth status` reported `loggedIn: false`.
+In a separate empty profile with onboarding marked complete, Claude asked
+`Trust this folder?`. After trust and before any message, no session file appeared.
+Reusing `--session-id` reached the `Not logged in · run /login` footer. Using
+`--resume` reported `No conversation found with session ID`. Neither probe produced
+a link. cm looks for the linked `/rc` indicator
+described in the [Remote Control guide](https://code.claude.com/docs/en/remote-control).
+A process, terminal activity, a plain URL and a resume ID cannot establish connectivity.
+After linking, cm confirms sign-out with `claude auth status` and only accepts activity
+and context fields on the linked status row. The terminal signals after login have
+only been exercised with a stand-in. With a provisioned login, check first approval
+and the actual indicator, send a message through
+the reported link, disconnect and reconnect, and confirm the same history and a new reply
+on the phone after a long stop and resume.
+
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
