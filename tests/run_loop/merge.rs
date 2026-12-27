@@ -325,6 +325,7 @@ fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() 
         2,
         r#"
 set -eu
+cmp - .cm/packet.md
 test "$(git rev-parse HEAD)" = "$PREVIOUS"
 test "$(git rev-parse HEAD^1)" = "$ACCEPTED"
 printf 'reworked resolution\n' > source
@@ -485,6 +486,7 @@ fn merge_attempts_in_a_shared_root_do_not_make_build_recovery_ambiguous() {
         r#"
 set -eu
 test "$(cat pending)" = kept
+grep -F 'Start from the findings.' >/dev/null
 printf '{"ask":"recovered"}' > .cm/result.json
 "#,
         &[],

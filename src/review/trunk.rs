@@ -1,4 +1,4 @@
-//! The reviewer's diff and whole, line-numbered files from the head tree.
+//! The diff and whole, line-numbered files from the head tree.
 //! Read blobs by object id so neither a symlink nor a checkout filter changes the input.
 
 use std::collections::BTreeSet;
@@ -124,6 +124,24 @@ pub(crate) fn build(
     previous: Option<&Oid>,
     cap: usize,
 ) -> Result<String, Error> {
+    render(dir, base, head, previous, cap, USE)
+}
+
+pub(crate) fn for_builder(dir: &Path, base: &Oid, head: &Oid) -> Result<String, Error> {
+    let intro = format!(
+        "This is the change as it stands at pull request head `{head}`. Start from the findings. Read other files several at a time in one tool call."
+    );
+    render(dir, base, head, None, CAP, &intro)
+}
+
+fn render(
+    dir: &Path,
+    base: &Oid,
+    head: &Oid,
+    previous: Option<&Oid>,
+    cap: usize,
+    intro: &str,
+) -> Result<String, Error> {
     let whole = format!("{base}...{head}");
     let spec = previous.map_or_else(|| whole.clone(), |prev| format!("{prev}..{head}"));
     let bytes = diff(dir, &spec, &[])?;
@@ -142,7 +160,7 @@ pub(crate) fn build(
     }
     let patch = std::str::from_utf8(&bytes).map_err(|e| Refusal::Encoding("diff", e))?;
     let mut out = format!(
-        "{USE}\n\n## Trunk\n\nRaw source at `{head}`. The round's diff, then whole files touched by `{whole}`, line-numbered at the head.\n\n"
+        "{intro}\n\n## Trunk\n\nRaw source at `{head}`. The round's diff, then whole files touched by `{whole}`, line-numbered at the head.\n\n"
     );
     out.push_str(&block(
         &format!("Diff: `git diff {spec}` ({} B)", bytes.len()),

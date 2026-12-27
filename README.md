@@ -421,11 +421,16 @@ profile, cm refuses the launch. Other programs run without a gauge check.
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
 
-Harnesses read the packet from stdin. For a review of a pull request, cm adds the change
-after it: the diff against `origin/main` as fetched for the claim, then the touched files at
-the head, whole and line-numbered, under the 120,000-byte limit `cm review` has. If cm cannot
-build that text, for example because the diff alone is over the limit, the review runs on the
-packet alone and one line on stderr says why. `.cm/packet.md` never holds the addition.
+Harnesses read the packet from stdin. For a pull request review, cm appends the change
+at the head under review. From the second claim on, a builder with an open pull request
+also gets the change, at the commit the forge reports even if the checkout has local commits.
+First builds, direct work and merges are unchanged.
+
+The diff against `origin/main` as fetched for the claim comes first, then whole,
+line-numbered files at the named head. Under the same 120,000-byte limit as `cm review`,
+cm lists any files it left out. If cm cannot build that text, for example because the
+diff alone is over the limit, the harness runs on the packet alone and one line on
+stderr says why. `.cm/packet.md` never holds the addition.
 
 For a `codex exec` command without an explicit last-message option, cm sets
 `--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
