@@ -252,7 +252,11 @@ pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
     }
     Ok(Lanes {
         recipes,
-        body: LanesBody { lanes },
+        body: LanesBody {
+            lanes,
+            // Only apply has a published commit to take the reason from.
+            reason: None,
+        },
     })
 }
 

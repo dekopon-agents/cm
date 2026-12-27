@@ -69,13 +69,14 @@ shows the same digits once the API holds the login.
 ## Subscription accounts and their reserves
 
 The API keeps each subscription's usage, and a reserve for each usage window: the percent kept
-back from cm's own work. Register an account, or change a registered one's reserves, with the
-admin token:
+back from cm's own work. Use the admin token to register an account with `cm quota account add`
+and change its place or reserves with `cm quota set`.
 
 ```sh
 cm quota account add claude:example --provider anthropic-subscription \
   --reserve five-hour=5 --reserve weekly=20 --reason "keep a fifth of the week"
 cm quota account add codex --provider openai-chatgpt-subscription --reason "a new subscription"
+cm quota set claude:example --first --until reset --reason "finish the batch"
 ```
 
 `--reserve` takes `five-hour` or `weekly`, each at most once, and a percent from 0 to 100. A window
@@ -83,15 +84,29 @@ you don't name keeps its reserve. A new account starts with 0 for five hours, an
 with 10 (Claude) or 5 (Codex). These are the API's reserves: `[reserve]` in the runner's settings
 is separate, and neither changes the other.
 
-With the read token, `cm quota account list` shows each account's login state, its two reserves,
-and its latest reading with that reading's age. It asks no vendor for a new one:
+`--first`, `--last` and reserves stand until changed unless you give `--until` or `--past-full`.
+Use `--until reset` for the weekly reset or give an RFC 3339 time. A new temporary setting
+replaces the previous one. Use `--until now` alone with the account and reason to end it.
+`--past-full` can spend money beyond the subscription and requires the owner's word for that
+login. It expires with any accompanying changes at the weekly reset by default. It never lifts
+the five-hour limit.
+
+To keep a login idle, set `--reserve five-hour=100 --reserve weekly=100`. Each reserve applies
+only when its window is reported. Check that both are in force and no `--past-full` is active
+with `cm quota account list`, since temporary settings can override standing reserves.
+
+With the read token, `cm quota account list` shows accounts in API order, including each one's
+place within its provider, effective reserves, temporary setting, signed-out machines and latest
+reading. It asks no vendor for a new one.
 
 ```
-claude:example (anthropic-subscription): login live; reserve five-hour 5%, weekly 20%
+claude:example (anthropic-subscription): login live; place 1; reserve five-hour 5%, weekly 20%
+  temporary until 2026-01-07T09:00:00Z; first; past-full off; finish the batch
   read 3m ago, at 2026-01-02 03:04 UTC
   five-hour 12.5% used, resets 2026-01-02 06:00 UTC
   weekly 40% used, resets 2026-01-07 09:00 UTC
-codex (openai-chatgpt-subscription): login vault_unreachable (pending); reserve five-hour 0%, weekly 5%
+codex (openai-chatgpt-subscription): login vault_unreachable (pending); place 1; reserve five-hour 0%, weekly 5%
+  no temporary setting
   no usage reading
 ```
 
@@ -258,8 +273,13 @@ cm --epoch demo epoch apply epochs/demo.toml
 ```
 
 cm reads the table at `HEAD` and sends nothing unless `origin/main` holds the same table now, so
-an old checkout can't drop a lane added since. Before it sends the table to a running epoch, it
-prints each lane the table adds or drops on standard error:
+an old checkout can't drop a lane added since. Write why the table changes in the commit subject.
+The API requires a reason to start or change a table. cm uses the subject and full ID of the
+published commit that last changed that file, or just the ID if the subject is empty. Later
+commits to other files leave the reason unchanged. Each changed table costs one snapshot.
+
+Before it sends the table to a running epoch, cm prints each lane the table adds or drops on
+standard error:
 
 ```text
 cm: the table adds lane lane-c
@@ -1538,6 +1558,11 @@ its own pins name, and runs the same live check on the rollback's merge commit. 
 deploy carried config, both dispatches have `revert` set to its merge commit, and nobody is waited
 for, whatever files that changes. It opens nothing:
 
+- when a successful `open` found no open pull request and the loop discovered an earlier merge.
+  The newest pull request on the branch must have merged, and both its merge commit and current
+  `main` must hold the release's pins, including the image digest. The loop checks that merge live
+  and checks the pins on `main` again before reporting success. If a check fails, the loop reports
+  the failure and leaves the deployment in place.
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
 - when `store_schema` is set and the two releases declare different schemas in that file in the

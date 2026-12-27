@@ -427,8 +427,10 @@ fn turn_open(rig: &Rig) -> bool {
     let kept: Value = serde_json::from_slice(&kept).unwrap();
     kept["releases"].as_object().is_some_and(|releases| {
         releases.values().any(|release| {
-            let asked = &release["flight"]["stage"]["live"]["asked"];
-            asked["once"].is_object() || asked["again"].is_object()
+            ["live", "earlier"].iter().any(|stage| {
+                let asked = &release["flight"]["stage"][*stage]["asked"];
+                asked["once"].is_object() || asked["again"].is_object()
+            })
         })
     })
 }
