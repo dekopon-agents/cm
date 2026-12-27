@@ -36,6 +36,8 @@ pub(crate) struct Header {
     pub(crate) follows: Option<Id>,
     pub(crate) replaces: Option<Vec<Id>>,
     #[serde(default)]
+    pub(crate) relies_on: Vec<String>,
+    #[serde(default)]
     pub(crate) classes: Vec<String>,
 }
 

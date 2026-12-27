@@ -483,8 +483,8 @@ fn a_named_card_a_worker_has_is_refused_before_anything_is_written() {
 fn held(rig: &Rig) -> String {
     format!(
         "No card changed. origin's main holds cards/card-c.md at {}. To register it as it is, run \
-         the same command again. To change it, commit the new version to main and give that commit \
-         with --at\n",
+         the same command again. To change it, commit the new version with --trailer \
+         'Cm-Registration: explicit', push to main and give that commit with --at\n",
         rig.main()
     )
 }
@@ -545,7 +545,11 @@ fn a_file_corrected_after_a_refusal_goes_in_at_its_commit() {
     refused(&rig.both());
     rig.world.lock().unwrap().then = Then::Nothing;
     let better = BOTH.replace("body", "better");
-    let at = commit(&rig.work, &[("cards/card-c.md", &better)], "correct it");
+    let at = commit(
+        &rig.work,
+        &[("cards/card-c.md", &better)],
+        "correct it\n\nCm-Registration: explicit",
+    );
     let more = ["--at", &at, "--replaces", "card-a", "--reason", REASON];
     printed(&rig.create(&more));
     let sent = rig.api.writes().pop().unwrap().json();

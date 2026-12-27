@@ -214,7 +214,8 @@ lane = "build"
 Omit `lane` when exactly one model lane lists the repository in `repos`. Use
 `lane = "mac"` for a person to take. For another try at earlier work, add
 `follows = "previous"` with the earlier card's local id. The loop reports a line
-refused twice on the board and waits for the owner's answer.
+refused twice on the board. A planner can run `cm card create` with that predecessor
+to file the question for the owner if none is waiting.
 
 The loop checks the epoch's history with read access and sends only the card id and lane
 with run access. The API reads main and the file itself, two GitHub reads per registration
@@ -222,12 +223,25 @@ plus an App login when needed. It admits a name once, even across restarts and c
 loops. Cancellation leaves the name taken. Use `cm card repin --behind` for later edits.
 `cm board` lists each file that could not be registered and why (`unregistered` in JSON).
 A complete pass replaces that list and retries files still on main.
+When several cards land together, the loop tries their dependencies and predecessors first.
 
-Let `cm child`, `cm card move` and explicit creates publish their own files. Their commits
-end with `Cm-Registration: explicit` so the loop leaves those files to the command even
-if it stops between push and registration. Retry that command to finish. If publishing a
-replacement separately, put `replaces = ["topic", "other"]` in the header before pushing.
-The loop leaves it for `cm card create --replaces`.
+Let `cm child`, `cm card move` and `cm card create` publish their own files. Their commits
+carry the trailer `Cm-Registration: explicit` so the loop leaves those files to the command
+even if it stops between push and registration. Retry that command to finish.
+
+If you push a file yourself for `cm card create --at`, `cm child --at` or
+`cm decide replace --at`, mark the first commit and every correction before pushing.
+Otherwise the loop can take the name before it learns the command's lane, predecessor
+or front position. Keep cards for automatic registration in a separate commit.
+
+```sh
+git add -- "$file"
+git commit --trailer 'Cm-Registration: explicit' -m 'Add replacement' -- "$file"
+git push origin HEAD:main
+```
+
+The loop also leaves a file with `replaces = ["topic", "other"]` in its header for
+`cm card create --replaces topic --replaces other`.
 
 Before the first run, give the API read access to planning main. Review **all** unregistered
 files for the epoch, move drafts out of the directory and record what was removed. There is
@@ -1984,7 +1998,9 @@ only the owner gives `must hold`.
 If the push lands and the registration doesn't, cm prints the commit. Run the command again with
 `--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
 a file on main is never edited. `--at` registers any file a commit on origin's main holds,
-checking its line options and `Importance:` too.
+checking its line options and `Importance:` too. If pushing the file yourself, use
+`git commit --trailer 'Cm-Registration: explicit'` for the first commit and every
+correction so the loop leaves the child for its claim.
 
 ### A card line refused twice
 
@@ -2229,7 +2245,10 @@ the SHA-256 of the text above it.
 
 When `cm moves` lists `replace`, the session may first commit and push the new card file
 and its why to main in the repository that holds the cards. This leaves its one write on
-the yield available. Only `replace` takes `--file`, `--at` and `--on`, all required.
+the yield available. Use `git commit --trailer 'Cm-Registration: explicit'` for the
+first commit and every correction. This keeps the loop from registering the replacement
+as an independent card while the session checks the evidence or retries a refused move.
+Only `replace` takes `--file`, `--at` and `--on`, all required.
 For example, with `$hash` from `cm packet --card 'a~bug~1'`:
 
 ```sh
@@ -2246,8 +2265,8 @@ card. Otherwise the move includes the file and lane as for `cm child --front` an
 subject in one write.
 
 A refused replace wrote nothing on the yield. If the new file was refused, correct it,
-push it and run replace again with the new commit. If the line is stopped or replace is
-not listed, use `cm escalate`.
+commit it with the same trailer, push it and run replace again with the new commit.
+If the line is stopped or replace is not listed, use `cm escalate`.
 
 For every move, the why is the TOML document `take_move` describes. Before the move is
 sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its

@@ -67,6 +67,9 @@ impl Said {
             conflicts.push(format!("lane {lane} differs from header lane {given}"));
         }
         if let Some(given) = header.follows {
+            if self.new_line {
+                conflicts.push(format!("header follows {given} conflicts with --new-line"));
+            }
             if let Some(said) = &self.follows
                 && *said != given
             {
@@ -225,6 +228,7 @@ fn short(commit: &str) -> &str {
 /// shipping a stop card answers the refusals it was filed for and no later ones. A stop card
 /// filed before the ship or the answer changes nothing, and is not read.
 async fn count(
+    read: &api::Client,
     epoch: &Id,
     line: LineView,
     checkout: &mut Checkout,
@@ -244,7 +248,6 @@ async fn count(
             }
         },
     };
-    let read = with(epoch, "read")?;
     let created = match events {
         Some(entries) => created(entries),
         None => created(&call!(read, list_events, epoch.as_str(), None, None)?.entries),
@@ -294,7 +297,7 @@ async fn stopped(epoch: &Id, follows: &str, file: &Path) -> Result<Option<Filing
         ))
     })?;
     let mut checkout = Checkout::of(file);
-    let counted = count(epoch, line, &mut checkout, None).await?;
+    let counted = count(&read, epoch, line, &mut checkout, None).await?;
     if counted.refusals >= STOPS_AT {
         return Ok(Some(Filing { counted, checkout }));
     }
@@ -342,13 +345,13 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path) -> Result<(), Error> {
 
 /// The loop has no plan token to file a stop card. Give the board one actionable line.
 pub(crate) async fn check_registration(
+    read: &api::Client,
     epoch: &Id,
     follows: &Id,
     root: &Path,
     tip: &Oid,
     events: &[Logged],
 ) -> Result<(), Error> {
-    let read = with(epoch, "read")?;
     let line = call!(read, get_card_line, epoch.as_str(), follows.as_str())?;
     // Only a shipped stop card can reduce the API's count further.
     if line.refusals_since.len() < STOPS_AT {
@@ -359,10 +362,10 @@ pub(crate) async fn check_registration(
         root: root.to_owned(),
         tip: tip.clone(),
     });
-    let counted = count(epoch, line, &mut checkout, Some(events)).await?;
+    let counted = count(read, epoch, line, &mut checkout, Some(events)).await?;
     if counted.refusals >= STOPS_AT {
         return Err(Error::Input(format!(
-            "the line of {follows} was refused twice. Wait for the owner's answer (cm card show --card {follows} --line)"
+            "the line of {follows} was refused twice. If no stop card is waiting, run cm card create with --follows {follows} and a plan token to file one"
         )));
     }
     Ok(())
@@ -399,7 +402,7 @@ pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         return ctx.show(&line, String::new);
     }
     let versions = rows(&line);
-    match count(epoch, line, &mut Checkout::here(), None).await {
+    match count(&read, epoch, line, &mut Checkout::here(), None).await {
         Ok(counted) => {
             println!("{}", counted.text());
             Ok(())

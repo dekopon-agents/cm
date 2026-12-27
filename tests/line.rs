@@ -677,9 +677,13 @@ fn header_follows_counts_before_a_push_and_must_agree_with_the_flags() {
         "header lane lane-a",
     );
     assert!(stderr.contains("header follows y"), "{stderr}");
-    fails(
-        &rig.create_file(path, "lane-a", &["--new-line"]),
-        "not both",
+    let stderr = fails(
+        &rig.create_file(path, "lane-b", &["--new-line"]),
+        "header lane lane-a",
+    );
+    assert!(
+        stderr.contains("header follows y") && stderr.contains("--new-line"),
+        "{stderr}"
     );
     assert_eq!(rig.origin_main(), before);
     refused(&rig.create_file(path, "lane-a", &[]));

@@ -281,8 +281,8 @@ Example settings.toml prices in USD per million tokens
     /// the owner gives it), `should work`, `cheap guard` or `curiosity`. No line means
     /// `should work`.
     #[command(
-        after_help = "For example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
---follows topic --file cards/rain/topic-2.md"
+        after_help = format!("{}\n\nFor example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
+--follows topic --file cards/rain/topic-2.md", git::filing_help())
     )]
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -406,14 +406,14 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
     /// SHA-256, and the full commit each citation resolved to.
     #[command(
-        after_help = "Replace requires --file, --at and --on. Omit them for other moves.\n\
+        after_help = format!("Replace requires --file, --at and --on. Omit them for other moves.\n{}\n\n\
         When cm moves lists replace, use the hash from cm packet\n  \
         cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
         --why-file why.toml --packet-sha256 \"$hash\"\n\n\
         Before checking the why, cm reads the published file and counts refusals on the subject's line.\n\
         At two it prints the history and stops without filing a stop card.\n\
         A refused replace wrote nothing on the yield. If the file was refused, correct it, push it and\n\
-        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`."
+        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`.", git::filing_help())
     )]
     Decide {
         #[arg(long)]
@@ -710,7 +710,7 @@ enum CardCommand {
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
     #[command(
-        after_help = "For example:\n  cm card create --lane build --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --file cards/both.md --replaces topic --replaces other --reason \"one change does both\""
+        after_help = format!("{}\n\nFor example:\n  cm card create --lane build --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --file cards/both.md --replaces topic --replaces other --reason \"one change does both\"", git::filing_help())
     )]
     Create {
         /// The card's id; the file's name without its extension by default.

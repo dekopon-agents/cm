@@ -258,7 +258,10 @@ fn board_replaces_failures_and_the_loop_respects_a_stopped_line() {
         ("ambiguous", "build, second list o/shared. Set lane"),
         ("broken", "its header"),
         ("missing", "no lane lists o/other. Set lane"),
-        ("retry", "line of previous was refused twice"),
+        (
+            "retry",
+            "line of previous was refused twice. If no stop card is waiting, run cm card create with --follows previous",
+        ),
         ("timeout", "github_timeout: read timed out"),
     ] {
         let lines: Vec<_> = plain
@@ -397,4 +400,90 @@ fn a_pushed_child_and_explicit_create_are_never_taken_as_roots() {
     let sent = requests(&api, "/register");
     assert_eq!(sent.len(), 1);
     assert!(sent[0].path.ends_with("/other/register"));
+}
+
+#[test]
+fn a_separate_push_for_at_stays_reserved_through_corrections() {
+    let rig = planning();
+    let work = rig.path("cards/work");
+    let api = recording(rig.basic(vec![]));
+    for subject in ["Add replacement", "Correct replacement"] {
+        let path = format!("{CARDS}/next.md");
+        fs::create_dir_all(work.join(CARDS)).unwrap();
+        fs::write(work.join(&path), card("next", "o/r", "") + subject).unwrap();
+        sh(&work, &["add", &path]);
+        sh(
+            &work,
+            &[
+                "commit",
+                "-m",
+                subject,
+                "--trailer",
+                "Cm-Registration: explicit",
+                "--trailer",
+                "Reviewed-by: test",
+            ],
+        );
+        sh(&work, &["push", "origin", "HEAD:main"]);
+        // A later unrelated push must not change who owns this file.
+        push(
+            &rig,
+            &[(
+                "ordinary",
+                &card("ordinary", "o/r", "").replace("Work.", subject),
+            )],
+        );
+        assert_eq!(pass(&rig, &api), json!([]));
+        assert!(requests(&api, "/next/register").is_empty());
+    }
+    assert_eq!(requests(&api, "/ordinary/register").len(), 1);
+}
+
+#[test]
+fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
+    let rig = planning();
+    let after = |id: &str, prior: &str| {
+        card(id, "o/r", "").replace(
+            "relies_on = []",
+            &format!("relies_on = ['cmrn:demo:card/{prior}']"),
+        )
+    };
+    push(
+        &rig,
+        &[
+            ("a", &after("a", "b")),
+            ("b", &card("b", "o/r", "follows = 'c'")),
+            ("c", &after("c", "D")),
+            ("d", &card("d", "o/r", "")),
+        ],
+    );
+    let service = rig.basic(vec![]);
+    let opened = RefCell::new(Vec::new());
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/c/line") {
+            if !opened.borrow().contains(&"c".to_owned()) {
+                return (404, problem("no_such_card", "no predecessor yet"));
+            }
+            return (
+                200,
+                json!({"line":"c","cards":[],"answers":[],"refusals_since":[]}).to_string(),
+            );
+        }
+        if req.path.ends_with("/register") {
+            let id = req.path.split('/').nth(5).unwrap();
+            let needs = match id {
+                "a" => Some("b"),
+                "c" => Some("d"),
+                _ => None,
+            };
+            if needs.is_some_and(|prior| !opened.borrow().contains(&prior.to_owned())) {
+                return (409, problem("rely_on_missing", "no dependency yet"));
+            }
+            opened.borrow_mut().push(id.to_owned());
+            return created(id);
+        }
+        service.answer(req)
+    });
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(requests(&api, "/register").len(), 4);
 }

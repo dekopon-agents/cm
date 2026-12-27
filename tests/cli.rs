@@ -1053,6 +1053,23 @@ fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
 }
 
 #[test]
+fn explicit_filing_help_reserves_the_first_push_and_corrections() {
+    for command in [&["decide"][..], &["child"], &["card", "create"]] {
+        for flag in ["-h", "--help"] {
+            let args = [command, &[flag]].concat();
+            let out = cm_command().args(&args).output().unwrap();
+            let help = text(&out).0;
+            assert!(out.status.success(), "{args:?}");
+            assert!(help.contains("first commit and every correction"), "{help}");
+            assert!(
+                help.contains("--trailer 'Cm-Registration: explicit'"),
+                "{help}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
     let rig = Publish::with(StandIn::start(|_, _| {
         (409, problem("no_header", "the file has no header"))
@@ -1067,7 +1084,7 @@ fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
     assert!(
         text(&out).1.contains(
             "main already holds this path with other content. If no card was registered from \
-             it, commit your version and register it with `--at`"
+             it, commit your version with --trailer 'Cm-Registration: explicit', push and register it with `--at`"
         ),
         "{:?}",
         text(&out)
@@ -1080,7 +1097,11 @@ fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
     );
     assert_eq!(rig.created().len(), 1);
     // The way on it names: committed, pushed and registered at that commit.
-    let fixed = commit(&rig.work, &[], "correct the card");
+    let fixed = commit(
+        &rig.work,
+        &[],
+        "correct the card\n\nCm-Registration: explicit",
+    );
     rig.create_with("cards/card-2.md", &["--at", &fixed]);
     let sent = rig.created().pop().unwrap().json();
     assert_eq!(sent["file"]["commit"], fixed.as_str());

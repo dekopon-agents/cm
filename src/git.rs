@@ -1269,12 +1269,24 @@ fn holds_folder(root: &Path, commit: &Oid, path: &str) -> Result<bool, Error> {
 
 /// The command pushing a card owns its registration, even after an interrupted push.
 /// A trailer keeps that choice with the bytes without changing the file or its hash.
-const EXPLICIT: &str = "Cm-Registration: explicit";
+pub(crate) const EXPLICIT: &str = "Cm-Registration: explicit";
+
+/// Shared by the commands that can register a file after a separate push.
+pub(crate) fn filing_help() -> String {
+    format!(
+        "When pushing a file yourself for --at, mark the first commit and every correction\n\
+         with git commit --trailer '{EXPLICIT}'. Otherwise the loop can register\n\
+         the file before this command runs. Keep automatic filings in a separate commit."
+    )
+}
 
 pub(crate) fn explicitly_filed(root: &Path, tip: &Oid, path: &str) -> Result<bool, Error> {
     let changed = last_change(root, tip, path)?;
-    let message = git(root, &["show", "-s", "--format=%B", changed.as_str()])?;
-    Ok(message.lines().last() == Some(EXPLICIT))
+    let trailers = git(
+        root,
+        &["show", "-s", "--format=%(trailers:only)", changed.as_str()],
+    )?;
+    Ok(trailers.lines().any(|line| line == EXPLICIT))
 }
 
 /// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
@@ -1343,7 +1355,9 @@ fn land(
             return match held.hash == sha256(bytes) {
                 true => revision(root, path, &last_change(root, &tip, path)?),
                 false => Err(Error::Input(match checkout {
-                    Checkout::Follows | Checkout::Stays => "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
+                    Checkout::Follows | Checkout::Stays => format!(
+                        "main already holds this path with other content. If no card was registered from it, commit your version with --trailer '{EXPLICIT}', push and register it with `--at`"
+                    ),
                     Checkout::StaysInFolder => format!(
                         "origin's main already holds {path} with other content, and a file on main is never edited: nothing was pushed or registered. Write this card under a new id"
                     ),

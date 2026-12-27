@@ -870,7 +870,10 @@ replaces the subject when `cm moves` lists replace.
 - `cm escalate --card {card} --why-file <file> --packet-sha256 <sha256>` escalates the yield.
 
 For replace, you may first commit and push the new card's file and its why to main in the \
-repository that holds the cards. This does not count as your one write on the yield. A refused \
+repository that holds the cards. This does not count as your one write on the yield.
+{filing}
+
+A refused \
 replace wrote nothing on the yield. If the new file was refused, correct it, push it and run \
 replace again with the new commit. If the line is stopped or replace is not listed, escalate \
 the yield.
@@ -888,6 +891,7 @@ written nothing.
 
 {packet}sha256 {hash}
 ",
-        path = path.display()
+        path = path.display(),
+        filing = crate::git::filing_help()
     )
 }

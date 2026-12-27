@@ -1,7 +1,7 @@
 //! Discover files after starts, even on an idle pass. Only the API can create a card:
 //! it reads main for itself and arbitrates concurrent loops and lost replies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::Pass;
@@ -37,6 +37,7 @@ impl Pass<'_> {
         let run = with(epoch, "run")?;
         let scan = Scan {
             run: &run,
+            read: with(epoch, "read")?,
             epoch,
             root: &root,
             tip: &tip,
@@ -44,6 +45,7 @@ impl Pass<'_> {
             events: &events.entries,
         };
         let mut files = Vec::new();
+        let mut batch = Vec::new();
         for path in paths {
             let Some(file) = path
                 .strip_prefix(&prefix)
@@ -60,9 +62,22 @@ impl Pass<'_> {
             if self.halted().await {
                 return Ok(());
             }
-            if let Err(why) = scan.register(name, &path).await {
-                files.push(types::UnregisteredFile {
+            match scan.candidate(name, &path) {
+                Ok(Some(card)) => batch.push(card),
+                Ok(None) => {}
+                Err(why) => files.push(types::UnregisteredFile {
                     file: file.to_owned(),
+                    reason: crate::reason::one_line(&why.to_string()),
+                }),
+            }
+        }
+        for card in in_order(epoch, &batch) {
+            if self.halted().await {
+                return Ok(());
+            }
+            if let Err(why) = scan.register(card).await {
+                files.push(types::UnregisteredFile {
+                    file: format!("{}.md", card.id),
                     reason: crate::reason::one_line(&why.to_string()),
                 });
             }
@@ -103,6 +118,7 @@ fn taken(events: &types::Events) -> BTreeSet<String> {
 
 struct Scan<'a> {
     run: &'a Client,
+    read: Client,
     epoch: &'a Id,
     root: &'a Path,
     tip: &'a git::Oid,
@@ -110,17 +126,58 @@ struct Scan<'a> {
     events: &'a [types::Logged],
 }
 
+struct Candidate {
+    id: Id,
+    lane: String,
+    follows: Option<Id>,
+    after: Vec<String>,
+}
+
+/// Visit dependencies and predecessors first, even when the whole chain landed
+/// together. Mark on entry so a cycle still gets one API decision per file.
+fn in_order<'a>(epoch: &Id, batch: &'a [Candidate]) -> Vec<&'a Candidate> {
+    let by_name: BTreeMap<_, _> = batch
+        .iter()
+        .map(|card| {
+            (
+                line::card_name(epoch, card.id.as_str()).to_ascii_lowercase(),
+                card,
+            )
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for card in batch {
+        if !seen.insert(card.id.as_str()) {
+            continue;
+        }
+        let mut stack = vec![(card, card.after.iter())];
+        while let Some((card, after)) = stack.last_mut() {
+            let next = after
+                .filter_map(|name| by_name.get(name).copied())
+                .find(|other| seen.insert(other.id.as_str()));
+            if let Some(next) = next {
+                stack.push((next, next.after.iter()));
+            } else {
+                ordered.push(*card);
+                stack.pop();
+            }
+        }
+    }
+    ordered
+}
+
 impl Scan<'_> {
-    async fn register(&self, name: &str, path: &str) -> Result<(), Error> {
+    fn candidate(&self, name: &str, path: &str) -> Result<Option<Candidate>, Error> {
         let card = name.parse::<Id>().map_err(Error::Input)?;
         if git::explicitly_filed(self.root, self.tip, path)? {
-            return Ok(());
+            return Ok(None);
         }
         let body = git::revision(self.root, path, self.tip)?;
         let text = &body.text;
         let header = Header::read(text).map_err(|why| Error::Input(why.to_string()))?;
         if header.replaces.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let mut problems = plan::unfit(text, &line::card_name(self.epoch, card.as_str()));
         problems.extend(plan::misjudged(text));
@@ -128,15 +185,41 @@ impl Scan<'_> {
             return Err(Error::Input(problems.join("; ")));
         }
         let lane = lane(&header, self.table)?;
+        let mut after = header.relies_on;
         if let Some(follows) = &header.follows {
-            line::check_registration(self.epoch, follows, self.root, self.tip, self.events).await?;
+            after.push(line::card_name(self.epoch, follows.as_str()));
         }
-        let body = types::RegisterCard { lane };
+        for name in &mut after {
+            name.make_ascii_lowercase();
+        }
+        Ok(Some(Candidate {
+            id: card,
+            lane,
+            follows: header.follows,
+            after,
+        }))
+    }
+
+    async fn register(&self, card: &Candidate) -> Result<(), Error> {
+        if let Some(follows) = &card.follows {
+            line::check_registration(
+                &self.read,
+                self.epoch,
+                follows,
+                self.root,
+                self.tip,
+                self.events,
+            )
+            .await?;
+        }
+        let body = types::RegisterCard {
+            lane: card.lane.clone(),
+        };
         match call!(
             self.run,
             register_card,
             self.epoch.as_str(),
-            card.as_str(),
+            card.id.as_str(),
             &body
         ) {
             Ok(_) => Ok(()),
