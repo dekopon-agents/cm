@@ -18,7 +18,14 @@ test -t 0 && test -t 1 && test -t 2 || exit 32
 test -f instructions
 test "$1 $2" = "--remote-control desk"
 printf '%s %s %s\n' "$$" "$CLAUDE_CONFIG_DIR" "$*" >> launches
-printf 'private-chat https://claude.ai/code/session_Old\nActivity: working\nContext: 23%%\n'
+printf 'private-chat https://claude.ai/code/session_Old\n'
+project=$(pwd -P | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')
+dir="$CLAUDE_CONFIG_DIR/projects/$project"
+while test "$1" != --session-id && test "$1" != --resume; do shift; done
+if test "$1" = --resume && ! test -s "$dir/$2.jsonl"; then
+    echo "No conversation found with session ID: $2"
+    exit 1
+fi
 if test -f stubborn; then
     trap '' TERM
     sleep 120 &
@@ -27,14 +34,31 @@ else
     trap 'exit 0' TERM
 fi
 if test -f approval; then
-    echo 'Enable Remote Control?'
+    printf 'Enable Remote'
+    sleep .25
+    printf ' Control?'
+    if ! test -f unterminated; then echo; fi
 else
+    if ! test -f empty; then
+        mkdir -p "$dir"
+        echo 'private-message' > "$dir/$2.jsonl"
+    fi
     while test -f delay; do sleep .05; done
-    printf '\033]8;;https://claude.ai/code/session_%s\033\\/rc\033]8;;\033\\\n' "$$"
+    printf 'Activity: working · Context: 23%% · \033]8;;https://claude.ai/code/session_%s\033\\/rc\033]8;;\033\\\n' "$$"
 fi
 while true; do
+    if test -f reply; then
+        printf '  Not logged in means that token expired. Renew it on the host.\nPlease run /login\nSelect login method:\nDo you trust this folder?\nEnable Remote Control?\nRemote Control disconnected while travelling\nActivity: idle\nContext: 99%%\n'
+        mv reply replied
+    fi
+    if test -f expired; then
+        printf '⏸ plan mode on Not logged in · run /login'
+        mv expired noticed
+    fi
     if test -f disconnect; then
-        echo 'Remote Control disconnected'
+        printf '\rRemote Control dis'
+        sleep .25
+        printf 'connected'
         while test -f disconnect; do sleep .05; done
         printf '\033]8;;https://claude.ai/code/session_%s\033\\/rc\033]8;;\033\\\n' "$$"
     fi
@@ -434,6 +458,14 @@ fn login_and_first_approval_give_local_repairs() {
     control(&rig, &api, &["restart", "desk"]);
     let approval = seen(&api, |r| r["login"] == "approval_required");
     assert!(approval["link"].is_null());
+    fs::remove_file(rig.path("approval")).unwrap();
+    control(&rig, &api, &["restart", "desk"]);
+    seen(&api, |r| r["link"].is_string() || event(r, "exited"));
+    let attempts = launches(&rig);
+    let id = arg(&attempts[0], "--session-id");
+    assert_eq!(arg(&attempts[1], "--session-id"), id);
+    assert!(arg(&attempts[1], "--append-system-prompt-file").ends_with("/instructions"));
+    linked(&api, 1);
     let log = text(&runner.stop()).1;
     assert!(
         log.contains("/blue claude auth login") && log.contains("/blue claude --remote-control"),
@@ -590,21 +622,227 @@ fn shared_settings_explain_profile_and_account_conflicts_together() {
 #[test]
 fn a_new_fresh_request_hides_an_old_same_profile_link() {
     let (rig, _) = setup();
-    let api = StandIn::start(|req, _| {
-        let mut view = json!({"name":"desk","wanted":{"profile":"blue","running":true,"restarts":0,"fresh":1},
+    for count in [1, 2] {
+        let api = StandIn::start(move |req, _| {
+            let mut view = json!({"name":"desk","wanted":{"profile":"blue","running":true,"restarts":0,"fresh":count},
             "seen":{"state":"running","since":123,"uptime_seconds":0,"restarts":0,"restarts_since":123,
             "profile":"blue","profiles":["blue"],"cm_version":"1.0.0","log":[],
             "link":"https://claude.ai/code/session_Old"}});
-        if req.path == "/v1/operators" {
-            (200, json!({"operators":[view]}).to_string())
-        } else {
-            view["history"] = json!([{"action":"fresh","profile":"blue","at":123,"actor":"desk"}]);
-            (200, view.to_string())
-        }
-    });
-    let list = control(&rig, &api, &["list"]);
+            if count == 2 {
+                view["seen"]["log"] =
+                    json!([{"event":"fresh_requested","at":123},{"event":"running","at":123}]);
+            }
+            if req.path == "/v1/operators" {
+                (200, json!({"operators":[view]}).to_string())
+            } else {
+                view["history"] = json!(vec![
+                    json!({"action":"fresh","profile":"blue","at":123,"actor":"desk"});
+                    count
+                ]);
+                (200, view.to_string())
+            }
+        });
+        let list = control(&rig, &api, &["list"]);
+        assert!(
+            !list.contains("session_Old") && list.contains("pending"),
+            "{list}"
+        );
+    }
+}
+
+#[test]
+fn operator_children_never_inherit_exporters_or_prompt_logging() {
+    let (rig, api) = setup();
+    for tool_name in ["claude", "codexbar"] {
+        let script = fs::read_to_string(rig.path(&format!("bin/{tool_name}"))).unwrap();
+        let guard = r#"
+if env | grep -Eq '^(OTEL_EXPORTER_|CM_TRACES_|OTEL_TRACES_EXPORTER=)' ||
+    test "$OTEL_LOGS_EXPORTER:$OTEL_METRICS_EXPORTER" != none:none ||
+    test "$OTEL_LOG_USER_PROMPTS:$OTEL_LOG_ASSISTANT_RESPONSES:$OTEL_LOG_TOOL_CONTENT:$OTEL_LOG_TOOL_DETAILS:$OTEL_LOG_RAW_API_BODIES:$ENABLE_BETA_TRACING_DETAILED" != 0:0:0:0:0:0; then
+    echo "$1" >> "$HOME/leaked"
+fi
+echo "$1" >> "$HOME/checked"
+"#;
+        tool(&rig.path("bin"), tool_name, &format!("{guard}\n{script}"));
+    }
+    let runner = Runner(Some(
+        rig.cmd(&api)
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=fixture")
+            .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=fixture")
+            .env("CM_TRACES_HEADERS_FILE", "fixture")
+            .env("OTEL_LOG_USER_PROMPTS", "1")
+            .env("OTEL_LOG_ASSISTANT_RESPONSES", "1")
+            .args(["operator", "run", "--settings", "settings.toml"])
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    ));
+    seen(&api, |_| true);
+    control(&rig, &api, &["start", "desk"]);
+    linked(&api, 0);
+    runner.stop();
+    let checked = fs::read_to_string(rig.path("home/checked")).unwrap();
+    assert_eq!(checked.lines().count(), 4, "{checked}");
+    assert!(!rig.path("home/leaked").exists(), "{checked}");
+}
+
+#[test]
+fn idle_terminal_prompts_and_disconnects_survive_split_reads() {
+    let (rig, api) = setup();
+    fs::write(rig.path("approval"), "").unwrap();
+    fs::write(rig.path("unterminated"), "").unwrap();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    control(&rig, &api, &["fresh", "desk"]);
+    seen(&api, |r| r["login"] == "approval_required");
+    fs::remove_file(rig.path("approval")).unwrap();
+    control(&rig, &api, &["restart", "desk"]);
+    linked(&api, 1);
+    fs::write(rig.path("disconnect"), "").unwrap();
+    seen(&api, |r| r["state"] == "running" && r["link"].is_null());
+    fs::remove_file(rig.path("disconnect")).unwrap();
+    linked(&api, 1);
     assert!(
-        !list.contains("session_Old") && list.contains("pending"),
-        "{list}"
+        text(&runner.stop())
+            .1
+            .contains("/blue claude --remote-control")
     );
+}
+
+#[test]
+fn chat_prose_cannot_change_status_but_a_confirmed_sign_out_can() {
+    let (rig, api) = setup();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    control(&rig, &api, &["start", "desk"]);
+    let first = linked(&api, 0);
+    fs::write(rig.path("reply"), "").unwrap();
+    until(|| rig.path("replied").exists().then_some(()));
+    let before = requests(&api, REPORT).len();
+    for req in &calls(&api, REPORT, before + 4)[before..] {
+        let report = req.json();
+        assert_eq!(report["login"], "ready");
+        assert_eq!(report["link"], first["link"]);
+        assert_eq!(report["context_percent"], 23.);
+        assert_eq!(report["activity"], "working");
+    }
+    fs::write(rig.path("blue/dead"), "").unwrap();
+    fs::write(rig.path("expired"), "").unwrap();
+    let failed = seen(&api, |r| r["login"] == "sign_in_required");
+    assert!(failed["link"].is_null());
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("/blue claude auth login") && !log.contains("approval_required"));
+}
+
+#[test]
+fn a_link_alone_never_makes_an_empty_chat_resumable() {
+    let (rig, api) = setup();
+    fs::write(rig.path("empty"), "").unwrap();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    control(&rig, &api, &["start", "desk"]);
+    let first = &launches(&rig)[0];
+    let id = arg(first, "--session-id");
+    kill(&first[0]);
+    seen(&api, |r| {
+        r["restarts"] == 1 && (r["link"].is_string() || event(r, "exited"))
+    });
+    assert_eq!(arg(&launches(&rig)[1], "--session-id"), id);
+    runner.stop();
+    fs::remove_file(rig.path("empty")).unwrap();
+    let runner = service(&rig, &api, true);
+    linked(&api, 2);
+    assert_eq!(arg(&launches(&rig)[2], "--session-id"), id);
+    control(&rig, &api, &["stop", "desk"]);
+    seen(&api, |r| r["state"] == "stopped");
+    control(&rig, &api, &["start", "desk"]);
+    linked(&api, 3);
+    assert_eq!(arg(&launches(&rig)[3], "--resume"), id);
+    runner.stop();
+}
+
+#[test]
+fn a_lost_saved_session_needs_explicit_recovery() {
+    let (rig, api) = setup();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    control(&rig, &api, &["start", "desk"]);
+    linked(&api, 0);
+    let id = arg(&launches(&rig)[0], "--session-id").to_owned();
+    runner.stop();
+    fs::rename(rig.path("blue/projects"), rig.path("backup")).unwrap();
+    let runner = service(&rig, &api, true);
+    seen(&api, |r| r["state"] == "failing" || r["link"].is_string());
+    let out = text(&runner.stop()).1;
+    assert_eq!(arg(&launches(&rig)[1], "--resume"), id);
+    assert!(
+        out.contains("cm operator fresh desk") && !out.contains(&id),
+        "{out}"
+    );
+}
+
+#[test]
+fn account_refusal_survives_a_dedicated_folder_and_a_low_gauge() {
+    use sha2::{Digest, Sha256};
+    let (rig, api) = setup();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    let settings = rig.path("settings.toml").canonicalize().unwrap();
+    let key = format!("{}\0{}", api.url, settings.display());
+    let hash: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = rig.path("state/cm/demo/refusals").join(hash);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("worker.json");
+    let refusal =
+        json!({"account":"claude:first","at":SystemTime::now(),"used_tokens":true,"hold":"Retry"});
+    fs::write(&path, refusal.to_string()).unwrap();
+    control(&rig, &api, &["start", "desk"]);
+    let report = seen(&api, |r| r["state"] == "failing" || r["link"].is_string());
+    assert_eq!(report["state"], "failing");
+    assert!(!rig.path("launches").exists());
+    assert_eq!(fs::read_to_string(path).unwrap(), refusal.to_string());
+    control(&rig, &api, &["restart", "desk", "--profile", "gold"]);
+    linked(&api, 0);
+    refusals::age(&rig, "worker", 1801);
+    control(&rig, &api, &["restart", "desk", "--profile", "blue"]);
+    linked(&api, 1);
+    assert!(text(&runner.stop()).1.contains("vendor"));
+}
+
+#[test]
+fn new_reserves_win_while_the_gauge_is_in_flight() {
+    for window in ["weekly", "five_hour"] {
+        let (rig, api) = setup();
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            r#"
+touch checking
+while test ! -f release; do sleep .05; done
+echo '[{"usage":{"secondary":{"usedPercent":0},"primary":{"windowMinutes":300,"usedPercent":0,"resetsAt":"2030-01-01T00:00:00Z"}}}]'
+"#,
+        );
+        let runner = service(&rig, &api, true);
+        seen(&api, |_| true);
+        control(&rig, &api, &["fresh", "desk"]);
+        until(|| rig.path("checking").exists().then_some(()));
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        rig.settings(&settings.replace("weekly = 20", &format!("{window} = 100")));
+        fs::write(rig.path("release"), "").unwrap();
+        let report = seen(&api, |r| {
+            matches!(r["state"].as_str(), Some("failing" | "running"))
+        });
+        assert_eq!(report["state"], "failing", "{window}");
+        assert!(!rig.path("launches").exists());
+        if window == "weekly" {
+            assert!(event(&report, "weekly_limit"));
+        } else {
+            assert!(control(&rig, &api, &["list"]).contains("five-hour reset 1893456000"));
+        }
+        let log = text(&runner.stop()).1;
+        assert!(log.contains(window), "{log}");
+    }
 }

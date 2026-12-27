@@ -628,18 +628,13 @@ pub(super) enum Admission {
     Room,
     Weekly,
     FiveHour,
+    Refused,
     Unread,
 }
 
-pub(super) fn operator(
-    command: Spec,
-    account: Account<'_>,
-    dir: &Path,
-    reserve: Reserve,
-    report: &mut crate::api::types::OperatorReport,
-) -> Admission {
-    let week = reserve.weekly_ceiling(account);
-    let short = Ceiling::from_reserve(reserve.five_hour);
+pub(super) struct OperatorReading(Option<Reading>);
+
+pub(super) fn operator(command: Spec, dir: &Path) -> OperatorReading {
     let reading = match read_with(command, Some(dir), &mut Windows::default()) {
         Ok(reading) => Some(reading),
         Err(error) => {
@@ -651,34 +646,50 @@ pub(super) fn operator(
             None
         }
     };
-    let window = |usage: &Usage| {
-        let used_percent = usage.used;
-        (0.0..=100.0)
-            .contains(&used_percent)
-            .then(|| crate::api::types::OperatorWindow {
-                used_percent,
-                resets_at: usage
-                    .reset
-                    .as_ref()
-                    .ok()
-                    .and_then(|r| r.instant.unix_timestamp().try_into().ok()),
-            })
-    };
-    let weekly = reading.as_ref().and_then(|r| r.weekly.as_ref());
-    let five_hour = reading.as_ref().and_then(|r| r.five_hour.as_ref());
-    report.weekly = weekly.and_then(window);
-    report.five_hour = five_hour.and_then(window);
-    if week.reached(0.) || weekly.is_some_and(|u| week.reached(u.used)) {
-        Admission::Weekly
-    } else if short.reached(0.) || five_hour.is_some_and(|u| short.reached(u.used)) {
-        Admission::FiveHour
-    } else if reading.is_none()
-        || weekly.is_some() != report.weekly.is_some()
-        || five_hour.is_some() != report.five_hour.is_some()
-    {
-        Admission::Unread
-    } else {
-        Admission::Room
+    OperatorReading(reading)
+}
+
+impl OperatorReading {
+    /// Apply the ceilings only after the last wait for the API. A reserve
+    /// can change while codexbar or the report is in flight.
+    pub(super) fn admission(
+        self,
+        account: Account<'_>,
+        reserve: Reserve,
+        report: &mut crate::api::types::OperatorReport,
+    ) -> Admission {
+        let week = reserve.weekly_ceiling(account);
+        let short = Ceiling::from_reserve(reserve.five_hour);
+        let reading = self.0;
+        let window = |usage: &Usage| {
+            let used_percent = usage.used;
+            (0.0..=100.0)
+                .contains(&used_percent)
+                .then(|| crate::api::types::OperatorWindow {
+                    used_percent,
+                    resets_at: usage
+                        .reset
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| r.instant.unix_timestamp().try_into().ok()),
+                })
+        };
+        let weekly = reading.as_ref().and_then(|r| r.weekly.as_ref());
+        let five_hour = reading.as_ref().and_then(|r| r.five_hour.as_ref());
+        report.weekly = weekly.and_then(window);
+        report.five_hour = five_hour.and_then(window);
+        if week.reached(0.) || weekly.is_some_and(|u| week.reached(u.used)) {
+            Admission::Weekly
+        } else if short.reached(0.) || five_hour.is_some_and(|u| short.reached(u.used)) {
+            Admission::FiveHour
+        } else if reading.is_none()
+            || weekly.is_some() != report.weekly.is_some()
+            || five_hour.is_some() != report.five_hour.is_some()
+        {
+            Admission::Unread
+        } else {
+            Admission::Room
+        }
     }
 }
 

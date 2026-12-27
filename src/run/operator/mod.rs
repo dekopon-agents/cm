@@ -156,7 +156,13 @@ fn describe(view: &View) -> String {
                 line.push_str(", retry limit reached (use cm operator restart)")
             }
             Some(Event::RetryScheduled) => line.push_str(", retry scheduled"),
+            Some(Event::LaunchFailed) => {
+                line.push_str(" (see the service for the cause and how to recover)")
+            }
             _ => {}
+        }
+        if let Some(reset) = seen.five_hour.as_ref().and_then(|w| w.resets_at) {
+            line.push_str(&format!(", five-hour reset {reset}"));
         }
         if let Some(reset) = seen.weekly.as_ref().and_then(|w| w.resets_at) {
             line.push_str(&format!(", weekly reset {reset}"));
@@ -199,19 +205,30 @@ fn current(view: &mut View, changed: bool) -> bool {
             .iter()
             .find(|r| matches!(r.action, Action::Fresh | Action::Restart))
             .is_some_and(|request| {
-                // The API clock has one-second resolution. On a tie require
-                // evidence of the corresponding transition in this launch.
+                if request.at != seen.since {
+                    return request.at > seen.since;
+                }
+                // API timestamps are whole seconds. A transition in the
+                // same second cannot vouch for two different requests.
                 let expected = if request.action == Action::Fresh {
                     Event::FreshRequested
                 } else {
                     Event::RestartRequested
                 };
-                request.at > seen.since
-                    || (request.at == seen.since
-                        && !seen.log.iter().any(|line| {
-                            line.at >= request.at
-                                && (line.event == expected || line.event == Event::ProfileChanged)
-                        }))
+                let requested = view
+                    .history
+                    .iter()
+                    .filter(|r| r.at == request.at && r.action == request.action)
+                    .count();
+                let observed = seen
+                    .log
+                    .iter()
+                    .filter(|line| {
+                        line.at == request.at
+                            && (line.event == expected || line.event == Event::ProfileChanged)
+                    })
+                    .count();
+                observed < requested
             })
         || !seen.link.as_deref().is_some_and(terminal::valid_link)
     {

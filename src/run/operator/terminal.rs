@@ -27,15 +27,24 @@ pub(super) struct Screen {
     escape: Escape,
     line: Vec<u8>,
     hyperlink: Option<(String, usize)>,
+    linked: bool,
+    redraw: bool,
+    dirty: bool,
+    pub(super) check_login: bool,
+    pub(super) missing_session: bool,
 }
 
 impl Screen {
     pub(super) fn observe(&mut self, bytes: &[u8], report: &mut Report) {
         for &b in bytes {
+            self.dirty = true;
             match &mut self.escape {
                 Escape::Text => match b {
                     27 => self.escape = Escape::Esc,
-                    b'\r' | b'\n' => self.finish(report),
+                    b'\r' | b'\n' => {
+                        self.finish(report);
+                        self.redraw = b == b'\r';
+                    }
                     _ if self.line.len() < 2048 => self.line.push(b),
                     _ => {}
                 },
@@ -51,6 +60,7 @@ impl Screen {
                         self.line.push(b' ');
                     } else if matches!(b, b'H' | b'J' | b'K' | b'A' | b'B') {
                         self.finish(report);
+                        self.redraw = true;
                     }
                     self.escape = Escape::Text;
                 }
@@ -66,6 +76,9 @@ impl Screen {
                             && let Some((link, start)) = self.hyperlink.take()
                             && self.line.get(start..).map(<[u8]>::trim_ascii) == Some(b"/rc")
                         {
+                            self.linked = true;
+                            self.missing_session = false;
+                            status(&self.line[..start], report);
                             report.link = Some(link);
                             report.login = Some(Login::Ready);
                         }
@@ -82,9 +95,26 @@ impl Screen {
     }
 
     fn finish(&mut self, report: &mut Report) {
+        self.inspect(report, false);
+        self.line.clear();
+        self.hyperlink = None;
+    }
+
+    /// A prompt waiting for input may never end in a newline. Inspect a
+    /// quiet terminal without consuming a partial line or escape sequence.
+    pub(super) fn idle(&mut self, report: &mut Report) {
+        if matches!(self.escape, Escape::Text) && self.hyperlink.is_none() {
+            self.inspect(report, true);
+        }
+    }
+
+    fn inspect(&mut self, report: &mut Report, idle: bool) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
         let line = String::from_utf8_lossy(&self.line);
         let line = line.trim();
-        if [
+        const DISCONNECTED: &[&str] = &[
             "Remote Control disconnected",
             "Remote Control is disconnected",
             "Remote Control is offline",
@@ -99,26 +129,40 @@ impl Screen {
             "Another connection took over this session",
             "This session was ended or archived",
             "The server no longer reports this session",
-        ]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-        {
+        ];
+        if (idle || self.redraw) && DISCONNECTED.contains(&line) {
             report.link = None;
-        } else if line.starts_with("Select login method")
-            || line.starts_with("Not logged in")
-            || line.starts_with("Choose the text style")
-            || line.starts_with("Please run /login")
-        {
+            return;
+        }
+        let sign_in = matches!(
+            line,
+            "Select login method:" | "Select login method" | "Not logged in" | "Please run /login"
+        ) || line.ends_with("Not logged in · run /login");
+        if self.linked {
+            // The chat itself can mention any login or approval prompt.
+            // Only a separate auth probe may change the login now.
+            self.check_login |= sign_in;
+        } else if sign_in || line.starts_with("Choose the text style") {
             report.login = Some(Login::SignInRequired);
-            report.link = None;
-        } else if line.contains("trust the files in this folder")
-            || line.contains("trust this folder")
-            || line.starts_with("Enable Remote Control?")
-            || line.starts_with("Remote Control approval required")
-        {
+        } else if matches!(
+            line,
+            "Trust this folder?"
+                | "Do you trust the files in this folder?"
+                | "Enable Remote Control?"
+                | "Remote Control approval required"
+        ) {
             report.login = Some(Login::ApprovalRequired);
-            report.link = None;
-        } else if let Some(activity) = line
+        } else if line.starts_with("No conversation found with session ID") {
+            self.missing_session = true;
+        }
+    }
+}
+
+// Read only fields on the linked /rc status row. A standalone line
+// beginning with "Context:" or "Activity:" could be a user's message.
+fn status(prefix: &[u8], report: &mut Report) {
+    for line in String::from_utf8_lossy(prefix).split('·').map(str::trim) {
+        if let Some(activity) = line
             .strip_prefix("Activity: ")
             .and_then(|a| a.parse::<OperatorActivity>().ok())
         {
@@ -134,7 +178,5 @@ impl Screen {
         {
             report.context_percent = Some(percent);
         }
-        self.line.clear();
-        self.hyperlink = None;
     }
 }

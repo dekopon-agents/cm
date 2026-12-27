@@ -567,11 +567,15 @@ Use absolute paths and keep login data and instruction text out of TOML. Each
 `config_dir` holds a Claude subscription login. Give `account` the same name the loop
 uses for that subscription, even with separate login folders. Before each launch cm checks
 `claude auth status` and the selected login's `codexbar` gauge against the account's local
-`[reserve]`. It reads reserves again on each attempt. Restart the service for changes to
-the operator table. An unread gauge or a full hold prevents launch. At `weekly_limit`, check
+`[reserve]`. Use the same epoch, API address, state directory and settings path as the
+loop so the service sees its saved account holds. After the gauge and last API poll,
+cm checks the current reserves and holds before launching. Restart the service for changes
+to the operator table. An unread gauge or a full hold prevents launch. At `weekly_limit`, check
 the reported reset if available, wait or pick another profile yourself. The labels show
 what's configured and carry no promise of remaining capacity. Messages use the chosen
-subscription. The service never requests push-through.
+subscription. The service never requests push-through. While held, it checks usage once
+a minute and still polls for instructions every 15 seconds. Launch readings disappear
+after a minute or at their reset, whichever comes first.
 
 ```sh
 cm operator run --settings settings.toml
@@ -600,8 +604,11 @@ Remote Control is pending. Open the link in the signed-in browser or phone. For 
 or first approval prompt, the service prints the command to run locally for that folder.
 Log shows up to 50 supervisor events. Claude's terminal and chat stay private.
 
-Restart and start after stop use Claude's saved session ID. Fresh and changes of profile
-use a new ID and the instructions file. All three commands accept `--profile`. Keep the
+Restart and start after stop use Claude's saved session ID. Until Claude writes the first
+message, cm reuses the reserved ID with the instructions file. It checks the session
+file's size without opening it. Once cm sees a saved chat it only asks Claude to resume
+that chat, even if the file disappears. Fresh and changes of profile use a new ID and
+the instructions file. Start, restart and fresh accept `--profile`. Keep the
 `.cm-operators` folder next to the settings file across service restarts. It holds a lock,
 the last request, applied counters, local session ID and retry state for each name.
 Run one service for a given name. After an unexpected exit cm backs off and retries the
@@ -614,11 +621,17 @@ before reporting stopped.
 
 A Linux terminal probe with Claude Code 2.1.358 and an empty configuration reached the
 theme chooser and then the login chooser. `claude auth status` reported `loggedIn: false`.
-No saved conversation or link was observed. cm looks for the linked `/rc` indicator
+In a separate empty profile with onboarding marked complete, Claude asked
+`Trust this folder?`. After trust and before any message, no session file appeared.
+Reusing `--session-id` reached the `Not logged in · run /login` footer. Using
+`--resume` reported `No conversation found with session ID`. Neither probe produced
+a link. cm looks for the linked `/rc` indicator
 described in the [Remote Control guide](https://code.claude.com/docs/en/remote-control).
 A process, terminal activity, a plain URL and a resume ID cannot establish connectivity.
-The terminal signals after login have only been exercised with a stand-in. With a
-provisioned login, check first approval and the actual indicator, send a message through
+After linking, cm confirms sign-out with `claude auth status` and only accepts activity
+and context fields on the linked status row. The terminal signals after login have
+only been exercised with a stand-in. With a provisioned login, check first approval
+and the actual indicator, send a message through
 the reported link, disconnect and reconnect, and confirm the same history and a new reply
 on the phone after a long stop and resume.
 

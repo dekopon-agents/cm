@@ -195,6 +195,37 @@ pub(super) fn folder(root: &Path, kind: &str, settings: &Path) -> Result<PathBuf
     Ok(root.join(kind).join(crate::git::sha256(key.as_bytes())))
 }
 
+/// The loop owns the records and decides when a new gauge reading clears
+/// a refusal. A separate service can check expiry, but must never consume
+/// notices, rewrite a hold or clear it with a different login folder.
+pub(super) fn operator_held(epoch: &Id, settings: &Path, account: &str) -> Result<bool, Error> {
+    let dir = folder(&setup::state_dir(epoch)?, "refusals", settings)?;
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(&dir, e)),
+    };
+    if setup::read::<Logins>(&dir.join("logins"))?
+        .is_some_and(|(_, logins)| logins.signed_out(account))
+    {
+        return Ok(true);
+    }
+    let now = SystemTime::now();
+    for entry in entries {
+        let path = entry.map_err(|e| Error::io(&dir, e))?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some((_, mut record)) = setup::read::<Record>(&path)?
+            && record.account == account
+        {
+            record.update(Windows::default(), now);
+            if record.hold != Hold::Ended {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) struct Refusals {
     pub(super) logins: Logins,
     dir: PathBuf,

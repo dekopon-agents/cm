@@ -16,7 +16,7 @@ use crate::plan::call;
 use crate::run::{
     Account, Version,
     gauge::{self, Admission},
-    repeat,
+    refusal, repeat,
 };
 use crate::spawn::{Class, Mode, Spec, Terminal};
 use crate::tokens::{Token, now};
@@ -30,9 +30,21 @@ const POLL: Duration = Duration::from_secs(15);
 #[serde(deny_unknown_fields)]
 struct Chat {
     id: String,
+    #[serde(default)]
+    history: History,
     profile: String,
     fresh: u64,
     restarts: u64,
+}
+
+/// A UUID reserves a name even before the first message. Once Claude
+/// saves it, a missing transcript must never silently start an empty chat.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+enum History {
+    Reserved,
+    // Preserve the resume-only behavior of older state files.
+    #[default]
+    Saved,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -147,6 +159,8 @@ fn claude(profile: &Profile) -> Spec {
 
 fn subscription(program: &str) -> Spec {
     let mut command = Spec::new(program);
+    crate::telemetry::strip_exporters(&mut command);
+    crate::telemetry::disable_content_logging(&mut command);
     // An inherited API key or provider selection must not override this login.
     for key in [
         "ANTHROPIC_API_KEY",
@@ -164,21 +178,14 @@ fn subscription(program: &str) -> Spec {
     command
 }
 
-fn check(
-    profile: &Profile,
-    path: &Path,
-    directory: &Path,
-    report: &mut Report,
-) -> Result<Admission, Error> {
+fn auth_status(profile: &Profile, directory: &Path) -> Result<Login, Error> {
     if !profile
         .config_dir
         .try_exists()
         .map_err(|e| Error::io(&profile.config_dir, e))?
     {
-        report.login = Some(Login::SignInRequired);
-        return Ok(Admission::Unread);
+        return Ok(Login::SignInRequired);
     }
-    let account = Account::parse(&profile.account).map_err(|e| Error::Input(e.to_string()))?;
     let status = claude(profile)
         .current_dir(directory)
         .args(["auth", "status"])
@@ -190,8 +197,7 @@ fn check(
         ))
     })?;
     if auth["loggedIn"] == false {
-        report.login = Some(Login::SignInRequired);
-        return Ok(Admission::Unread);
+        return Ok(Login::SignInRequired);
     }
     if !status.status.success()
         || auth["loggedIn"] != true
@@ -206,30 +212,45 @@ fn check(
             "check claude auth status and use a subscription login".into(),
         ));
     }
-    report.login = Some(Login::Ready);
-    match claude(profile)
+    Ok(Login::Ready)
+}
+
+enum Probe {
+    SignedOut,
+    Ready {
+        version: Option<String>,
+        reading: gauge::OperatorReading,
+    },
+}
+
+fn check(profile: &Profile, directory: &Path) -> Result<Probe, Error> {
+    if auth_status(profile, directory)? != Login::Ready {
+        return Ok(Probe::SignedOut);
+    }
+    let version = match claude(profile)
         .arg("--version")
         .start("claude --version", Mode::run(Class::Probe))
     {
-        Ok(out) if out.status.success() => {
-            report.claude_version = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-                .filter(|v| v.len() <= 24 && Version::parse(v).is_some())
-                .map(str::to_owned)
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .filter(|v| v.len() <= 24 && Version::parse(v).is_some())
+            .map(str::to_owned),
+        Ok(out) => {
+            tracing::debug!(status=%out.status,"Claude version unavailable");
+            None
         }
-        Ok(out) => tracing::debug!(status=%out.status,"Claude version unavailable"),
-        Err(e) => tracing::debug!(%e,"Claude version unavailable"),
-    }
+        Err(e) => {
+            tracing::debug!(%e,"Claude version unavailable");
+            None
+        }
+    };
     let mut meter = subscription("codexbar");
     meter.current_dir(directory);
-    Ok(gauge::operator(
-        meter,
-        account,
-        &profile.config_dir,
-        repeat::operator_reserve(path, &profile.account)?,
-        report,
-    ))
+    Ok(Probe::Ready {
+        version,
+        reading: gauge::operator(meter, &profile.config_dir),
+    })
 }
 
 impl Service {
@@ -339,6 +360,10 @@ impl Service {
             self.report.since = now();
             self.next = Instant::now();
         }
+        if state == State::Stopped {
+            self.report.weekly = None;
+            self.report.five_hour = None;
+        }
         if state != State::Running {
             self.report.link = None;
             self.report.activity = None;
@@ -346,13 +371,61 @@ impl Service {
         }
     }
 
+    /// Look only at file metadata. Check on reports (including shutdown)
+    /// and again before launch in case Claude saved after our last poll.
+    fn notice_history(&mut self) -> Result<(), Error> {
+        let Some(chat) = &mut self.saved.chat else {
+            return Ok(());
+        };
+        if matches!(chat.history, History::Saved) {
+            return Ok(());
+        }
+        let Some(profile) = self
+            .settings
+            .profiles
+            .iter()
+            .find(|p| p.label == chat.profile)
+        else {
+            return Ok(());
+        };
+        let dir = &self.settings.directory;
+        let path = crate::harness::transcript::project(dir, &profile.config_dir)
+            .map_err(|e| Error::io(dir, e))?
+            .join(format!("{}.jsonl", chat.id));
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > 0 => {
+                chat.history = History::Saved;
+                self.save()
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(&path, e)),
+        }
+    }
+
     async fn send(&mut self, epoch: &Id) -> Result<Wanted, Error> {
         let client = api::client_within(Some(&Token::read(epoch, "run")?), Duration::from_secs(4))?;
         self.report.uptime_seconds = self.launched.map_or(0, |time| time.elapsed().as_secs());
+        // The launch gauge is a snapshot. Don't keep advertising it
+        // through a long session or past the vendor's reset.
+        if self.report.uptime_seconds >= 60 {
+            self.report.weekly = None;
+            self.report.five_hour = None;
+        }
+        for reading in [&mut self.report.weekly, &mut self.report.five_hour] {
+            if reading
+                .as_ref()
+                .and_then(|r| r.resets_at)
+                .is_some_and(|reset| reset <= now())
+            {
+                *reading = None;
+            }
+        }
         Ok(call!(client, report_operator, &self.name, &self.report)?.wanted)
     }
 
     async fn poll(&mut self, epoch: &Id) -> Result<bool, Error> {
+        self.notice_history()?;
         self.next = Instant::now() + poll_interval();
         let wanted = match self.send(epoch).await {
             Ok(wanted) => {
@@ -445,24 +518,27 @@ impl Service {
             ]);
         let reason = self.saved.pending();
         let wanted = &self.saved.wanted;
-        let id = match &self.saved.chat {
+        let (id, history) = match &self.saved.chat {
             Some(chat)
                 if !matches!(reason, Some(Event::ProfileChanged | Event::FreshRequested)) =>
             {
-                command.arg("--resume").arg(&chat.id);
-                chat.id.clone()
+                (chat.id.clone(), chat.history)
             }
-            _ => {
-                let id = session_id()?;
+            _ => (session_id()?, History::Reserved),
+        };
+        match history {
+            History::Saved => {
+                command.arg("--resume").arg(&id);
+            }
+            History::Reserved => {
                 command
                     .arg("--session-id")
                     .arg(&id)
                     .arg("--append-system-prompt-file")
                     .arg(&self.settings.instructions);
                 self.report.last_activity = None;
-                id
             }
-        };
+        }
         let terminal = match command.terminal() {
             Ok(terminal) => terminal,
             Err(e) => {
@@ -476,6 +552,7 @@ impl Service {
         }
         self.saved.chat = Some(Chat {
             id,
+            history,
             profile: profile.label.clone(),
             restarts: wanted.restarts,
             fresh: wanted.fresh,
@@ -484,7 +561,12 @@ impl Service {
         self.save()?;
         if matches!(
             self.report.last_restart_reason,
-            Some(Event::WeeklyLimit | Event::SignInRequired | Event::ApprovalRequired)
+            Some(
+                Event::WeeklyLimit
+                    | Event::LaunchFailed
+                    | Event::SignInRequired
+                    | Event::ApprovalRequired
+            )
         ) {
             self.report.last_restart_reason = reason;
         }
@@ -536,17 +618,12 @@ impl Service {
                 return Ok(());
             }
         }
-        let path = self.path.clone();
         let login = profile.clone();
         let directory = self.settings.directory.clone();
-        let mut report = self.report.clone();
-        let mut meter = tokio::task::spawn_blocking(move || {
-            let result = check(&login, &path, &directory, &mut report);
-            (result, report)
-        });
+        let mut meter = tokio::task::spawn_blocking(move || check(&login, &directory));
         // Keep polling while a vendor call is slow. An old answer never
         // authorizes a start after stop or a switch to another profile.
-        let (admission, readings) = loop {
+        let probe = loop {
             tokio::select! {
                 result=&mut meter=>break result.map_err(|e|Error::Input(format!("checking operator login: {e}")))?,
                 ()=tokio::time::sleep_until(self.next.into())=>{
@@ -556,40 +633,62 @@ impl Service {
                 }
             }
         };
-        self.report.login = readings.login;
-        self.report.claude_version = readings.claude_version;
-        self.report.weekly = readings.weekly;
-        self.report.five_hour = readings.five_hour;
-        if self.report.login == Some(Login::SignInRequired) {
-            self.repair(Login::SignInRequired);
-            self.phase = Phase::Blocked;
-            return Ok(());
-        }
-        let hold = match admission {
-            Ok(Admission::Room) => {
-                if self.poll(epoch).await? {
-                    return Ok(());
-                }
-                return self.launch(&profile);
+        self.report.weekly = None;
+        self.report.five_hour = None;
+        let reading = match probe {
+            Ok(Probe::SignedOut) => {
+                self.report.login = Some(Login::SignInRequired);
+                self.repair(Login::SignInRequired);
+                self.phase = Phase::Blocked;
+                return Ok(());
             }
-            Ok(Admission::Weekly) => Event::WeeklyLimit,
-            Ok(Admission::FiveHour | Admission::Unread) => Event::LaunchFailed,
-            Err(e) => {
-                if !rechecking {
-                    eprintln!(
-                        "cm operator {}: check the profile before launch: {e}",
-                        self.name
-                    );
-                }
-                Event::LaunchFailed
+            Ok(Probe::Ready { version, reading }) => {
+                self.report.login = Some(Login::Ready);
+                self.report.claude_version = version;
+                Ok(reading)
+            }
+            Err(error) => {
+                self.report.login = None;
+                Err(error)
             }
         };
+        if self.poll(epoch).await? {
+            return Ok(());
+        }
+        let decision = reading.and_then(|reading| {
+            let account =
+                Account::parse(&profile.account).map_err(|e| Error::Input(e.to_string()))?;
+            let reserve = repeat::operator_reserve(&self.path, &profile.account)?;
+            let admission = reading.admission(account, reserve, &mut self.report);
+            if matches!(admission, Admission::Room)
+                && refusal::operator_held(epoch, &self.path, &profile.account)?
+            {
+                return Ok(Admission::Refused);
+            }
+            Ok(admission)
+        });
+        let (hold, detail) = match decision {
+            Ok(Admission::Room) => return self.launch(&profile),
+            Ok(Admission::Weekly) => (Event::WeeklyLimit, "weekly reserve reached".to_owned()),
+            Ok(Admission::FiveHour) => {
+                (Event::LaunchFailed, "five_hour reserve reached".to_owned())
+            }
+            Ok(Admission::Refused) => (
+                Event::LaunchFailed,
+                "vendor hold on this account".to_owned(),
+            ),
+            Ok(Admission::Unread) => (Event::LaunchFailed, "usage gauge unreadable".to_owned()),
+            Err(e) => (Event::LaunchFailed, e.to_string()),
+        };
+        // Keep polling for a new instruction, but give a held account the
+        // same minute between gauge probes as the loop's default pass.
+        self.saved.retry = Retry::After(now() + 60);
         if !rechecking || self.report.last_restart_reason != Some(hold) {
             self.state(State::Failing);
             self.report.last_restart_reason = Some(hold);
             self.event(hold, None);
             eprintln!(
-                "cm operator {} ({}): {hold}. Check the account reserve and usage or choose another profile with cm operator restart",
+                "cm operator {} ({}): {hold} ({detail}). Check the account reserve and usage or choose another profile with cm operator restart",
                 self.name, profile.label
             );
         }
@@ -609,7 +708,7 @@ impl Service {
         Ok(())
     }
 
-    fn observe(&mut self) -> Result<(), Error> {
+    async fn observe(&mut self) -> Result<(), Error> {
         match &mut self.phase {
             Phase::Stopping { terminal, deadline } => {
                 terminal.drain(|_| {}).map_err(terminal_error)?;
@@ -626,10 +725,36 @@ impl Service {
             }
             Phase::Live { terminal, screen } => {
                 let before = (self.report.link.clone(), self.report.login);
+                let mut quiet = true;
                 terminal
-                    .drain(|bytes| screen.observe(bytes, &mut self.report))
+                    .drain(|bytes| {
+                        quiet = false;
+                        screen.observe(bytes, &mut self.report);
+                    })
                     .map_err(terminal_error)?;
                 let exit = terminal.finish(false).map_err(terminal_error)?;
+                if quiet || exit.is_some() {
+                    screen.idle(&mut self.report);
+                }
+                let missing = screen.missing_session;
+                if std::mem::take(&mut screen.check_login)
+                    && self.report.login == Some(Login::Ready)
+                    && let Some(profile) = self
+                        .settings
+                        .profiles
+                        .iter()
+                        .find(|p| p.label == self.report.profile)
+                        .cloned()
+                {
+                    let directory = self.settings.directory.clone();
+                    match tokio::task::spawn_blocking(move || auth_status(&profile, &directory))
+                        .await
+                    {
+                        Ok(Ok(login)) => self.report.login = Some(login),
+                        Ok(Err(e)) => tracing::warn!(%e,"operator login check failed"),
+                        Err(e) => tracing::warn!(%e,"operator login task failed"),
+                    }
+                }
                 if before.0 != self.report.link {
                     self.next = Instant::now();
                 }
@@ -651,6 +776,22 @@ impl Service {
                     ) {
                         self.phase = Phase::Blocked;
                         self.state(State::Failing);
+                    } else if missing
+                        && !status.success()
+                        && self
+                            .saved
+                            .chat
+                            .as_ref()
+                            .is_some_and(|c| matches!(c.history, History::Saved))
+                    {
+                        self.phase = Phase::Blocked;
+                        self.state(State::Failing);
+                        self.report.last_restart_reason = Some(Event::LaunchFailed);
+                        self.event(Event::LaunchFailed, status.code());
+                        eprintln!(
+                            "cm operator {0}: Claude could not find the saved chat. Restore it and run cm operator restart {0}, or use cm operator fresh {0} to start over",
+                            self.name
+                        );
                     } else {
                         self.failure(
                             if status.code().is_none() {
@@ -669,7 +810,7 @@ impl Service {
     }
 
     async fn step(&mut self, epoch: &Id) -> Result<(), Error> {
-        self.observe()?;
+        self.observe().await?;
         let due = matches!(self.phase, Phase::Idle)
             && matches!(self.saved.retry,Retry::After(at) if now()>=at);
         if Instant::now() < self.next && !due {
@@ -720,7 +861,7 @@ impl Service {
             self.stop()?;
         }
         while matches!(self.phase, Phase::Stopping { .. }) {
-            self.observe()?;
+            self.observe().await?;
             if self.next <= Instant::now() {
                 self.poll(&epoch).await?;
             }
@@ -810,13 +951,26 @@ mod tests {
             b"\x1b]8;id=1;https://claude.ai/code/session_Demo01\x07\x1b[34m/rc\x1b[0m\x1b]8;;\x07";
         for byte in indicator {
             screen.observe(&[*byte], report);
+            screen.idle(report);
         }
         assert_eq!(
             report.link.as_deref(),
             Some("https://claude.ai/code/session_Demo01")
         );
+        screen.observe(
+            b"\r\nRemote Control disconnected\r\nTrust this folder?\r\n",
+            report,
+        );
+        assert!(report.link.is_some());
+        assert_eq!(report.login, Some(Login::Ready));
         screen.observe(b"\rRemote\x1b[8GControl\x1b[16Gfailed\r", report);
         assert!(report.link.is_none());
+        let mut screen = Screen::default();
+        screen.observe(
+            b"\x1b[2G\x1b[1mTrust\x1b[8Gthis\x1b[13Gfolder?\x1b[22m\r\r\n",
+            report,
+        );
+        assert_eq!(report.login, Some(Login::ApprovalRequired));
         screen.observe(b"Select\x1b[8Glogin\x1b[14Gmethod:\r", report);
         assert_eq!(report.login, Some(Login::SignInRequired));
         assert!(!serde_json::to_string(report).unwrap().contains("private"));
