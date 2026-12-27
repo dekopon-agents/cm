@@ -137,8 +137,8 @@ enum Command {
         /// TOML file naming the Slack channel, speakers and cases.
         file: PathBuf,
     },
-    /// Subscription accounts, their usage and the reserve kept back in each usage window.
-    #[command(subcommand)]
+    /// Subscription accounts, their order, usage and reserves.
+    #[command(subcommand, after_help = quota::EXAMPLE)]
     Quota(quota::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]

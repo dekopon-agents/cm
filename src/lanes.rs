@@ -240,7 +240,10 @@ pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
     }
     Ok(Lanes {
         recipes,
-        body: LanesBody { lanes },
+        body: LanesBody {
+            lanes,
+            reason: None,
+        },
     })
 }
 

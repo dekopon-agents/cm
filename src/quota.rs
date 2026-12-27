@@ -1,4 +1,4 @@
-//! The subscriptions the API keeps usage for: registering one or changing its reserves,
+//! The subscriptions the API keeps usage for: registering one or changing its place and reserves,
 //! listing them, and having the API read an account's login again.
 
 use std::fmt;
@@ -17,19 +17,62 @@ use crate::tokens::{Token, now};
 /// reload. Its own limits on the three come to more than the minute other calls are given.
 const RELOAD_LIMIT: Duration = Duration::from_secs(120);
 
+pub const EXAMPLE: &str =
+    "Example:\n  cm quota set claude:demo --first --until reset --reason rotation";
+
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Subscription accounts: register one, change its reserves, or list them all.
+    /// Register a subscription account or list accounts in the API's order.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// Change a login's place or reserves and print the account (admin token).
+    ///
+    /// Place and reserve changes stand until changed unless you give --until or --past-full.
+    /// Use --until reset for the weekly reset or give an RFC 3339 time. This replaces the temporary setting.
+    /// --until now ends the temporary setting.
+    ///
+    /// To keep a login idle, use --reserve five-hour=100 --reserve weekly=100 with no active --past-full.
+    /// Each reserve applies only when its window is reported.
+    /// Check both reserves are in force with cm quota account list.
+    /// A temporary setting can override standing reserves.
+    ///
+    /// --past-full can spend money beyond the subscription. It requires the owner's word for that login.
+    /// Any place or reserves given with --past-full expire with it, by default at the weekly reset.
+    /// --past-full never lifts the five-hour limit.
+    #[command(verbatim_doc_comment, after_help = EXAMPLE)]
+    Set(Set),
     /// The logins the API reads usage with.
     #[command(subcommand)]
     Credential(CredentialCommand),
 }
 
+#[derive(clap::Args)]
+pub struct Set {
+    /// A registered account: codex or claude:<profile>.
+    account: String,
+    /// Try this login first for its provider.
+    #[arg(long)]
+    first: bool,
+    /// Try this login last for its provider.
+    #[arg(long)]
+    last: bool,
+    /// Keep back 0 to 100 percent of five-hour or weekly. Each at most once.
+    #[arg(long = "reserve", value_name = "WINDOW=PERCENT")]
+    reserves: Vec<String>,
+    /// Allow paid use past the weekly limit with the owner's permission.
+    #[arg(long)]
+    past_full: bool,
+    /// End the temporary setting at reset, now or an RFC 3339 time.
+    #[arg(long, value_name = "END")]
+    until: Option<String>,
+    /// Why, for the account's record.
+    #[arg(long)]
+    reason: String,
+}
+
 #[derive(clap::Subcommand)]
 pub enum AccountCommand {
-    /// Register a subscription account, or change the reserves of a registered one (admin token).
+    /// Register a subscription account (admin token). Use `cm quota set` for changes.
     ///
     /// A reserve is the percent of a usage window kept back from cm's own work. A window you
     /// don't name keeps the reserve it has. A new account starts with 0 for five hours, and for
@@ -52,8 +95,8 @@ cm quota account add codex --provider openai-chatgpt-subscription --reason \"a n
         #[arg(long)]
         reason: String,
     },
-    /// Every account: its login's state, its two reserves, and its latest usage reading with
-    /// that reading's age (read token). Asks no vendor for a new one.
+    /// List accounts in API order with effective reserves, temporary settings, signed-out
+    /// machines and the latest usage reading (read token). Asks no vendor for a new one.
     #[command(after_help = "Example:\n  cm quota account list")]
     List,
 }
@@ -89,15 +132,57 @@ pub async fn run(ctx: &Ctx, command: Command) -> Result<(), Error> {
             let body = types::QuotaAccountBody {
                 account,
                 provider,
-                reserves: read_reserves(&reserves).map_err(Error::Reserves)?,
+                reserves: read_reserves(&reserves).map_err(Error::Quota)?,
                 reason,
             };
-            add(ctx, &body).await
+            let admin = with(ctx.epoch()?, "admin")?;
+            show(ctx, call!(admin, put_quota_account, &body)?)
         }
         Command::Account(AccountCommand::List) => list(ctx).await,
+        Command::Set(change) => {
+            let body = change.body()?;
+            let admin = with(ctx.epoch()?, "admin")?;
+            show(ctx, call!(admin, set_quota, &body)?)
+        }
         Command::Credential(CredentialCommand::Reload { account, reason }) => {
             reload(ctx, &types::QuotaReloadBody { account, reason }).await
         }
+    }
+}
+
+impl Set {
+    fn body(self) -> Result<types::QuotaSetBody, Error> {
+        let mut problems = Vec::new();
+        let place = match (self.first, self.last) {
+            (true, false) => Some(types::QuotaPlace::First),
+            (false, true) => Some(types::QuotaPlace::Last),
+            (false, false) => None,
+            (true, true) => {
+                problems.push(Problem::BothPlaces);
+                None
+            }
+        };
+        let changes = self.first || self.last || self.past_full || !self.reserves.is_empty();
+        match (changes, self.until.as_deref()) {
+            (true, Some("now")) => problems.push(Problem::ChangeAndClear),
+            (false, Some("now")) | (true, _) => {}
+            (false, _) => problems.push(Problem::NoChange),
+        }
+        let reserves = read_reserves(&self.reserves).unwrap_or_else(|errors| {
+            problems.extend(errors);
+            None
+        });
+        if !problems.is_empty() {
+            return Err(Error::Quota(problems));
+        }
+        Ok(types::QuotaSetBody {
+            account: self.account,
+            place,
+            reserves,
+            past_full: self.past_full.then_some(true),
+            until: self.until,
+            reason: self.reason,
+        })
     }
 }
 
@@ -116,9 +201,12 @@ impl fmt::Display for Window {
     }
 }
 
-/// What is wrong with one `--reserve`.
+/// Problems reported together before sending a quota change.
 #[derive(Debug)]
-pub enum ReserveProblem {
+pub enum Problem {
+    BothPlaces,
+    NoChange,
+    ChangeAndClear,
     /// It has no `=`.
     Shape(String),
     Window(String),
@@ -129,9 +217,16 @@ pub enum ReserveProblem {
     Twice(Window),
 }
 
-impl fmt::Display for ReserveProblem {
+impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BothPlaces => f.write_str("choose only one of --first and --last"),
+            Self::NoChange => f.write_str(
+                "nothing to change: give --first, --last, --reserve, --past-full or --until now",
+            ),
+            Self::ChangeAndClear => {
+                f.write_str("use --until now alone to end the temporary setting")
+            }
             Self::Shape(given) => write!(
                 f,
                 "--reserve {given:?} is not <window>=<percent>, such as weekly=10"
@@ -150,29 +245,29 @@ impl fmt::Display for ReserveProblem {
 }
 
 /// The reserves given, `None` for none, or every problem in them.
-fn read_reserves(given: &[String]) -> Result<Option<types::ReserveBody>, Vec<ReserveProblem>> {
+fn read_reserves(given: &[String]) -> Result<Option<types::ReserveBody>, Vec<Problem>> {
     let mut body = types::ReserveBody::default();
     let mut named = (false, false);
     let mut problems = Vec::new();
     for text in given {
         let Some((window, percent)) = text.split_once('=') else {
-            problems.push(ReserveProblem::Shape(text.clone()));
+            problems.push(Problem::Shape(text.clone()));
             continue;
         };
         let (window, seen, kept) = match window {
             "five-hour" => (Window::FiveHour, &mut named.0, &mut body.five_hour),
             "weekly" => (Window::Weekly, &mut named.1, &mut body.weekly),
             _ => {
-                problems.push(ReserveProblem::Window(window.to_owned()));
+                problems.push(Problem::Window(window.to_owned()));
                 continue;
             }
         };
         if std::mem::replace(seen, true) {
-            problems.push(ReserveProblem::Twice(window));
+            problems.push(Problem::Twice(window));
         }
         match percent.parse() {
             Ok(percent) if (0.0..=100.0).contains(&percent) => *kept = Some(percent),
-            Ok(_) | Err(_) => problems.push(ReserveProblem::Percent {
+            Ok(_) | Err(_) => problems.push(Problem::Percent {
                 window,
                 given: percent.to_owned(),
             }),
@@ -209,7 +304,10 @@ impl fmt::Display for Listed {
             account,
             provider,
             credential,
+            place,
             reserves,
+            temporary,
+            logins,
             reading,
             ..
         } = &self.account;
@@ -219,12 +317,33 @@ impl fmt::Display for Listed {
         }
         write!(
             f,
-            "; reserve {} {}%, {} {}%",
+            "; place {place}; reserve {} {}%, {} {}%",
             Window::FiveHour,
             reserves.five_hour,
             Window::Weekly,
             reserves.weekly
         )?;
+        if let Some(setting) = temporary {
+            write!(f, "\n  temporary until {}", setting.until)?;
+            if let Some(place) = setting.place {
+                write!(f, "; {place}")?;
+            }
+            if let Some(percent) = setting.reserves.five_hour {
+                write!(f, "; reserve five-hour {percent}%")?;
+            }
+            if let Some(percent) = setting.reserves.weekly {
+                write!(f, "; reserve weekly {percent}%")?;
+            }
+            let past_full = if setting.past_full { "on" } else { "off" };
+            write!(f, "; past-full {past_full}; {}", setting.reason)?;
+        } else {
+            f.write_str("\n  no temporary setting")?;
+        }
+        for login in logins {
+            if login.state == types::LoginWord::SignedOut {
+                write!(f, "\n  signed out on {}", login.machine)?;
+            }
+        }
         let (Some(reading), Some(age)) = (reading, self.reading_age_seconds) else {
             return f.write_str("\n  no usage reading");
         };
@@ -259,9 +378,8 @@ fn length(seconds: u64) -> String {
     }
 }
 
-async fn add(ctx: &Ctx, body: &types::QuotaAccountBody) -> Result<(), Error> {
-    let admin = with(ctx.epoch()?, "admin")?;
-    let account = Listed::at(now(), call!(admin, put_quota_account, body)?);
+fn show(ctx: &Ctx, account: types::QuotaAccount) -> Result<(), Error> {
+    let account = Listed::at(now(), account);
     ctx.show(&account, || account.to_string())
 }
 
