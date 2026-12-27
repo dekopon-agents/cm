@@ -221,6 +221,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
     }
 
     fn without_epoch(&self, api: &StandIn, exe: &Path) -> Command {
+        api.quota();
         let mut command = Command::new(exe);
         common::telemetry::isolate(&mut command);
         command
@@ -709,7 +710,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         rig.settings(
             &[
                 default_harnesses(),
-                rig.lane_settings("adopting", r#"profiles = ["account"]"#),
+                rig.lane_settings("adopting", ""),
                 rig.lane_settings("build", ""),
             ]
             .concat(),
@@ -1696,112 +1697,6 @@ fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
 }
 
 #[test]
-fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() {
-    let rig = Rig::new();
-    rig.configure(&[
-        ("unconfigured", "claude-print", "claude-model-b", "low"),
-        ("absent", "claude-print", "claude-model-b", "low"),
-        ("memory", "claude-print", "claude-model-b", "low"),
-        ("slash", "claude-print", "claude-model-b", "low"),
-        ("claudebuild", "claude-print", "claude-model-b", "low"),
-        ("customclaude", "claude-print", "claude-model-c", "high"),
-        ("build", "codex-exec", "model-a", "high"),
-    ]);
-    // The reserved name and the slash must be refused even when the directory exists.
-    for dir in ["account", "custom", "memory", "nested/profile"] {
-        create(&rig.path(&format!("home/.claude-{dir}")));
-    }
-    rig.settings(
-        &[
-            default_harnesses(),
-            rig.lane_settings("unconfigured", ""),
-            rig.lane_settings("absent", r#"profiles = ["missing"]"#),
-            rig.lane_settings("memory", r#"profiles = ["memory"]"#),
-            rig.lane_settings("slash", r#"profiles = ["nested/profile"]"#),
-            rig.lane_settings("claudebuild", r#"profiles = ["account"]"#),
-            rig.lane_settings("customclaude", r#"profiles = ["custom"]"#),
-            rig.lane_settings("build", r#"profiles = ["missing-codex-profile"]"#),
-        ]
-        .concat(),
-    );
-    let api = rig
-        .basic(vec![
-            lane("unconfigured", &["unconfigured-card"], 1, 0),
-            lane("absent", &["absent-card"], 1, 0),
-            lane("memory", &["memory-card"], 1, 0),
-            lane("slash", &["slash-card"], 1, 0),
-            lane("claudebuild", &["claude-card"], 1, 0),
-            lane("customclaude", &["custom-card"], 1, 0),
-            lane("build", &["card-1"], 1, 0),
-        ])
-        .serve();
-    let mut command = rig.cmd(&api);
-    command
-        .env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"))
-        .env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
-    let runner = rig.run_with(command, "60");
-    calls(&api, "/asks", 3);
-    let out = runner.stop();
-    let (stdout, stderr) = text(&out);
-    assert!(
-        stderr.contains("unconfigured held (fault: no Claude profile in settings"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("absent held (fault:") && stderr.contains(".claude-missing"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("memory held (fault: refused Claude profile \"memory\""),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("slash held (fault: refused Claude profile \"nested/profile\""),
-        "{stderr}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.contains("card=claude-card profile=account"))
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.contains("card=custom-card profile=custom"))
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.contains("card=card-1 profile=-"))
-    );
-    assert_eq!(requests(&api, "/starts").len(), 3);
-    for req in requests(&api, "/claims") {
-        let lane = req.path.split('/').nth(5).unwrap();
-        let (card, kit, profile) = match lane {
-            "claudebuild" => ("claude-card", "claude-model-b low", "account"),
-            "customclaude" => ("custom-card", "claude-model-c high", "custom"),
-            "build" => ("card-1", "model-a high", "none"),
-            _ => panic!("unexpected claim on {lane}"),
-        };
-        let profile = if profile == "none" {
-            profile.to_owned()
-        } else {
-            std::path::absolute(rig.path(&format!("home/.claude-{profile}")))
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned()
-        };
-        rig.assert_worker(&req, lane, card, kit, &profile);
-        // Claude runs without its file-diff watcher; Codex keeps the environment it was given.
-        let launch = req.json()["launch"].as_str().unwrap().to_owned();
-        let seen = rig.path(&format!("trees.noindex/{lane}/{launch}/edit-diff-seen"));
-        let edit_diff = fs::read_to_string(seen).unwrap();
-        assert_eq!(edit_diff, if lane == "build" { "1" } else { "0" }, "{lane}");
-    }
-}
-
-#[test]
 fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let rig = Rig::new();
     rig.configure(&[
@@ -1814,8 +1709,8 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         &[
             "[harnesses]\ncodex-exec = [\"harness\", \"{model}\", \"{effort}\"]\nclaude-cli = [\"harness\"]\n".to_owned(),
             PRICES.to_owned(),
-            rig.lane_settings("unsupported", r#"profiles = ["example"]"#),
-            rig.lane_settings("uncommanded", r#"profiles = ["example"]"#),
+            rig.lane_settings("unsupported", ""),
+            rig.lane_settings("uncommanded", ""),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -1903,8 +1798,6 @@ fn a_model_lane_waits_for_a_price_for_each_of_its_kits_models() {
     assert!(table.contains("claude-model-x"), "{table}");
     fs::write(rig.path(LANES), table).unwrap();
     create(&rig.path("home/.claude-other"));
-    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&settings.replace("[lanes.second]\n", "[lanes.second]\nprofiles = ['other']\n"));
     let state = rig.basic(vec![
         lane("first", &["first-card"], 1, 0),
         lane("second", &["second-card"], 1, 0),
@@ -1951,7 +1844,7 @@ fn a_pass_refuses_a_lane_table_that_names_a_model_alias() {
         &[
             default_harnesses(),
             "opus = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }\n".to_owned(),
-            rig.lane_settings("build", r#"profiles = ["account"]"#),
+            rig.lane_settings("build", ""),
         ]
         .concat(),
     );
@@ -2437,6 +2330,7 @@ fn interrupt_drains_the_started_reply_and_forks_only_the_confirmed_worker() {
 fn interrupt_drains_retries_after_a_503_problem_for_the_same_launch() {
     let rig = Rig::new();
     let (api, out) = interrupt_pending_start(&rig, StartReply::Retry);
+    assert_eq!(api.admissions().len(), 1);
     let starts = requests(&api, "/starts");
     let claims = calls(&api, "/claims", 1);
     calls(&api, "/asks", 1);
@@ -2674,12 +2568,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         assert!(help.contains(flag), "{flag}: {help}");
     }
     assert!(!help.contains("--reload-from"), "{help}");
-    for detail in [
-        "weekly usage gauge before starts",
-        r#"push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }]"#,
-        r#"gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }]"#,
-        "claude:<profile>",
-    ] {
+    for detail in ["provider-wide order", "cm quota set"] {
         assert!(help.contains(detail), "{detail}: {help}");
     }
     assert!(api.requests().is_empty());
@@ -3171,6 +3060,7 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     assert_eq!(claim["card"], first_card);
     pending.send(()).unwrap();
     let reported = calls(&api, "/asks", 1);
+    assert_eq!(api.admissions().len(), 2);
     runner.stop();
     assert_eq!(requests(&api, "/starts").len(), 2);
     assert!(

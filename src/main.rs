@@ -196,7 +196,8 @@ enum Command {
     /// still counts until another claim takes it. For a report that may still be on its way;
     /// otherwise give the card back (work token, or run for a claim it started).
     Lapse(work::LapseArgs),
-    /// One agent, start to finish (work token): claim the card into the worktree as `claim
+    /// One agent, start to finish (work token). Model starts also need read for API login order.
+    /// Claim the card into the worktree as `claim
     /// --worktree` does, run the command there with the packet on its standard input, and report
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. For review and preflight, the harness must show that a command ran, even if it
@@ -209,6 +210,7 @@ enum Command {
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
+    /// Ask the API for a login in provider-wide order after cloning (read token).
     Review(review::Args),
     /// Record a harness run cm did not start: run a command, or read a finished Claude session
     /// (admin token).
@@ -234,17 +236,14 @@ cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.m
 cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl"
     )]
     Capture(spend::capture::Args),
-    /// Check the 5-hour and weekly limits for an account (no token or API).
-    /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
-    /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
-    /// Exit non-zero if held, including a signed-out login. Only a gauge_override can
-    /// stand in for two failed reads. Login status makes no model call and can take 30s.
-    /// For example, cm usage claude:example prints how to sign back in if needed.
+    /// Ask the API whether one more job can start on this account (read token).
+    /// Prints the API's reason and exits non-zero if held. Does not reserve a start.
+    /// For example, cm usage claude:example.
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Read [reserve] (five_hour and weekly), weekly-only push_through and
-        /// gauge_override for unread gauges from this runner settings file.
+        /// Include local refusals for this loop and check its settings for retired keys.
+        /// Defaults to the configured settings path for refusals. Order and reserves live in the API.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
@@ -312,9 +311,9 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check 5-hour and weekly usage and start the lane table's
-    /// agents and ships. With --once, print the start counts and exit non-zero
-    /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
+    /// With --loop, renew tokens, ask the API which login may start each agent,
+    /// including readers for adjudication, and run ships. With --once, print the start counts
+    /// and exit non-zero if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
     Run(run::RunArgs),
@@ -657,17 +656,15 @@ enum CardCommand {
         #[arg(long, value_name = "FILE")]
         declaration: PathBuf,
     },
-    /// Run preflight on a draft from disk without registering it (plan).
+    /// Run preflight on a draft from disk without registering it (plan and read).
     ///
     /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
     /// temporary checkout detached at the base, saves the result, removes the checkout
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
-    /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
-    /// looks up the destination's preflight in the lane table and uses that
-    /// judge's profiles in settings, or [run]'s: the first with room. Without a lane
-    /// table it uses [lanes.preflight].
+    /// Planning and delivery use plan. A read token asks the API for the judge's login
+    /// in provider-wide order before spawn.
     ///
     /// Give --lanes where cm's config names no lane table. A harness line that says
     /// {permissions} needs permissions.toml, in the folder above the lane table's:
@@ -1223,7 +1220,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Review(args) => review::run(ctx, args).await,
         Command::Capture(args) => return spend::capture::run(&ctx, args).await,
-        Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
+        Command::Usage { account, settings } => {
+            run::usage(&ctx, &account, settings.as_deref()).await
+        }
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
         Command::Verdict(args) => work::verdict(&ctx, args).await,

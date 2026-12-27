@@ -1,4 +1,4 @@
-//! Standalone reviews need a model kit and a gauge, but no claim, API or work token.
+//! Standalone reviews need a model kit and a gauge, and a read token for admission.
 
 #![allow(clippy::disallowed_methods)]
 mod common;
@@ -17,6 +17,7 @@ look_at = [["git", "push"]]
 
 struct Review {
     home: tempfile::TempDir,
+    api: StandIn,
     base: String,
     previous: String,
     head: String,
@@ -56,7 +57,6 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
 codex-exec = ["codex", "exec", "-o", "stale", "--output-schema=earlier", "{permissions}", "{model}", "{effort}", "-"]
 claude-print = ["claude", "-p", "{permissions}", "{model}", "{effort}"]
 [lanes.other]
-profiles = ["test"]
 [prices.sample]
 input = 1.0
 cached_input = 0.5
@@ -104,6 +104,7 @@ cat > "$HOME/packet"
 quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
 case "${LATE:-}" in
     result|receipt) echo existing > "$HOME/out/$LATE.json" ;;
+    spend) mkdir "$HOME/cm/spend.jsonl" ;;
     git) mv .git .git-away ;;
     output) mv "$HOME/out" "$HOME/moved"; echo occupied > "$HOME/out" ;;
 esac
@@ -174,7 +175,11 @@ esac
 "#,
             );
         }
+        token(&root.join("tokens"), "example", "read", None);
+        let api = StandIn::start::<String>(|r, _| panic!("unexpected {}", r.path));
+        api.quota();
         Self {
+            api,
             home,
             base,
             previous,
@@ -186,6 +191,8 @@ esac
         let root = self.home.path();
         let mut cmd = cm_command();
         cmd.env_clear()
+            .env("CM_API", &self.api.url)
+            .env("CM_TOKEN_DIR", root.join("tokens"))
             .current_dir(root)
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root)
@@ -418,6 +425,7 @@ fn each_review_reaches_the_api_once_under_a_name_that_is_an_id() {
         1 => (503, problem("store", "offline")),
         _ => store.answer(req),
     });
+    api.quota();
     let with_api = |mut command: Command| {
         command.env("CM_API", &api.url).env("CM_TOKEN_DIR", &tokens);
         command
@@ -451,7 +459,7 @@ fn each_review_reaches_the_api_once_under_a_name_that_is_an_id() {
         );
     }
 
-    let posts: Vec<Value> = api.requests().iter().map(|req| req.json()).collect();
+    let posts: Vec<Value> = api.other_requests().iter().map(|req| req.json()).collect();
     assert_eq!(posts.len(), 4);
     assert_eq!(posts[1], posts[2]);
     let name = format!("review.o.r.{}", &r.head[..12]);
@@ -470,7 +478,7 @@ fn each_review_reaches_the_api_once_under_a_name_that_is_an_id() {
 }
 
 #[test]
-fn round_inputs_and_ceiling_are_checked_before_clone() {
+fn round_inputs_are_checked_before_clone_and_admission() {
     let r = Review::new();
     tool(
         &r.home.path().join("bin"),
@@ -491,23 +499,9 @@ fn round_inputs_and_ceiling_are_checked_before_clone() {
         assert!(!out.status.success());
         assert!(text(&out).1.contains("--prev-head and --findings"));
     }
-    for (lane, ceiling) in [("review-gpt", "95"), ("other", "90")] {
-        let out = r
-            .command("out")
-            .args(["--pull", "7", "--lane", lane])
-            .env("USED", ceiling)
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        assert!(
-            text(&out).1.contains(&format!("ceiling {ceiling}%")),
-            "{:?}",
-            text(&out)
-        );
-    }
     assert!(!r.home.path().join("git-called").exists());
     assert!(!r.home.path().join("out").exists());
-    assert_eq!(r.read("gauges").lines().count(), 2);
+    assert!(r.api.requests().is_empty());
 }
 
 #[test]
@@ -602,11 +596,8 @@ fn completed_reviews_survive_spend_git_and_result_errors() {
     ] {
         let r = Review::new();
         let root = r.home.path();
-        let mut cmd = r.command("out");
-        if failure == "spend" {
-            cmd.env("XDG_STATE_HOME", root.join("brief"));
-        }
-        let out = cmd
+        let out = r
+            .command("out")
             .args(["--pull", "7", "--lane", lane])
             .env("RESULT", fix.to_string())
             .env("LATE", failure)
@@ -616,6 +607,9 @@ fn completed_reviews_survive_spend_git_and_result_errors() {
         assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
         assert!(!root.join("out/receipt.json").exists());
         assert!(!std::path::Path::new(r.read("dirs").trim()).exists());
+        if failure == "spend" {
+            assert!(stderr.contains("spend.jsonl"), "{stderr}");
+        }
         if failure == "result" {
             assert_eq!(r.read("out/result.json"), "existing\n");
         }
@@ -725,75 +719,6 @@ fn a_file_git_does_not_track_does_not_spoil_a_review() {
     let r = Review::new();
     let mut command = r.command("out");
     r.receipt("out", command.args(["--pull", "7"]).env("LEAVE", "true"));
-}
-
-#[test]
-fn owner_settings_apply_to_the_selected_account() {
-    let r = Review::new();
-    let tomorrow = (time::OffsetDateTime::now_utc() + time::Duration::days(1)).date();
-    let settings = r.home.path().join("cm/settings.toml");
-    fs::write(
-        &settings,
-        format!(
-            r#"
-gauge_override = [{{account="codex", used=30, until="{tomorrow}T23:59:00Z"}}]
-push_through = [{{account="claude:test", until="2099-01-01T00:00:00Z"}}]
-{}"#,
-            r.read("cm/settings.toml")
-        ),
-    )
-    .unwrap();
-    let out = r
-        .command("override")
-        .args(["--pull", "7"])
-        .env("USED", "null")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && text(&out).1.contains("gauge override"),
-        "{:?}",
-        text(&out)
-    );
-    let out = r
-        .command("through")
-        .args(["--pull", "7", "--lane", "other"])
-        .env("USED", "91")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && text(&out).1.contains("push_through"),
-        "{:?}",
-        text(&out)
-    );
-    assert_eq!(r.read("gauges").lines().count(), 3);
-}
-
-#[test]
-fn reserves_require_an_explicit_settings_file() {
-    let r = Review::new();
-    let settings = r.home.path().join("cm/settings.toml");
-    fs::write(
-        &settings,
-        format!(
-            "{}\n[reserve]\ncodex = {{ weekly = 0 }}\n",
-            r.read("cm/settings.toml")
-        ),
-    )
-    .unwrap();
-    let review = |out| {
-        let mut cmd = r.command(out);
-        cmd.args(["--pull", "7"]).env("USED", "95");
-        cmd
-    };
-    let out = review("held").output().unwrap();
-    assert!(!out.status.success());
-    assert!(text(&out).1.contains("ceiling 95%"), "{:?}", text(&out));
-    let out = review("started")
-        .arg("--settings")
-        .arg(&settings)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
 }
 
 #[test]
@@ -980,10 +905,6 @@ fn a_review_runs_on_the_second_listed_account_while_the_first_is_held() {
     let r = Review::new();
     let root = r.home.path();
     fs::create_dir(root.join(".claude-spent")).unwrap();
-    let settings = r
-        .read("cm/settings.toml")
-        .replace("profiles = [\"test\"]", "profiles = [\"spent\", \"test\"]");
-    fs::write(root.join("cm/settings.toml"), settings).unwrap();
     tool(
         &root.join("bin"),
         "codexbar",
@@ -1006,8 +927,8 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
     let err = text(&out).1;
     assert!(!out.status.success(), "{err}");
     for said in [
-        "claude:spent held (90% weekly",
-        "claude:test held (95% weekly",
+        "claude:spent weekly gauge: 90% weekly",
+        "claude:test weekly gauge: 95% weekly",
     ] {
         assert!(err.contains(said), "{said}: {err}");
     }
@@ -1021,10 +942,19 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
 }
 
 #[test]
-fn signed_out_review_stops_before_checkout() {
+fn signed_out_review_stops_after_checkout_before_spawn() {
     let r = Review::new();
     let bin = r.home.path().join("bin");
-    tool(&bin, "codexbar", "exit 1");
+    tool(
+        &bin,
+        "gh",
+        &format!("touch \"$HOME/cloned\"\n{}", r.read("bin/gh")),
+    );
+    tool(
+        &bin,
+        "codexbar",
+        "test -e \"$HOME/cloned\" && touch \"$HOME/checked-after-clone\"; exit 1",
+    );
     tool(&bin, "claude", r#"echo '{"loggedIn":false}'"#);
     let out = r
         .command("held")
@@ -1039,4 +969,32 @@ fn signed_out_review_stops_before_checkout() {
         "{err}"
     );
     assert!(!r.home.path().join("dirs").exists());
+    let admissions = r.api.admissions();
+    assert_eq!(
+        admissions[0].json()["logins"],
+        json!([{"account":"claude:test","signed_out":true}])
+    );
+    assert!(r.home.path().join("checked-after-clone").exists());
+    common::quota::assert_scope(&admissions[0], "read");
+}
+
+#[test]
+fn late_worker_sign_out_stops_review_before_spawn() {
+    let r = Review::new();
+    let root = r.home.path();
+    common::quota::refuse_during_admit(
+        &r.api,
+        &root.join("cm/example"),
+        &root.join("cm/settings.toml"),
+        "SignedOut",
+    );
+    let out = r
+        .command("held")
+        .args(["--pull", "7", "--lane", "review-gpt"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(err.contains("codex signed out during setup"), "{err}");
+    assert!(!out.status.success());
+    assert!(!root.join("dirs").exists());
 }

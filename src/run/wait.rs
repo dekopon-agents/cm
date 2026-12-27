@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::gauge::{Account, Override, Reserve, Standing, Why, Window};
+use super::gauge::{Account, Window};
 use super::repeat::lock_file;
 use super::stamp;
 use super::stuck::Releases;
@@ -20,40 +20,11 @@ use crate::{setup, tokens};
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    /// Every account the lane lists, and what holds each.
-    Accounts(Vec<(String, Cause)>),
+    /// The API’s reasons for holding this provider.
+    Accounts(String),
     Fault,
     /// By the settings, not for anything wrong.
     Paused,
-}
-
-#[derive(PartialEq, Eq)]
-enum Cause {
-    SignedOut,
-    Refused,
-    /// The only account's, read or not: its own notes say which.
-    Gauge(Window),
-    Ceiling(Window),
-    Unread(Window),
-}
-
-/// One held line for every account, and its reason without the readings, which change.
-fn accounts_held(held: &[(Account<'_>, Why<'_>)]) -> (Vec<(String, Cause)>, String) {
-    let reason = held.iter().map(|(account, why)| {
-        let cause = match why {
-            Why::SignedOut => Cause::SignedOut,
-            Why::Refused => Cause::Refused,
-            Why::Gauge(only) if held.len() == 1 => Cause::Gauge(only.window),
-            Why::Gauge(held) if held.read => Cause::Ceiling(held.window),
-            Why::Gauge(held) => Cause::Unread(held.window),
-        };
-        (account.to_string(), cause)
-    });
-    let detail: Vec<_> = held
-        .iter()
-        .map(|(account, why)| format!("{account} {why}"))
-        .collect();
-    (reason.collect(), detail.join("; "))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,6 +34,8 @@ pub(super) enum Read {
     Board,
     Ancestry,
     Configuration,
+    Accounts,
+    Admit(super::repeat::Provider),
     Spend,
 }
 
@@ -103,24 +76,17 @@ impl Status {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum DutyHold {
-    Other(String),
-    Accounts(Vec<(String, Cause)>),
-}
-
 pub(super) struct Notices {
     pub status: Status,
     /// The epoch's state directory, for the lock on the status file.
     dir: PathBuf,
     lanes: BTreeMap<String, Reason>,
-    failed: BTreeSet<Read>,
-    // What we last announced about the gauge_override of each account with an unread gauge.
-    unread: BTreeMap<String, (Window, String)>,
+    failed: BTreeMap<Read, String>,
+    unread: BTreeMap<String, Window>,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
-    adjudication: Option<DutyHold>,
+    adjudication: Option<String>,
 }
 
 pub(super) fn one_line(detail: impl Display) -> String {
@@ -156,30 +122,13 @@ impl Notices {
             unread: BTreeMap::new(),
             spend_limit: None,
             lanes: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             adjudication: None,
         })
     }
 
-    /// An override can expire during a pass, even between a gauge read and
-    /// the start it was to allow. Use the same standing as the start check.
-    pub(super) fn publish<'a>(
-        &mut self,
-        path: &Path,
-        lookup: impl Fn(&str) -> Option<(&'a Override, Reserve)>,
-    ) -> Result<(), Error> {
-        let now = time::OffsetDateTime::now_utc();
-        self.status.unread.clear();
-        for name in self.unread.keys() {
-            if let Some((owner, reserve)) = lookup(name) {
-                let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
-                let ceiling = reserve.weekly_ceiling(account);
-                if matches!(owner.standing(&ceiling, now), Standing::BelowCeiling(_)) {
-                    continue;
-                }
-            }
-            self.status.unread.insert(name.clone());
-        }
+    pub(super) fn publish(&mut self, path: &Path) -> Result<(), Error> {
+        self.status.unread = self.unread.keys().cloned().collect();
         // A loop that waits for this one can write the same file, and only it sets the time.
         let _alone = self.alone()?;
         match self.written(path) {
@@ -226,18 +175,31 @@ impl Notices {
                 }
                 self.failed.remove(&read);
             }
-            Err(error) if self.failed.insert(read) => {
+            Err(error) => {
+                let detail = one_line(error);
+                // Registration, local folders and the API itself can fail in
+                // succession. Each calls for a different remedy.
+                if let Some(previous) = self.failed.insert(read, detail.clone())
+                    && (!matches!(read, Read::Admit(_)) || previous == detail)
+                {
+                    return;
+                }
                 let name = match read {
                     Read::Demand => "demand",
                     Read::Events => "events",
                     Read::Board => "board",
                     Read::Ancestry => "card ancestry",
+                    Read::Accounts => "quota accounts",
+                    Read::Admit(_) => "quota admit",
                     Read::Configuration => "configuration",
                     Read::Spend => "spend",
                 };
-                tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));
+                let prefix = match read {
+                    Read::Accounts | Read::Admit(_) => "owner note: ",
+                    _ => "",
+                };
+                tracing::info!("cm run: {prefix}{name}: {detail}. Skipping starts");
             }
-            Err(_) => {}
         }
     }
 
@@ -271,7 +233,7 @@ impl Notices {
     }
 
     pub(super) fn spend_held(&self) -> bool {
-        self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
+        self.status.held_since_reset.is_some() || self.failed.contains_key(&Read::Spend)
     }
 
     pub(super) fn sign_outs(&mut self, accounts: Vec<String>) {
@@ -281,49 +243,24 @@ impl Notices {
         self.status.signed_out = accounts;
     }
 
-    /// An unread gauge, with the error and the account's override, is said once until the
-    /// override's standing changes or the gauge reads again.
-    pub(super) fn gauge(
-        &mut self,
-        account: Account<'_>,
-        unread: Option<(Window, impl Display, Standing<'_>)>,
-    ) {
+    pub(super) fn gauge(&mut self, account: Account<'_>, unread: Option<(Window, impl Display)>) {
         let account = account.to_string();
-        let Some((window, error, standing)) = unread else {
-            if let Some((window, _)) = self.unread.remove(&account) {
-                tracing::info!(account, "cm run: {account} {window} gauge reads again");
+        match unread {
+            Some((window, error)) => {
+                if self.unread.insert(account.clone(), window).is_none() {
+                    tracing::info!(
+                        account,
+                        "cm run: owner note: codexbar failed to read the {account} {window} gauge twice ({}). Asking the API without a reading.",
+                        one_line(error)
+                    );
+                }
             }
-            return;
-        };
-        let owner = match standing {
-            Standing::Absent => String::new(),
-            Standing::BelowCeiling(owner) => format!(
-                " gauge_override stands in: {account} starts as if at {owner}, or until the gauge reads again."
-            ),
-            Standing::AtCeiling(owner) => {
-                format!(" gauge_override {owner} is not below the ceiling.")
+            None => {
+                if let Some(window) = self.unread.remove(&account) {
+                    tracing::info!(account, "cm run: {account} {window} gauge reads again");
+                }
             }
-            Standing::Ended(owner) => format!(" gauge_override ended at {}.", owner.until),
-        };
-        if self
-            .unread
-            .get(&account)
-            .is_some_and(|(_, last)| last == &owner)
-        {
-            return;
         }
-        let held = match standing {
-            Standing::BelowCeiling(_) => String::new(),
-            Standing::Absent | Standing::AtCeiling(_) | Standing::Ended(_) => format!(
-                " No new starts on {account} until the gauge reads again, even with push_through."
-            ),
-        };
-        tracing::info!(
-            account,
-            "cm run: owner note: codexbar failed to read the {account} {window} gauge twice ({}).{owner}{held}",
-            one_line(error)
-        );
-        self.unread.insert(account, (window, owner));
     }
 
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
@@ -340,42 +277,18 @@ impl Notices {
     fn say(&mut self, lane: &str, reason: Reason, detail: impl Display) {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
-            let account = match &reason {
-                Reason::Accounts(held) => Some(
-                    held.iter()
-                        .map(|(account, _)| account.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ),
-                _ => None,
-            };
-            tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
+            tracing::info!(lane, "cm run: {lane} held ({})", one_line(detail));
             self.lanes.insert(key, reason);
         }
     }
 
     /// What holds the adjudication duty this pass, said once until it changes; none clears it.
     pub(super) fn adjudication(&mut self, hold: Option<String>) {
-        match hold {
-            None => self.adjudication = None,
-            Some(detail) => self.say_adjudication(DutyHold::Other(detail.clone()), detail),
-        }
-    }
-
-    pub(super) fn adjudication_accounts(&mut self, held: &[(Account<'_>, Why<'_>)]) {
-        // The refusal's own line already says it for a list of one.
-        if let [(_, Why::Refused | Why::SignedOut)] = held {
-            self.adjudication = None;
-            return;
-        }
-        let (reason, detail) = accounts_held(held);
-        self.say_adjudication(DutyHold::Accounts(reason), detail);
-    }
-
-    fn say_adjudication(&mut self, reason: DutyHold, detail: String) {
-        if self.adjudication.as_ref() != Some(&reason) {
-            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
-            self.adjudication = Some(reason);
+        if self.adjudication != hold {
+            if let Some(detail) = &hold {
+                tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+            }
+            self.adjudication = hold;
         }
     }
 
@@ -387,13 +300,8 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn accounts_hold(&mut self, lane: &str, held: &[(Account<'_>, Why<'_>)]) {
-        // The refusal's own line already says it for a list of one.
-        if let [(_, Why::Refused | Why::SignedOut)] = held {
-            return;
-        }
-        let (reason, detail) = accounts_held(held);
-        self.say(lane, Reason::Accounts(reason), detail);
+    pub(super) fn accounts_hold(&mut self, lane: &str, detail: String) {
+        self.say(lane, Reason::Accounts(detail.clone()), detail);
     }
 
     pub(super) fn ceiling(&mut self, lane: &str, limit: NonZeroUsize, until: u64) {
@@ -470,10 +378,10 @@ mod tests {
             let loops = || Notices::new(&epoch, dir.path(), &path).unwrap();
             let (mut passing, mut waiting) = (loops(), loops());
             passing.status.demand_at = Some(7);
-            passing.publish(&path, |_| None).unwrap();
+            passing.publish(&path).unwrap();
             passing.status.demand_at = Some(8);
             std::thread::scope(|scope| {
-                scope.spawn(|| passing.publish(&path, |_| None).unwrap());
+                scope.spawn(|| passing.publish(&path).unwrap());
                 scope.spawn(|| waiting.waiting(&path).unwrap());
             });
             let (_, written) = setup::read::<super::Status>(&path).unwrap().unwrap();

@@ -152,6 +152,7 @@ pub enum Error {
         lane: Id,
         problems: Vec<String>,
     },
+    MissingQuotaLogin(String),
     WorkerStartHeld {
         lane: Id,
         reason: String,
@@ -163,8 +164,10 @@ pub enum Error {
         /// The caller did not name this card, so it chose the engine without reading it.
         unnamed: bool,
     },
-    /// Every account the start could use, and why each is held.
-    UsageHeld(Vec<(String, String)>),
+    UsageHeld {
+        account: String,
+        reason: String,
+    },
     DirectPull {
         repository: String,
         pull: u64,
@@ -311,9 +314,10 @@ impl Error {
             | Self::SpendResetCancelled
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
+            | Self::MissingQuotaLogin(_)
             | Self::WorkerStartHeld { .. }
             | Self::OtherEngine { .. }
-            | Self::UsageHeld(_)
+            | Self::UsageHeld { .. }
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -375,7 +379,7 @@ impl fmt::Display for Error {
             }
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
-            Self::Input(why) => f.write_str(why),
+            Self::Input(why) | Self::MissingQuotaLogin(why) => f.write_str(why),
             Self::Landing(stop) => stop.fmt(f),
             Self::Address { source, why } => {
                 let source = match source {
@@ -508,10 +512,7 @@ impl fmt::Display for Error {
                     false => Ok(()),
                 }
             }
-            Self::UsageHeld(accounts) => {
-                let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
-                f.write_str(&accounts.iter().map(held).collect::<Vec<_>>().join(", "))
-            }
+            Self::UsageHeld { account, reason } => write!(f, "{account} held ({reason})"),
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,

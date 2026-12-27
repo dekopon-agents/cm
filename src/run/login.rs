@@ -1,8 +1,9 @@
 //! The vendor alone can confirm a sign-out or clear one. Never print its output,
 //! credential fields, or deserialization errors (which can include field values).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +19,7 @@ const WARNING: i64 = 3 * DAY;
     unsafe_code,
     reason = "the standard library does not expose gethostname"
 )]
-fn hostname() -> String {
+pub(super) fn hostname() -> String {
     let mut name = [0u8; 256];
     // SAFETY: name is writable for exactly the length passed. Some systems
     // omit the terminator on truncation, so only inspect bytes in the buffer.
@@ -67,18 +68,6 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub(super) fn after_read(dir: Option<&Path>, failed: bool) -> Self {
-        // Claude can also tell us when a healthy login will expire.
-        if failed || dir.is_some() {
-            Self::ask(dir)
-        } else {
-            Self {
-                status: Status::Unknown,
-                end: None,
-            }
-        }
-    }
-
     pub(super) fn ask(dir: Option<&Path>) -> Self {
         let answer = match dir {
             Some(dir) => Spec::new("claude")
@@ -174,10 +163,28 @@ enum Notice {
 /// One notice across passes and loop restarts, including concurrent worker refusals.
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Logins {
+    #[serde(skip)]
+    pub(super) samples: BTreeMap<String, Sample>,
+    // A loop reloads Logins at each pass, dropping this pass's failed probes.
+    #[serde(skip)]
+    pub(super) unread: BTreeSet<String>,
+    // A manual run can work several cards. Its refusals outlive the sample cache.
+    #[serde(skip)]
+    pub(super) usage: BTreeMap<String, SystemTime>,
+    // A standalone command can confirm recovery before the loop next runs.
+    #[serde(skip)]
+    pub(super) cleared: BTreeMap<String, BTreeSet<super::refusal::SignOut>>,
+    #[serde(skip)]
+    pub(super) clean: BTreeMap<String, SystemTime>,
     notices: BTreeMap<String, Notice>,
     last_claude: Option<String>,
     #[serde(skip)]
     changed: bool,
+}
+
+pub(super) struct Sample {
+    pub(super) taken: std::time::SystemTime,
+    pub(super) reading: crate::api::types::QuotaSample,
 }
 
 impl Logins {
@@ -294,6 +301,15 @@ impl Logins {
         }
     }
 
+    pub(crate) fn worker_refused(&mut self, name: &str, refusal: &crate::harness::Refusal) {
+        match refusal {
+            crate::harness::Refusal::SignedOut => self.worker_signed_out(name),
+            crate::harness::Refusal::Usage(_) => {
+                self.usage.insert(name.to_owned(), SystemTime::now());
+            }
+        }
+    }
+
     pub(crate) fn worker_signed_out(&mut self, name: &str) {
         match Account::parse(name) {
             Ok(account) if !self.signed_out(name) => {
@@ -307,6 +323,7 @@ impl Logins {
 
     pub(super) fn refused(&mut self, account: Account<'_>) {
         let key = account.to_string();
+        self.samples.remove(&key);
         if !self.signed_out(&key) {
             tracing::info!("cm run: owner note: {account} {}", account.signed_out());
             self.notices.insert(key, Notice::SignedOut);

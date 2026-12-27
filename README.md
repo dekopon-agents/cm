@@ -81,8 +81,7 @@ cm quota set claude:example --first --until reset --reason "finish the batch"
 
 `--reserve` takes `five-hour` or `weekly`, each at most once, and a percent from 0 to 100. A window
 you don't name keeps its reserve. A new account starts with 0 for five hours, and for the week
-with 10 (Claude) or 5 (Codex). These are the API's reserves: `[reserve]` in the runner's settings
-is separate, and neither changes the other.
+with 10 (Claude) or 5 (Codex). The order and reserves apply across all cm starts for that provider.
 
 `--first`, `--last` and reserves stand until changed unless you give `--until` or `--past-full`.
 Use `--until reset` for the weekly reset or give an RFC 3339 time. A new temporary setting
@@ -397,7 +396,7 @@ a head card that names another goes back with a message naming the card to give:
 cm --epoch demo work --lane build --card A
 ```
 
-If any of the lane's engines has no command or login in the settings, `cm work` names its harness
+If any of the lane's engines has no command in the settings, `cm work` names its harness
 and starts nothing. A command given after `--` still runs.
 
 `cm work` needs Git 2.46 or newer, which a pull-request card's push relies on. With an older one
@@ -407,21 +406,17 @@ To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
-the command, including on `--launch <id>` without a command, it resolves the harness and
-account from the current files. It checks that account's 5-hour and weekly windows,
-`push_through` and `gauge_override` once, just before the first start or claim request.
-On a lane with several [`profiles`](#runner) it picks the first with room, as
-the loop does, but it does not know of a vendor's refusal. If all are held it names each.
-Pass `--settings <file>` explicitly to apply its `[reserve]` percentages. Otherwise the
-default reserves apply. API retries reuse that decision.
+the command, including on `--launch <id>` without a command, it resolves the harness
+from the current files. Just before the first start or claim request, cm uses the epoch's
+read token to ask the API for a login in [provider-wide order](#runner). Retries of that
+request keep the launch and its authorization. A new job on another login starts from scratch.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
-This also works on a lane without a kit. Before claiming, cm checks both usage windows for
-`codex` or `claude` when you run either program directly. It matches the executable's
+This also works on a lane without a kit. When running `codex` or `claude` directly,
+cm asks for admission on just that account before claiming. It matches the executable's
 file name ignoring ASCII case, including when you give a path. For `claude`,
 set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
-profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `push_through` and
-`gauge_override` for the command's account. Other programs run without a gauge check.
+profile, cm refuses the launch. Other programs run without a gauge check.
 
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
@@ -459,8 +454,8 @@ cm work --lane build --until-dry --cards 3 --for 2h
 ```
 
 `--until-dry` does what `cm work` does, one card after another. Each card gets its own launch,
-clone and agent, and cm reads the lane table, the settings and the account's windows again for
-each. The clones stay, as `cm work` leaves them. It exits 0 when the lane has nothing to claim, is full or is paused. With `--cards N` it
+clone and agent. cm rereads the lane table and settings and asks for admission on each
+card, reusing local gauge readings for up to five minutes. The clones stay, as `cm work` leaves them. It exits 0 when the lane has nothing to claim, is full or is paused. With `--cards N` it
 also ends after N cards, and with `--for` once that long has passed when it would start another
 card. It never cuts off a card under way. It takes no `--launch`, `--card`, `--worktree`,
 `--resend` or command of your own.
@@ -482,9 +477,9 @@ verdict, a bug card's result or an ask in between starts that count again. What 
 `cm work` before its claim, such as an account at its reserve, ends the run with the same error,
 and so does a report kept unsent.
 
-The API refuses a claim on a paused lane as it does one on an empty lane. With the epoch's `read`
-token cm reads the board and says which it is. Without one it says the lane may be empty, waiting
-or paused, and still exits 0.
+Model admission needs the epoch's `read` token before the first claim. The API refuses a claim
+on a paused lane as it does on an empty one. cm uses the same token to check the board. If that
+read fails, cm says the lane may be empty, waiting or paused and exits 0.
 
 A start that finds nothing never pauses the lane: [the runner](#runner) counts only its own.
 
@@ -502,9 +497,8 @@ cm review --repo owner/project --pull 42 --brief brief.md --out second \
 
 The command reads the same epoch, lane table and runner settings as manual work.
 Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
-`--settings` to select the files. It checks the kit's account as `cm usage` does
-with those settings before cloning, but `[reserve]` applies only when you give
-`--settings`. The first of the lane's [`profiles`](#runner) with room runs the review.
+`--settings` to select the files. After cloning, just before running the reader, cm
+uses the epoch's read token to ask the API which local login may start.
 cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
@@ -597,9 +591,10 @@ standing loop's `holding starts` line and the refusal of a second motorcade quot
 The run follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
-the spend limit or either account ceiling, once every account the lane lists is at one. It
-waits for running agents, pending starts, lane capacity, hourly ceilings and unreadable
-gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
+the spend limit or missing logins. A provider needs at least one registered account with a
+local login folder. A named run also ends if the API holds every available login at a five-hour
+or weekly ceiling. It waits for running agents, pending starts, lane capacity, hourly ceilings,
+temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate's
 repository has no merge queue and takes no direct commits, the named run asks for a merge by
 hand once the checks pass, as the loop does. SIGTERM drains it as it does a loop, and it logs
@@ -645,9 +640,8 @@ harness's account. A card that names no model, a gate or bug card, and a model t
 list all run on the lane's first engine. A card whose engine's accounts are all held takes no
 slot, so the next card on the lane goes, and it starts once its own account has room, even while
 the first engine's is held. A card that can't be read waits for the next pass. Every engine needs
-its harness in `[harnesses]` and an account: a lane with one that lacks either starts nothing and
-is held as a fault that names the harness. `codex-exec` ignores `profiles`, so a
-Claude lane needs nothing more for a Codex engine. If the card's model changes between that read
+its command in `[harnesses]`. A missing command holds the lane as a fault naming the
+harness. A quota hold affects only the engine that needs that provider. If the card's model changes between that read
 and the claim, the agent runs nothing and gives the claim back as a setup failure, which spends
 no attempt. The next pass reads the card again.
 
@@ -715,7 +709,6 @@ installed.
 ```toml
 [run]
 ceiling = 6
-profiles = ["example"]   # the login of every Claude lane and the readers for adjudication
 
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
@@ -737,7 +730,7 @@ ceiling = 0              # paused
 ```
 
 Every model lane in the lane table runs, and so does `ship`, whether or not the settings have a
-table for it. A lane's table is for a difference: its own `profiles` or `ceiling`, or what `ship`
+table for it. A lane's table is for a difference: its own `ceiling`, or what `ship`
 needs to know about a repository. To keep a lane quiet, or to leave it to another loop, set
 `ceiling = 0` in its table: it starts nothing, its running agents finish, and the log says
 once that the settings pause it.
@@ -875,66 +868,31 @@ objects, so the copy can change or go away. The commit still comes from the orig
 copy only saves less time. If the path holds no repository Git can use, such as a missing or
 shallow one, the clone is an ordinary one. Manual starts do not use these entries.
 
-A `claude-print` lane needs a login: `profiles` under `[run]` lists the ones every Claude lane and
-readers for adjudication may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Agents on
-that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
+Register each subscription with [`cm quota account add`](#subscription-accounts-and-their-reserves).
+Login order is provider-wide. A change to order, reserves or permission to spend applies to
+the next start, including another start in the same pass. Agents already running keep their
+login through later passes and upgrades of the loop.
+
+For each agent, including readers for adjudication, cm uses the read token to list the accounts
+and ask the API for admission. It can reuse the list for one pass. For the provider with work,
+cm reads the local logins in parallel with `codexbar`. It sends the host name, login status and
+available windows (5-hour `usage.primary` with `windowMinutes = 300`, weekly `usage.secondary`).
+It can reuse a reading for five minutes with its original host and time. Every distinct start
+gets a fresh decision. A hold names the API's reasons. If the API doesn't answer, cm skips
+that start. Expiry, a new vendor refusal or a sign-out during setup also stops the launch.
+
+Codex uses the default login. The account `claude:example` needs a local `~/.claude-example`
+folder. The agent receives the chosen folder in `CLAUDE_CONFIG_DIR`. Every Claude that cm
 starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
 watcher, a `git fsmonitor--daemon` that can outlive its session.
 
-Give more than one account in order of preference. A lane that differs has its own `profiles`,
-which then stand in place of `[run]`'s for that lane alone:
+If neither window is present or a window lacks a numeric `usedPercent`, the reading fails.
+cm retries once. It checks `codex login status` or the profile's `claude auth status`
+even with a cached reading. Each command has a 30-second limit and makes no model call. cm sends
+the login without a reading on failure or sign-out. The loop logs an unread gauge once
+and reports recovery.
 
-```toml
-[run]
-profiles = ["first", "second"]
-
-[lanes.review]
-profiles = ["second"]
-```
-
-A Claude lane with no login named in either place is held, and the log says so.
-
-Each pass starts the lane's agents on the first account with room: one below both ceilings, or
-unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
-room does it use the first account a live `push_through` lets start. A later account's gauge is
-read only when every earlier one is held or needs a push-through. If the account runs out during
-a pass, its engine's starts end there and the next pass picks again. A running agent is never
-moved. An empty list, a name given twice or a missing directory stops the lanes that use the
-list, and no other.
-
-Before the pass sends any starts, it reads each account needed for those starts, a lane's or an
-adjudication session's, once with `codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
-the weekly window (`usage.secondary`). An account can have either or both. At or above
-either ceiling, cm pauses new starts on that account. Each pass reads again. Starts
-resume as soon as the reading shows room, even if the settings haven't changed.
-A reset time alone never clears a hold.
-
-Use `[reserve]` in the runner settings to keep a percentage of each window for yourself.
-Each value is a number from 0 to 100. The ceiling is 100 minus the reserve, so a
-reserve of 100 holds even at 0% used. For example, this profile stops at 90% of
-its 5-hour allowance or 60% of its weekly allowance.
-
-```toml
-[reserve]
-"claude:example" = { five_hour = 10, weekly = 40 }
-codex = { weekly = 5 }
-```
-
-The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
-and 10% for Claude. A reserve for an absent window has no effect. `[reserve]`, `push_through`
-and `gauge_override` accept any account that a lane in the lane table or an adjudication kit
-lists. The same limits apply to adjudication, `cm work`, `cm review`,
-`cm card check` and `cm usage`.
-
-If neither window is present or any present window lacks a numeric `usedPercent`,
-the whole reading fails. cm retries a failed read once immediately. If both
-attempts fail, cm runs `codex login status` or the profile's `claude auth status`.
-Each command has the gauge's 30-second limit and makes no model call. An
-inconclusive status leaves the gauge unread. Only a `gauge_override` can stand
-in for that reading. The loop logs one owner note and the first successful read.
-
-A confirmed sign-out stops new starts on that login, even with `gauge_override`
-or `push_through`. The loop tries the next profile in the same pass. It remembers
+A confirmed sign-out stops new starts on that login. The loop remembers
 the sign-out across restarts and checks status each pass before reading that
 gauge again. It logs recovery and explains switches when work starts on a
 different profile. `cm work --until-dry` keeps the same checks and notices
@@ -945,18 +903,20 @@ count.
 
 Sign in on the host named in the notice. For example, run
 `CLAUDE_CONFIG_DIR=~/.claude-example claude auth login` for `claude:example`,
-or `codex login --device-auth` for Codex. cm also checks Claude status with
-successful gauge reads and warns once within three days of a known login expiry.
+or `codex login --device-auth` for Codex. cm warns once within three days of a known login expiry.
 It uses `loginExpiresAt`, falling back to `claudeAiOauth.refreshTokenExpiresAt`
 in the profile's `.credentials.json`. After starts, the loop also checks idle
 and backup profiles, including those for adjudication. It rechecks a known end when
 the warning is due and tries again daily if the end is unknown.
 
-For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
-with `cm usage claude:example`. The command exits zero only when
-the account may start. It checks both windows and retries a failed read once.
-It needs no cm token, epoch, API or lane table. By default only the limits apply.
-Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
+Use `cm usage codex` or `cm usage claude:example` to ask whether that account can
+start one more job. The command needs an epoch and its read token. It prints the API's
+reason and exits non-zero if held. The answer reserves nothing. `--settings` checks the
+file for obsolete settings and selects the loop whose local refusals to include. By default
+cm looks for refusals for the configured settings path. `cm work`, `cm review` and
+`cm card check` use the same admission route with read and check again for new refusals
+and sign-outs just before dispatch. A confirmed sign-in clears older sign-outs for these
+commands even before the next loop pass. Draft checks still use plan for planning and delivery.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
@@ -965,15 +925,11 @@ Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, 
 event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the agent's launch log.
 
-For each lane with work left, the loop logs
-a hold once for a fault, a pause in the settings, an account gauge or an hourly ceiling. A different
-account, window or time when a slot frees changes the reason. Changes in gauge readings,
-resets and error wording do not. An agent launch, a pass with no claimable cards on
-the lane or a restart lets the loop announce that hold again. An observed gauge
-hold also covers full lanes on that account. Capacity alone produces no hold line.
-A lane with several `profiles` is held only when every one of them is, and its one line gives
-each account's own reason. A lane of several engines is also reported held when a card waits for
-an engine whose accounts all are, though its other cards go on. A change of window, account or cause for any of them says it again.
+For each lane with work left, the loop logs a hold once for a fault, a pause in the
+settings, an API quota decision or an hourly ceiling. A changed reason, an agent launch,
+a pass with no claimable cards on the lane or a restart lets it announce a hold again.
+Capacity alone produces no hold line. On a lane with several engines, a card can wait
+for its own provider while other cards start.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
 failed read once until it succeeds. It remembers the previous lane holds across
@@ -987,44 +943,26 @@ The loop also skips lanes it holds this pass for an account gauge or failed
 setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
 unless the loop is holding all starts for spend.
 
-To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
-settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
-authorization for the next pass.
+An agent, including a reader for adjudication, can report a vendor refusal even after the loop renews itself.
+The loop sends the latest usage refusal for that login for at least 30 minutes and until
+a later local reading has every window below 100%. It keeps that evidence across restarts.
+`cm work --until-dry` also reports its own refusals between cards for the life of the command.
+A refusal before any token use costs no attempt.
 
-A vendor usage refusal stops all new agents on that account, including readers for adjudication, even with
-`push_through` or `gauge_override`, until the last full window resets or a reading shows
-all windows below 100%, or for 30 minutes if no window was full.
-The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
+### Migrating runner settings
 
-```toml
-push_through = [
-  { account = "codex", until = "2026-12-14T00:00:00Z" },
-  { account = "claude:example", until = "2026-12-13T18:00:00-05:00" },
-]
-```
+`cm run --loop --check` lists obsolete keys together. Renewal keeps the previous cm
+until you remove them. The diagnostic only prints guidance. Use the admin token to
+make the intended changes, then check them with `cm quota account list` (read).
 
-For `claude:<profile>`, set `until` to the RFC 3339 time when you want the exception to end.
-It allows starts only before that time, even during a pass. Claude's weekly reset plays no
-part, so a late cutoff carries the exception into the next week.
-
-For `codex`, use the weekly `resetsAt` from `codexbar` as `until`. The reported reset must be
-within one hour of `until`. The earlier time ends the authorization, even during a pass.
-If the gauge supplies no reset, Codex stays held at the ceiling.
-
-When `codexbar` cannot read an account's weekly gauge but you can see the number elsewhere,
-add a top-level `gauge_override` entry with the percentage used:
-
-```toml
-gauge_override = [
-  { account = "claude:example", used = 40, until = "2026-12-13T18:00:00-05:00" },
-]
-```
-
-It stands in only after both attempts to read the gauge fail, and only before `until`. Set
-`until` no later than the account's next weekly reset: cm cannot see that reset while the
-gauge is unread, and refuses an `until` more than seven days away. A real reading always
-wins. An override at or over the account's weekly ceiling allows no start, even with `push_through`.
-The loop logs one owner note when an override starts standing in and one when it has ended.
+- Delete `profiles` under `[run]`, lanes and adjudication kits. Use a single provider-wide
+  order, for example `cm quota set claude:example --first --reason "prefer this login"`.
+  Conflicting lists cannot be reproduced.
+- Delete `[reserve]` and its entries. For example, use
+  `cm quota set claude:example --reserve five-hour=10 --reserve weekly=40 --reason "keep room"`.
+- Delete `push_through`. Only with the owner's word for that login, use `cm quota set`
+  with `--past-full`, the original end as `--until` and a reason. **This can spend money.**
+- Delete `gauge_override`. Its substitute usage percentage has no replacement.
 
 An agent claims without a base commit, then clones the claim's target repository. A claim
 that names no repository, and a review of a `replace`, get the card files' repository, cloned
@@ -1183,7 +1121,7 @@ and during API read outages. On restart it uses API start history and local setu
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
 
-After client setup, the loop checks the setup hold and gauge authorization again
+After client setup, the loop checks the setup hold and API permission again
 immediately before sending a start for the first time. The start is then in flight.
 A third failure recorded later holds the next start on that lane. The loop still retries
 the same launch if it gets no answer.
@@ -1921,8 +1859,8 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   (900 seconds). Until the first success, time runs from the loop's first pass.
   A loop that waits for a motorcade reads no demand and says so each minute, which
   counts as a read.
-  Each loop also reports its spend limit and each account held after two failed
-  gauge reads. A live override below the ceiling clears that hold. A confirmed
+  Each loop also reports its spend limit and each account with two failed
+  gauge reads. A confirmed
   sign-out wakes separately with `kind=signed_out`, the account and the command
   to run on this host. Only a positive login status clears it. The watch uses
   these reports without checking gauges itself.
@@ -2297,7 +2235,7 @@ model = "claude-opus-5-6"
 effort = "high"
 ```
 
-A `claude-print` kit starts on [`[run]`'s `profiles`](#runner), or on its own if it has them. As in a lane table, it names its model by full ID, and every kit's model needs a
+A `claude-print` kit uses the same [provider-wide order](#runner) as other agents. As in a lane table, it names its model by full ID, and every kit's model needs a
 `[prices]` row. Otherwise the loop says what is wrong and starts no reader for adjudication in that epoch,
 while the lanes go on.
 

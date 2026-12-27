@@ -1,4 +1,4 @@
-//! Standalone usage checks with only a local gauge and a temporary home.
+//! Standalone usage checks against a recording quota API.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -7,18 +7,14 @@ mod common;
 use std::fs;
 use std::process::Command;
 
-use common::{cm_command, text, tool};
+use common::{StandIn, cm_command, quota, text, token, tool};
+use serde_json::json;
 
-const SETTINGS: &[&str] = &["--settings", "cm/settings.toml"];
-const LIVE: &str = r#"push_through = [
-    { account = "codex", until = "2099-01-01T00:00:00Z" },
-    { account = "claude:example", until = "2099-01-01T00:00:00Z" },
-]"#;
-
-fn gauge(home: &std::path::Path, account: &str) -> Command {
+fn gauge(home: &std::path::Path, account: &str, api: &StandIn) -> Command {
     fs::create_dir(home.join(".claude-example")).unwrap();
     fs::create_dir(home.join("cm")).unwrap();
-    fs::write(home.join("cm/settings.toml"), LIVE).unwrap();
+    token(home, "demo", "read", None);
+    api.quota();
     tool(
         home,
         "codexbar",
@@ -48,7 +44,9 @@ printf '[{"usage":{"secondary":{"usedPercent":%s%s}}}]\n' "$USED" "${RESET:-}"
         .env("HOME", home)
         .env("PATH", home)
         .env("XDG_CONFIG_HOME", home)
-        .env("CM_API", "invalid")
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", home)
+        .args(["--epoch", "demo"])
         .env("CM_USAGE_CEILING", "100")
         .env("CLAUDE_CONFIG_DIR", "inherited")
         .env("ACCOUNT", account)
@@ -77,358 +75,282 @@ fn check(cmd: &mut Command, success: bool, reads: usize) -> String {
 }
 
 #[test]
-fn weekly_limits_and_explicit_overrides_without_api_or_config() {
-    for (account, below, limit) in [("codex", "94.99", "95"), ("claude:example", "89.99", "90")] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = gauge(dir.path(), account);
-        if account == "codex" {
-            cmd.env("RESET", r#","resetsAt":"2099-01-01T00:00:00Z""#);
-        }
-        let allowed = check(cmd.env("USED", below), true, 1);
-        assert!(
-            allowed.contains(account) && allowed.contains("may start"),
-            "{allowed}"
+fn usage_asks_only_for_the_named_account_with_read() {
+    for name in ["codex", "claude:example"] {
+        let home = tempfile::tempdir().unwrap();
+        let api = StandIn::start::<String>(|r, _| panic!("unexpected {}", r.path));
+        let mut cmd = gauge(home.path(), name, &api);
+        let allowed = check(
+            cmd.env("USED", "5.5")
+                .env("FAIL_FIRST", "yes")
+                .env("RESET", r#","resetsAt":"2099-01-01T00:00:00Z""#),
+            true,
+            2,
         );
-        for used in [limit, "99"] {
-            let held = check(cmd.env("USED", used), false, 1);
-            assert!(
-                held.contains(account)
-                    && held.contains(&format!("{used}% weekly"))
-                    && held.contains(&format!("ceiling {limit}%")),
-                "{held}"
+        assert!(allowed.contains("room for one job"));
+        let held = check(cmd.env_remove("FAIL_FIRST").env("USED", "100"), false, 1);
+        assert!(held.contains("100% weekly"), "{held}");
+        let unread = check(cmd.env("USED", "null"), false, 2);
+        assert!(unread.contains("weekly gauge unread"), "{unread}");
+        let requests = api.requests();
+        assert_eq!(requests.len(), 6);
+        for pair in requests.chunks(2) {
+            assert_eq!(pair[0].path, "/v1/quota/accounts");
+            assert_eq!(pair[1].path, "/v1/epochs/demo/quota/admit");
+            for req in pair {
+                quota::assert_scope(req, "read");
+            }
+            let body = pair[1].json();
+            assert_eq!(body["logins"].as_array().unwrap().len(), 1);
+            assert_eq!(body["logins"][0]["account"], name);
+            assert_eq!(
+                body["provider"],
+                if name == "codex" {
+                    "openai-chatgpt-subscription"
+                } else {
+                    "anthropic-subscription"
+                }
             );
         }
-        let allowed = check(cmd.env("USED", limit).args(SETTINGS), true, 1);
-        assert!(
-            allowed.contains(account) && allowed.contains("push_through"),
-            "{allowed}"
+        assert_eq!(
+            requests[1].json()["logins"][0]["reading"]["windows"],
+            json!([{"used_percent":5.5,"window":"weekly","resets_at":4070908800_u64}])
         );
+        assert!(requests[5].json()["logins"][0].get("reading").is_none());
     }
 }
 
 #[test]
-fn one_retry_and_no_override_for_two_failed_reads() {
-    for account in ["codex", "claude:example"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = gauge(dir.path(), account);
-        cmd.env("FAIL_FIRST", "1").env("USED", "0");
-        check(&mut cmd, true, 2);
-        check(cmd.env("USED", "null"), false, 2);
-        let error = check(cmd.args(SETTINGS), false, 2);
-        for reason in [
-            account,
-            "gauge unread",
-            "offline",
-            "On retry",
-            "usedPercent",
-        ] {
-            assert!(error.contains(reason), "{error}");
-        }
-    }
-}
-
-#[test]
-fn overrides_must_match_the_account_and_reset_and_still_be_live() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    cmd.env("USED", "98").args(SETTINGS);
-    assert!(check(&mut cmd, false, 1).contains("no reset"));
-    cmd.env("RESET", r#","resetsAt":"2099-01-02T00:00:00Z""#);
-    assert!(check(&mut cmd, false, 1).contains("more than one hour"));
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "claude:example");
-    cmd.env("USED", "98").args(SETTINGS);
-    let file = dir.path().join("cm/settings.toml");
-    fs::write(&file, LIVE.replace("example", "other")).unwrap();
-    assert!(check(&mut cmd, false, 1).contains("ceiling 90%"));
-    fs::write(&file, LIVE.replace("2099", "2000")).unwrap();
-    assert!(check(&mut cmd, false, 1).contains("lapsed"));
-}
-
-#[test]
-fn a_gauge_override_stands_in_for_two_failed_reads_until_it_ends() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "claude:example");
-    cmd.args(SETTINGS).env("USED", "null");
-    let file = dir.path().join("cm/settings.toml");
-    let write = |used: u32, hours: i64| {
-        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(hours);
-        let (hour, minute, second) = at.to_hms();
-        let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
-        let entry = format!("{{ account = 'claude:example', used = {used}, until = '{until}' }}");
-        fs::write(&file, format!("gauge_override = [{entry}]")).unwrap();
-        until
-    };
-    let until = write(71, 1);
-    let allowed = check(&mut cmd, true, 2);
-    let reason = format!("claude:example may start (gauge override 71% until {until})");
-    assert!(allowed.contains(&reason), "{allowed}");
-    // A real reading wins.
-    let held = check(cmd.env("USED", "95"), false, 1);
+fn signed_out_usage_gives_the_login_command_and_omits_the_reading() {
+    let home = tempfile::tempdir().unwrap();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(home.path(), "codex", &api);
+    tool(home.path(), "codex", "echo 'Not logged in' >&2; exit 1");
+    let out = cmd.env("USED", "1").output().unwrap();
+    assert!(!out.status.success());
     assert!(
-        held.contains("95% weekly") && !held.contains("override"),
-        "{held}"
+        text(&out).1.contains("codex login --device-auth"),
+        "{:?}",
+        text(&out)
     );
-    cmd.env("USED", "null");
-    write(90, 1);
-    let held = check(&mut cmd, false, 2);
-    assert!(held.contains("gauge_override 90%"), "{held}");
-    let until = write(71, -1);
-    let held = check(&mut cmd, false, 2);
-    for reason in ["gauge unread", &format!("gauge_override ended at {until}")] {
-        assert!(held.contains(reason), "{held}");
-    }
-    write(71, 8 * 24);
-    let refused = check(&mut cmd, false, 0);
-    assert!(refused.contains("more than seven days"), "{refused}");
+    assert_eq!(
+        api.admissions()[0].json()["logins"][0],
+        json!({"account":"codex","signed_out":true})
+    );
 }
 
 #[test]
-fn bad_accounts_and_invalid_settings_fail_before_the_read() {
-    for (name, reason) in [
-        ("claude", "expected codex or claude:<profile>"),
-        ("claude:", "refused Claude profile"),
-        ("claude:Memory", "refused Claude profile"),
-        ("claude:a/b", "refused Claude profile"),
-        ("claude:missing", ".claude-missing"),
-        ("codex:other", "expected codex or claude:<profile>"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let error = check(&mut gauge(dir.path(), name), false, 0);
-        assert!(error.contains(reason), "{error}");
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    fs::write(
-        dir.path().join("cm/settings.toml"),
-        r#"push_through = [
-        { account = "codex", until = "2099-01-01T00:00:00Z" },
-        { account = "codex", until = "bad", ceiling = 100 },
-        { account = "claude:memory", until = "2099-01-01T00:00:00Z" },
-    ]"#,
-    )
-    .unwrap();
-    let error = check(cmd.args(SETTINGS), false, 0);
-    for problem in [
-        "named twice",
-        "RFC 3339",
-        "unknown key",
-        "refused Claude profile",
-    ] {
-        assert!(error.contains(problem), "{error}");
-    }
-}
-
-#[test]
-fn five_hour_usage_holds_with_defaults_push_through_and_reserve() {
-    for (settings, script, detail) in common::five_hour_cases() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = gauge(dir.path(), "codex");
-        tool(
-            dir.path(),
-            "codexbar",
-            &format!("echo read >> calls\n{script}"),
-        );
-        if let Some(settings) = settings {
-            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
-            cmd.args(SETTINGS);
-        }
-        let line = check(&mut cmd, false, 1);
-        assert!(line.contains(&detail), "{line}");
-    }
-}
-
-fn check_fractional_reserve(
-    window: &str,
-    reads: usize,
-    setup: impl Fn(&mut Command, &str) -> String,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    cmd.args(SETTINGS);
-    for (reserve, display, [below, at, above]) in [
-        ("66.6", "33.4", ["33.39", "33.4", "33.41"]),
+fn retired_settings_give_only_supported_commands_alone_and_together() {
+    let home = tempfile::tempdir().unwrap();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(home.path(), "codex", &api);
+    cmd.args(["--settings", "cm/settings.toml"]);
+    let settings = [
         (
-            "99.0000152587890625",
-            "0.999984741",
-            ["0.99", "0.9999847412109375", "0.999984741210939"],
+            "push_through=[{account='codex',until='2099-02-01T03:04:05-05:00'}]",
+            vec![
+                "Delete `push_through`",
+                "cm quota set codex --past-full --until 2099-02-01T03:04:05-05:00 --reason",
+                "can spend money",
+                "requires the owner's word for that login",
+            ],
         ),
-    ] {
-        for (used, starts) in [(below, true), (at, false), (above, false)] {
-            let entry = setup(&mut cmd, used);
-            let settings = format!("{entry}\n[reserve]\ncodex = {{ {window} = {reserve} }}");
-            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
-            let line = check(&mut cmd, starts, reads);
-            if !starts {
-                assert!(line.contains(&format!("ceiling {display}%")), "{line}");
-            }
+        (
+            "gauge_override=[{account='codex',used=16}]",
+            vec![
+                "Delete `gauge_override`",
+                "usage percentage has no replacement",
+            ],
+        ),
+        (
+            "[reserve]\n'claude:blue'={five_hour=10.5,weekly=7}",
+            vec![
+                "Delete [reserve]",
+                "cm quota set claude:blue --reserve five-hour=10.5 --reserve weekly=7 --reason",
+            ],
+        ),
+        (
+            "[run]\nprofiles=['blue','red']",
+            vec![
+                "Delete `profiles` under [run]",
+                "provider-wide",
+                "cm quota set claude:blue --first --reason",
+            ],
+        ),
+    ];
+    let run = |cmd: &mut Command, body: &str| {
+        fs::write(home.path().join("cm/settings.toml"), body).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        text(&out).1
+    };
+    for (body, expected) in &settings {
+        let err = run(&mut cmd, body);
+        for phrase in expected {
+            assert!(err.contains(phrase), "{phrase}: {err}");
+        }
+        if body.starts_with("gauge_override") {
+            assert!(!err.contains("cm quota set"));
         }
     }
-}
-
-#[test]
-fn fractional_five_hour_reserve() {
-    check_fractional_reserve("five_hour", 1, |cmd, used| {
-        tool(
-            cmd.get_current_dir().unwrap(),
-            "codexbar",
-            r#"echo read >> calls
-printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":%s}}}]' "$USED""#,
-        );
-        cmd.env("USED", used);
-        String::new()
-    });
-}
-
-#[test]
-fn fractional_weekly_reserve() {
-    check_fractional_reserve("weekly", 1, |cmd, used| {
-        cmd.env("USED", used);
-        String::new()
-    });
-}
-
-#[test]
-fn fractional_weekly_reserve_on_override() {
-    check_fractional_reserve("weekly", 2, |cmd, used| {
-        cmd.env("USED", "null");
-        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
-        let (hour, minute, second) = at.to_hms();
-        let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
-        format!("gauge_override = [{{ account = 'codex', used = {used}, until = '{until}' }}]")
-    });
-}
-
-#[test]
-fn unread_primary_reports_the_five_hour_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    tool(
-        dir.path(),
-        "codexbar",
-        r#"echo read >> calls
-echo '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":null}}}]'"#,
+    let body = settings
+        .iter()
+        .map(|(s, _)| *s)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let err = run(
+        &mut cmd,
+        &format!(
+            "{body}\n[lanes.review]\nprofiles=['red','blue']\n[adjudicate.epochs.demo]\nharness='claude-print'\nmodel='claude-demo'\neffort='low'\nprofiles=['blue']"
+        ),
     );
-    fs::write(
-        dir.path().join("cm/settings.toml"),
-        "[reserve]\ncodex = { five_hour = 10 }",
-    )
-    .unwrap();
-    let line = check(cmd.args(SETTINGS), false, 2);
-    for part in [
-        "5-hour gauge unread",
-        "usage.primary.usedPercent",
-        "ceiling 90%",
+    for phrase in [
+        "Delete `profiles` under [lanes.review]",
+        "Delete `profiles` under [adjudicate.epochs.demo]",
+        "Conflicting lists cannot be reproduced",
+        "Delete `gauge_override`",
+        "Delete [reserve]",
+        "Delete `push_through`",
     ] {
-        assert!(line.contains(part), "{line}");
+        assert!(err.contains(phrase), "{phrase}: {err}");
     }
-    assert!(!line.contains("weekly"), "{line}");
+    assert!(!err.contains("--first") && !err.contains("--last"));
+    assert!(api.requests().is_empty());
 }
 
 #[test]
-fn invalid_run_and_reserve_settings_are_reported_together() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    fs::write(
-        dir.path().join("cm/settings.toml"),
-        "run.adjudicate_tries = 0\n[reserve]\ncodex = { daily = 44, weekly = 200 }",
-    )
-    .unwrap();
-    let line = check(cmd.args(SETTINGS), false, 0);
-    for part in [
-        "adjudicate_tries",
-        "codex",
-        "unknown key \"daily\"",
-        "weekly 200",
-    ] {
-        assert!(line.contains(part), "{line}");
-    }
-}
-
-#[test]
-fn reserve_names_are_checked_without_a_lane_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = gauge(dir.path(), "codex");
-    fs::write(
-        dir.path().join("cm/settings.toml"),
-        "[reserve]\nother = {weekly = 5}",
-    )
-    .unwrap();
-    let line = check(cmd.args(SETTINGS), false, 0);
+fn the_api_can_use_shared_evidence_but_cannot_redirect_a_named_check() {
+    let home = tempfile::tempdir().unwrap();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(home.path(), "claude:example", &api);
+    api.on_quota(|req, n| {
+        if req.method == "GET" {
+            return (200, quota::accounts(&["claude:other", "claude:example"]));
+        }
+        let name = if n == 0 {
+            "claude:example"
+        } else {
+            "claude:other"
+        };
+        let reply = json!({"permission":"start","account":name,"candidates":[{
+            "account":name,"permission":"start","reason":"recent shared reading"
+        }]});
+        (200, reply.to_string())
+    });
+    let line = check(cmd.env("USED", "null"), true, 2);
     assert!(
-        line.contains("other") && line.contains("expected codex"),
+        line.contains("claude:example may start (recent shared reading)"),
         "{line}"
     );
-}
-
-#[test]
-fn settings_help_explains_both_reserves() {
-    for args in [&["usage"][..], &["work"], &["run"], &["card", "check"]] {
-        let out = cm_command().args(args).arg("--help").output().unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
-        let help = text(&out).0;
-        for word in [
-            "--settings",
-            "[reserve]",
-            "five_hour",
-            "5-hour",
-            "weekly",
-            "push_through",
-        ] {
-            assert!(help.contains(word), "{word}: {help}");
-        }
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("available local login"));
+    for req in api.admissions() {
+        assert_eq!(
+            req.json()["logins"],
+            json!([{"account":"claude:example","signed_out":false}])
+        );
     }
 }
 
 #[test]
-fn signed_out_usage_prints_the_login_command_even_with_an_override() {
-    for (account, program, status, command) in [
-        (
-            "claude:example",
-            "claude",
-            r#"
-test "$*" = 'auth status' && test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-example" || exit 2
-echo '{"loggedIn":false,"other":"private-value"}'
-"#,
-            "CLAUDE_CONFIG_DIR=~/.claude-example claude auth login",
-        ),
-        (
-            "codex",
-            "codex",
-            r#"
-test "$*" = 'login status' && test -z "${CLAUDE_CONFIG_DIR+x}" || exit 2
-echo 'Not logged in' >&2
-exit 1
-"#,
-            "codex login --device-auth",
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = gauge(dir.path(), account);
-        tool(dir.path(), program, status);
-        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
-        let until = format!(
-            "{}T{:02}:{:02}:{:02}Z",
-            at.date(),
-            at.hour(),
-            at.minute(),
-            at.second()
-        );
-        fs::write(
-            dir.path().join("cm/settings.toml"),
-            format!("{LIVE}\ngauge_override = [{{account='{account}',used=1,until='{until}'}}]"),
-        )
+fn usage_reads_only_the_selected_loops_records_without_consuming_them() {
+    use std::time::{Duration, SystemTime};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(root, "codex", &api);
+    let settings = root.join("cm/settings.toml");
+    let key = common::sha256(&format!("{}\0{}", api.url, settings.display()));
+    let dir = root.join("state/cm/demo/refusals").join(key);
+    fs::create_dir_all(&dir).unwrap();
+    cmd.env("XDG_STATE_HOME", root.join("state"));
+    let file = dir.join("earlier.json");
+    let notice = dir.join("earlier.commands");
+    fs::write(&notice, r#""for the loop""#).unwrap();
+    for (age, used, held) in [(300, "1", true), (1801, "100", true), (1801, "1", false)] {
+        let at = SystemTime::now() - Duration::from_secs(age);
+        let record =
+            json!({"account":"codex","at":at,"used_tokens":false,"hold":"Retry"}).to_string();
+        fs::write(&file, &record).unwrap();
+        check(cmd.env("USED", used), !held, 1);
+        let login = &api.admissions().last().unwrap().json()["logins"][0];
+        assert_eq!(login["refused_at"].is_number(), held, "{login}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), record);
+    }
+    let saved = r#"{"notices":{"codex":"SignedOut"}}"#;
+    fs::write(dir.join("logins"), saved).unwrap();
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.admissions().last().unwrap().json()["logins"][0],
+        json!({"account":"codex","signed_out":true})
+    );
+    tool(
+        root,
+        "codex",
+        r#"test "$*" = "login status" && echo 'Logged in' >&2"#,
+    );
+    check(&mut cmd, true, 1);
+    let login = &api.admissions().last().unwrap().json()["logins"][0];
+    assert_eq!(login["signed_out"], false);
+    assert!(login["reading"].is_object(), "{login}");
+    assert_eq!(fs::read_to_string(dir.join("logins")).unwrap(), saved);
+    fs::write(root.join("other.toml"), "").unwrap();
+    tool(root, "codex", "exit 2");
+    check(cmd.args(["--settings", "other.toml"]), true, 1);
+    assert!(notice.is_file());
+}
+
+#[test]
+fn confirmed_login_clears_only_worker_sign_outs_seen_before_the_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(root, "codex", &api);
+    let settings = root.join("cm/settings.toml");
+    let key = common::sha256(&format!("{}\0{}", api.url, settings.display()));
+    let state = root.join("state/cm/demo");
+    let dir = state.join("refusals").join(key);
+    fs::create_dir_all(&dir).unwrap();
+    cmd.env("XDG_STATE_HOME", root.join("state"))
+        .env("USED", "2");
+    let file = dir.join("earlier.json");
+    let record = json!({
+        "account":"codex", "at":std::time::UNIX_EPOCH, "used_tokens":false, "hold":"SignedOut"
+    })
+    .to_string();
+    fs::write(&file, &record).unwrap();
+    tool(root, "codex", "echo 'Logged in' >&2");
+    check(&mut cmd, true, 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), record);
+
+    // Another refusal for the same login arrives while admission is in flight.
+    quota::refuse_during_admit(&api, &state, &settings, "SignedOut");
+    let line = check(&mut cmd, false, 1);
+    assert!(line.contains("signed out during setup"), "{line}");
+    for request in api.admissions() {
+        let login = &request.json()["logins"][0];
+        assert_eq!(login["signed_out"], false);
+        assert!(login["reading"].is_object(), "{login}");
+    }
+
+    // A report appearing during the probe must already reach the API.
+    tool(
+        root,
+        "codex",
+        r#"printf '%s' "$RECORD" > "$REPORT"
+echo 'Logged in' >&2"#,
+    );
+    let out = cmd
+        .env("RECORD", record)
+        .env("REPORT", dir.join("another.json"))
+        .output()
         .unwrap();
-        let line = check(cmd.args(SETTINGS).env("USED", "null"), false, 2);
-        for part in [account, "signed out on", command] {
-            assert!(line.contains(part), "{line}");
-        }
-        assert!(
-            !line.contains("private-value") && !line.contains("unread"),
-            "{line}"
-        );
-        tool(dir.path(), program, "echo 'not clear' >&2; exit 1");
-        assert!(check(&mut cmd, true, 2).contains("gauge override"));
-    }
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.admissions().last().unwrap().json()["logins"][0],
+        json!({"account":"codex","signed_out":true})
+    );
 }

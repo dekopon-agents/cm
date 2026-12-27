@@ -72,6 +72,7 @@ impl Draft {
         let tip = commit(&target, &[("marker", "new")], "advance");
         let origin = dir.join("target/origin.git");
         common::github(dir, &dir.join("github"), "o/r", &origin);
+        token(dir, "demo", "read", None);
         token(dir, "demo", "plan", None);
         fs::create_dir(dir.join("scratch")).unwrap();
         fs::write(
@@ -84,9 +85,7 @@ impl Draft {
 codex-exec = ['{0}/codex', 'exec', '--json', '--model={{model}}', 'effort={{effort}}', '-']
 claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']
 [lanes.destination]
-profiles = ['wrong']
 [lanes.preflight]
-profiles = ['judge']
 "#,
                 dir.display()
             ),
@@ -156,6 +155,7 @@ exit "${STATUS:-0}"
 
     fn command(&self, api: &StandIn, result: &str) -> Command {
         let dir = self.root.path();
+        api.quota();
         let mut cmd = cm_command();
         cmd.current_dir(dir)
             .env("HOME", dir)
@@ -234,8 +234,15 @@ exit "${STATUS:-0}"
 
     fn sent(&self, api: &StandIn, base: &str) -> Value {
         self.cleaned();
-        let requests = api.requests();
+        let requests = api.other_requests();
         assert_eq!(requests.len(), 2);
+        for request in &requests {
+            common::quota::assert_scope(request, "plan");
+        }
+        for request in api.requests().iter().filter(|r| r.quota_read()) {
+            common::quota::assert_scope(request, "read");
+        }
+        assert_eq!(api.admissions().len(), 1);
         for r in &requests {
             assert_eq!(r.method, "POST");
             assert!(r.header("authorization").is_some());
@@ -340,7 +347,7 @@ fn the_judge_never_starts_for_an_unknown_pin_field() {
     let out = draft.command(&api, ACCEPT).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).1.contains("$.pins[0].extra"), "{:?}", text(&out));
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.other_requests().len(), 1);
     assert!(!draft.root.path().join("checkout").exists());
     draft.cleaned();
 }
@@ -445,7 +452,7 @@ fn fix_at_main_prints_every_finding_and_the_returned_count() {
         "fix\none: first\nnew: second\ntopic: 2/5 refusals\n"
     );
     assert_eq!(draft.sent(&api, &draft.tip)["findings"], findings);
-    assert_eq!(api.requests()[1].json()["verdict"], "fix");
+    assert_eq!(api.other_requests()[1].json()["verdict"], "fix");
     assert_eq!(draft.read("marker"), "new");
 }
 
@@ -506,7 +513,7 @@ fn no_verdict_after_a_failed_or_incomplete_run() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
         assert!(text(&out).1.contains(why), "{:?}", text(&out));
-        assert_eq!(api.requests().len(), 1);
+        assert_eq!(api.other_requests().len(), 1);
         assert!(draft.root.path().join("checkout").exists());
         draft.cleaned();
     }
@@ -522,7 +529,7 @@ fn interrupted_check_reaps_the_judge_without_reporting() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
     assert!(text(&out).1.contains("interrupted"), "{:?}", text(&out));
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.other_requests().len(), 1);
     assert!(draft.root.path().join("checkout").exists());
     assert!(!draft.root.path().join("head").exists());
     let rows = common::attempts(&draft.root.path().join("state"));
@@ -537,7 +544,7 @@ fn source_problems_are_refusals_but_an_unknown_code_is_a_bad_reply() {
         let api = StandIn::start(move |_, _| (409, problem(code, "cannot import")));
         let out = draft.command(&api, ACCEPT).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
-        assert_eq!(api.requests().len(), 1);
+        assert_eq!(api.other_requests().len(), 1);
         assert!(!draft.root.path().join("checkout").exists());
         draft.cleaned();
         text(&out).1
@@ -563,8 +570,8 @@ fn check_limit_stops_before_the_judge() {
         "{:?}",
         text(&out)
     );
-    assert_eq!(api.requests().len(), 1);
-    assert_eq!(api.requests()[0].path, CHECKS);
+    assert_eq!(api.other_requests().len(), 1);
+    assert_eq!(api.other_requests()[0].path, CHECKS);
     assert!(!draft.root.path().join("gauge").exists());
     assert!(!draft.root.path().join("checkout").exists());
     draft.cleaned();
@@ -635,8 +642,8 @@ fn help_explains_the_required_destination_and_reuse() {
         "recipe revision",
         "skips preflight",
         "check_limit",
-        "weekly gauge",
-        "profile",
+        "read token",
+        "provider-wide",
         "retry the verdict",
         "Exit 0",
         "Exit 1",
@@ -644,55 +651,6 @@ fn help_explains_the_required_destination_and_reuse() {
     ] {
         assert!(help.contains(phrase), "{phrase} missing in {help}");
     }
-}
-
-#[test]
-fn weekly_hold_prevents_launch_unless_owner_allows_it() {
-    let draft = Draft::new();
-    let dir = draft.root.path();
-    let settings = draft.read("settings.toml");
-    for (harness, used, reason) in [
-        ("codex-exec", "99", "ceiling 95%"),
-        ("claude-print", "90", "ceiling 90%"),
-        ("codex-exec", "null", "weekly gauge unread"),
-    ] {
-        let api = engine_api(harness);
-        let out = draft
-            .command(&api, ACCEPT)
-            .env("USED", used)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
-        assert!(text(&out).1.contains(reason), "{:?}", text(&out));
-        assert!(!dir.join("state/cm/attempts").exists());
-        assert!(!dir.join("checkout").exists());
-        assert_eq!(api.requests().len(), 1);
-        draft.cleaned();
-    }
-    let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
-    let (hour, minute, second) = at.to_hms();
-    let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
-    for (used, entry) in [
-        (
-            "99",
-            "push_through = [{ account = 'codex', until = '2099-01-01T00:00:00Z' }]".to_owned(),
-        ),
-        (
-            "null",
-            format!("gauge_override = [{{ account = 'codex', used = 70, until = '{until}' }}]"),
-        ),
-    ] {
-        fs::write(dir.join("settings.toml"), format!("{entry}\n{settings}")).unwrap();
-        let api = api();
-        let out = draft
-            .command(&api, ACCEPT)
-            .env("USED", used)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
-        draft.sent(&api, &draft.tip);
-    }
-    assert_eq!(draft.read("gauge").lines().count(), 7);
 }
 
 #[test]
@@ -719,18 +677,6 @@ lane = { name = "destination", asks = 1, preflight = "inspect", after = [], adop
 "#,
     )
     .unwrap();
-    let api = engine_api("claude-print");
-    let out = draft.command(&api, ACCEPT).output().unwrap();
-    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
-    assert!(
-        text(&out).1.contains("no Claude profile"),
-        "{:?}",
-        text(&out)
-    );
-    assert!(!dir.join("checkout").exists());
-    assert!(!dir.join("gauge").exists());
-    draft.cleaned();
-
     let settings = draft
         .read("settings.toml")
         .replace("lanes.preflight", "lanes.inspect");
@@ -758,7 +704,7 @@ fn keeps_completed_findings_on_interrupt_exit_missing_session_or_token() {
         assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
         assert!(out.stdout.is_empty());
         assert!(text(&out).1.contains(why), "{:?}", text(&out));
-        assert_eq!(api.requests().len(), 1);
+        assert_eq!(api.other_requests().len(), 1);
         let report = draft.saved(&out);
         let fields = report.get("body").unwrap_or(&report);
         assert_eq!(
@@ -802,7 +748,7 @@ fn failed_cleanup_names_the_checkout_and_keeps_the_judge_error() {
     ] {
         assert!(error.contains(reason), "{error}");
     }
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.other_requests().len(), 1);
 }
 
 #[test]
@@ -837,16 +783,7 @@ fn claude_thinking_totals_are_independent_of_model_contributions() {
 }
 
 #[test]
-fn draft_push_through_expires_while_capture_is_blocked() {
-    blocked_capture("99", "push_through", "entry lapsed");
-}
-
-#[test]
-fn draft_gauge_override_expires_while_capture_is_blocked() {
-    blocked_capture("null", "gauge_override", "gauge_override ended");
-}
-
-fn blocked_capture(used: &str, entry: &str, reason: &str) {
+fn draft_admission_expires_while_capture_is_blocked() {
     use std::io::Read;
     use time::{Duration, OffsetDateTime};
 
@@ -856,29 +793,16 @@ fn blocked_capture(used: &str, entry: &str, reason: &str) {
     fs::write(dir.join("state/cm/attempts"), b"occupied").unwrap();
     let (stderr, mut reader, padding) = common::full_stderr();
     let expiry = OffsetDateTime::now_utc() + Duration::seconds(5);
-    let until = common::stamp(expiry);
-    let reset = common::stamp(expiry + Duration::minutes(30));
-    let reading = if entry == "gauge_override" {
-        "used = 70,"
-    } else {
-        ""
-    };
-    let settings = draft.read("settings.toml");
-    fs::write(
-        dir.join("settings.toml"),
-        format!("{entry} = [{{ account = 'codex', {reading} until = '{until}' }}]\n{settings}"),
-    )
-    .unwrap();
-    tool(
-        dir,
-        "codexbar",
-        &format!(
-            r#"
-echo read >> "$OUT/gauge"
-echo '[{{"usage":{{"secondary":{{"usedPercent":{used},"resetsAt":"{reset}"}}}}}}]'
-"#
-        ),
-    );
+    api.on_quota(move |req, _| {
+        (
+            200,
+            if req.method == "GET" {
+                common::quota::accounts(&["codex"])
+            } else {
+                common::quota::grant("codex", expiry.unix_timestamp() as u64)
+            },
+        )
+    });
     let child = draft
         .command(&api, ACCEPT)
         .stdout(std::process::Stdio::piped())
@@ -898,13 +822,10 @@ echo '[{{"usage":{{"secondary":{{"usedPercent":{used},"resetsAt":"{reset}"}}}}}}
         "{log}"
     );
     assert_eq!(out.status.code(), Some(2), "{log}");
-    assert!(log.contains(reason), "{log}");
+    assert!(log.contains("permission expired"), "{log}");
     assert!(!dir.join("checkout").exists());
-    assert_eq!(api.requests().len(), 1);
-    assert_eq!(
-        draft.read("gauge").lines().count(),
-        if used == "99" { 1 } else { 2 }
-    );
+    assert_eq!(api.other_requests().len(), 1);
+    assert_eq!(draft.read("gauge").lines().count(), 1);
     draft.cleaned();
 }
 
@@ -1007,55 +928,24 @@ fn conflicting_final_kinds_keep_partial_usage_and_warn_once() {
 }
 
 #[test]
-fn fractional_weekly_reserve_prevents_a_draft_judge_launch() {
+fn five_hour_hold_prevents_a_draft_judge_launch() {
     let draft = Draft::new();
     let dir = draft.root.path();
-    let settings = draft.read("settings.toml");
-    fs::write(
-        dir.join("settings.toml"),
-        format!("{settings}\n[reserve]\ncodex = {{ weekly = 66.6 }}\n"),
-    )
-    .unwrap();
+
+    let detail = "codex 5-hour gauge: 100%";
+    tool(dir, "codexbar", common::FULL_FIVE_HOUR);
     let api = engine_api("codex-exec");
-    let out = draft
-        .command(&api, ACCEPT)
-        .env("USED", "33.4")
-        .output()
-        .unwrap();
+    let out = draft.command(&api, ACCEPT).output().unwrap();
     let err = text(&out).1;
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(
-        err.contains("33.4% weekly") && err.contains("ceiling 33.4%"),
+        err.contains(detail) && !err.contains("weekly gauge"),
         "{err}"
     );
     assert!(!dir.join("state/cm/attempts").exists());
     assert!(!dir.join("checkout").exists());
+    assert_eq!(api.other_requests().len(), 1);
     draft.cleaned();
-}
-
-#[test]
-fn five_hour_hold_prevents_a_draft_judge_launch() {
-    let draft = Draft::new();
-    let dir = draft.root.path();
-    let base = draft.read("settings.toml");
-    for (settings, script, detail) in common::five_hour_cases() {
-        let settings = settings.unwrap_or_default();
-        let file = base.replace("[repositories]", &format!("{settings}\n[repositories]"));
-        fs::write(dir.join("settings.toml"), file).unwrap();
-        tool(dir, "codexbar", &script);
-        let api = engine_api("codex-exec");
-        let out = draft.command(&api, ACCEPT).output().unwrap();
-        let err = text(&out).1;
-        assert_eq!(out.status.code(), Some(2), "{err}");
-        assert!(
-            err.contains(&detail) && !err.contains("weekly gauge"),
-            "{err}"
-        );
-        assert!(!dir.join("state/cm/attempts").exists());
-        assert!(!dir.join("checkout").exists());
-        assert_eq!(api.requests().len(), 1);
-        draft.cleaned();
-    }
 }
 
 #[test]
@@ -1063,10 +953,6 @@ fn a_check_judges_on_the_second_listed_account_while_the_first_is_held() {
     let draft = Draft::new();
     let dir = draft.root.path();
     fs::create_dir(dir.join(".claude-spent")).unwrap();
-    let settings = draft
-        .read("settings.toml")
-        .replace("profiles = ['judge']", "profiles = ['spent', 'judge']");
-    fs::write(dir.join("settings.toml"), settings).unwrap();
     tool(
         dir,
         "codexbar",
@@ -1091,12 +977,13 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
     let (api, out) = check("95");
     let err = text(&out).1;
     assert_eq!(out.status.code(), Some(2), "{err}");
-    let said = "claude:spent is held by the weekly gauge, claude:judge is held by the weekly gauge";
-    assert!(err.contains(said), "{err}");
-    assert!(err.contains("claude:spent held (90% weekly"), "{err}");
-    assert!(err.contains("claude:judge held (95% weekly"), "{err}");
+    assert!(
+        err.contains("claude:spent weekly gauge: 90% weekly")
+            && err.contains("claude:judge weekly gauge: 95% weekly"),
+        "{err}"
+    );
     assert!(!dir.join("checkout").exists());
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.other_requests().len(), 1);
     draft.cleaned();
 
     let (_api, out) = check("89");
@@ -1121,6 +1008,25 @@ fn signed_out_check_stops_before_judging() {
         "{err}"
     );
     assert!(!dir.join("checkout").exists());
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.other_requests().len(), 1);
+    draft.cleaned();
+}
+
+#[test]
+fn late_worker_refusal_stops_draft_before_spawn() {
+    let (draft, api) = (Draft::new(), api());
+    let dir = draft.root.path();
+    common::quota::refuse_during_admit(
+        &api,
+        &dir.join("state/cm/demo"),
+        &dir.join("settings.toml"),
+        "Retry",
+    );
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    let err = text(&out).1;
+    assert!(err.contains("codex refused during setup"), "{err}");
+    assert!(!out.status.success());
+    assert!(!dir.join("checkout").exists());
+    assert_eq!(api.other_requests().len(), 1);
     draft.cleaned();
 }
