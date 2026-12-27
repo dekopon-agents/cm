@@ -83,6 +83,8 @@ pub(crate) struct Status {
     pub running: Vec<Running>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
+    #[serde(default)]
+    pub signed_out: Vec<String>,
     #[serde(flatten)]
     pub releases: Releases,
 }
@@ -145,6 +147,7 @@ impl Notices {
                 running: Vec::new(),
                 held_since_reset: None,
                 unread: BTreeSet::new(),
+                signed_out: Vec::new(),
                 releases,
             },
             unread: BTreeMap::new(),
@@ -268,8 +271,11 @@ impl Notices {
         self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
-    pub(super) fn signed_out(&mut self, account: &str) {
-        self.unread.remove(account);
+    pub(super) fn sign_outs(&mut self, accounts: Vec<String>) {
+        for account in &accounts {
+            self.unread.remove(account);
+        }
+        self.status.signed_out = accounts;
     }
 
     /// An unread gauge, with the error and the account's override, is said once until the

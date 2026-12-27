@@ -11,7 +11,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::{Account, stamp};
 use crate::spawn::{Class, Mode, Spec};
 
-#[allow(unsafe_code)]
+const DAY: i64 = 86400;
+const WARNING: i64 = 3 * DAY;
+
+#[allow(
+    unsafe_code,
+    reason = "the standard library does not expose gethostname"
+)]
 fn hostname() -> String {
     let mut name = [0u8; 256];
     // SAFETY: name is writable for exactly the length passed. Some systems
@@ -22,13 +28,6 @@ fn hostname() -> String {
     }
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     String::from_utf8_lossy(&name[..end]).into_owned()
-}
-
-pub(crate) fn report_sign_out(name: &str) {
-    match Account::parse(name) {
-        Ok(account) => eprintln!("cm: {account} {}", account.signed_out()),
-        Err(error) => eprintln!("cm: signed out ({error})"),
-    }
 }
 
 impl Account<'_> {
@@ -130,17 +129,6 @@ impl Probe {
             end: end.or_else(|| dir.and_then(file_expiry)),
         }
     }
-
-    fn soon(&self) -> Option<i64> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        self.end.filter(|end| now < *end && *end <= now + 3 * 86400)
-    }
-
-    pub(super) fn warn(&self, account: Account<'_>) {
-        if let Some(end) = self.soon() {
-            eprintln!("cm: {account} {}", account.warning(end));
-        }
-    }
 }
 
 fn private_json(bytes: &[u8]) -> Value {
@@ -176,12 +164,16 @@ fn expiry(value: &Value) -> Option<i64> {
 #[derive(Deserialize, Serialize, PartialEq)]
 enum Notice {
     SignedOut,
+    // A known end, before and after the warning respectively.
+    Upcoming(i64),
     Expiring(i64),
+    // Try an idle profile with no known end again tomorrow.
+    CheckAt(i64),
 }
 
 /// One notice across passes and loop restarts, including concurrent worker refusals.
 #[derive(Default, Deserialize, Serialize)]
-pub(super) struct Logins {
+pub(crate) struct Logins {
     notices: BTreeMap<String, Notice>,
     last_claude: Option<String>,
     #[serde(skip)]
@@ -189,12 +181,40 @@ pub(super) struct Logins {
 }
 
 impl Logins {
-    pub(super) fn switched(&mut self, profile: &str) -> Option<String> {
-        if self.last_claude.as_deref() == Some(profile) {
-            return None;
+    pub(super) fn started(&mut self, account: Account<'_>) {
+        if let Account::Claude(profile) = account
+            && self.last_claude.as_deref() != Some(profile)
+        {
+            self.last_claude = Some(profile.to_owned());
+            self.changed = true;
         }
-        self.changed = true;
-        self.last_claude.replace(profile.to_owned())
+    }
+
+    pub(super) fn switch<'a>(
+        &self,
+        account: Account<'_>,
+        mut listed: impl Iterator<Item = Account<'a>>,
+        held: impl FnOnce(Account<'a>) -> Option<String>,
+    ) -> Option<String> {
+        let Account::Claude(profile) = account else {
+            return None;
+        };
+        let last = self
+            .last_claude
+            .as_deref()
+            .filter(|last| *last != profile)?;
+        let previous = Account::Claude(last);
+        let reason = match listed.find(|old| *old == previous) {
+            None => format!("{previous} is not listed for this work"),
+            Some(_) if self.signed_out(&previous.to_string()) => format!("{previous} signed out"),
+            Some(old) => match held(old) {
+                Some(why) => format!("{previous} {why}"),
+                None => format!("{account} comes first among available profiles"),
+            },
+        };
+        Some(format!(
+            "switched from {previous} to {account} because {reason}"
+        ))
     }
 
     pub(super) fn signed_out(&self, account: &str) -> bool {
@@ -209,6 +229,18 @@ impl Logins {
             .collect()
     }
 
+    /// Gauges check busy profiles. Check the rest when first configured and
+    /// when their warning comes due, even if no work needs that login.
+    pub(super) fn due(&self, account: Account<'_>) -> bool {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        match self.notices.get(&account.to_string()) {
+            Some(Notice::SignedOut) => false, // already checked before the pass
+            Some(Notice::Upcoming(end)) => *end <= now + WARNING,
+            Some(Notice::Expiring(at) | Notice::CheckAt(at)) => *at <= now,
+            None => true,
+        }
+    }
+
     pub(super) fn observe(&mut self, account: Account<'_>, probe: &Probe) {
         let key = account.to_string();
         if matches!(probe.status, Status::SignedOut) {
@@ -221,14 +253,55 @@ impl Logins {
             }
             self.notices.remove(&key);
             self.changed = true;
-            tracing::info!("cm run: {account} signed in again on {}", hostname());
+            if tracing::Span::current().is_none() {
+                eprintln!("cm: {account} signed in again on {}", hostname());
+            } else {
+                tracing::info!("cm run: {account} signed in again on {}", hostname());
+            }
         }
-        if let Some(end) = probe.soon()
-            && self.notices.get(&key) != Some(&Notice::Expiring(end))
-        {
-            tracing::info!("cm run: owner note: {account} {}", account.warning(end));
-            self.notices.insert(key, Notice::Expiring(end));
+        if account == Account::Codex {
+            return;
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let before = self.notices.get(&key);
+        // A failed status check must not forget a previously reported end.
+        let end = probe.end.or(match before {
+            Some(Notice::Upcoming(end) | Notice::Expiring(end))
+                if matches!(probe.status, Status::Unknown) =>
+            {
+                Some(*end)
+            }
+            _ => None,
+        });
+        let next = match end {
+            Some(end) if end > now + WARNING => Notice::Upcoming(end),
+            Some(end) if end > now => {
+                if before != Some(&Notice::Expiring(end)) {
+                    if tracing::Span::current().is_none() {
+                        eprintln!("cm: {account} {}", account.warning(end));
+                    } else {
+                        tracing::info!("cm run: owner note: {account} {}", account.warning(end));
+                    }
+                }
+                Notice::Expiring(end)
+            }
+            _ if matches!(before, Some(Notice::CheckAt(at)) if *at > now) => return,
+            _ => Notice::CheckAt(now + DAY),
+        };
+        if before != Some(&next) {
+            self.notices.insert(key, next);
             self.changed = true;
+        }
+    }
+
+    pub(crate) fn worker_signed_out(&mut self, name: &str) {
+        match Account::parse(name) {
+            Ok(account) if !self.signed_out(name) => {
+                self.refused(account);
+                eprintln!("cm: {account} {}", account.signed_out());
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("cm: signed out ({error})"),
         }
     }
 

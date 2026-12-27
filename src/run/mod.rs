@@ -17,7 +17,7 @@ mod traces;
 mod wait;
 
 pub(crate) use gauge::Account;
-pub(crate) use login::report_sign_out;
+pub(crate) use login::Logins;
 pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{

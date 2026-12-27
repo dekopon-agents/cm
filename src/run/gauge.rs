@@ -706,7 +706,6 @@ impl<'o> Gate<'o> {
             gauge_override,
         );
         if gate.signed_out() {
-            notices.signed_out(&account.to_string());
             return Some((gate, Windows::default(), probe));
         }
         notices.gauge(
@@ -723,6 +722,7 @@ impl<'o> Gate<'o> {
     }
 
     pub(super) fn manual(
+        history: &mut super::Logins,
         account: Account<'_>,
         profile_dir: Option<&Path>,
         reserve: Reserve,
@@ -739,9 +739,7 @@ impl<'o> Gate<'o> {
             reserve,
             gauge_override,
         );
-        if !gate.signed_out() {
-            probe.warn(account);
-        }
+        history.observe(account, &probe);
         gate
     }
 

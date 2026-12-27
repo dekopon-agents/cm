@@ -2642,3 +2642,91 @@ echo '{"loggedIn":"false"}'
         assert!(!log.contains(unwanted), "{log}");
     }
 }
+
+#[test]
+fn signed_out_holds_reach_watch_despite_overrides_and_clear_on_recovery() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    let until = stamp(rig.now + 3600);
+    rig.settings(&(override_entry("claude:one", 1., &until) + &settings(&rig)));
+    for profile in ["one", "two"] {
+        rig.reads(profile, "unread");
+    }
+    tool(
+        &rig.path("bin"),
+        "claude",
+        r#"
+if test -f "$HOME/recovered"; then echo '{"loggedIn":true}'; else echo '{"loggedIn":false}'; fi"#,
+    );
+    let state = rig.basic(vec![lane_demand("review", 1)]);
+    let recovered = rig.path("home/recovered");
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND && recovered.exists() {
+            return (200, json!({"lanes":[]}).to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        rig.status()["signed_out"],
+        json!(["claude:one", "claude:two"]),
+        "{log}"
+    );
+    assert_eq!(rig.status()["unread"], json!([]));
+    assert!(start_lanes(&api).is_empty());
+    fs::write(rig.path("home/recovered"), "").unwrap();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.status()["signed_out"], json!([]), "{log}");
+    assert_eq!(log.matches("signed in again").count(), 2, "{log}");
+}
+
+#[test]
+fn idle_and_backup_logins_warn_when_the_known_end_enters_three_days() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "backup"]), ("other", &["two"])]);
+    let boundary = wall_seconds() + 4;
+    let end = boundary + 3 * 86400;
+    let date = stamp(end);
+    tool(
+        &rig.path("bin"),
+        "claude",
+        &format!(
+            r#"
+echo "${{CLAUDE_CONFIG_DIR##*/}}" >> "$HOME/status-calls"
+case "$CLAUDE_CONFIG_DIR" in
+    */.claude-two) echo '{{"loggedIn":true,"loginExpiresAt":null}}' ;;
+    *) echo '{{"loggedIn":true,"loginExpiresAt":"{date}"}}' ;;
+esac"#
+        ),
+    );
+    fs::write(
+        rig.path("home/.claude-two/.credentials.json"),
+        json!({"claudeAiOauth":{"refreshTokenExpiresAt":end*1000}}).to_string(),
+    )
+    .unwrap();
+    let api = rig
+        .basic(vec![lane_demand("review", 1), lane_demand("other", 1)])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 2);
+    assert!(wall_seconds() < boundary);
+    until_passes(boundary);
+    refusals::next_pass(&api);
+    refusals::next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.gauge_calls().len(), 2, "{log}");
+    for profile in ["one", "two", "backup"] {
+        assert_eq!(
+            log.matches(&format!("claude:{profile} login expires at {date}"))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+    let checks = fs::read_to_string(rig.path("home/status-calls")).unwrap();
+    assert_eq!(checks.lines().count(), 6, "{checks}");
+}

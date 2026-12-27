@@ -33,6 +33,7 @@ use super::gauge::{
     self, Account, Allows, Gate, Next, Override, Permission, Reserve, ResetTime, Why,
 };
 use super::history::{self, Budget, Targets};
+use super::login::{Logins, Probe};
 use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Starts, log_path};
 use super::ship::Landings;
@@ -274,17 +275,11 @@ pub(super) async fn run(
         }
         refusals.begin_pass()?;
         for name in refusals.logins.missing() {
-            notices.signed_out(&name);
             if interrupt.halted().await {
                 break;
             }
             let account = Account::parse(&name).map_err(|why| Error::Input(why.to_string()))?;
-            match Login::<String>::read(account) {
-                Ok(login) => refusals
-                    .logins
-                    .observe(account, &super::login::Probe::ask(login.dir())),
-                Err(error) => tracing::debug!(%account, %error, "cannot check login"),
-            }
+            refusals.logins.check(account);
         }
         let mut setup_holds = BTreeSet::new();
         let mut ship_gates = None;
@@ -315,11 +310,24 @@ pub(super) async fn run(
             let accounts = &config.as_ref().ok()?.accounts;
             Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
         };
+        // Do not delay starts for a profile nobody needed. A gauge reading
+        // already checked its own profile, so only idle checks can be due.
+        if let Ok(config) = &config {
+            for account in config.claude_accounts(epoch) {
+                if refusals.logins.due(account) {
+                    if interrupt.halted().await {
+                        break;
+                    }
+                    refusals.logins.check(account);
+                }
+            }
+        }
+        refusals.refresh()?;
+        notices.sign_outs(refusals.logins.missing());
         notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;
         }
-        refusals.refresh()?;
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
@@ -562,7 +570,37 @@ fn runs(row: &types::LaneRow) -> bool {
     }
 }
 
+impl Logins {
+    fn check(&mut self, account: Account<'_>) {
+        match Login::<String>::read(account) {
+            Ok(login) => self.observe(account, &Probe::ask(login.dir())),
+            Err(error) => tracing::debug!(%account, %error, "cannot check login"),
+        }
+    }
+}
+
 impl Config {
+    fn claude_accounts(&self, epoch: &Id) -> BTreeSet<Account<'_>> {
+        let mut accounts = BTreeSet::new();
+        for row in &self.table.body.lanes {
+            let lane = &row.head().name;
+            if matches!(row, types::LaneRow::ModelLane(_))
+                && matches!(self.runner.ceiling(lane), Ok(Hourly::Limit(_)))
+                && row.engines().iter().any(|e| e.harness == "claude-print")
+            {
+                accounts.extend(Account::listed("claude-print", self.runner.profiles(lane)).0);
+            }
+        }
+        if let Some(table) = &self.runner.adjudicate {
+            for (name, harness, profiles) in table.kits(&self.runner.run) {
+                if same(name, epoch.as_str()) && harness == "claude-print" {
+                    accounts.extend(Account::listed(harness, profiles).0);
+                }
+            }
+        }
+        accounts
+    }
+
     /// Why each lane the settings do not pause, and the adjudicators, could start nothing.
     fn held_lanes(&self, epoch: &Id) -> Vec<String> {
         let mut problems = Vec::new();
@@ -807,24 +845,24 @@ impl<'p> Pass<'p> {
     /// Only Claude has multiple logins. Record a change only after a worker
     /// actually launches, including sessions started by the adjudicator.
     fn started_on(&mut self, login: &Login<&str>, listed: &[Login<&str>], gates: &Gates<'_, '_>) {
-        let account @ Account::Claude(profile) = login.account() else {
-            return;
-        };
-        let Some(last) = self.refusals.logins.switched(profile) else {
-            return;
-        };
-        let previous = Account::Claude(&last);
-        let reason = match listed.iter().find(|l| l.account() == previous) {
-            None => format!("{previous} is not listed for this work"),
-            Some(old) => match why(self.refusals, gates, old.account()) {
-                Some(why) => format!("{previous} {why}"),
-                None if gates.get(&old.account()).is_some_and(Gate::needs_push) => {
-                    format!("{previous} needs push_through")
-                }
-                None => format!("{account} comes first in the profile list"),
-            },
-        };
-        tracing::info!("cm run: switched from {previous} to {account} because {reason}");
+        let account = login.account();
+        if let Some(message) =
+            self.refusals
+                .logins
+                .switch(account, listed.iter().map(|l| l.account()), |old| {
+                    why(self.refusals, gates, old)
+                        .map(|why| why.to_string())
+                        .or_else(|| {
+                            gates
+                                .get(&old)?
+                                .needs_push()
+                                .then(|| "needs push_through".to_owned())
+                        })
+                })
+        {
+            tracing::info!("cm run: {message}");
+        }
+        self.refusals.logins.started(account);
     }
 
     /// The account new work starts on, by [`gauge::next`]. Reads a gauge only when no
@@ -2587,8 +2625,13 @@ enum ManualStart {
         logins: Vec<Login<String>>,
         entries: AccountEntries,
         /// Set as the gauges are read, just before the first request.
-        picked: OnceCell<Login<String>>,
+        picked: OnceCell<Choice>,
     },
+}
+
+struct Choice {
+    login: Login<String>,
+    switch: Option<String>,
 }
 
 fn command_profile() -> Result<Profile<String>, Error> {
@@ -2680,7 +2723,10 @@ impl WorkerPlan {
     /// The account picked, or the first choice until one is.
     fn login(&self) -> Option<&Login<String>> {
         match &self.start {
-            ManualStart::Metered { logins, picked, .. } => picked.get().or_else(|| logins.first()),
+            ManualStart::Metered { logins, picked, .. } => picked
+                .get()
+                .map(|choice| &choice.login)
+                .or_else(|| logins.first()),
             ManualStart::Unmetered => None,
         }
     }
@@ -2694,7 +2740,7 @@ impl WorkerPlan {
     }
 
     /// Reads the gauges and picks the account this plan's worker runs on.
-    pub(crate) fn start_gate(&self) -> Option<WorkerGate<'_>> {
+    pub(crate) fn start_gate(&self, history: &mut Logins) -> Option<WorkerGate<'_>> {
         let ManualStart::Metered {
             logins,
             entries,
@@ -2703,11 +2749,39 @@ impl WorkerPlan {
         else {
             return None;
         };
-        let gate = WorkerGate::open(logins, entries);
+        let gate = WorkerGate::with_history(logins, entries, history);
         if let Some(login) = gate.login() {
-            picked.get_or_init(|| login.clone());
+            picked.get_or_init(|| Choice {
+                login: login.clone(),
+                switch: history.switch(
+                    login.account(),
+                    logins.iter().map(|l| l.account()),
+                    |old| {
+                        let held = gate.held.iter().find(|m| m.account == old)?;
+                        Some(
+                            held.gate.why().map_or_else(
+                                || "needs push_through".to_owned(),
+                                |why| why.to_string(),
+                            ),
+                        )
+                    },
+                ),
+            });
         }
         Some(gate)
+    }
+
+    pub(crate) fn switch(&self) -> Option<&str> {
+        let ManualStart::Metered { picked, .. } = &self.start else {
+            return None;
+        };
+        picked.get()?.switch.as_deref()
+    }
+
+    pub(crate) fn started(&self, history: &mut Logins) {
+        if let Some(login) = self.login() {
+            history.started(login.account());
+        }
     }
 }
 
@@ -2716,6 +2790,8 @@ pub(crate) struct WorkerGate<'a> {
     picked: Option<(&'a Login<String>, Metered<'a>)>,
     /// The others read.
     held: Vec<Metered<'a>>,
+    /// Already announced on a previous turn. No gauge was read.
+    still_out: Vec<Account<'a>>,
 }
 
 struct Metered<'a> {
@@ -2736,6 +2812,24 @@ pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
 
 impl<'a> WorkerGate<'a> {
     fn open(logins: &'a [Login<String>], entries: &'a AccountEntries) -> Self {
+        Self::with_history(logins, entries, &mut Logins::default())
+    }
+
+    fn with_history(
+        logins: &'a [Login<String>],
+        entries: &'a AccountEntries,
+        history: &mut Logins,
+    ) -> Self {
+        let mut still_out = Vec::new();
+        for login in logins {
+            let account = login.account();
+            if history.signed_out(&account.to_string()) {
+                history.observe(account, &Probe::ask(login.dir()));
+                if history.signed_out(&account.to_string()) {
+                    still_out.push(account);
+                }
+            }
+        }
         let mut held = Vec::<Metered<'a>>::new();
         let mut seen = Vec::new();
         let picked = loop {
@@ -2745,11 +2839,16 @@ impl<'a> WorkerGate<'a> {
                 Next::Held => break None,
             };
             let account = login.account();
+            if still_out.contains(&account) {
+                seen.push(Allows::Nothing);
+                continue;
+            }
             let key = account.to_string();
             let mut metered = Metered {
                 account,
                 until: entries.push_through.get(&key),
                 gate: Gate::manual(
+                    history,
                     account,
                     login.dir(),
                     entries.reserve(&key),
@@ -2768,7 +2867,11 @@ impl<'a> WorkerGate<'a> {
                 eprintln!("cm: {} {}", skipped.account, skipped.account.signed_out());
             }
         }
-        Self { picked, held }
+        Self {
+            picked,
+            held,
+            still_out,
+        }
     }
 
     fn login(&self) -> Option<&'a Login<String>> {
@@ -2810,7 +2913,11 @@ impl<'a> WorkerGate<'a> {
     }
 
     fn refusal(&self, lane: &Id) -> Error {
-        let mut reasons = Vec::new();
+        let mut reasons: Vec<_> = self
+            .still_out
+            .iter()
+            .map(|account| format!("{account} remains signed out"))
+            .collect();
         for (account, held) in self.holds() {
             match held {
                 Why::SignedOut => reasons.push(format!("{account} {}", account.signed_out())),

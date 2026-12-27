@@ -170,6 +170,8 @@ pub(crate) enum Ends<'a> {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
     WithResult {
+        /// Announce a manual change of profile only once the harness starts.
+        switch: Option<&'a str>,
         cancel: Option<&'a Path>,
         lease_until: Option<u64>,
         generation: u64,
@@ -310,7 +312,11 @@ pub fn ran(
                 .map_err(|e| Error::Input(format!("no randomness: {e}")))?,
         ),
     };
-    let mut run = supervise(harness, authorize, move |mut stdin| {
+    let switch = match ends {
+        Ends::WithResult { switch, .. } => switch,
+        _ => None,
+    };
+    let mut run = supervise(harness, authorize, switch, move |mut stdin| {
         let sent = stdin
             .write_all(&packet)
             .and_then(|()| stdin.write_all(added.as_bytes()));
@@ -328,7 +334,7 @@ pub fn ran(
         && let Some(account) = launch.account
         && matches!(run.account_refusal(account), Some(Refusal::SignedOut))
     {
-        crate::run::report_sign_out(account);
+        crate::run::Logins::default().worker_signed_out(account);
     }
     run.packet_hash = Some(packet_hash);
     if run.refused > 0 {
@@ -374,6 +380,7 @@ pub(crate) fn wrapped(
     supervise(
         harness,
         || Ok(()),
+        None,
         |mut stdin| {
             let copied = std::io::copy(&mut std::io::stdin().lock(), &mut stdin);
             // A command need not read all it is given.
@@ -422,6 +429,7 @@ struct Harness<'a> {
 fn supervise(
     harness: Harness<'_>,
     authorize: impl FnOnce() -> Result<(), Error>,
+    switch: Option<&str>,
     feed: impl FnOnce(ChildStdin) + Send + 'static,
 ) -> Result<Run, Error> {
     let Harness {
@@ -458,6 +466,9 @@ fn supervise(
             }
         })?;
     let started = Instant::now();
+    if let Some(message) = switch {
+        eprintln!("cm work: {message}");
+    }
     let mut evidence = evidence::Events::default();
     let mut items = Items::default();
     let mut refused = refused::Refused::default();

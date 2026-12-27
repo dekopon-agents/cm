@@ -1174,3 +1174,31 @@ exit 1"#,
         "{log}"
     );
 }
+
+#[test]
+fn an_idle_adjudicator_warns_about_a_known_login_expiry_without_a_gauge() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    create(&rig.path("home/.claude-blue"));
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("codex-exec", "claude-print")
+        .replace("model-j", "claude-model-j");
+    rig.settings(&(settings + "\nprofiles = ['blue']\n"));
+    let end = gauges::stamp(rig.now + 7200);
+    tool(
+        &rig.path("bin"),
+        "claude",
+        &format!(r#"echo '{{"loggedIn":true,"loginExpiresAt":"{end}"}}'"#),
+    );
+    let (api, _) = serve(&rig, vec![]);
+    let runner = rig.run(&api, "1");
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        log.matches(&format!("claude:blue login expires at {end}"))
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!rig.path("home/gauge-calls").exists());
+}

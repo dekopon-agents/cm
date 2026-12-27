@@ -569,3 +569,40 @@ fn each_failed_or_stalled_release_or_deploy_ends_one_watch_and_is_told_again_onl
     assert!(line.contains("run 803"), "{line}");
     assert!(api.requests().len() >= 6);
 }
+
+#[test]
+fn signed_out_wakes_once_per_login_and_rearms_after_recovery() {
+    let dir = rig();
+    let mut held = status(now());
+    held["signed_out"] = json!(["claude:one", "codex"]);
+    held["unread"] = json!(["other"]);
+    save(dir.path(), "first", &held);
+    let api = StandIn::start(|req, _| quiet(req));
+    let args = ["--loop", "first"];
+    for (account, command) in [
+        (
+            "claude:one",
+            "CLAUDE_CONFIG_DIR=~/.claude-one claude auth login",
+        ),
+        ("codex", "codex login --device-auth"),
+    ] {
+        let line = wake(dir.path(), &api, &args);
+        assert!(line.contains(command), "{line}");
+        assert!(
+            line.contains("kind=signed_out") && line.contains(&format!("account={account}")),
+            "{line}"
+        );
+    }
+    assert!(wake(dir.path(), &api, &args).contains("kind=gauge_unread"));
+    save(dir.path(), "first", &status(now()));
+    let root = dir.path().to_owned();
+    let api = StandIn::start(move |req, _| {
+        save(&root, "first", &held);
+        quiet(req)
+    });
+    let line = wake(dir.path(), &api, &args);
+    assert!(
+        line.contains("kind=signed_out") && line.contains("account=claude:one"),
+        "{line}"
+    );
+}

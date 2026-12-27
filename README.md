@@ -881,16 +881,20 @@ A confirmed sign-out stops new starts on that login, even with `gauge_override`
 or `push_through`. The loop tries the next profile in the same pass. It remembers
 the sign-out across restarts and checks status each pass before reading that
 gauge again. It logs recovery and explains switches when work starts on a
-different profile. Running workers continue. A worker that reports an expired
-login before using any tokens and leaves no valid result gives the card back
-without spending an attempt or changing the lane's failure count.
+different profile. `cm work --until-dry` keeps the same checks and notices
+between cards for the life of the command. Running workers continue. A worker
+that reports an expired login before using any tokens and leaves no valid result
+gives the card back without spending an attempt or changing the lane's failure
+count.
 
 Sign in on the host named in the notice. For example, run
 `CLAUDE_CONFIG_DIR=~/.claude-example claude auth login` for `claude:example`,
 or `codex login --device-auth` for Codex. cm also checks Claude status with
 successful gauge reads and warns once within three days of a known login expiry.
 It uses `loginExpiresAt`, falling back to `claudeAiOauth.refreshTokenExpiresAt`
-in the profile's `.credentials.json`.
+in the profile's `.credentials.json`. After starts, the loop also checks idle
+and backup profiles, including the adjudicator's. It rechecks a known end when
+the warning is due and tries again daily if the end is unknown.
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
 with `cm usage claude:example`. The command exits zero only when
@@ -1857,8 +1861,10 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   A loop that waits for a motorcade reads no demand and says so each minute, which
   counts as a read.
   Each loop also reports its spend limit and each account held after two failed
-  gauge reads. A live override below the ceiling clears that hold. The watch
-  uses these reports without checking gauges itself.
+  gauge reads. A live override below the ceiling clears that hold. A confirmed
+  sign-out wakes separately with `kind=signed_out`, the account and the command
+  to run on this host. Only a positive login status clears it. The watch uses
+  these reports without checking gauges itself.
 - A loop's release or deploy that failed, has stood still for two hours, or waits for
   a person to merge its pull request wakes once with `kind=release`, the row, the
   version and the step, error or files.
