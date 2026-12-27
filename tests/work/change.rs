@@ -1,4 +1,4 @@
-//! What a pull request's reviewer reads after its packet, and that no other claim gets it.
+//! What reviewers and returning builders read after the packet.
 
 use super::*;
 
@@ -33,6 +33,38 @@ impl Pull {
 
     fn claim(&self, kind: &str) -> Value {
         judging(reply(kind, "claim-1", &self.main, FAR), &self.head)
+    }
+
+    fn returning(&self) -> Value {
+        let mut claim = reply("work", "claim-2", &self.main, FAR);
+        claim["generation"] = json!(2);
+        claim["hash"] = json!(sha256(PACKET));
+        claim
+    }
+
+    fn build(&self, claim: Value, forge_script: &str) -> (String, String) {
+        token(&self.tokens, "demo", "work", Some("build"));
+        let bin = forge(self.dir.path(), forge_script);
+        let api = api(claim, |_, _| None);
+        let out = run(
+            (&api.url, &self.tokens),
+            &self.work,
+            "build",
+            &[],
+            r#"cat > .cm/seen; printf '{"ask":"decision"}' > .cm/result.json"#,
+            &[],
+            Some(&bin),
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let read = |file| std::fs::read_to_string(self.work.join(file)).unwrap();
+        let seen = read(".cm/seen");
+        assert_eq!(read(".cm/packet.md"), PACKET);
+        let added = seen.strip_prefix(PACKET).unwrap();
+        let rows = self.attempts();
+        let row = rows.last().unwrap();
+        assert_eq!(row["packet_sha256"], sha256(PACKET));
+        assert_eq!(row["added_bytes"], added.len());
+        (seen, text(&out).1)
     }
 
     /// Runs `script` as the claim's worker. What it wrote to `$SEEN`, and cm's output.
@@ -88,33 +120,29 @@ pub(super) fn judging(mut claim: Value, head: &str) -> Value {
     claim
 }
 
+/// The complete addition for the two-file change, apart from the role's instructions.
+fn two_files(pull: &Pull, intro: &str) -> String {
+    let spec = format!("{}...{}", pull.main, pull.head);
+    let patch = sh(&pull.work, &["diff", &spec]);
+    format!(
+        "\n\n{intro}\n\n\
+             ## Trunk\n\nRaw source at `{}`. The round's diff, then whole files touched by `{spec}`, line-numbered at the head.\n\n\
+             ### Diff: `git diff {spec}` ({} B)\n\n````diff\n{patch}\n````\n\n\
+             ### `new.txt` at the head (4 B, 1 lines)\n\n````\n     1\tnew\n````\n\n\
+             ### `src.txt` at the head (4 B, 2 lines)\n\n````\n     1\ta\n     2\tb\n````\n\n",
+        pull.head,
+        patch.len() + 1
+    )
+}
+
 #[test]
 fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
     let pull = Pull::new(&[("src.txt", "a\nb\n"), ("new.txt", "new\n")]);
     let (seen, out) = pull.run(pull.claim("review"), JUDGED);
     assert!(out.status.success(), "{:?}", text(&out));
     let added = seen.strip_prefix(PACKET).unwrap();
-    assert!(
-        added.starts_with("\n\nThis is the change's diff and every touched file"),
-        "{added}"
-    );
-    let at = [
-        &format!("`git diff {}...{}`", pull.main, pull.head),
-        "diff --git a/src.txt b/src.txt",
-        "+b\n",
-        "`new.txt` at the head",
-        "     1\tnew\n",
-        "`src.txt` at the head",
-        "     1\ta\n     2\tb\n",
-    ]
-    .map(|part| {
-        added
-            .find(part)
-            .unwrap_or_else(|| panic!("{part}: {added}"))
-    });
-    assert!(at.is_sorted(), "{at:?} {added}");
-    // Main's own commit is no part of the change.
-    assert!(!added.contains("later.txt"), "{added}");
+    let intro = "This is the change's diff and every touched file that fit, whole and line-numbered at the head. Read it first, cite it directly, and don't fetch the diff again. For anything else, read in batches: several files or ranges in one tool call. The files that didn't fit are listed at the end.";
+    assert_eq!(added, two_files(&pull, intro));
     let packet = std::fs::read_to_string(pull.work.join(".cm/packet.md")).unwrap();
     assert_eq!(packet, PACKET);
     let rows = pull.attempts();
@@ -218,4 +246,106 @@ fn other_claims_send_the_packet_alone() {
     let rows = pull.attempts();
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row["added_bytes"] == 0), "{rows:?}");
+}
+
+const OPEN: &str = r#"[ "$call" = list ] || exit 1
+echo '['; pull 1 "$(git rev-parse HEAD)" OPEN; echo ']'"#;
+
+#[test]
+fn a_returning_builder_reads_the_open_pull_requests_change() {
+    let pull = Pull::new(&[("src.txt", "a\nb\n"), ("new.txt", "new\n")]);
+    let (seen, log) = pull.build(pull.returning(), OPEN);
+    let added = seen.strip_prefix(PACKET).unwrap();
+    let intro = format!(
+        "This is the change as it stands at pull request head `{}`. Start from the findings. Read other files several at a time in one tool call.",
+        pull.head
+    );
+    assert_eq!(added, two_files(&pull, &intro), "{log}");
+}
+
+#[test]
+fn a_restarted_builder_reads_the_adopted_head_even_when_ahead_of_it() {
+    let pull = Pull::new(&[("src.txt", "on the pull request\n")]);
+    sh(
+        &pull.work,
+        &["checkout", "-qb", "card/demo/card-1", &pull.head],
+    );
+    std::fs::write(pull.work.join("src.txt"), "local work\n").unwrap();
+    let mut claim = pull.returning();
+    claim["target"]["pull"] = json!(7);
+    claim["repeated"] = json!(true);
+    let (seen, log) = pull.build(
+        claim,
+        &format!(
+            r#"[ "$call $number" = "read 7" ] || exit 1
+pull 7 {} OPEN"#,
+            pull.head
+        ),
+    );
+    assert_eq!(sh(&pull.work, &["show", "HEAD:src.txt"]), "local work");
+    assert!(
+        seen.starts_with(&format!(
+            "{PACKET}\n\nThis is the change as it stands at pull request head `{}`.",
+            pull.head
+        )),
+        "{log} {seen}"
+    );
+    assert!(seen.contains("     1\ton the pull request\n"));
+    assert!(!seen.contains("local work"));
+}
+
+#[test]
+fn a_first_builder_gets_only_the_packet_even_when_adopting_a_pull_request() {
+    let pull = Pull::new(&[("src.txt", "adopted\n")]);
+    let mut claim = reply("work", "claim-1", &pull.main, FAR);
+    claim["target"]["pull"] = json!(7);
+    let (seen, _) = pull.build(claim, "exit 1");
+    assert_eq!(seen, PACKET);
+    assert!(!pull.dir.path().join("gh.log").exists());
+}
+
+#[test]
+fn a_returning_builder_gets_a_list_of_files_that_did_not_fit() {
+    let pull = Pull::new(&[("large.txt", &"x\n".repeat(25_000)), ("small", "ok\n")]);
+    let (seen, log) = pull.build(pull.returning(), OPEN);
+    let trunk = seen.strip_prefix(PACKET).unwrap().trim_start();
+    assert!(trunk.len() <= 120_000);
+    assert!(trunk.contains("diff --git a/large.txt"), "{log}");
+    assert!(trunk.contains("     1\tok\n"));
+    assert!(trunk.ends_with("### Not carried\n\n- `large.txt`: 50000 B, did not fit\n"));
+    assert!(!trunk.contains("\tx\n"));
+}
+
+#[test]
+fn a_returning_builder_still_runs_when_the_change_is_unavailable() {
+    let missing = "a".repeat(40);
+    for (script, why) in [
+        (OPEN.to_owned(), "exceed the 120000 B trunk cap"),
+        (
+            format!("echo '['; pull 1 {missing} OPEN; echo ']'"),
+            missing.as_str(),
+        ),
+        ("echo 'forge offline' >&2; exit 1".into(), "forge offline"),
+    ] {
+        let pull = Pull::new(&[("large.txt", &"x\n".repeat(60_000))]);
+        let (seen, log) = pull.build(pull.returning(), &script);
+        assert_eq!(seen, PACKET);
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("without the change's diff"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains("the builder gets the packet") && lines[0].contains(why),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn a_returning_builder_without_an_open_pull_request_gets_only_the_packet() {
+    let pull = Pull::new(&[("src.txt", "closed\n")]);
+    let (seen, log) = pull.build(pull.returning(), &OPEN.replace("OPEN", "CLOSED"));
+    assert_eq!(seen, PACKET);
+    assert!(!log.contains("without the change's diff"), "{log}");
 }

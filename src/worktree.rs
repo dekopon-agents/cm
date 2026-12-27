@@ -1455,6 +1455,27 @@ fn read_pull(dir: &Path, repo: &Destination, number: u64) -> Result<Pull, Error>
     rest(dir, repo, Class::Local, ("GET", &path), &[], None)
 }
 
+/// Fetch the open pull request's exact head. The checkout can include local work
+/// from an interrupted build, and the branch can move after the forge answers.
+pub(crate) fn pull_head(dir: &Path, target: &Target) -> Result<Option<Oid>, Error> {
+    let repo = forge_repo(dir)?;
+    let open = |pull: &Pull| {
+        pull.state() == PullState::Open
+            && pull.head.branch == target.branch
+            && !pull.is_cross_repository()
+    };
+    let pull = match target.pull {
+        Some(number) => Some(read_pull(dir, &repo, number)?).filter(open),
+        None => listed(dir, &repo, &target.branch)?.into_iter().find(open),
+    };
+    let Some(pull) = pull else {
+        return Ok(None);
+    };
+    let head = Oid::parse(&pull.head.sha)
+        .map_err(|why| Error::Input(format!("pull request #{} head: {why}", pull.number)))?;
+    fetched(dir, &head).map(Some)
+}
+
 /// Before the card's branch is pushed: the number of the open pull request of the branch
 /// `name` in `repo` that the list proposes, the one at `head` if any. With none open, a closed
 /// one that was not merged is a person's close, which stands: the submit stops there and opens

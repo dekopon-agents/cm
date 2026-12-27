@@ -2984,7 +2984,7 @@ async fn one(
             merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
         });
     // Built once, so a retry after a refusal reads the same text.
-    let mut change = change(dir, &file);
+    let mut change = change(dir, &file, agent);
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -3260,22 +3260,31 @@ async fn one(
     }
 }
 
-/// What a pull request's reviewer reads after the packet: the change against main's tip as
-/// fetched for the claim. A review whose text cannot be built goes on without it.
-fn change(dir: &Path, file: &ClaimFile) -> Option<String> {
-    let (CardKind::Review, Some(types::RevisionBody::PullBody(pull))) =
-        (file.card_kind, &file.judges)
-    else {
-        return None;
+/// The change against main's tip as fetched for the claim. A failure to build
+/// this addition never stops the harness from reading the packet.
+fn change(dir: &Path, file: &ClaimFile, agent: &str) -> Option<String> {
+    let text = match (file.card_kind, &file.judges) {
+        (CardKind::Review, Some(types::RevisionBody::PullBody(pull))) => {
+            worktree::replied(&pull.head, "judged commit")
+                .and_then(|head| trunk::build(dir, &file.tip, &head, None, trunk::CAP))
+                .map(Some)
+        }
+        (CardKind::Work, _) if file.generation > 1 => file.place().and_then(|place| {
+            let Place::Branch(target) = place else {
+                return Ok(None);
+            };
+            worktree::pull_head(dir, target)?
+                .map(|head| trunk::for_builder(dir, &file.tip, &head))
+                .transpose()
+        }),
+        _ => return None,
     };
-    match worktree::replied(&pull.head, "judged commit")
-        .and_then(|head| trunk::build(dir, &file.tip, &head, None, trunk::CAP))
-    {
+    match text {
         // A packet need not end with a line break.
-        Ok(text) => Some(format!("\n\n{text}")),
+        Ok(text) => text.map(|text| format!("\n\n{text}")),
         Err(error) => {
             eprintln!(
-                "cm work: {}: the reader gets the packet without the change's diff and files: {}",
+                "cm work: {}: the {agent} gets the packet without the change's diff and files: {}",
                 file.card,
                 one_line(&error.to_string())
             );
