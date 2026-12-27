@@ -23,7 +23,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &[
                 default_harnesses(),
                 rig.lane_settings("build", ""),
-                rig.lane_settings("review", "profiles = ['second']"),
+                rig.lane_settings("review", ""),
                 rig.lane_settings("full", ""),
                 rig.lane_settings("hourly", "ceiling = 1"),
             ]
@@ -112,8 +112,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &[
                 " INFO ",
                 r#"lane="review""#,
-                r#"account="claude:second""#,
-                "cm run: review held (claude:second weekly gauge: weekly gauge unread:",
+                "cm run: review held (claude:second weekly gauge unread)",
             ],
         );
         if filter.is_none() {
@@ -166,18 +165,18 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &log,
             &[
                 " DEBUG ",
-                "weekly gauge read",
+                "quota gauge read",
                 "account=codex",
-                "used_percent=0",
+                "used_percent: 0",
             ],
         );
         has(
             &log,
             &[
                 " DEBUG ",
-                "weekly gauge read",
+                "gauge unread",
                 "account=claude:second",
-                "unread=true",
+                "no number",
             ],
         );
     }

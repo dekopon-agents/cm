@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod quota;
 pub mod telemetry;
 
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ impl Request {
 pub struct StandIn {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
+    quota: Arc<Mutex<Option<quota::Handler>>>,
     held: Arc<Mutex<Option<Held>>>,
 }
 
@@ -88,6 +90,10 @@ impl StandIn {
         let kept = seen.clone();
         let held = Arc::new(Mutex::new(None::<Held>));
         let holding = held.clone();
+        let quota = Arc::new(Mutex::new(None::<quota::Handler>));
+        let handler = quota.clone();
+        let mut operations = 0;
+        let mut admissions = 0;
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -126,10 +132,26 @@ impl StandIn {
                     headers,
                     body,
                 };
-                let n = kept.lock().unwrap().len();
+
                 kept.lock().unwrap().push(request.clone());
-                let (status, body, extra) = match answer(&request, n) {
-                    Reply::Answer(status, body) => (status, body.into(), String::new()),
+                let reply = if request.quota_read()
+                    && let Some(route) = handler.lock().unwrap().as_ref()
+                {
+                    let (status, body) = route(&request, admissions);
+                    admissions += usize::from(request.method == "POST");
+                    Reply::Answer(status, body.into_bytes())
+                } else {
+                    let n = operations;
+                    operations += 1;
+                    match answer(&request, n) {
+                        Reply::Answer(status, body) => Reply::Answer(status, body.into()),
+                        Reply::Redirect(status, to) => Reply::Redirect(status, to),
+                        Reply::Disconnect => Reply::Disconnect,
+                        Reply::Stop => Reply::Stop,
+                    }
+                };
+                let (status, body, extra) = match reply {
+                    Reply::Answer(status, body) => (status, body, String::new()),
                     Reply::Redirect(status, to) => {
                         (status, Vec::new(), format!("location: {to}\r\n"))
                     }
@@ -161,7 +183,12 @@ impl StandIn {
                 send();
             }
         });
-        Self { url, seen, held }
+        Self {
+            url,
+            seen,
+            held,
+            quota,
+        }
     }
 
     /// Keeps back the answer to the `nth` request, from 1, that `which` picks, until the
@@ -187,7 +214,7 @@ impl StandIn {
     /// The start, claim and report sequence apart from independent spend delivery and what the
     /// loop says of itself.
     pub fn workflow(&self) -> Vec<Request> {
-        self.requests()
+        self.other_requests()
             .into_iter()
             .filter(|r| !r.path.ends_with("/runs") && !r.path.ends_with("/loop"))
             .collect()
@@ -196,7 +223,10 @@ impl StandIn {
     /// Every request but a read.
     pub fn writes(&self) -> Vec<Request> {
         let seen = self.seen.lock().unwrap();
-        seen.iter().filter(|r| r.method != "GET").cloned().collect()
+        seen.iter()
+            .filter(|r| r.method != "GET" && !r.quota_read())
+            .cloned()
+            .collect()
     }
 }
 
@@ -780,29 +810,8 @@ pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, us
     (OwnedFd::from(writer).into(), reader, written)
 }
 
-/// Codex with room for the week, including a weekly reset matching the live exception.
-pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, String)> {
-    const PUSH: &str = "push_through = [{ account = 'codex', until = '2099-06-01T00:00:00Z' }]";
-    const RESERVED: &str = "[reserve]\ncodex = { five_hour = 12.5 }";
-    const FRACTIONAL: &str = "[reserve]\ncodex = { five_hour = 66.6 }";
-    [
-        (None, 100.0),
-        (Some(PUSH), 100.0),
-        (Some(RESERVED), 87.5),
-        (Some(FRACTIONAL), 33.4),
-    ]
-    .into_iter()
-    .map(|(settings, used)| {
-        let reset = "2099-05-29T03:00:00Z";
-        let reading = serde_json::json!([{"usage":{
-            "primary":{"windowMinutes":300,"usedPercent":used,"resetsAt":reset},
-            "secondary":{"usedPercent":31,"resetsAt":"2099-06-01T00:00:00Z"}
-        }}]);
-        let script = format!("printf '%s\\n' '{reading}'");
-        let detail = format!("codex held ({used}% 5-hour, reset {reset}, ceiling {used}%)");
-        (settings, script, detail)
-    })
-}
+pub const FULL_FIVE_HOUR: &str =
+    r#"echo '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100}}}]'"#;
 
 /// The ship note read by a takeover, why and the loop.
 pub fn machine_request(head: &str, tries: u32, job: u32) -> String {

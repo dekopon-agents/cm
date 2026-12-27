@@ -45,8 +45,7 @@ pub(crate) struct Args {
     /// Lane table, as for cm work.
     #[arg(long)]
     lanes: Option<PathBuf>,
-    /// Runner settings, as for cm work. The review runs on the first of the lane's profiles, or
-    /// of [run]'s, with room.
+    /// Runner settings, as for cm work. After cloning, use read to ask the API for a login in provider-wide order.
     #[arg(long)]
     settings: Option<PathBuf>,
 }
@@ -498,9 +497,8 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     let brief = read(&args.brief)?;
     let epoch = ctx.epoch()?;
     let lanes = args.lanes.map_or_else(|| ctx.config()?.lanes(), Ok)?;
-    let use_reserves = args.settings.is_some();
     let settings = args.settings.map_or_else(|| ctx.config()?.settings(), Ok)?;
-    let mut plan = crate::run::review_plan(&args.lane, repo, &lanes, &settings, use_reserves)?;
+    let mut plan = crate::run::review_plan(&args.lane, repo, &lanes, &settings)?;
     let out = &args.out;
     fs::create_dir_all(out).map_err(|e| Error::io(out, e))?;
     if fs::read_dir(out)
@@ -525,32 +523,40 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     fs::create_dir(&cm).map_err(|e| Error::io(&cm, e))?;
     worktree::lay_out_packet(dir, CardKind::Review, &packet)?;
 
+    uninterrupted(cancel)?;
+    let gate =
+        tokio::runtime::Handle::current().block_on(plan.admit(epoch, &args.lane, &settings))?;
+    let account = gate.account();
+    eprintln!("cm review: {account} may start ({})", gate.reason());
     let id = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let card = spend::review(repo, head.as_str()).map_err(Error::Input)?;
     let launch = Launch {
         epoch: epoch.as_str(),
         lane: args.lane.as_str(),
         id: Some(id.as_str()),
-        account: Some(&plan.account),
+        account: Some(&account),
         card: Some(card.as_str()),
         card_kind: None,
     };
     let trace = Span::new("cm.worker", launch);
     trace.text("gen_ai.request.model", &plan.kit.model);
     trace.text("cm.effort", &plan.kit.effort);
-    let claude = plan.profile.is_some();
+    let claude = gate.dir().is_some();
     result_to_cm(&mut plan.command.args, claude);
     let mut run = harness::ran(
         dir,
         &plan.command,
-        plan.profile.as_deref(),
+        gate.dir(),
         &trace,
         launch,
         harness::Ends::Review {
             kit: &plan.kit,
             cancel,
         },
-        || uninterrupted(cancel),
+        || {
+            uninterrupted(cancel)?;
+            gate.check(&args.lane)
+        },
     )?;
     let packet_hash = run.packet_hash.clone();
     let whose = spend::Whose {

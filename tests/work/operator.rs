@@ -26,6 +26,7 @@ impl Operator {
     pub(super) fn new(adopts: bool, files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", files);
+        token(&tokens, "demo", "read", None);
         let fixture = Self {
             dir,
             work,
@@ -142,13 +143,10 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         std::fs::create_dir(&profile).unwrap();
         for file in ["lanes.toml", "settings.toml"] {
             let path = self.path(&format!("config/cm/{file}"));
-            let mut text = std::fs::read_to_string(&path)
+            let text = std::fs::read_to_string(&path)
                 .unwrap()
                 .replace("codex-exec", "claude-print")
                 .replace("\"test-model\"", "\"claude-test-model\"");
-            if file == "settings.toml" {
-                text.push_str("profiles = ['testing']\n");
-            }
             std::fs::write(path, text).unwrap();
         }
         profile
@@ -186,6 +184,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
     }
 
     fn command(&self, api: &StandIn, program: &str) -> Command {
+        api.quota();
         let mut cmd = Command::new(program);
         common::telemetry::isolate(&mut cmd);
         cmd.current_dir(self.dir.path())
@@ -324,10 +323,10 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
                 let out = cm.output().unwrap();
                 let err = text(&out).1;
                 assert!(!out.status.success(), "{err}");
-                assert!(err.contains(&format!("{account} held")), "{err}");
+                assert!(err.contains(account), "{err}");
                 assert!(err.contains(&why), "{err}");
                 assert!(!err.contains("owner note:"), "{err}");
-                assert!(api.requests().is_empty());
+                assert!(api.other_requests().is_empty());
                 assert!(!op.work.join(".cm").exists());
             }
         }
@@ -367,17 +366,14 @@ printf '%s' "$CLAUDE_CONFIG_DIR" > "$HOME/ran"
                 let out = cmd.output().unwrap();
                 let err = text(&out).1;
                 assert!(!out.status.success(), "{account}, lanes={lanes}: {err}");
-                assert!(
-                    err.contains(&format!("{account} held")) && err.contains(&why),
-                    "{err}"
-                );
-                assert!(api.requests().is_empty());
+                assert!(err.contains(account) && err.contains(&why), "{err}");
+                assert!(api.other_requests().is_empty());
                 assert!(!op.path("ran").exists());
             }
             op.gauge(account, expected, &weekly(ceiling - 1, None));
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "{:?}", text(&out));
-            assert!(api.requests()[0].path.ends_with("/claims"));
+            assert!(api.other_requests()[0].path.ends_with("/claims"));
             assert_eq!(
                 std::fs::read_to_string(op.path("ran")).unwrap(),
                 profile.to_str().unwrap()
@@ -434,13 +430,14 @@ fn direct_commands_still_check_with_an_inherited_loop_launch() {
 fn check_direct_hold(op: &Operator, api: &StandIn, cmd: &mut Command, program: &str) {
     let profile = op.path(".claude-testing");
     let account = if program == "claude" {
+        let before = api.requests().len();
         let out = cmd.env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
         assert!(
             !out.status.success() && text(&out).1.contains("CLAUDE_CONFIG_DIR"),
             "{:?}",
             text(&out)
         );
-        assert!(api.requests().is_empty());
+        assert_eq!(api.requests().len(), before);
         std::fs::create_dir_all(&profile).unwrap();
         cmd.env("CLAUDE_CONFIG_DIR", &profile);
         "claude:testing"
@@ -457,11 +454,11 @@ fn check_direct_hold(op: &Operator, api: &StandIn, cmd: &mut Command, program: &
         !out.status.success()
             && text(&out)
                 .1
-                .contains(&format!("{account} held (100% weekly")),
+                .contains(&format!("{account} weekly gauge: 100% weekly")),
         "{:?}",
         text(&out)
     );
-    assert!(api.requests().is_empty());
+    assert!(api.other_requests().is_empty());
     assert!(!op.work.join(".cm/packet-seen").exists());
 }
 
@@ -556,94 +553,6 @@ fn direct_claude_reports_profile_and_settings_errors_together() {
 }
 
 #[test]
-fn direct_commands_honor_explicit_push_through_without_a_kit_or_lane_table() {
-    for (program, account) in [("codex", "codex"), ("claude", "claude:testing")] {
-        let op = Operator::new(false, FILES);
-        if program == "codex" {
-            op.kitless("script", false);
-        } else {
-            std::fs::remove_file(op.path("config/cm/lanes.toml")).unwrap();
-        }
-        let profile = op.path(".claude-testing");
-        std::fs::create_dir(&profile).unwrap();
-        let expected = (program == "claude").then_some(profile.as_path());
-        tool(&op.path("bin"), program, ASK);
-        let api = work_api(op.claim());
-        let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
-        let settings = op.path("override.toml");
-        std::fs::write(
-            &settings,
-            format!("push_through = [{{ account = '{account}', until = '{until}' }}]"),
-        )
-        .unwrap();
-        let mut cmd = op.work(&api);
-        cmd.env("CLAUDE_CONFIG_DIR", &profile)
-            .args(["--launch", "recorded", "--worktree"])
-            .arg(&op.work)
-            .arg("--settings")
-            .arg(settings)
-            .arg("--")
-            .arg(op.path(&format!("bin/{program}")));
-        op.gauge(account, expected, "exit 17");
-        let held = cmd.output().unwrap();
-        assert!(
-            !held.status.success() && text(&held).1.contains("weekly gauge unread"),
-            "{:?}",
-            text(&held)
-        );
-        assert!(api.requests().is_empty());
-        op.gauge(account, expected, &weekly(99, Some(&until)));
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
-        assert!(text(&out).1.contains(&format!("{account} pushed through")));
-        assert!(op.work.join(".cm/packet-seen").is_file());
-    }
-}
-
-#[test]
-fn manual_starts_honor_a_gauge_override_only_while_the_gauge_is_unread() {
-    for direct in [false, true] {
-        let op = Operator::new(false, FILES);
-        let profile = op.claude();
-        tool(&op.path("bin"), "claude", ASK);
-        let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
-        let entry = format!(
-            "gauge_override = [{{ account = 'claude:testing', used = 71, until = '{until}' }}]"
-        );
-        let api = work_api(op.claim());
-        let mut cmd = op.work(&api);
-        if direct {
-            let settings = op.path("override.toml");
-            std::fs::write(&settings, entry).unwrap();
-            cmd.env("CLAUDE_CONFIG_DIR", &profile)
-                .args(["--launch", "recorded", "--worktree"])
-                .arg(&op.work)
-                .arg("--settings")
-                .arg(settings)
-                .args(["--", "claude"]);
-        } else {
-            op.settings_prefix(&entry);
-        }
-        op.gauge("claude:testing", Some(&profile), &weekly(95, None));
-        let held = cmd.output().unwrap();
-        let err = text(&held).1;
-        assert!(!held.status.success(), "{err}");
-        assert!(err.contains("95% weekly"), "{err}");
-        assert!(!err.contains("gauge_override"), "{err}");
-        assert!(api.requests().is_empty());
-
-        op.gauge("claude:testing", Some(&profile), "exit 17");
-        let out = cmd.output().unwrap();
-        let err = text(&out).1;
-        assert!(out.status.success(), "{err}");
-        let said = format!("gauge_override 71% until {until} stands in");
-        assert_eq!(err.matches(&said).count(), 1, "{err}");
-        let first = if direct { "/claims" } else { "/starts" };
-        assert!(api.requests()[0].path.ends_with(first));
-    }
-}
-
-#[test]
 fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
     let op = Operator::new(false, FILES);
     op.gauge("codex", None, &weekly(99, None));
@@ -659,8 +568,8 @@ fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
             }
             let out = cmd.arg("--worktree").arg(dir).output().unwrap();
             assert!(!out.status.success(), "{:?}", text(&out));
-            assert!(text(&out).1.contains("held by the weekly gauge"));
-            assert!(api.requests().is_empty());
+            assert!(text(&out).1.contains("weekly gauge"));
+            assert!(api.other_requests().is_empty());
             assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
             assert!(!fresh.try_exists().unwrap());
         }
@@ -721,9 +630,6 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     let op = Operator::new(false, FILES);
     let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
     let reset = stamp(boundary);
-    op.settings_prefix(&format!(
-        "push_through = [{{ account = 'codex', until = '{reset}' }}]"
-    ));
     op.gauge("codex", None, &weekly(99, Some(&reset)));
     let claim = op.claim();
     let api = StandIn::start(move |req, n| match n {
@@ -743,6 +649,16 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
         2 => (200, claim.to_string()),
         _ => (200, receipt("asked")),
     });
+    api.on_quota(move |req, _| {
+        (
+            200,
+            if req.method == "GET" {
+                quota::accounts(&["codex"])
+            } else {
+                quota::grant("codex", boundary.unix_timestamp() as u64)
+            },
+        )
+    });
     let out = op
         .work(&api)
         .env("CM_PATIENCE_SECONDS", "12")
@@ -750,7 +666,8 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
         .unwrap();
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}\n{stderr}");
-    assert!(stderr.contains("codex pushed through"), "{stderr}");
+    assert_eq!(api.admissions().len(), 1);
+    common::quota::assert_scope(&api.admissions()[0], "read");
     let seen = api.workflow();
     assert_eq!(seen.len(), 4);
     assert!(seen[0].path.ends_with("/starts"));
@@ -762,115 +679,23 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
 }
 
 #[test]
-fn manual_claude_push_through_requires_usage_but_survives_a_reset() {
-    let op = Operator::new(false, FILES);
-    let profile = op.claude();
-    let now = time::OffsetDateTime::now_utc();
-    let until = stamp(now + time::Duration::minutes(20));
-    let reset = stamp(now - time::Duration::minutes(10));
-    op.settings_prefix(&format!(
-        "push_through = [{{ account = 'claude:testing', until = '{until}' }}]"
-    ));
-    let api = work_api(op.claim());
-    op.gauge("claude:testing", Some(&profile), "exit 17");
-    let held = op.work(&api).output().unwrap();
-    assert!(!held.status.success(), "{:?}", text(&held));
-    assert!(text(&held).1.contains("weekly gauge unread"));
-    assert!(api.requests().is_empty());
-
-    op.gauge("claude:testing", Some(&profile), &weekly(99, Some(&reset)));
-    let started = op.work(&api).output().unwrap();
-    assert!(started.status.success(), "{:?}", text(&started));
-    assert!(text(&started).1.contains("claude:testing pushed through"));
-    assert!(api.requests()[0].path.ends_with("/starts"));
-}
-
-#[test]
-fn manual_push_through_rechecks_the_entry_after_retry_output_blocks() {
-    start_blocked_at_push_through_boundary(false);
-}
-
-#[test]
-fn manual_push_through_rechecks_the_weekly_reset_after_retry_output_blocks() {
-    start_blocked_at_push_through_boundary(true);
-}
-
-#[test]
-fn a_claim_on_a_gauge_override_is_sent_before_the_override_is_announced() {
-    use std::io::Read;
-
-    let op = Operator::new(false, FILES);
-    let profile = op.claude();
-    tool(&op.path("bin"), "claude", ASK);
-    let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
-    let settings = op.path("override.toml");
-    std::fs::write(
-        &settings,
-        format!(
-            "gauge_override = [{{ account = 'claude:testing', used = 71, until = '{until}' }}]"
-        ),
-    )
-    .unwrap();
-    op.gauge("claude:testing", Some(&profile), "exit 17");
-    let api = work_api(op.claim());
-    let (stderr, mut reader, written) = full_stderr();
-    let child = op
-        .work(&api)
-        .env("CLAUDE_CONFIG_DIR", &profile)
-        .args(["--launch", "recorded", "--worktree"])
-        .arg(&op.work)
-        .arg("--settings")
-        .arg(settings)
-        .args(["--", "claude"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .unwrap();
-    // Nothing reads stderr yet, so a line printed before the claim would hold the claim back.
-    let claimed = wait_for(20, || !api.requests().is_empty());
-    std::thread::scope(|scope| {
-        let drain = scope.spawn(|| {
-            let mut stderr = Vec::new();
-            reader.read_to_end(&mut stderr).unwrap();
-            String::from_utf8(stderr.split_off(written)).unwrap()
-        });
-        let out = child.wait_with_output().unwrap();
-        let stderr = drain.join().unwrap();
-        assert!(claimed, "blocked stderr held the claim back: {stderr}");
-        assert!(out.status.success(), "{stderr}");
-        assert!(api.requests()[0].path.ends_with("/claims"), "{stderr}");
-        let said = format!("gauge_override 71% until {until} stands in");
-        assert_eq!(stderr.matches(&said).count(), 1, "{stderr}");
-    });
-}
-
-fn start_blocked_at_push_through_boundary(reset_first: bool) {
+fn admission_expires_while_retry_output_blocks() {
     use std::io::Read;
     use std::process::Stdio;
 
     let op = Operator::new(false, FILES);
-    let (account, profile) = if reset_first {
-        ("codex", None)
-    } else {
-        ("claude:testing", Some(op.claude()))
-    };
     let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
-    let later = boundary + time::Duration::minutes(30);
-    let (until, reset) = if reset_first {
-        (later, boundary)
-    } else {
-        (boundary, later)
-    };
-    op.settings_prefix(&format!(
-        "push_through = [{{ account = '{account}', until = '{}' }}]",
-        stamp(until)
-    ));
-    op.gauge(
-        account,
-        profile.as_deref(),
-        &weekly(99, Some(&stamp(reset))),
-    );
     let api = work_api(op.claim());
+    api.on_quota(move |req, _| {
+        (
+            200,
+            if req.method == "GET" {
+                quota::accounts(&["codex"])
+            } else {
+                quota::grant("codex", boundary.unix_timestamp() as u64)
+            },
+        )
+    });
     let (stderr, mut reader, written) = full_stderr();
     let child = op
         .work(&api)
@@ -879,7 +704,7 @@ fn start_blocked_at_push_through_boundary(reset_first: bool) {
         .spawn()
         .unwrap();
     let read_in_time = wait_for(3, || op.path("gauge-calls").is_file());
-    let before = api.requests();
+    let before = api.other_requests();
     let passed = wait_for(8, || time::OffsetDateTime::now_utc() >= boundary);
     std::thread::scope(|scope| {
         let drain = scope.spawn(|| {
@@ -895,14 +720,10 @@ fn start_blocked_at_push_through_boundary(reset_first: bool) {
         );
         assert!(before.is_empty());
         assert!(!out.status.success(), "{}\n{stderr}", text(&out).0);
-        let why = if reset_first {
-            "weekly reset has passed"
-        } else {
-            "entry lapsed"
-        };
+        let why = "permission expired";
         assert!(stderr.contains(why), "{stderr}");
         assert!(!stderr.contains("pushed through"), "{stderr}");
-        assert!(api.requests().is_empty(), "{stderr}");
+        assert!(api.other_requests().is_empty(), "{stderr}");
     });
 }
 
@@ -977,7 +798,7 @@ fn manual_card_starts_behind_the_head_or_takes_a_descendant() {
         let (stdout, stderr) = text(&out);
         assert!(out.status.success(), "{requested}: {stdout}\n{stderr}");
         assert!(stdout.contains(&format!("claimed {taken} ")), "{stdout}");
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert!(seen[0].path.ends_with("/starts"));
         assert!(seen[1].path.ends_with("/claims"));
         assert_eq!(seen[1].json()["card"], requested);
@@ -1021,7 +842,7 @@ fn a_named_manual_claim_refusal_needs_no_demand_read() {
         let (stdout, stderr) = text(&out);
         assert!(out.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("nothing claimable"), "{stdout}");
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), if recorded { 1 } else { 2 });
         let claim = seen.last().unwrap();
         assert!(claim.path.ends_with("/claims"));
@@ -1061,7 +882,8 @@ printf '{"summary":"Update files","adopt":["rule/example=recipe.md"]}\n' > .cm/r
     assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), granted);
     assert_eq!(sh(&work, &["branch", "--show-current"]), "");
     assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
-    let seen = api.requests();
+    assert_eq!(api.admissions().len(), 1);
+    let seen = api.other_requests();
     let sent = seen.last().unwrap();
     assert!(sent.path.ends_with("/result"));
     assert!(
@@ -1099,7 +921,7 @@ fn an_adopting_lane_releases_before_checkout_or_harness_when_it_cannot_land() {
         let api = work_api(claim);
         let out = op.work(&api).output().unwrap();
         assert!(!out.status.success(), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 3);
         assert!(seen[2].path.ends_with("/claim-operator/release"));
         assert!(seen[2].json().get("setup").is_none());
@@ -1142,7 +964,7 @@ fn a_direct_setup_reports_all_known_destination_conflicts() {
         .output()
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
-    let sent = api.requests();
+    let sent = api.other_requests();
     assert_eq!(sent.len(), 3);
     assert!(sent[2].path.ends_with("/release"));
     let reason = sent[2].json()["reason"].as_str().unwrap().to_owned();
@@ -1383,7 +1205,7 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
         .output()
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 5, "{:?}", text(&out));
     let start = &seen[0];
     let launch = start.json()["launch"].as_str().unwrap().to_owned();
@@ -1449,7 +1271,7 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         .output()
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 2);
     assert!(!work.exists(), "cloned before its claim");
     let started = seen[0].json();
@@ -1465,7 +1287,8 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     let out = op.retry(&api, &retry);
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
-    let seen = api.requests();
+    assert_eq!(api.admissions().len(), 2);
+    let seen = api.other_requests();
     assert_eq!(seen[1].path, seen[2].path);
     assert!(seen[1].path.ends_with("/claims"));
     assert_eq!(seen[1].json()["launch"], launch);
@@ -1499,7 +1322,7 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
 }
 
 #[test]
-fn printed_retry_checks_the_current_profile_harness_and_push_through() {
+fn printed_retry_checks_the_current_logins_and_harness() {
     let op = Operator::new(false, FILES);
     let profile = op.claude();
     op.gauge("claude:testing", Some(&profile), &weekly(0, None));
@@ -1527,7 +1350,7 @@ fn printed_retry_checks_the_current_profile_harness_and_push_through() {
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let retry = retry_line(&out);
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].path.ends_with("/starts"));
     assert!(seen[1].path.ends_with("/claims"));
@@ -1560,20 +1383,26 @@ fn printed_retry_checks_the_current_profile_harness_and_push_through() {
         let err = text(&out).1;
         assert!(!out.status.success(), "{err}");
         assert!(
-            err.contains(&format!("{account} held (99% weekly")),
+            err.contains(&format!("{account} weekly gauge: 99% weekly")),
             "{err}"
         );
-        assert_eq!(api.requests().len(), 2);
+        assert_eq!(api.other_requests().len(), 2);
         assert!(!work.join(".cm").exists());
     }
-    std::fs::write(
-        &settings,
-        format!("push_through = [{{ account = 'claude:testing', until = '{reset}' }}]\n{config}"),
-    )
-    .unwrap();
+    std::fs::write(&settings, config).unwrap();
+    api.on_quota(|req, _| {
+        (
+            200,
+            if req.method == "GET" {
+                quota::accounts(&["claude:testing"])
+            } else {
+                quota::grant("claude:testing", u64::MAX)
+            },
+        )
+    });
     let out = op.retry(&api, &retry);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).1.contains("claude:testing pushed through"));
+
     let seen = api.workflow();
     assert_eq!(seen.len(), 4);
     assert_eq!(seen[2].path, seen[1].path);
@@ -1581,7 +1410,7 @@ fn printed_retry_checks_the_current_profile_harness_and_push_through() {
     assert!(seen[3].path.ends_with("/asks"));
     assert!(work.join(".cm/packet-seen").is_file());
     let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
-    assert_eq!(calls.lines().count(), 5, "{calls}");
+    assert_eq!(calls.lines().count(), 9, "{calls}");
 }
 
 #[test]
@@ -1623,7 +1452,7 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
             std::fs::read_to_string(op.path("gauge-calls")).unwrap(),
             "usage --provider codex --json\n"
         );
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert!(seen[0].path.ends_with("/claims"));
         assert_eq!(seen[0].json()["launch"], "recorded");
         let result = seen.last().unwrap();
@@ -1645,7 +1474,7 @@ fn a_recorded_manual_command_checks_adoption_before_running_in_an_existing_check
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("has no file .cm-direct.toml"));
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].path.ends_with("/claims"));
     assert!(seen[1].path.ends_with("/release"));
@@ -1764,7 +1593,7 @@ fn a_pinned_direct_checkout_cannot_report_a_commit_main_held_before_the_claim() 
                 .1
                 .contains("the worktree has no commit beyond origin/main to submit")
         );
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 1, "{:?}", text(&out));
         assert!(seen[0].path.ends_with("/claims"));
     }
@@ -1812,7 +1641,7 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
         assert!(sh(&work, &["branch", "--show-current"]).is_empty());
         let tip = std::fs::read_to_string(advance).unwrap();
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 2);
         let base = seen[1].json().get("base").cloned();
         assert_eq!(base, (!missing).then(|| json!(tip)));
@@ -1838,7 +1667,7 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
                 .1
                 .contains(&format!("is not beyond main's {tip}"))
         );
-        assert_eq!(api.requests().len(), 2);
+        assert_eq!(api.other_requests().len(), 2);
     }
 }
 
@@ -1869,7 +1698,7 @@ fn direct_work_rechecks_the_grant_on_main_after_the_claim_reply() {
         assert!(text(&out).1.contains("has no file .cm-direct.toml"));
         assert!(!work.join(".cm/packet-seen").exists());
         assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 3);
         assert!(seen[2].path.ends_with("/release"));
     }
@@ -1890,7 +1719,7 @@ fn a_lost_start_reply_reuses_the_launch_and_an_idle_lane_runs_no_harness() {
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(text(&out).0.contains("nothing claimable"));
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 3);
     assert!(seen[0].path.ends_with("/starts"));
     assert_eq!(seen[0].path, seen[1].path);
@@ -1955,7 +1784,7 @@ fn check_unclaimed(answer: (u16, String), message: &str) {
         assert!(stdout.contains(message), "{stdout}");
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
         assert_eq!(sh(&op.work, &["rev-parse", "HEAD"]), op.base);
-        let mut seen = api.requests();
+        let mut seen = api.other_requests();
         seen.retain(|req| req.path != VIEW && req.path != QUEUE);
         let claim = seen.last().unwrap();
         assert!(claim.path.ends_with("/claims"));
@@ -2044,7 +1873,7 @@ fn overlapping_retries_cannot_claim_a_clone_still_subject_to_cleanup() {
         .env("CM_PATIENCE_SECONDS", "0")
         .output()
         .unwrap();
-    let start = &api.requests()[0];
+    let start = &api.other_requests()[0];
     let dir = op.clone_of(start);
     let hand = op
         .cmd(&other)
@@ -2091,7 +1920,7 @@ fn interrupted_removal_leaves_the_launch_path_ready_for_retry() {
         (409, problem("nothing_claimable", "idle"))
     });
     let out = op.work(&api).args(["--card", "card-1"]).output().unwrap();
-    let dir = op.clone_of(&api.requests()[0]);
+    let dir = op.clone_of(&api.other_requests()[0]);
     let left = std::fs::read_dir(root)
         .unwrap()
         .next()
@@ -2144,7 +1973,7 @@ fn the_printed_retry_finishes_unanswered_starts_and_claims_and_keeps_a_clone() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{lost}: {:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), lost + 1);
         let start = &seen[0];
         let dir = op.clone_of(start);
@@ -2164,7 +1993,7 @@ fn the_printed_retry_finishes_unanswered_starts_and_claims_and_keeps_a_clone() {
         let out = op.retry(&api, &retry);
         assert!(out.status.success(), "{lost}: {:?}", text(&out));
         assert!(text(&out).0.contains("nothing claimable"));
-        let seen = api.requests();
+        let seen = api.other_requests();
         let claim = seen.last().unwrap();
         assert_eq!(claim.json()["launch"], launch);
         assert_eq!(claim.json()["base"], op.base);
@@ -2207,7 +2036,7 @@ fn a_recorded_branch_checkout_is_refused_if_it_now_needs_direct_commits() {
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("this launch has a branch checkout"));
     assert!(!op.work.join(".cm/packet-seen").exists());
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert_eq!(seen.len(), 3);
     assert!(seen[2].path.ends_with("/release"));
 }
@@ -2260,7 +2089,7 @@ fn epoch_precedence_is_flag_environment_config_and_reports_keep_the_claim_epoch(
         let out = command.arg("demand").output().unwrap();
         assert!(out.status.success(), "{:?}", text(&out));
         assert_eq!(
-            api.requests().last().unwrap().path,
+            api.other_requests().last().unwrap().path,
             format!("/v1/epochs/{epoch}/demand")
         );
     }
@@ -2298,7 +2127,7 @@ fn epoch_precedence_is_flag_environment_config_and_reports_keep_the_claim_epoch(
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
-        api.requests()[1].path,
+        api.other_requests()[1].path,
         "/v1/epochs/demo/claims/claim-operator/asks"
     );
     let out = op
@@ -2322,7 +2151,7 @@ fn epoch_precedence_is_flag_environment_config_and_reports_keep_the_claim_epoch(
             .1
             .contains("the worktree's claim is in epoch demo")
     );
-    assert_eq!(api.requests().len(), 2);
+    assert_eq!(api.other_requests().len(), 2);
 }
 
 const MANUAL_ARGS: [&[&str]; 3] = [
@@ -2394,7 +2223,7 @@ fn manual_base_retry_releases_a_mismatched_origin_without_running() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
-        let mut seen = api.requests();
+        let mut seen = api.other_requests();
         seen.retain(|req| req.path != VIEW && req.path != QUEUE);
         let [first, second, release] = &seen[usize::from(args.is_empty())..] else {
             panic!("expected two claims and a release: {:?}", text(&out));
@@ -2516,7 +2345,7 @@ fn a_claim_takes_its_base_from_the_card_it_is_given_not_the_one_it_names() {
         }
         let out = command.output().unwrap();
         assert!(out.status.success(), "{named}: {:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert!(!seen.iter().any(|req| req.path.ends_with("/release")));
         let claims: Vec<_> = seen
             .iter()
@@ -2576,7 +2405,7 @@ fn a_replace_review_retried_by_hand_checks_its_clone_against_the_card_files_orig
     assert!(!out.status.success(), "{:?}", text(&out));
     let out = op.retry(&api, &retry_line(&out));
     assert!(out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.other_requests();
     assert!(!seen.iter().any(|req| req.path.ends_with("/release")));
     let clone = op.clone_of(&seen[0]);
     assert_eq!(
@@ -2611,7 +2440,7 @@ fn a_manual_claim_that_needs_a_base_is_refused_without_a_card_to_take_or_a_check
         let out = op.work(&api).args(["--card", "card-1"]).output().unwrap();
         let err = text(&out).1;
         assert!(!out.status.success() && err.contains(why), "{err}");
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert!(!op.clone_of(&seen[0]).exists());
         assert_eq!(seen.len(), 3 + usize::from(!empty));
     }
@@ -2768,7 +2597,7 @@ PATH="${PATH#*:}" exec git "$@"
             .output()
             .unwrap();
         assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 2, "{:?}", text(&out));
         assert!(seen[1].json().get("base").is_none());
         let dir = op.clone_of(&seen[0]);
@@ -2904,7 +2733,7 @@ PATH="${{PATH#*:}}" exec git "$@"
             .output()
             .unwrap();
         assert!(!out.status.success(), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 3, "{:?}", text(&out));
         assert!(seen[2].path.ends_with("/release"));
         let body = seen[2].json();
@@ -2951,7 +2780,7 @@ fn manual_retry_cannot_use_a_pending_clone_for_a_different_repository() {
         }
         let out = op.retry(&api, &retry);
         assert!(!out.status.success(), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         assert_eq!(seen.len(), 7, "{:?}", text(&out));
         assert_eq!(seen[4].json(), seen[5].json());
         assert!(seen[6].path.ends_with("/release"));
@@ -3187,7 +3016,7 @@ fn manual_work_refuses_a_check_card_before_cloning() {
         let api = work_api(claim);
         let out = op.work(&api).args(args).output().unwrap();
         assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.other_requests();
         let claimed = seen
             .iter()
             .find(|req| req.path.ends_with("/claims"))
@@ -3372,7 +3201,7 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     assert_eq!(seen["usage"]["input_tokens"], 3);
     assert_eq!(seen["usage"]["cached_input_tokens"], 5);
     assert_eq!(seen["total_cost_usd"], 0.3);
-    let stored = api.requests()[2].json();
+    let stored = api.other_requests()[2].json();
     assert_eq!(stored["id"], rows[0]["attempt"]);
     assert_eq!(stored["record"], event);
     // The fixture keeps its state folder among the token folders, where it'd pass for an epoch.
@@ -3392,49 +3221,22 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
 
 #[test]
 fn five_hour_hold_precedes_both_manual_starts_and_direct_claims() {
-    for (settings, script, detail) in common::five_hour_cases() {
-        let op = Operator::new(false, FILES);
-        let api = work_api(op.claim());
-        op.gauge("codex", None, &script);
-        if let Some(settings) = settings {
-            op.settings_prefix(settings);
-        }
-        for direct in [false, true] {
-            let mut cmd = op.work(&api);
-            cmd.arg("--worktree").arg(&op.work);
-            if settings.is_some() {
-                cmd.arg("--settings")
-                    .arg(op.path("config/cm/settings.toml"));
-            }
-            if direct {
-                cmd.args(["--launch", "recorded", "--", "codex", "-"]);
-            }
-            let out = cmd.output().unwrap();
-            let err = text(&out).1;
-            assert!(!out.status.success() && err.contains(&detail), "{err}");
-            assert!(!err.contains("weekly gauge"), "{err}");
-            assert!(api.requests().is_empty());
-        }
-    }
-}
-
-#[test]
-fn manual_reserves_require_an_explicit_settings_file() {
+    let detail = "codex 5-hour gauge: 100%";
     let op = Operator::new(false, FILES);
-    op.settings_prefix("[reserve]\ncodex = { weekly = 0 }");
-    op.gauge("codex", None, &weekly(95, None));
     let api = work_api(op.claim());
-    let out = op.work(&api).output().unwrap();
-    assert!(text(&out).1.contains("ceiling 95%"), "{:?}", text(&out));
-    assert!(api.requests().is_empty());
-    let out = op
-        .work(&api)
-        .arg("--settings")
-        .arg(op.path("config/cm/settings.toml"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert!(api.requests()[0].path.ends_with("/starts"));
+    op.gauge("codex", None, common::FULL_FIVE_HOUR);
+    for direct in [false, true] {
+        let mut cmd = op.work(&api);
+        cmd.arg("--worktree").arg(&op.work);
+        if direct {
+            cmd.args(["--launch", "recorded", "--", "codex", "-"]);
+        }
+        let out = cmd.output().unwrap();
+        let err = text(&out).1;
+        assert!(!out.status.success() && err.contains(detail), "{err}");
+        assert!(!err.contains("weekly gauge"), "{err}");
+        assert!(api.other_requests().is_empty());
+    }
 }
 
 #[test]
@@ -3444,10 +3246,6 @@ fn a_manual_start_takes_the_second_listed_account_while_the_first_is_held() {
     let second = op.path(".claude-second");
     std::fs::create_dir(&second).unwrap();
     let path = op.path("config/cm/settings.toml");
-    let settings = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("profiles = ['testing']", "profiles = ['testing', 'second']");
-    std::fs::write(&path, settings).unwrap();
     tool(
         &op.path("bin"),
         "codexbar",
@@ -3473,10 +3271,7 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
         .unwrap();
     };
     // A held first account, then one with room again, for a new launch and a recorded one.
-    for (weekly, expected, reads) in [
-        (90, &second, ".claude-testing\n.claude-second\n"),
-        (89, &first, ".claude-testing\n"),
-    ] {
+    for (weekly, expected) in [(90, &second), (89, &first)] {
         used("testing", 0, weekly);
         used("second", 0, 0);
         for recorded in [false, true] {
@@ -3495,7 +3290,8 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
             let ran = std::fs::read_to_string(op.path("ran")).unwrap();
             assert_eq!(ran, expected.to_str().unwrap());
             let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
-            assert_eq!(calls, reads);
+            assert_eq!(calls.lines().count(), 2);
+            assert_eq!(api.admissions().len(), 1);
             use common::telemetry::{attribute, named, spans};
             let all = spans(&otlp, "/v1/traces", "Human decision needed");
             let account = expected.file_name().unwrap().to_str().unwrap();
@@ -3520,13 +3316,12 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
     let err = text(&out).1;
     assert!(!out.status.success(), "{err}");
     for said in [
-        "claude:testing held (95% weekly",
-        "claude:second held (100% 5-hour",
-        "claude:testing is held by the weekly gauge, claude:second is held by the 5-hour gauge",
+        "claude:testing weekly gauge: 95% weekly",
+        "claude:second 5-hour gauge: 100% 5-hour",
     ] {
         assert!(err.contains(said), "{said}: {err}");
     }
-    assert!(api.requests().is_empty());
+    assert!(api.other_requests().is_empty());
 }
 
 /// The lane's first engine is Codex, and it lists a Claude one after it.
@@ -3543,7 +3338,7 @@ fn two_engines() -> Operator {
         "[harnesses]\n",
         "[harnesses]\nclaude-print = ['harness', '{model}', '{effort}']\n",
     );
-    std::fs::write(settings, format!("{text}profiles = ['testing']\n")).unwrap();
+    std::fs::write(settings, text).unwrap();
     tool(
         &op.path("bin"),
         "codexbar",
@@ -3616,7 +3411,7 @@ fn an_unnamed_manual_claim_for_another_engine_goes_back_and_a_given_command_runs
     let err = text(&out).1;
     assert!(!out.status.success(), "{err}");
     assert!(!op.path("ran").exists(), "{err}");
-    let seen = api.requests();
+    let seen = api.other_requests();
     let claim = seen.iter().find(|r| r.path.ends_with("/claims")).unwrap();
     assert!(!op.clone_of(claim).exists(), "the new clone is left: {err}");
     let release = seen.last().unwrap();
@@ -3653,12 +3448,6 @@ fn a_manual_worker_starts_nothing_on_a_lane_with_an_engine_that_cannot_start() {
             "harness claude-print has no command in settings",
         ),
         (
-            "profiles = ['testing']\n",
-            false,
-            &[],
-            "harness claude-print: no Claude profile in settings",
-        ),
-        (
             codex,
             true,
             card,
@@ -3676,7 +3465,7 @@ fn a_manual_worker_starts_nothing_on_a_lane_with_an_engine_that_cannot_start() {
         assert!(!out.status.success(), "{err}");
         assert!(err.contains(said), "{err}");
         assert!(!op.path("ran").exists(), "{err}");
-        let sent = api.requests();
+        let sent = api.other_requests();
         assert!(sent.iter().all(|req| req.method == "GET"), "{err}");
 
         // A command given by hand needs none of them.
@@ -3783,7 +3572,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tok
         "the command ran elsewhere"
     );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
-    let runs: Vec<_> = (api.requests().into_iter())
+    let runs: Vec<_> = (api.other_requests().into_iter())
         .filter(|req| req.path.ends_with("/runs"))
         .collect();
     let [worker, captured] = &runs[..] else {
@@ -3857,7 +3646,7 @@ echo '{"loggedIn":false}'
                 && err.contains("CLAUDE_CONFIG_DIR=~/.claude-testing claude auth login"),
             "{err}"
         );
-        assert!(api.requests().is_empty());
+        assert!(api.other_requests().is_empty());
     }
 }
 
@@ -3967,5 +3756,28 @@ printf '{"verdict":"fix","findings":[{"row":"new","text":"missing file"}],"block
             std::fs::read_to_string(op.path("args")).unwrap().trim(),
             "-p --output-format stream-json --verbose -- prompt"
         );
+    }
+}
+
+#[test]
+fn late_worker_refusal_stops_the_first_start_or_recorded_claim() {
+    for args in [&[][..], &["--launch", "recorded"]] {
+        let op = Operator::new(false, FILES);
+        let api = work_api(op.claim());
+        quota::refuse_during_admit(
+            &api,
+            &op.tokens.join("state/cm/demo"),
+            &op.path("config/cm/settings.toml"),
+            "Retry",
+        );
+        let out = op.work(&api).args(args).output().unwrap();
+        let err = text(&out).1;
+        assert!(
+            err.contains("codex refused during setup"),
+            "{args:?}: {err}"
+        );
+        assert!(!out.status.success());
+        assert_eq!(api.admissions().len(), 1);
+        assert!(api.other_requests().is_empty());
     }
 }

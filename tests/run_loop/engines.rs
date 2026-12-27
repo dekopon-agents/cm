@@ -6,8 +6,7 @@ use super::*;
 const SECOND: &str = "echo 'the second command'\n";
 
 impl Rig {
-    /// `build` on Codex with a Claude second engine, and a `[reserve]` that names the account
-    /// only the second uses.
+    /// `build` on Codex with a Claude second engine.
     fn two_engines(&self) {
         let table = self.path(LANES);
         let text = fs::read_to_string(&table).unwrap();
@@ -18,12 +17,12 @@ impl Rig {
         tool(&self.path("bin"), "second", &format!("{SECOND}{HARNESS}"));
         create(&self.path("home/.claude-other"));
         self.settings(&format!(
-            "[reserve]\n'claude:other' = {{ weekly = 20 }}\n{}{}",
+            "{}{}",
             default_harnesses().replace(
                 r#"claude-print = ["harness""#,
                 r#"claude-print = ["second""#
             ),
-            self.lane_settings("build", "profiles = ['other']"),
+            self.lane_settings("build", ""),
         ));
     }
 
@@ -218,8 +217,7 @@ fn a_lane_of_one_engine_reads_no_card_before_it_starts() {
 fn a_card_whose_account_is_held_leaves_its_slot_to_the_next() {
     let rig = Rig::new();
     rig.two_engines();
-    // Below the default ceiling of 90, and at the one its [reserve] gives.
-    rig.used("claude:other", 80);
+    rig.used("claude:other", 90);
     let cards = ["named-1", "plain-1", "plain-2"];
     let mut state = rig.basic(vec![lane("build", &cards, 1, 0)]);
     state.events[0]["at"] = json!(rig.now - 2 * 86_400);
@@ -227,7 +225,7 @@ fn a_card_whose_account_is_held_leaves_its_slot_to_the_next() {
     let (started, log) = one_pass(&rig, &api, 1);
     assert_eq!(started, ["plain-1"], "{log}");
     assert!(
-        log.contains("build held (claude:other weekly gauge: 80% weekly"),
+        log.contains("build held (claude:other weekly gauge: 90% weekly"),
         "{log}"
     );
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
@@ -246,7 +244,7 @@ fn a_card_starts_on_its_own_account_while_the_first_engines_is_held() {
 }
 
 #[test]
-fn no_card_is_read_while_every_engines_account_is_held() {
+fn each_cards_provider_is_asked_even_when_both_are_held() {
     let rig = Rig::new();
     rig.two_engines();
     rig.used("codex", 95);
@@ -254,9 +252,17 @@ fn no_card_is_read_while_every_engines_account_is_held() {
     let api = serve(rig.basic(vec![lane("build", &["plain-1", "named-1"], 2, 0)]));
     let (started, log) = one_pass(&rig, &api, 0);
     assert!(started.is_empty(), "{log}");
-    assert!(!api.requests().iter().any(|req| read_of(req).is_some()));
+    let providers: Vec<_> = api
+        .admissions()
+        .iter()
+        .map(|r| r.json()["provider"].clone())
+        .collect();
+    assert_eq!(
+        providers,
+        ["openai-chatgpt-subscription", "anthropic-subscription"]
+    );
     assert!(log.contains("build held (codex weekly"), "{log}");
-    assert!(log.contains("; claude:other weekly"), "{log}");
+    assert!(log.contains("build held (claude:other weekly"), "{log}");
 }
 
 #[test]
@@ -344,32 +350,21 @@ fn a_claim_for_another_engine_goes_back_as_a_setup_failure() {
 }
 
 #[test]
-fn a_second_engine_without_a_command_or_a_login_is_the_lanes_fault() {
-    for (find, said) in [
-        (
-            r#"claude-print = ["second", "{model}", "{effort}"]"#,
-            "harness claude-print has no command in settings",
-        ),
-        (
-            "profiles = ['other']",
-            "harness claude-print: no Claude profile in settings: list one in profiles under [run]",
-        ),
-    ] {
-        let rig = Rig::new();
-        rig.two_engines();
-        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-        assert!(settings.contains(find), "{settings}");
-        // The [reserve] names an account that goes with the profile.
-        let reserve = "'claude:other' = { weekly = 20 }";
-        rig.settings(&settings.replace(find, "").replace(reserve, ""));
-        let api = serve(rig.basic(vec![lane("build", &["plain-1"], 1, 0)]));
-        let (started, log) = one_pass(&rig, &api, 0);
-        assert!(started.is_empty(), "{log}");
-        assert!(
-            log.contains(&format!("build held (fault: {said})")),
-            "{log}"
-        );
-    }
+fn a_second_engine_without_a_command_is_the_lanes_fault() {
+    let find = r#"claude-print = ["second", "{model}", "{effort}"]"#;
+    let said = "harness claude-print has no command in settings";
+    let rig = Rig::new();
+    rig.two_engines();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    assert!(settings.contains(find), "{settings}");
+    rig.settings(&settings.replace(find, ""));
+    let api = serve(rig.basic(vec![lane("build", &["plain-1"], 1, 0)]));
+    let (started, log) = one_pass(&rig, &api, 0);
+    assert!(started.is_empty(), "{log}");
+    assert!(
+        log.contains(&format!("build held (fault: {said})")),
+        "{log}"
+    );
 }
 
 #[test]

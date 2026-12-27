@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use super::{AccountEntries, Login, WorkerGate, logins, read_lanes, read_settings};
+use super::{Provider, admission, read_lanes, read_settings};
 use crate::api::{
     self,
     types::{
@@ -42,9 +42,7 @@ pub(crate) struct CheckDraft {
     /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
     /// command selected by the API, and clones the card's repo from GitHub unless
     /// [repositories] says it lives somewhere else.
-    /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
-    /// and weekly windows.
-    /// push_through affects only the weekly limit.
+    /// The read token asks the API for a login in provider-wide order. Planning uses plan.
     #[arg(long)]
     settings: PathBuf,
 }
@@ -55,8 +53,8 @@ struct Judge {
     pins: Vec<RecipePin>,
     lane: Id,
     command: Line,
-    logins: Vec<Login<String>>,
-    overrides: AccountEntries,
+    provider: Provider,
+    settings: PathBuf,
 }
 
 struct Attempt {
@@ -210,18 +208,17 @@ impl CheckDraft {
         };
         let command =
             settings.command(&engine.harness, &engine.model, &engine.effort, &permissions);
-        let logins = logins(&engine.harness, settings.profiles(lane.as_str()));
-        let overrides = settings.overrides(&self.settings);
-        let (command, logins, overrides) = match (command, logins, overrides) {
-            (Ok(command), Ok(logins), Ok(overrides)) => (command, logins, overrides),
-            (command, logins, overrides) => {
+        let provider = Provider::of(&engine.harness);
+        let (command, provider) = match (command, provider) {
+            (Ok(command), Ok(provider)) => (command, provider),
+            (command, provider) => {
                 return Err(Error::WorkerSettings {
                     lane,
-                    problems: (command.err())
-                        .map(|why| why.to_string())
+                    problems: command
+                        .err()
+                        .map(|e| e.to_string())
                         .into_iter()
-                        .chain(logins.err().into_iter().flatten())
-                        .chain(overrides.err().map(|e| e.to_string()))
+                        .chain(provider.err())
                         .collect(),
                 });
             }
@@ -232,8 +229,8 @@ impl CheckDraft {
             pins: made.pins,
             lane,
             command,
-            logins,
-            overrides,
+            provider,
+            settings: self.settings,
         };
         worktree::lay_out_packet(dir, CardKind::Preflight, &made.packet)?;
         // Let the supervisor stop and reap the judge before removing its checkout.
@@ -264,7 +261,7 @@ impl CheckDraft {
         (self.lanes.clone()).map_or_else(|| ctx.config()?.lanes(), Ok)
     }
 
-    // CheckMade names the engine but not its lane. Only Claude needs a lane-specific account.
+    // CheckMade names the engine but not its lane. Resolve the preflight lane for telemetry.
     fn preflight(&self, ctx: &Ctx) -> Result<Id, Error> {
         let path = self.lane_table(ctx)?;
         let named = self.lanes.is_some() || ctx.config()?.lanes.is_some();
@@ -300,18 +297,21 @@ impl Judge {
             pins,
             lane,
             command,
-            logins,
-            overrides,
+            provider,
+            settings,
         } = self;
-        let gate = WorkerGate::open(&logins, &overrides);
+        let gate = tokio::runtime::Handle::current().block_on(admission::worker(
+            epoch,
+            &lane,
+            provider,
+            None,
+            &settings,
+            &mut super::Logins::default(),
+        ))?;
         if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
             return Err(Error::Input("draft check interrupted".into()));
         }
-        // Skip capture for checks already held. Recheck the same reading
-        // just before spawn since capture and watcher setup can block.
-        let Some(login) = gate.login() else {
-            return Err(gate.refusal(&lane));
-        };
+        let login = &gate.login;
         let account = login.account().to_string();
         let launch = Launch {
             epoch: epoch.as_str(),
@@ -322,8 +322,7 @@ impl Judge {
             account: Some(&account),
         };
         let trace = Span::new("cm.card.check", launch);
-        let mut announce = None;
-        let run = harness::ran(
+        harness::ran(
             dir,
             &command,
             login.dir(),
@@ -335,15 +334,8 @@ impl Judge {
                 engine: &engine,
                 pins: &pins,
             },
-            || {
-                announce = gate.authorize(&lane)?;
-                Ok(())
-            },
-        );
-        if let Some(announce) = announce {
-            announce();
-        }
-        run
+            || gate.check(&lane),
+        )
     }
 }
 

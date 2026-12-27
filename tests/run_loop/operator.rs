@@ -87,8 +87,6 @@ profiles = [
   {{label = "blue", config_dir = "{path}/blue", account = "claude:first"}},
   {{label = "gold", config_dir = "{path}/gold", account = "claude:second"}},
 ]
-[reserve]
-"claude:first" = {{ weekly = 20 }}
 "#
     ));
     tool(&rig.path("bin"), "claude", CLAUDE);
@@ -148,6 +146,25 @@ fi
         (200, reply.to_string())
     });
     (rig, api)
+}
+
+fn reserve(api: &StandIn, window: &'static str, ceiling: f64) {
+    api.on_quota(move |req, _| {
+        let login = &req.json()["logins"][0];
+        let windows = login["reading"]["windows"].as_array().unwrap();
+        let held = login["account"] == "claude:first"
+            && windows.iter().any(|w| {
+                w["window"] == window && w["used_percent"].as_f64().unwrap() >= ceiling
+            });
+        let reply = if held {
+            json!({"permission":"hold","candidates":[{
+                "account":"claude:first","permission":"hold","held_by":window,"reason":"reserve reached"
+            }]})
+        } else {
+            quota::answer(req)
+        };
+        (200, reply.to_string())
+    });
 }
 
 fn service(rig: &Rig, api: &StandIn, fast: bool) -> Runner {
@@ -344,8 +361,25 @@ fn controls_resume_fresh_switch_and_keep_the_loop_separate() {
     seen(&api, |r| r["state"] == "stopped");
     assert_eq!(launches(&rig).len(), 5);
     let out = runner.stop();
+    let admissions = api.admissions();
+    assert_eq!(admissions.len(), 5);
+    for (i, req) in admissions.iter().enumerate() {
+        let body = req.json();
+        assert_eq!(body["provider"], "anthropic-subscription");
+        let logins = body["logins"].as_array().unwrap();
+        assert_eq!(logins.len(), 1);
+        assert_eq!(
+            logins[0]["account"],
+            if i == 4 {
+                "claude:second"
+            } else {
+                "claude:first"
+            }
+        );
+    }
     for req in api.requests() {
         let scope = match req.method.as_str() {
+            "POST" if req.quota_read() => "run",
             "POST" => "operate",
             "PUT" => "run",
             "GET" => "read",
@@ -366,8 +400,12 @@ fn controls_resume_fresh_switch_and_keep_the_loop_separate() {
             claims.get("epoch"),
             (scope == "run").then_some(&json!("demo"))
         );
+        let admission = req.quota_read();
         let body = String::from_utf8(req.body).unwrap();
-        for forbidden in ["private-", id, "claude:first", "config_dir", "session_Old"] {
+        if !admission {
+            assert!(!body.contains("claude:first") && !body.contains("claude:second"));
+        }
+        for forbidden in ["private-", id, "config_dir", "session_Old"] {
             assert!(!body.contains(forbidden));
         }
     }
@@ -415,10 +453,8 @@ fn retries_the_same_chat_five_times_then_fails_until_requested() {
 fn weekly_and_full_reserves_follow_the_account_across_directories() {
     for full in [false, true] {
         let (rig, api) = setup();
-        if full {
-            let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-            rig.settings(&settings.replace("weekly = 20", "weekly = 100"));
-        } else {
+        reserve(&api, "weekly", if full { 0. } else { 80. });
+        if !full {
             fs::write(rig.path("blue/high"), "").unwrap();
         }
         let runner = service(&rig, &api, true);
@@ -601,11 +637,10 @@ fn corrupt_saved_state_never_starts_another_chat() {
 fn shared_settings_explain_profile_and_account_conflicts_together() {
     let (rig, api) = setup();
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(
-        &settings
-            .replace("gold", "blue")
-            .replace("weekly = 20", "weekly = 101"),
-    );
+    rig.settings(&format!(
+        "{}\n[reserve]\n'claude:first' = {{ weekly = 101 }}",
+        settings.replace("gold", "blue")
+    ));
     let out = rig
         .cmd(&api)
         .args(["operator", "run", "--settings", "settings.toml"])
@@ -613,7 +648,7 @@ fn shared_settings_explain_profile_and_account_conflicts_together() {
         .unwrap();
     assert!(!out.status.success());
     let errors = text(&out).1;
-    for problem in ["distinct label", "same account", "from 0 to 100"] {
+    for problem in ["distinct label", "same account", "Delete [reserve]"] {
         assert!(errors.contains(problem), "{errors}");
     }
     assert!(api.requests().is_empty());
@@ -824,12 +859,26 @@ fn account_refusal_survives_a_dedicated_folder_and_a_low_gauge() {
     let report = seen(&api, |r| r["state"] == "failing" || r["link"].is_string());
     assert_eq!(report["state"], "failing");
     assert!(!rig.path("launches").exists());
-    assert_eq!(fs::read_to_string(path).unwrap(), refusal.to_string());
+    assert_eq!(fs::read_to_string(&path).unwrap(), refusal.to_string());
+    assert!(api.admissions()[0].json()["logins"][0]["refused_at"].is_number());
     control(&rig, &api, &["restart", "desk", "--profile", "gold"]);
     linked(&api, 0);
     refusals::age(&rig, "worker", 1801);
     control(&rig, &api, &["restart", "desk", "--profile", "blue"]);
     linked(&api, 1);
+    assert!(api.admissions()[2].json()["logins"][0]["refused_at"].is_null());
+
+    // A worker can leave a new refusal after the API has decided to start.
+    let pending = api.hold(1, Request::quota_read);
+    control(&rig, &api, &["restart", "desk"]);
+    calls(&api, "/quota/admit", 4);
+    let mut late = refusal;
+    late["at"] = json!(SystemTime::now());
+    fs::write(&path, late.to_string()).unwrap();
+    pending.send(()).unwrap();
+    seen(&api, |r| r["state"] == "failing");
+    assert_eq!(launches(&rig).len(), 2);
+    assert_eq!(fs::read_to_string(path).unwrap(), late.to_string());
     assert!(text(&runner.stop()).1.contains("vendor"));
 }
 
@@ -850,8 +899,7 @@ echo '[{"usage":{"secondary":{"usedPercent":0},"primary":{"windowMinutes":300,"u
         seen(&api, |_| true);
         control(&rig, &api, &["fresh", "desk"]);
         until(|| rig.path("checking").exists().then_some(()));
-        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-        rig.settings(&settings.replace("weekly = 20", &format!("{window} = 100")));
+        reserve(&api, window, 0.);
         fs::write(rig.path("release"), "").unwrap();
         let report = seen(&api, |r| {
             matches!(r["state"].as_str(), Some("failing" | "running"))
@@ -866,4 +914,54 @@ echo '[{"usage":{"secondary":{"usedPercent":0},"primary":{"windowMinutes":300,"u
         let log = text(&runner.stop()).1;
         assert!(log.contains(window), "{log}");
     }
+}
+
+#[test]
+fn operator_never_uses_paid_expired_redirected_or_unavailable_admission() {
+    for case in ["paid", "expired", "redirected", "unavailable"] {
+        let (rig, api) = setup();
+        api.on_quota(move |req, _| {
+            let mut answer = quota::answer(req);
+            match case {
+                "paid" => {
+                    answer =
+                        serde_json::from_str(&quota::grant("claude:first", 4102444800)).unwrap();
+                    answer["candidates"][0]["reading"] = json!({
+                        "read_at": 123, "confidence":"exact",
+                        "windows":[{"window":"weekly","used_percent":100.0,"resets_at":4102444800u64}]
+                    });
+                }
+                "expired" => answer["until"] = json!(1),
+                "redirected" => answer["account"] = json!("claude:second"),
+                _ => return (503, "offline".into()),
+            }
+            (200, answer.to_string())
+        });
+        let runner = service(&rig, &api, true);
+        seen(&api, |_| true);
+        control(&rig, &api, &["fresh", "desk"]);
+        let report = seen(&api, |r| r["state"] == "failing" || r["state"] == "running");
+        assert_eq!(report["state"], "failing", "{case}");
+        assert_eq!(event(&report, "weekly_limit"), case == "paid");
+        if case == "paid" {
+            assert_eq!(report["weekly"]["resets_at"], 4102444800u64);
+        }
+        assert!(!rig.path("launches").exists());
+        runner.stop();
+    }
+}
+
+#[test]
+fn stop_during_quota_request_prevents_a_late_launch() {
+    let (rig, api) = setup();
+    let pending = api.hold(1, Request::quota_read);
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    control(&rig, &api, &["fresh", "desk"]);
+    calls(&api, "/quota/admit", 1);
+    control(&rig, &api, &["stop", "desk"]);
+    pending.send(()).unwrap();
+    seen(&api, |r| r["state"] == "stopped");
+    assert!(!rig.path("launches").exists());
+    runner.stop();
 }

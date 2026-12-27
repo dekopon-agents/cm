@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -10,14 +10,13 @@ use tokio::task::JoinSet;
 use super::{Event, Login, Profile, Report, Settings, State, terminal::Screen};
 use crate::api::{
     self,
-    types::{OperatorLine, OperatorWanted as Wanted},
+    types::{
+        AdmitWord, CandidateWord, HeldByWord, OperatorLine, OperatorWanted as Wanted,
+        OperatorWindow, QuotaLogin, QuotaWindow,
+    },
 };
 use crate::plan::call;
-use crate::run::{
-    Account, Version,
-    gauge::{self, Admission},
-    refusal, repeat,
-};
+use crate::run::{Version, gauge, login::Sample, refusal, repeat};
 use crate::spawn::{BaseEnv, Class, Mode, Spec, Terminal};
 use crate::tokens::{Token, now};
 use crate::work::shell_word;
@@ -211,7 +210,7 @@ enum Probe {
     SignedOut,
     Ready {
         version: Option<String>,
-        reading: gauge::OperatorReading,
+        reading: Option<Sample>,
     },
 }
 
@@ -239,10 +238,42 @@ fn check(profile: &Profile, directory: &Path) -> Result<Probe, Error> {
     };
     let mut meter = subscription("codexbar");
     meter.current_dir(directory);
-    Ok(Probe::Ready {
-        version,
-        reading: gauge::operator(meter, &profile.config_dir),
-    })
+    let taken = SystemTime::now();
+    let reading = match gauge::sample_with(meter, Some(&profile.config_dir)) {
+        Ok(reading) => Some(Sample { taken, reading }),
+        Err(error) => {
+            // Neither stderr nor the private JSON belongs in the supervisor log.
+            match error {
+                gauge::Failure::Run(e) => tracing::warn!(error = %e, "operator gauge failed"),
+                gauge::Failure::Answer { why, .. } => tracing::warn!(%why, "operator gauge unread"),
+            }
+            None
+        }
+    };
+    Ok(Probe::Ready { version, reading })
+}
+
+enum Admission {
+    Room,
+    Changed,
+    Held(HeldByWord),
+}
+
+fn report_windows(report: &mut Report, windows: &[QuotaWindow]) {
+    for window in windows {
+        if !(0.0..=100.0).contains(&window.used_percent) {
+            continue;
+        }
+        let value = Some(OperatorWindow {
+            used_percent: window.used_percent,
+            resets_at: window.resets_at,
+        });
+        match window.window.as_str() {
+            "weekly" => report.weekly = value,
+            "five_hour" => report.five_hour = value,
+            _ => {}
+        }
+    }
 }
 
 impl Service {
@@ -572,6 +603,85 @@ impl Service {
         Ok(())
     }
 
+    // The operator owns its login folder. Only the selected account goes to
+    // admission, and only an ordinary subscription start can launch Claude.
+    async fn admit(
+        &mut self,
+        epoch: &Id,
+        account: &str,
+        sample: Option<Sample>,
+    ) -> Result<Admission, Error> {
+        let dir = refusal::folder(&crate::setup::state_dir(epoch)?, "refusals", &self.path)?;
+        let before = refusal::Snapshot::read(&dir)?;
+        let latest = before.latest.get(account).copied();
+        let sample = sample.filter(|s| {
+            s.reading
+                .windows
+                .iter()
+                .all(|w| (0.0..=100.0).contains(&w.used_percent))
+        });
+        let clean = sample
+            .as_ref()
+            .filter(|s| s.reading.windows.iter().all(|w| w.used_percent < 100.))
+            .map(|s| s.taken);
+        if let Some(s) = &sample {
+            report_windows(&mut self.report, &s.reading.windows);
+        }
+        let signed_out = before.signed_out_since(account, None);
+        let refused_at = refusal::refused_at(account, latest, clean);
+        let unread = sample.is_none();
+        let body = repeat::Provider::Claude.request(vec![QuotaLogin {
+            account: account.into(),
+            signed_out,
+            reading: sample.filter(|_| !signed_out).map(|s| s.reading),
+            refused_at,
+        }]);
+        let client = api::client_within(Some(&Token::read(epoch, "run")?), Duration::from_secs(4))?;
+        let answer = call!(client, admit_quota, epoch.as_str(), &body)?;
+        let invalid = || Error::BadReply {
+            operation: "admit_quota",
+            why: "expected a decision for the selected operator account".into(),
+        };
+        let candidate = answer
+            .candidates
+            .iter()
+            .find(|c| c.account == account)
+            .ok_or_else(invalid)?;
+        if let Some(reading) = &candidate.reading {
+            report_windows(&mut self.report, &reading.windows);
+        }
+        match (answer.permission, candidate.permission) {
+            (AdmitWord::Hold, CandidateWord::Hold) => {
+                return Ok(Admission::Held(candidate.held_by.ok_or_else(invalid)?));
+            }
+            (AdmitWord::PushThrough, CandidateWord::PushThrough) => {
+                return Ok(Admission::Held(HeldByWord::Weekly));
+            }
+            (AdmitWord::Start, CandidateWord::Start)
+                if answer.account.as_deref() == Some(account) && candidate.held_by.is_none() => {}
+            _ => return Err(invalid()),
+        }
+        if unread {
+            return Ok(Admission::Held(HeldByWord::Unread));
+        }
+        // A stop or profile change can arrive while admission is in flight.
+        if self.poll(epoch).await? || !self.online {
+            return Ok(Admission::Changed);
+        }
+        let after = refusal::Snapshot::read(&dir)?;
+        if signed_out
+            || after.signed_out_since(account, None)
+            || refused_at.is_some()
+            || after.latest.get(account).copied() > latest
+        {
+            return Ok(Admission::Held(HeldByWord::Refused));
+        }
+        if answer.until.is_some_and(|end| now() >= end) {
+            return Err(Error::Input("quota permission expired during setup".into()));
+        }
+        Ok(Admission::Room)
+    }
+
     async fn start(&mut self, epoch: &Id) -> Result<(), Error> {
         let Some(profile) = self
             .settings
@@ -644,32 +754,26 @@ impl Service {
                 Err(error)
             }
         };
-        if self.poll(epoch).await? {
-            return Ok(());
-        }
-        let decision = reading.and_then(|reading| {
-            let account =
-                Account::parse(&profile.account).map_err(|e| Error::Input(e.to_string()))?;
-            let reserve = repeat::operator_reserve(&self.path, &profile.account)?;
-            let admission = reading.admission(account, reserve, &mut self.report);
-            if matches!(admission, Admission::Room)
-                && refusal::operator_held(epoch, &self.path, &profile.account)?
-            {
-                return Ok(Admission::Refused);
-            }
-            Ok(admission)
-        });
+        let decision = match reading {
+            Ok(sample) => self.admit(epoch, &profile.account, sample).await,
+            Err(error) => Err(error),
+        };
         let (hold, detail) = match decision {
+            Ok(Admission::Changed) => return Ok(()),
             Ok(Admission::Room) => return self.launch(&profile),
-            Ok(Admission::Weekly) => (Event::WeeklyLimit, "weekly reserve reached".to_owned()),
-            Ok(Admission::FiveHour) => {
+            Ok(Admission::Held(HeldByWord::Weekly)) => {
+                (Event::WeeklyLimit, "weekly reserve reached".to_owned())
+            }
+            Ok(Admission::Held(HeldByWord::FiveHour)) => {
                 (Event::LaunchFailed, "five_hour reserve reached".to_owned())
             }
-            Ok(Admission::Refused) => (
+            Ok(Admission::Held(HeldByWord::Refused | HeldByWord::SignedOut)) => (
                 Event::LaunchFailed,
                 "vendor hold on this account".to_owned(),
             ),
-            Ok(Admission::Unread) => (Event::LaunchFailed, "usage gauge unreadable".to_owned()),
+            Ok(Admission::Held(HeldByWord::Unread)) => {
+                (Event::LaunchFailed, "usage gauge unreadable".to_owned())
+            }
             Err(e) => (Event::LaunchFailed, e.to_string()),
         };
         // Keep polling for a new instruction, but give a held account the
