@@ -839,6 +839,40 @@ fn a_drain_waits_for_the_answer_of_a_turn_it_asked() {
     assert_eq!(kept.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn a_drain_keeps_the_answer_when_the_final_pin_read_is_refused() {
+    for path in [
+        format!("repos/{DEPLOY}/git/ref/heads/main"),
+        format!(
+            "repos/{DEPLOY}/contents/apps/example/pins.yaml?ref={}",
+            sha(43)
+        ),
+    ] {
+        let rig = Rig::new();
+        let (forge, merge) = earlier_merge(&rig);
+        advance(&forge);
+        let (api, _) = serve_deploy(&rig, live(&merge));
+        let kept = hold_the_turn(&rig, &api);
+        let runner = start(&rig, &api);
+        until(|| (kept.lock().unwrap().len() == 1).then_some(()));
+        drain::drain(&runner, &api);
+        let refused = forge.file(&path, "error");
+        fs::write(&refused, "HTTP 429: too many requests").unwrap();
+        answer_the_turn(&kept);
+        let log = text(&runner.finish()).1;
+        has(&log, "HTTP 429");
+        assert!(log.contains("cm run: drained"), "{log}");
+        assert!(!log.contains("deployed v0.123.0"), "{log}");
+
+        fs::remove_file(refused).unwrap();
+        let log = passes(&rig, &api, 2);
+        assert_eq!(kept.lock().unwrap().len(), 1, "{log}");
+        assert_eq!(argo_calls(&api, "GET", "/api/v1/applications/example"), 1);
+        has(&log, &format!("{REPO}: deployed v0.123.0"));
+        assert!(deploy_writes(&rig).is_empty());
+    }
+}
+
 /// While a motorcade holds the epoch no pass can keep the answer, so the loop waits for one.
 #[test]
 fn a_drain_behind_a_motorcade_keeps_the_answer_once_it_can_pass() {
@@ -1191,10 +1225,30 @@ fn an_earlier_merge_needs_a_merge_time_even_with_a_commit_on_the_closed_pull() {
 fn an_earlier_merge_needs_the_release_pins_at_both_commits() {
     no_pull(|_, forge, merge| forge.pins_at(merge, &pins(true)));
     no_pull(|_, forge, _| forge.pins_at(&sha(43), &pins(false).replace(&new(), &old())));
+    no_pull(|_, forge, _| {
+        let changed = pins(false).replace(&new(), &old());
+        forge.pins_at(
+            &sha(43),
+            &format!("{changed}sidecar:\n  image: {}\n", new()),
+        );
+    });
     no_pull(|rig, _, _| {
         let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
         rig.settings(&text.replace(", \"image: {digest}\"", ""));
     });
+}
+
+#[test]
+fn an_earlier_merge_is_not_taken_up_after_a_followed_update() {
+    let rig = Rig::new();
+    let (forge, merge) = earlier_merge(&rig);
+    advance(&forge);
+    forge.deploy_runs(&[deploy_run(502, "update", &sha(41), None)]);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    has(&passes(&rig, &api, 2), "deploy run 502");
+    forge.deploy_runs(&[deploy_run(502, "update", &sha(41), Some("success"))]);
+    still_failed(&rig, &api, "no pull request is open");
+    assert_eq!(checks(&api), 0);
 }
 
 #[test]
@@ -1206,9 +1260,11 @@ fn an_earlier_merge_that_fails_its_probe_after_a_restart_is_never_rolled_back() 
     let (api, _) = serve_deploy(&rig, live(&merge));
     has(&passes(&rig, &api, 3), "waiting at step 4");
     forge.probe(&merge, "failure");
-    let why = "the probe run 610 ended failure";
-    has(&passes(&rig, &api, 2), why);
-    still_failed(&rig, &api, why);
+    let why = format!(
+        "the probe run 610 ended failure. No rollback was attempted for earlier merge {merge}."
+    );
+    has(&passes(&rig, &api, 2), &why);
+    still_failed(&rig, &api, &why);
     assert_eq!(checks(&api), 0);
 }
 
@@ -1226,7 +1282,11 @@ fn an_earlier_merge_needs_the_pins_on_main_even_after_the_turn() {
     answer_the_turn(&held);
     calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
     runner.stop();
-    still_failed(&rig, &api, "no pull request is open");
+    still_failed(
+        &rig,
+        &api,
+        &format!("main at {} no longer confirms the release's pins", sha(44)),
+    );
 }
 
 #[test]

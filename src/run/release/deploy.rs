@@ -560,7 +560,11 @@ impl Waits {
 impl Flight {
     /// Whether it merged, or puts something back after a deploy that did.
     fn went_live(&self) -> bool {
-        self.back.is_some() || matches!(self.stage, Stage::Live(_) | Stage::Failed { .. })
+        self.back.is_some()
+            || matches!(
+                self.stage,
+                Stage::Live(_) | Stage::Earlier(_) | Stage::Failed { .. }
+            )
     }
 
     /// Its pull request's merge commit and when it merged, at whatever head; none when it did
@@ -584,23 +588,29 @@ impl Flight {
         else {
             return Ok(None);
         };
-        if !self.lines.iter().any(|line| line.contains(&self.digest))
-            || !self.pinned_at(gh, s, merge)?
-            || !self.pinned_at(gh, s, &gh.main()?)?
-        {
+        if !self.pinned_at(gh, s, merge)? || !self.pinned_at(gh, s, &gh.main()?)? {
             return Ok(None);
         }
         let since = merged_since(&s.repository, at);
-        Ok(Some(Live {
-            origin: MergeOrigin::Earlier,
-            ..Live::new(merge.clone(), since, Duration::ZERO)
-        }))
+        Ok(Some(Live::new(merge.clone(), since, Duration::ZERO)))
     }
 
     fn pinned_at(&self, gh: &Gh<'_>, s: &Settings, commit: &str) -> Result<bool, Unread> {
-        Ok(gh
-            .file(&s.file, commit)?
-            .is_some_and(|text| holds(&text, &self.lines)))
+        // A nested image can still have the expected digest after the app's pin changed.
+        // With no known pull, refuse a file whose templates read more than one way.
+        let matches = gh.file(&s.file, commit)?.is_some_and(|text| {
+            holds(&text, &self.lines)
+                && matches!(pinned(&s.lines, &text, ""), Some([_, _, Some(digest)]) if digest == self.digest)
+        });
+        if !matches {
+            tracing::info!(
+                "cm run: deploy: {} at {commit} does not unambiguously pin {} with {}",
+                s.file,
+                self.core,
+                self.digest
+            );
+        }
+        Ok(matches)
     }
 
     /// Goes on to the live check of `merge`, with `spent` of its time gone.
@@ -712,6 +722,9 @@ enum Stage {
         after: Option<Action>,
     },
     Live(Live),
+    /// An earlier merge found after open. A separate stage keeps older runners from
+    /// mistaking it for a merge they may roll back.
+    Earlier(Live),
     /// The live check after the merge failed: the next pass puts the previous release back.
     Failed {
         merge: String,
@@ -720,21 +733,10 @@ enum Stage {
     },
 }
 
-/// Only a merge tracked by this deploy can start a rollback if its live check fails.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum MergeOrigin {
-    #[default]
-    Tracked,
-    Earlier,
-}
-
 /// The live check after the merge.
 #[derive(Clone, Deserialize, Serialize)]
 struct Live {
     merge: String,
-    #[serde(default)]
-    origin: MergeOrigin,
     /// When the pull request merged.
     since: u64,
     /// The time from the merge the loop spent looking: it ends at [`DEADLINE`].
@@ -765,13 +767,14 @@ enum Asked {
     Cut,
     /// The last one, open since `sent`.
     Again { sent: u64 },
+    /// The turn succeeded. Only the final pin check on main remains.
+    Answered,
 }
 
 impl Live {
     fn new(merge: String, since: u64, spent: Duration) -> Self {
         Self {
             merge,
-            origin: MergeOrigin::Tracked,
             since,
             spent,
             refreshed: false,
@@ -909,6 +912,9 @@ enum Failure {
     NoPull {
         branch: String,
     },
+    PinsMoved {
+        main: String,
+    },
     Render {
         head: String,
         conclusion: String,
@@ -944,6 +950,9 @@ impl fmt::Display for Failure {
                 carried,
             } => write!(f, "the {action} run {run} ended {conclusion}{carried}"),
             Self::NoPull { branch } => write!(f, "no pull request is open from {branch}"),
+            Self::PinsMoved { main } => {
+                write!(f, "main at {main} no longer confirms the release's pins")
+            }
             Self::Render { head, conclusion } => write!(
                 f,
                 "the render check on {head} ended {conclusion}; the release may need a config \
@@ -1371,6 +1380,18 @@ impl Store<'_> {
         self.save()
     }
 
+    /// Save a live check without changing which merges can be rolled back.
+    fn keep_live(&mut self, flight: &Flight, live: &Live) -> Result<(), Problem> {
+        let stage = match flight.stage {
+            Stage::Earlier(_) => Stage::Earlier(live.clone()),
+            _ => Stage::Live(live.clone()),
+        };
+        self.keep(Flight {
+            stage,
+            ..flight.clone()
+        })
+    }
+
     /// Ends the deploy of `tag`, or the raise in flight: logs its line, and keeps it for the
     /// webhook when there is one.
     fn end(
@@ -1427,9 +1448,7 @@ impl Store<'_> {
         let raise = self.kept.flight.as_ref().and_then(|flight| flight.raise);
         if let Some(flight) = self.kept.flight.clone() {
             let merged = match &flight.stage {
-                Stage::Live(live) if live.origin == MergeOrigin::Tracked => {
-                    Some(live.merge.clone())
-                }
+                Stage::Live(live) => Some(live.merge.clone()),
                 _ => None,
             };
             if let Some(back) = &flight.back {
@@ -1470,10 +1489,16 @@ impl Store<'_> {
             }
         }
         let subject = subject(tag, raise);
-        let line = match failure {
+        let mut line = match failure {
             Failure::Live(unmet) => format!("{repo}: {subject} failed at {unmet}"),
             other => format!("{repo}: {subject} failed: {other}"),
         };
+        if let Some(Stage::Earlier(live)) = self.kept.flight.as_ref().map(|f| &f.stage) {
+            line = format!(
+                "{line}. No rollback was attempted for earlier merge {}.",
+                live.merge
+            );
+        }
         self.end(release, tag, Ending::Failed, line)
     }
 }
@@ -2371,7 +2396,7 @@ impl Deployer {
                         } else if after == Some(Action::Open)
                             && let Some(live) = flight.earlier(&pulls, &gh, s)?
                         {
-                            flight.stage = Stage::Live(live);
+                            flight.stage = Stage::Earlier(live);
                         } else {
                             let failure = Failure::NoPull {
                                 branch: flight.branch.clone(),
@@ -2493,7 +2518,7 @@ impl Deployer {
                         None => return Ok(Some(Step::Render { head })),
                     }
                 }
-                Stage::Live(live) => {
+                Stage::Live(live) | Stage::Earlier(live) => {
                     return self
                         .live(release, s, &gh, store, flight, live)
                         .await
@@ -2622,7 +2647,7 @@ impl Deployer {
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
-        mut flight: Flight,
+        flight: Flight,
         mut live: Live,
     ) -> Result<Step, Problem> {
         let tag = flight.core.clone();
@@ -2641,6 +2666,7 @@ impl Deployer {
             Asked::Once { sent } => Some((sent, false)),
             Asked::Again { sent } => Some((sent, true)),
             Asked::No | Asked::Cut => None,
+            Asked::Answered => return passed(release, s, gh, store, flight, &live),
         };
         // A turn the settings no longer declare is not waited for.
         if let Some((sent, again)) = asked
@@ -2661,10 +2687,16 @@ impl Deployer {
                         live.asked = Asked::Cut;
                         let saw = format!("{heard} after the loop stopped while a turn was open");
                         live.note(check, &Read::Unmet(saw.clone()));
-                        flight.stage = Stage::Live(live);
-                        store.keep(flight)?;
+                        store.keep_live(&flight, &live)?;
                         Step::Waiting(Unmet::one(check, saw))
                     } else if *heard == Heard::Answered {
+                        if matches!(flight.stage, Stage::Earlier(_)) {
+                            // A drain can end on this pass even if the forge refuses a read.
+                            live.asked = Asked::Answered;
+                            live.note(check, &Read::Met(heard.to_string()));
+                            store.keep_live(&flight, &live)?;
+                            self.turn = None;
+                        }
                         passed(release, s, gh, store, flight, &live)?
                     } else {
                         store.fail(release, &tag, failed(heard))?
@@ -2685,19 +2717,14 @@ impl Deployer {
                         release.repository
                     );
                     live.asked = Asked::Cut;
-                    store.keep(Flight {
-                        stage: Stage::Live(live.clone()),
-                        ..flight.clone()
-                    })?;
+                    store.keep_live(&flight, &live)?;
                 }
             }
         }
         let mut looks: Vec<(Check, Read)> = Vec::new();
         let mut wrote = None;
         let mut key = None;
-        let argo = self
-            .argo(release, s, gh, store, &mut flight, &mut live)
-            .await;
+        let argo = self.argo(release, s, gh, store, &flight, &mut live).await;
         // The steps before the one it stopped at hold.
         let hold = |stopped: Option<Check>| {
             Check::ARGO
@@ -2733,8 +2760,7 @@ impl Deployer {
         if state.is_none() {
             live.stand(s, &looks);
         }
-        flight.stage = Stage::Live(live.clone());
-        store.keep(flight.clone())?;
+        store.keep_live(&flight, &live)?;
         if let Some(problem) = state {
             return Err(problem);
         }
@@ -2787,8 +2813,7 @@ impl Deployer {
         if store.interrupt.halted().await {
             // A drain can last longer than the minutes, so a wait for the next loop takes none.
             live.spent = before;
-            flight.stage = Stage::Live(live);
-            store.keep(flight)?;
+            store.keep_live(&flight, &live)?;
             return Ok(Step::Unasked);
         }
         let sent = now();
@@ -2797,8 +2822,7 @@ impl Deployer {
             _ => Asked::Once { sent },
         };
         live.note(check, &Read::Unread("sent; no answer yet".to_owned()));
-        flight.stage = Stage::Live(live);
-        store.keep(flight)?;
+        store.keep_live(&flight, &live)?;
         let handle = tokio::spawn(turn::ask(
             turn.url.clone(),
             key,
@@ -2820,7 +2844,7 @@ impl Deployer {
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
-        flight: &mut Flight,
+        flight: &Flight,
         live: &mut Live,
     ) -> Result<(), Unheld> {
         let [parent_app, app_name] = &s.argo_apps;
@@ -2839,7 +2863,7 @@ impl Deployer {
                 && !live.left(&self.watch).is_zero()
             {
                 live.refreshed = true;
-                keep(store, flight, live)?;
+                store.keep_live(flight, live).map_err(Unheld::State)?;
                 argo.refresh(parent_app)
                     .await
                     .map_err(unread(Check::Parent, "the refresh failed: "))?;
@@ -2858,7 +2882,7 @@ impl Deployer {
         let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
         if since != live.stuck {
             live.stuck = since;
-            keep(store, flight, live)?;
+            store.keep_live(flight, live).map_err(Unheld::State)?;
         }
         if let (Some(chart), Some(since)) = (stuck, since)
             && !live.terminated
@@ -2866,7 +2890,7 @@ impl Deployer {
             && !live.left(&self.watch).is_zero()
         {
             live.terminated = true;
-            keep(store, flight, live)?;
+            store.keep_live(flight, live).map_err(Unheld::State)?;
             argo.terminate(app_name)
                 .await
                 .map_err(unread(Check::App, "the terminate failed: "))?;
@@ -2991,14 +3015,11 @@ fn passed(
 ) -> Result<Step, Problem> {
     let tag = &flight.core;
     // Main can move while the live checks run, including while a turn is open.
-    if live.origin == MergeOrigin::Earlier && !flight.pinned_at(gh, s, &gh.main()?)? {
-        return store.fail(
-            release,
-            tag,
-            Failure::NoPull {
-                branch: flight.branch,
-            },
-        );
+    if matches!(flight.stage, Stage::Earlier(_)) {
+        let main = gh.main()?;
+        if !flight.pinned_at(gh, s, &main)? {
+            return store.fail(release, tag, Failure::PinsMoved { main });
+        }
     }
     let merge = &live.merge;
     if let Some(back) = &flight.back {
@@ -3069,12 +3090,6 @@ fn wrote(check: Check, step: Step) -> Unheld {
         read: Read::Unmet(step.to_string()),
         step: Some(step),
     }
-}
-
-/// Keeps the live check as it stands, before a write.
-fn keep(store: &mut Store<'_>, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
-    flight.stage = Stage::Live(live.clone());
-    store.keep(flight.clone()).map_err(Unheld::State)
 }
 
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
