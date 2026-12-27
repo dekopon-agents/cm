@@ -1155,18 +1155,48 @@ fn earlier_merge(rig: &Rig) -> (Forge, String) {
     (forge, merge)
 }
 
+/// Argo uses targetRevision for both the chart version and the two Git branches.
+fn chart_and_git_sources(rig: &Rig, forge: &Forge, merge: &str) -> String {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("chartVersion: {chart}", "targetRevision: {chart}"));
+    let manifest = format!(
+        "spec:
+  sources:
+    - chart: example-app
+      targetRevision: 1.4.1
+      helm:
+        values: |
+          appVersion: 0.123.0
+          image: {}
+          replicas: 1
+    - repoURL: https://git.example.net/deploy.git
+      targetRevision: main
+      ref: values
+    - repoURL: https://git.example.net/deploy.git
+      targetRevision: main
+      path: config
+",
+        new()
+    );
+    forge.pins_at(merge, &manifest);
+    let later = manifest.replace("replicas: 1", "replicas: 2");
+    forge.pins_at(&sha(43), &later);
+    later
+}
+
 #[test]
 fn an_earlier_merge_is_checked_live_once_after_a_successful_open() {
     for dispatched in [true, false] {
         let rig = Rig::new();
         let (forge, merge) = earlier_merge(&rig);
         let writes = if dispatched {
-            vec![dispatch("open", &sha(43))]
+            vec![dispatch("open", &sha(43)).replace("chartVersion", "targetRevision")]
         } else {
             advance(&forge);
             vec![]
         };
         let (api, _) = serve_deploy(&rig, live(&merge));
+        chart_and_git_sources(&rig, &forge, &merge);
         let log = passes(&rig, &api, 4);
         let line = format!(
             "{REPO}: deployed v0.123.0 (chart 1.4.1, {}) at {merge}",
@@ -1180,6 +1210,15 @@ fn an_earlier_merge_is_checked_live_once_after_a_successful_open() {
         assert!(stuck::told_stuck(&rig).is_empty());
         assert_eq!(told(&api).iter().filter(|t| **t == line).count(), 1);
         assert_eq!(checks(&api), 1);
+        assert_eq!(argo_calls(&api, "GET", "/api/v1/applications/example"), 1);
+        let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        let reads = |at: &str| {
+            calls
+                .matches(&format!("contents/apps/example/pins.yaml?ref={at}"))
+                .count()
+        };
+        assert_eq!(reads(&merge), 1);
+        assert_eq!(reads(&sha(43)), 2);
         assert_eq!(deploy_writes(&rig), writes);
     }
 }
@@ -1225,6 +1264,17 @@ fn an_earlier_merge_needs_a_merge_time_even_with_a_commit_on_the_closed_pull() {
 fn an_earlier_merge_needs_the_release_pins_at_both_commits() {
     no_pull(|_, forge, merge| forge.pins_at(merge, &pins(true)));
     no_pull(|_, forge, _| forge.pins_at(&sha(43), &pins(false).replace(&new(), &old())));
+    no_pull(|rig, forge, merge| {
+        let later = chart_and_git_sources(rig, forge, merge);
+        forge.pins_at(&sha(43), &later.replace("1.4.1", "1.4.0"));
+    });
+    no_pull(|rig, forge, merge| {
+        let later = chart_and_git_sources(rig, forge, merge);
+        forge.pins_at(
+            &sha(43),
+            &format!("{later}    - chart: other\n      targetRevision: 1.4.0\n"),
+        );
+    });
     no_pull(|_, forge, _| {
         let changed = pins(false).replace(&new(), &old());
         forge.pins_at(

@@ -342,10 +342,14 @@ struct Pinned {
 
 /// The holes the pin file `text` fills through `templates`, in [`HOLES`] order: each template
 /// matches one of its lines, trimmed, and every hole reads the same wherever it is. A template
-/// that matches lines reading two ways takes the ones not also in `unchanged`, the pin file the
-/// other release left: a line both hold is not a pin either of them wrote. None when a template
-/// matches no line or the pins still read two ways. A missing hole stays empty.
-fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[Option<String>; 3]> {
+/// that reads two ways takes the lines absent from the other release's file, when given.
+/// Reading a file alone, only a version can fill a chart pin. None when a template matches
+/// no line or the pins still read two ways. A missing hole stays empty.
+fn pinned(
+    templates: &[String],
+    text: &str,
+    unchanged: Option<&str>,
+) -> Option<[Option<String>; 3]> {
     let mut holes: [Option<String>; 3] = Default::default();
     for template in templates {
         let matches = |left: Option<&str>| {
@@ -359,8 +363,17 @@ fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[Option<S
             read
         };
         let mut read = matches(None);
-        if read.len() > 1 {
-            read = matches(Some(unchanged));
+        if let Some(other) = unchanged {
+            if read.len() > 1 {
+                read = matches(Some(other));
+            }
+        } else {
+            // Argo's targetRevision also names Git branches. Keep every competing
+            // chart version and never discard a conflicting image digest.
+            read.retain(|fields| match fields.as_slice() {
+                [(i, value)] if HOLES[*i] == "{chart}" => Version::parse(value).is_some(),
+                _ => true,
+            });
         }
         let [found] = <[_; 1]>::try_from(read).ok()?;
         for (i, value) in found {
@@ -376,7 +389,7 @@ fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[Option<S
 impl Pinned {
     /// The release the pin file `text` pins, as [`pinned`] reads it.
     fn read(release: &super::Release, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
-        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, unchanged)? else {
+        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, Some(unchanged))? else {
             return None;
         };
         if chart.is_some() != release.chart_tag_prefix.is_some() {
@@ -600,7 +613,7 @@ impl Flight {
         // With no known pull, refuse a file whose templates read more than one way.
         let matches = gh.file(&s.file, commit)?.is_some_and(|text| {
             holds(&text, &self.lines)
-                && matches!(pinned(&s.lines, &text, ""), Some([_, _, Some(digest)]) if digest == self.digest)
+                && matches!(pinned(&s.lines, &text, None), Some([_, _, Some(digest)]) if digest == self.digest)
         });
         if !matches {
             tracing::info!(
@@ -3735,20 +3748,20 @@ mod tests {
             Some([core, chart, digest].map(|v| Some(v.to_owned())))
         };
         assert_eq!(
-            pinned(&templates, &old, &new),
+            pinned(&templates, &old, Some(&new)),
             read("0.122.0", "1.4.0", "sha256:01")
         );
         assert_eq!(
-            pinned(&templates, &new, &old),
+            pinned(&templates, &new, Some(&old)),
             read("0.123.0", "1.4.1", "sha256:02")
         );
         // Read against nothing, or a file that leaves both, it reads two ways: no release.
-        assert_eq!(pinned(&templates, &old, ""), None);
-        assert_eq!(pinned(&templates, &old, &old), None);
+        assert_eq!(pinned(&templates, &old, None), None);
+        assert_eq!(pinned(&templates, &old, Some(&old)), None);
         // A pin both releases share, the one line it matches, still reads.
         let same = file("0.123.0", "1.4.0", "sha256:02");
         assert_eq!(
-            pinned(&templates, &same, &old),
+            pinned(&templates, &same, Some(&old)),
             read("0.123.0", "1.4.0", "sha256:02")
         );
     }
