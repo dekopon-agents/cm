@@ -29,7 +29,14 @@ pub(crate) enum Outcome {
     /// An older cm wrote the alias when a named run's ship found no merge queue.
     #[serde(alias = "no_queue")]
     Ready,
+    /// In memory only. A successful checkout whose live worker can still
+    /// replace Ready with SignedOut.
+    #[serde(skip)]
+    Working,
     Reading,
+    /// Authentication failed before the worker could do anything. Neither
+    /// break nor extend a streak of setup failures.
+    SignedOut,
     Blocked {
         reason: String,
     },

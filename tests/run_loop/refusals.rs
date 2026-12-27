@@ -542,3 +542,144 @@ fn a_refusal_holds_its_account_while_its_run_is_still_being_sent() {
     let log = text(&runner.stop()).1;
     assert!(log.contains(LIMIT), "{log}");
 }
+
+const EXPIRED: &str = r#"{"type":"result","is_error":true,"total_cost_usd":0,"api_error_status":null,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}"#;
+pub(super) const REUSED: &str =
+    r#"{"type":"turn.failed","error":{"message":"Authentication failed (refresh_token_reused)"}}"#;
+
+#[test]
+fn three_expired_logins_return_the_same_card_unspent_and_leave_the_lane_open() {
+    let rig = Rig::new();
+    configure(&rig, "claude:blue", &stamp(rig.now + 3600));
+    fs::write(rig.path("home/event"), EXPIRED).unwrap();
+    tool(&rig.path("bin"), "claude", r#"echo '{"loggedIn":true}'"#);
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat >/dev/null
+for i in 1 2 3; do
+    if mkdir "$HOME/try-$i" 2>/dev/null; then
+        cat "$HOME/event"
+        exit 1
+    fi
+done
+echo '{"ask":"finished"}' > .cm/result.json
+"#,
+    );
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let busy = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let cards = if busy.get() {
+                vec![]
+            } else {
+                vec![lane("build", &["one"], 1, 0)]
+            };
+            return (200, json!({"lanes":cards}).to_string());
+        }
+        if req.path.ends_with("/starts") {
+            busy.set(true);
+        }
+        if req.path.ends_with("/release") {
+            assert_eq!(req.json()["setup"], true, "would spend an attempt");
+            busy.set(false);
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-one/asks", 1);
+    let log = text(&runner.stop()).1;
+    let releases = requests(&api, "/claim-one/release");
+    assert_eq!(releases.len(), 3, "{log}");
+    for release in releases {
+        assert_eq!(release.json()["reason"], "claude:blue: signed out");
+    }
+    assert_eq!(log.matches("claude auth login").count(), 3, "{log}");
+    assert_eq!(log.matches("signed in again").count(), 3, "{log}");
+    assert!(
+        !log.contains("setup failing") && !log.contains(LIMIT),
+        "{log}"
+    );
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 4);
+    for start in &starts[..3] {
+        let launch = start.json()["launch"].as_str().unwrap().to_string();
+        let path = rig.path(&format!("logs/build/{launch}.setup.json"));
+        let setup: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(setup["setup"], "signed_out");
+    }
+}
+
+#[test]
+fn signed_out_worker_wins_over_a_reading_while_a_start_waits_and_recovers_after_restart() {
+    let rig = Rig::new();
+    spend::limit(&rig, "5000");
+    event(&rig, REUSED);
+    let api = rig
+        .basic(vec![lane("build", &["one", "two"], 2, 0)])
+        .serve();
+    let release = api.hold(3, spend::spend_read);
+    let runner = rig.run(&api, "1");
+    until(|| saved(&rig).then_some(()));
+    release.send(()).unwrap();
+    let body = calls(&api, "/release", 1)[0].json();
+    assert_eq!(body["setup"], true);
+    assert_eq!(body["reason"], "codex: signed out");
+    next_pass(&api);
+    let mut log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/gauge-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    tool(
+        &rig.path("bin"),
+        "codex",
+        r#"
+test "$*" = "login status" || exit 2
+echo 'Logged in using ChatGPT' >&2
+"#,
+    );
+    let runner = rig.run(&api, "60");
+    calls(&api, "/claim-two/asks", 1);
+    log += &text(&runner.stop()).1;
+    assert_eq!(log.matches("codex login --device-auth").count(), 1, "{log}");
+    assert_eq!(log.matches("codex signed in again").count(), 1, "{log}");
+}
+
+#[test]
+fn a_successful_reply_quoting_the_login_failure_does_not_hold_or_release() {
+    let rig = Rig::new();
+    configure(&rig, "claude:blue", &stamp(rig.now + 3600));
+    let reply = EXPIRED.replace("true", "false");
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+cat >/dev/null
+if mkdir "$HOME/quote" 2>/dev/null; then
+    echo '{{"ask":"finished"}}' > .cm/result.json
+    echo '{reply}'
+    exit 0
+fi
+echo '{EXPIRED}'
+exit 1
+"#
+        ),
+    );
+    let state = rig.basic(vec![lane("build", &["one", "two"], 1, 0)]);
+    let api = one_at_a_time(state, Api::answer);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-one/asks", 1);
+    let body = calls(&api, "/claim-two/release", 1)[0].json();
+    next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert!(requests(&api, "/claim-one/release").is_empty());
+    assert_eq!(body["setup"], true);
+    assert_eq!(log.matches("claude auth login").count(), 1, "{log}");
+}

@@ -69,34 +69,57 @@ pub struct Run {
     pub(crate) refused: u64,
 }
 
+pub(crate) enum Refusal {
+    Usage(String),
+    SignedOut,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TurnError {
+    message: Option<String>,
+    code: Option<Value>,
+}
+
 impl Run {
-    pub(crate) fn turn_failure(&self) -> Option<String> {
+    fn turn_error(&self) -> Option<TurnError> {
         #[derive(Deserialize, Serialize)]
         struct Event {
             #[serde(rename = "type")]
             kind: String,
-            error: Failure,
-        }
-
-        #[derive(Deserialize, Serialize)]
-        struct Failure {
-            message: String,
+            error: TurnError,
         }
 
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
-        (event.kind == "turn.failed").then_some(event.error.message)
+        (event.kind == "turn.failed").then_some(event.error)
+    }
+
+    pub(crate) fn turn_failure(&self) -> Option<String> {
+        self.turn_error()?.message
     }
 
     /// Match the provider's final event, never text in a reply or a partial stream.
-    pub(crate) fn usage_refusal(&self, account: &str) -> Option<String> {
+    pub(crate) fn account_refusal(&self, account: &str) -> Option<Refusal> {
         let Ran::Exited(status) = self.status else {
             return None;
         };
         let code = status.code()?;
         if account == "codex" {
-            return self
-                .turn_failure()
-                .filter(|message| message.starts_with("You've hit your usage limit"));
+            let error = self.turn_error()?;
+            const REUSED: &str = "refresh_token_reused";
+            if code != 0
+                && (error.code.as_ref().and_then(Value::as_str) == Some(REUSED)
+                    || error.message.as_deref().is_some_and(|message| {
+                        message
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|word| word == REUSED)
+                    }))
+            {
+                return Some(Refusal::SignedOut);
+            }
+            let message = error.message?;
+            return message
+                .starts_with("You've hit your usage limit")
+                .then_some(Refusal::Usage(message));
         }
         if !account.starts_with("claude:") || code != 1 {
             return None;
@@ -105,16 +128,25 @@ impl Run {
         struct ResultLine {
             r#type: String,
             is_error: bool,
-            api_error_status: u16,
-            api_error: String,
+            api_error_status: Value,
+            api_error: Option<String>,
+            total_cost_usd: Option<Value>,
             result: Option<String>,
         }
         let event = whole::<ResultLine>(std::str::from_utf8(&self.last_line).ok()?).ok()?;
-        (event.r#type == "result"
-            && event.is_error
-            && event.api_error_status == 429
-            && event.api_error == "usage_limit_reached")
-            .then(|| event.result.unwrap_or(event.api_error))
+        if event.r#type != "result" || !event.is_error {
+            return None;
+        }
+        if event.api_error_status.is_null()
+            && event.total_cost_usd.as_ref().and_then(Value::as_f64) == Some(0.0)
+            && event.result.as_deref()
+                == Some("Failed to authenticate: OAuth session expired and could not be refreshed")
+        {
+            return Some(Refusal::SignedOut);
+        }
+        let error = event.api_error?;
+        (event.api_error_status == 429 && error == "usage_limit_reached")
+            .then(|| Refusal::Usage(event.result.unwrap_or(error)))
     }
 
     /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
@@ -292,6 +324,12 @@ pub fn ran(
             );
         }
     })?;
+    if matches!(ends, Ends::Review { .. } | Ends::Draft { .. })
+        && let Some(account) = launch.account
+        && matches!(run.account_refusal(account), Some(Refusal::SignedOut))
+    {
+        crate::run::report_sign_out(account);
+    }
     run.packet_hash = Some(packet_hash);
     if run.refused > 0 {
         eprintln!(
@@ -733,18 +771,37 @@ mod tests {
                     .to_string()
                     .into_bytes(),
         };
-        assert!(run.usage_refusal("codex").is_some());
-        assert!(run.usage_refusal("claude:blue").is_none());
-        for status in [
-            Ran::Cancelled,
-            Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
-            Ran::Cut {
-                cutoff: 1,
-                program: "codex".into(),
-            },
+        assert!(run.account_refusal("codex").is_some());
+        assert!(run.account_refusal("claude:blue").is_none());
+        let limit = run.last_line.clone();
+        for line in [
+            limit,
+            br#"{"type":"turn.failed","error":{"message":"refresh_token_reused"}}"#.to_vec(),
+            br#"{"type":"turn.failed","error":{"code":"refresh_token_reused"}}"#.to_vec(),
         ] {
-            run.status = status;
-            assert!(run.usage_refusal("codex").is_none());
+            run.last_line = line;
+            run.status = Ran::Exited(ExitStatus::from_raw(256));
+            assert!(run.account_refusal("codex").is_some());
+            for status in [
+                Ran::Cancelled,
+                Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
+                Ran::Cut {
+                    cutoff: 1,
+                    program: "codex".into(),
+                },
+            ] {
+                run.status = status;
+                assert!(run.account_refusal("codex").is_none());
+            }
+        }
+        run.status = Ran::Exited(ExitStatus::from_raw(256));
+        for other in [
+            json!({"type":"turn.completed","error":{"code":"refresh_token_reused"}}),
+            json!({"type":"turn.failed","error":{"message":"not_refresh_token_reused"}}),
+            json!({"type":"item.completed","item":{"text":"refresh_token_reused"}}),
+        ] {
+            run.last_line = other.to_string().into_bytes();
+            assert!(run.account_refusal("codex").is_none());
         }
     }
 

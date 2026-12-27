@@ -90,6 +90,7 @@ printf '{"baseRefOid":"%s","headRefOid":"%s"}\n' "$BASE" "$HEAD"
                 &bin,
                 name,
                 r#"set -eu
+case "$*" in "auth status"|"login status") exit 2 ;; esac
 test "$(git rev-parse HEAD)" = "$HEAD"
 test ! -e later
 test ! -e .cm/claim.json
@@ -1013,4 +1014,25 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
     let err = text(&out).1;
     assert!(out.status.success(), "{err}");
     assert!(err.contains("cm review: claude:test may start"), "{err}");
+}
+
+#[test]
+fn signed_out_review_stops_before_checkout() {
+    let r = Review::new();
+    let bin = r.home.path().join("bin");
+    tool(&bin, "codexbar", "exit 1");
+    tool(&bin, "claude", r#"echo '{"loggedIn":false}'"#);
+    let out = r
+        .command("held")
+        .args(["--pull", "7", "--lane", "other"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(
+        !out.status.success()
+            && err.contains("signed out")
+            && err.contains("CLAUDE_CONFIG_DIR=~/.claude-test claude auth login"),
+        "{err}"
+    );
+    assert!(!r.home.path().join("dirs").exists());
 }

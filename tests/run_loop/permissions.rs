@@ -25,6 +25,7 @@ const SECRET: &str = "made-up-secret-7";
 /// Claude's settings file and who may read it, and what `ps` shows of the cm that started it.
 /// The program prints its events once `hold` is gone.
 const RECORD: &str = r#"
+case "$*" in "auth status"|"login status") exit 2 ;; esac
 cat > /dev/null
 n=$(($(ls "$HOME" | grep -c "^$me-args") + 1))
 printf '%s\0' "$@" > "$HOME/$me-args-$n"

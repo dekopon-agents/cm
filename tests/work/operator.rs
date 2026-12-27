@@ -6,6 +6,7 @@ use super::*;
 mod dry;
 
 const ASK: &str = r#"#!/bin/sh
+case "$*" in "auth status"|"login status") exit 2 ;; esac
 set -eu
 cat > .cm/packet-seen
 printf '{"ask":"Human decision needed"}\n' > .cm/result.json
@@ -51,6 +52,8 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         fixture.settings(r#"["harness"]"#);
         fixture.github("o/r");
         tool(&fixture.path("bin"), "harness", ASK);
+        tool(&fixture.path("bin"), "codex", "exit 2");
+        tool(&fixture.path("bin"), "claude", "exit 2");
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cm"), fixture.path("bin/cm")).unwrap();
         fixture.gauge(
             "codex",
@@ -344,7 +347,11 @@ fn direct_commands_check_the_program_before_claiming_with_or_without_lanes() {
             let profile = op.path(".claude-testing");
             std::fs::create_dir(&profile).unwrap();
             let expected = (program == "claude").then_some(profile.as_path());
-            let script = format!("printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$HOME/ran\"\n{ASK}");
+            let script = format!(
+                r#"case "$*" in "auth status"|"login status") exit 2 ;; esac
+printf '%s' "$CLAUDE_CONFIG_DIR" > "$HOME/ran"
+{ASK}"#
+            );
             tool(&op.path("bin"), program, &script);
             let api = work_api(op.claim());
             let mut cmd = op.work(&api);
@@ -3828,4 +3835,37 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tok
     assert_eq!(of_captured.1, [None, None]);
     assert_eq!(of_captured.0, of_worker.0);
     assert_eq!(attempts(&op.tokens.join("state")).len(), 1);
+}
+
+#[test]
+fn signed_out_holds_configured_and_direct_work_before_claim() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), "exit 1");
+    tool(
+        &op.path("bin"),
+        "claude",
+        r#"
+test "$*" = "auth status" || exit 2
+echo '{"loggedIn":false}'
+"#,
+    );
+    let api = work_api(op.claim());
+    for direct in [true, false] {
+        let mut cmd = op.work(&api);
+        cmd.arg("--worktree").arg(&op.work);
+        if direct {
+            cmd.env("CLAUDE_CONFIG_DIR", &profile)
+                .args(["--launch", "recorded", "--", "claude", "-p"]);
+        }
+        let out = cmd.output().unwrap();
+        let err = text(&out).1;
+        assert!(
+            !out.status.success()
+                && err.contains("claude:testing signed out")
+                && err.contains("CLAUDE_CONFIG_DIR=~/.claude-testing claude auth login"),
+            "{err}"
+        );
+        assert!(api.requests().is_empty());
+    }
 }

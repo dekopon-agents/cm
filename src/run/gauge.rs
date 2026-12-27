@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::login::{Probe, Status};
 use super::wait::Notices;
 use crate::spawn::{self, Class, Limit, Mode, Spec};
 
@@ -126,6 +127,7 @@ pub(super) fn next<'l, L>(listed: &'l [L], seen: &[Allows]) -> Next<'l, L> {
 
 /// Why an account starts nothing.
 pub(super) enum Why<'a> {
+    SignedOut,
     Refused,
     Gauge(&'a Held),
 }
@@ -133,6 +135,7 @@ pub(super) enum Why<'a> {
 impl fmt::Display for Why<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SignedOut => f.write_str("signed out"),
             Self::Refused => f.write_str("the vendor refused: usage limit"),
             Self::Gauge(held) => held.fmt(f),
         }
@@ -654,6 +657,7 @@ pub(super) enum Permission<'a, 'o> {
 }
 
 enum State {
+    SignedOut,
     BelowCeiling,
     Weekly {
         reading: Result<Usage, Box<Unread>>,
@@ -683,7 +687,7 @@ impl<'o> Gate<'o> {
         gauge_override: Option<&'o Override>,
         notices: &mut Notices,
         interrupted: impl Future<Output = bool>,
-    ) -> Option<(Self, Windows)> {
+    ) -> Option<(Self, Windows, Probe)> {
         let mut windows = Windows::default();
         let first = read(profile_dir, &mut windows);
         if let Err(error) = &first
@@ -693,7 +697,18 @@ impl<'o> Gate<'o> {
             return None;
         }
         let reading = Self::retry(account, profile_dir, first, &mut windows);
-        let gate = Self::new("cm run", account, reading, reserve, gauge_override);
+        let (gate, probe) = Self::checked(
+            "cm run",
+            account,
+            profile_dir,
+            reading,
+            reserve,
+            gauge_override,
+        );
+        if gate.signed_out() {
+            notices.signed_out(&account.to_string());
+            return Some((gate, Windows::default(), probe));
+        }
         notices.gauge(
             account,
             gate.unread().map(|error| {
@@ -704,7 +719,7 @@ impl<'o> Gate<'o> {
                 )
             }),
         );
-        Some((gate, windows))
+        Some((gate, windows, probe))
     }
 
     pub(super) fn manual(
@@ -716,7 +731,34 @@ impl<'o> Gate<'o> {
         let mut windows = Windows::default();
         let first = read(profile_dir, &mut windows);
         let reading = Self::retry(account, profile_dir, first, &mut windows);
-        Self::new("cm work", account, reading, reserve, gauge_override)
+        let (gate, probe) = Self::checked(
+            "cm work",
+            account,
+            profile_dir,
+            reading,
+            reserve,
+            gauge_override,
+        );
+        if !gate.signed_out() {
+            probe.warn(account);
+        }
+        gate
+    }
+
+    fn checked(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+        reading: Result<Reading, Box<Unread>>,
+        reserve: Reserve,
+        gauge_override: Option<&'o Override>,
+    ) -> (Self, Probe) {
+        let probe = Probe::after_read(profile_dir, reading.is_err());
+        let mut gate = Self::new(command, account, reading, reserve, gauge_override);
+        if matches!(probe.status, Status::SignedOut) {
+            gate.state = State::SignedOut;
+        }
+        (gate, probe)
     }
 
     fn retry(
@@ -812,6 +854,22 @@ impl<'o> Gate<'o> {
         self.unread().map_or(Window::Weekly, Unread::window)
     }
 
+    pub(super) fn needs_push(&self) -> bool {
+        matches!(self.state, State::Weekly { reading: Ok(_), .. })
+    }
+
+    pub(super) fn signed_out(&self) -> bool {
+        matches!(self.state, State::SignedOut)
+    }
+
+    pub(super) fn why(&self) -> Option<Why<'_>> {
+        match &self.state {
+            State::SignedOut => Some(Why::SignedOut),
+            State::Held(held) => Some(Why::Gauge(held)),
+            _ => None,
+        }
+    }
+
     pub(super) fn ceiling_hold(&self) -> Option<&Held> {
         self.hold().filter(|held| held.read)
     }
@@ -832,7 +890,7 @@ impl<'o> Gate<'o> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::Weekly { reading, .. } => reading,
-            State::Held(_) => return Permission::Hold,
+            State::Held(_) | State::SignedOut => return Permission::Hold,
         };
         let window = self.unread_window();
         let usage = match reading {

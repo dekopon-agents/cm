@@ -2415,3 +2415,230 @@ fn account_entries_name_any_listed_account_even_on_a_refused_lane() {
         &["no lane in the lane table has account \"claude:four\""],
     );
 }
+
+#[test]
+fn signed_out_skips_both_exceptions_until_positive_status_and_switches_only_on_starts() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    let until = stamp(rig.now + 3600);
+    rig.settings(&format!(
+        "{}{}{}",
+        entry("claude:one", &until),
+        override_entry("claude:one", 1., &until),
+        settings(&rig)
+    ));
+    tool(
+        &rig.path("bin"),
+        "claude",
+        r#"
+test "$*" = "auth status" || exit 2
+if test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-one"; then
+    cat "$HOME/status"
+else
+    echo '{"loggedIn":true}'
+fi
+"#,
+    );
+    let status = rig.path("home/status");
+    let gauge = rig.path("home/gauge-claude:one.json");
+    fs::write(&status, r#"{"loggedIn":true}"#).unwrap();
+    let pass = Cell::new(0);
+    let state = rig.basic(vec![lane("review", &["a", "b", "c", "d"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            pass.set(pass.get() + 1);
+            match pass.get() {
+                1 => {
+                    fs::write(&status, r#"{"loggedIn":false}"#).unwrap();
+                    fs::write(&gauge, "unread").unwrap();
+                }
+                2 => {
+                    // A stale low gauge and an inconclusive status cannot clear a sign-out.
+                    fs::write(&gauge, windows(None, Some(1))).unwrap();
+                    fs::write(&status, "unknown").unwrap();
+                }
+                3 => fs::write(&status, r#"{"loggedIn":true}"#).unwrap(),
+                _ => {}
+            }
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 4);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        rig.ran_on(&api, "review"),
+        [".claude-one", ".claude-two", ".claude-two", ".claude-one"],
+        "{log}"
+    );
+    let one = rig.claude_args("one");
+    let two = rig.claude_args("two");
+    assert_eq!(
+        rig.gauge_calls(),
+        [&one, &one, &one, &two, &two, &one].map(String::clone),
+        "{log}"
+    );
+    let host = Command::new("hostname").output().unwrap();
+    let note = format!(
+        "claude:one signed out on {}. Run CLAUDE_CONFIG_DIR=~/.claude-one claude auth login",
+        text(&host).0.trim()
+    );
+    assert_eq!(owner_notes(&log).len(), 1, "{log}");
+    assert!(owner_notes(&log)[0].contains(&note), "{log}");
+    assert_eq!(
+        log.matches("claude:one signed in again").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(log.matches("switched from").count(), 2, "{log}");
+    logging::has(
+        &log,
+        &[
+            "switched from claude:one to claude:two",
+            "because claude:one signed out",
+        ],
+    );
+    logging::has(
+        &log,
+        &["switched from claude:two to claude:one", "comes first"],
+    );
+    assert!(!log.contains("gauge reads again"), "{log}");
+}
+
+#[test]
+fn signed_out_survives_restart_and_a_stale_gauge() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "one")]);
+    let until = stamp(rig.now + 3600);
+    rig.settings(&format!(
+        "{}{}{}",
+        entry("claude:one", &until),
+        override_entry("claude:one", 1., &until),
+        settings(&rig)
+    ));
+    rig.reads("one", "unread");
+    tool(
+        &rig.path("bin"),
+        "claude",
+        r#"echo '{"loggedIn":false}'; exit 1"#,
+    );
+    let api = rig.basic(vec![lane_demand("review", 1)]).serve();
+    let mut log = String::new();
+    for pass in 1..=2 {
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", pass);
+        log += &text(&runner.stop()).1;
+        rig.reads("one", &windows(None, Some(99)));
+    }
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    assert_eq!(rig.gauge_calls().len(), 2, "{log}");
+    assert_eq!(log.matches("claude auth login").count(), 1, "{log}");
+    assert!(!log.contains("gauge unread"), "{log}");
+}
+
+#[test]
+fn healthy_login_expiry_prefers_status_and_never_logs_private_fields() {
+    let rig = Rig::new();
+    rig.profiles(&[
+        ("first", "one"),
+        ("second", "two"),
+        ("third", "three"),
+        ("fourth", "four"),
+    ]);
+    let soon = stamp(rig.now + 3600);
+    let later = stamp(rig.now + 4 * 86400);
+    tool(
+        &rig.path("bin"),
+        "claude",
+        &format!(
+            r#"
+echo 'private-status-output' >&2
+case "$CLAUDE_CONFIG_DIR" in
+    */.claude-one) echo '{{"loggedIn":true,"loginExpiresAt":"{soon}","other":"private-status-output"}}' ;;
+    */.claude-two) echo '{{"loggedIn":true,"loginExpiresAt":null}}' ;;
+    */.claude-three) echo '{{"loggedIn":true,"loginExpiresAt":"{later}"}}' ;;
+    *) echo 'private-status-output' ;;
+esac
+"#
+        ),
+    );
+    for name in ["one", "two", "three", "four"] {
+        let path = rig.path(&format!("home/.claude-{name}/.credentials.json"));
+        let file = json!({"claudeAiOauth":{"refreshTokenExpiresAt":(rig.now + 7200)*1000, "other":"private-file-field"}});
+        fs::write(
+            path,
+            if name == "four" {
+                "private-file-field".to_string()
+            } else {
+                file.to_string()
+            },
+        )
+        .unwrap();
+    }
+    let lanes = ["first", "second", "third", "fourth"]
+        .map(|name| lane(name, &[name, &format!("{name}-again")], 1, 0));
+    let api = rig.basic(lanes.to_vec()).serve();
+    let mut cmd = rig.cmd(&api);
+    cmd.env("RUST_LOG", "info,cm::run::login=debug");
+    let runner = rig.run_with(cmd, "1");
+    calls(&api, "/asks", 8);
+    let log = text(&runner.stop()).1;
+    assert_eq!(log.matches("login expires at").count(), 2, "{log}");
+    for (profile, end) in [("one", soon), ("two", stamp(rig.now + 7200))] {
+        logging::has(
+            &log,
+            &[
+                &format!("claude:{profile} login expires at {end}"),
+                &format!("CLAUDE_CONFIG_DIR=~/.claude-{profile} claude auth login"),
+            ],
+        );
+    }
+    assert!(
+        !log.contains("private-status-output") && !log.contains("private-file-field"),
+        "{log}"
+    );
+}
+
+#[test]
+fn inconclusive_and_timed_out_status_keep_the_unread_note_without_login_output() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "one")]);
+    rig.reads("one", "unread");
+    tool(
+        &rig.path("bin"),
+        "claude",
+        r#"
+echo 'private-status-output' >&2
+if mkdir "$HOME/first-status" 2>/dev/null; then
+    echo '{"loggedIn":false}'
+    exec sleep 60
+fi
+echo '{"loggedIn":"false"}'
+"#,
+    );
+    let (done, waited) = mpsc::channel();
+    let state = rig.basic(vec![lane_demand("review", 1)]);
+    let api = two_passes_with_demand(state, move |req| {
+        if req.path == "/health" {
+            done.send(()).unwrap();
+        }
+    });
+    let began = Instant::now();
+    let mut cmd = rig.cmd(&api);
+    cmd.env("RUST_LOG", "cm=debug");
+    let runner = rig.run_with(cmd, "1");
+    waited.recv_timeout(Duration::from_secs(45)).unwrap();
+    assert!(began.elapsed() >= Duration::from_secs(30));
+    waited.recv_timeout(WAIT).unwrap();
+    let log = text(&runner.stop()).1;
+    assert_eq!(owner_notes(&log).len(), 1, "{log}");
+    assert!(
+        owner_notes(&log)[0].contains("failed to read the claude:one weekly gauge twice"),
+        "{log}"
+    );
+    assert_eq!(rig.gauge_calls().len(), 4);
+    assert!(start_lanes(&api).is_empty());
+    for unwanted in ["private-status-output", "signed out", "claude auth login"] {
+        assert!(!log.contains(unwanted), "{log}");
+    }
+}

@@ -2018,7 +2018,7 @@ fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> S
     words.join(" ")
 }
 
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -3073,12 +3073,14 @@ async fn one(
                 // Save that before the run is sent: the loop must not start another worker on
                 // the account while the API is slow to answer.
                 let refusal = if let Some(account) = account.as_deref()
-                    && let Some(message) = run.usage_refusal(account)
+                    && let Some(refusal) = run.account_refusal(account)
                 {
                     if loop_worker && let Some(watch) = &worker.refusal {
-                        watch.refused(run.used_tokens);
+                        watch.refused(&refusal, run.used_tokens);
+                    } else if matches!(refusal, harness::Refusal::SignedOut) {
+                        run::report_sign_out(account);
                     }
-                    (!run.used_tokens).then(|| format!("{account}: {message}"))
+                    (!run.used_tokens).then_some(refusal)
                 } else {
                     None
                 };
@@ -3166,7 +3168,11 @@ async fn one(
                 Outcome::Result(_) => Ok("bug_result"),
             }
         };
-        if matches!(
+        if matches!(refusal, Some(harness::Refusal::SignedOut))
+            && matches!(outcome, Outcome::Missing(_) | Outcome::Invalid(_))
+        {
+            setup::publish(worker.setup_status.as_deref(), &Setup::SignedOut);
+        } else if matches!(
             kind,
             CardKind::Preflight | CardKind::Review | CardKind::Ship
         ) {
@@ -3178,6 +3184,12 @@ async fn one(
             };
             setup::publish(worker.setup_status.as_deref(), &setup);
         }
+        let refusal = refusal
+            .zip(account.as_deref())
+            .map(|(refusal, account)| match refusal {
+                harness::Refusal::Usage(message) => format!("{account}: {message}"),
+                harness::Refusal::SignedOut => format!("{account}: signed out"),
+            });
         let result = trace
             .in_scope(report_worker(
                 (&held, &card),
