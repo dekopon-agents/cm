@@ -94,7 +94,7 @@ impl Pass<'_> {
             let sessions = match adjudicate::sessions(&config.folders, epoch) {
                 Ok(sessions) => sessions,
                 Err(error) => {
-                    tracing::info!("cm run: cannot find adjudicator sessions: {error}");
+                    tracing::info!("cm run: cannot find adjudication sessions: {error}");
                     Vec::new()
                 }
             };

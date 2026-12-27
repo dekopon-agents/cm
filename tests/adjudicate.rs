@@ -41,7 +41,7 @@ fn yield_view() -> Value {
         "seat": {"band": "bug", "position": 1},
         "standing": {"kind": "planned"}, "submissions": 0},
         "history": [filing()],
-        "line": {"card": YIELD, "lane": "owner", "stale": [], "state": "planned",
+        "line": {"card": YIELD, "lane": "disputes", "stale": [], "state": "planned",
             "subject": "a", "waits_on": []},
         "lineage": "l-1"})
 }
@@ -253,8 +253,9 @@ fn an_adjudicate_token_is_bound_to_its_epoch() {
 #[test]
 fn yields_lists_the_inbox_oldest_first() {
     let listed = json!({"yields": [
-        {"card": YIELD, "kind": "round_cap", "lane": "owner", "subject": "a", "opened": 41, "age": 60},
-        {"card": "build~bug~2", "kind": "lane_fault", "lane": "owner", "subject_lane": "build"}]});
+        {"card": YIELD, "kind": "round_cap", "lane": "disputes", "subject": "a", "opened": 41, "age": 60},
+        {"card": "b~bug~1", "kind": "disputes", "lane": "disputes", "subject": "b", "opened": 42, "age": 30},
+        {"card": "build~bug~2", "kind": "lane_fault", "lane": "disputes", "subject_lane": "build"}]});
     let given = listed.clone();
     let api = StandIn::start(move |_, _| (200, given.to_string()));
     let dir = tempfile::tempdir().unwrap();
@@ -263,8 +264,9 @@ fn yields_lists_the_inbox_oldest_first() {
     let (plain, _) = text(&out);
     assert_eq!(
         plain,
-        "a~bug~1 round_cap (owner) on a, opened at 41, 60s ago\n\
-         build~bug~2 lane_fault (owner) on lane build, its opening write no longer kept\n"
+        "a~bug~1 round_cap (disputes) on a, opened at 41, 60s ago\n\
+         b~bug~1 disputes (disputes) on b, opened at 42, 30s ago\n\
+         build~bug~2 lane_fault (disputes) on lane build, its opening write no longer kept\n"
     );
     assert_eq!(
         json_of(&cm(

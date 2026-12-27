@@ -65,7 +65,7 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &log,
             &[
                 " INFO ",
-                "worker launched",
+                "agent launched",
                 r#"lane="build""#,
                 r#"card="run-me""#,
                 r#"account="codex""#,
@@ -353,7 +353,7 @@ fn multiline_diagnostics_stay_on_one_line_and_off_silences_shared_errors() {
                 !log.contains('\r') && log.lines().all(|line| line.contains(" INFO ")),
                 "{log}"
             );
-            assert!(!log.contains("worker launched"));
+            assert!(!log.contains("agent launched"));
         }
     }
 }

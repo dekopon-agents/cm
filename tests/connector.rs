@@ -69,6 +69,7 @@ fn add_writes_the_secret_into_a_private_file_and_prints_no_part_of_it() {
                 .is_some_and(|h| h.starts_with("Bearer "))
         );
         let ends = requests[0].json()["ends"].as_u64().unwrap();
+        assert_eq!(requests[0].json(), json!({"ends": ends}));
         assert!((before + 30 * 86_400..=now() + 30 * 86_400).contains(&ends));
 
         let folder = tokens.join("connectors");

@@ -6,6 +6,7 @@ use super::{
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::lanes::DISPUTES;
 use crate::reason::{Decision, Flag, Reason};
 use crate::telemetry::{Launch, Reserved};
 use crate::{Ctx, plan};
@@ -54,7 +55,7 @@ fn selector(
         ))
     };
     if !same(&line.lane, lane.as_str()) {
-        return Err(refuse("cm answer requires the owner lane".to_owned()));
+        return Err(refuse(format!("cm answer requires the {lane} lane")));
     }
     let (replay, named) = match (line.state, &seen.detail.standing, &args.launch) {
         (StateWord::Planned, _, _) => (None, Some(args.card.clone())),
@@ -80,7 +81,7 @@ fn selector(
     };
     match (&seen.detail.role, args.word) {
         (RoleView::BugView(_), _) if line.subject_lane.is_some() => {
-            let mut claim = format!("cm --epoch {epoch} claim --lane owner");
+            let mut claim = format!("cm --epoch {epoch} claim --lane {lane}");
             if let Some(launch) = replay {
                 claim.push_str(&format!(" --launch {launch}"));
             }
@@ -91,7 +92,7 @@ fn selector(
             return Err(refuse(format!(
                 "give a lane's bug card a result with the claim ID from the first command:\n\
                  {claim}\n\
-                 cm --epoch {epoch} bug-result --lane owner --claim <claim-id> --commit {commit}"
+                 cm --epoch {epoch} bug-result --lane {lane} --claim <claim-id> --commit {commit}"
             )));
         }
         (RoleView::BugView(_), _) if line.subject.is_none() => {
@@ -129,7 +130,7 @@ fn selector(
 pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let seen = plan::view(epoch, &args.card).await?;
-    let lane: Id = "owner".parse().map_err(Error::Input)?;
+    let lane: Id = DISPUTES.parse().map_err(Error::Input)?;
     let card = selector(epoch, &lane, &args, &seen)?;
     let reason = || Reason::given(Flag::Summary, args.summary.clone());
     let body = match args.word {
@@ -166,8 +167,8 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         }
         None => {
             return Err(Error::Input(format!(
-                "nothing claimable on owner for {}",
-                args.card
+                "nothing claimable on {} for {}",
+                claim.lane, args.card
             )));
         }
     };

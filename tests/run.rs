@@ -4011,7 +4011,7 @@ fn demand_names_each_model_lanes_starts_less_those_not_yet_claimed() {
     let w = world();
     let api = Api::plain(json!({"lanes": [
         lane("build", &["c1", "c2", "c3"], Some(2), 1, 0),
-        lane("owner", &["o1"], None, 0, 0),
+        lane("disputes", &["o1"], None, 0, 0),
         lane("ship", &[CARD], Some(1), 0, 0)]}));
     let (standin, _) = serve(api, &w.path("tokens"));
     let out = run(&w, &standin.url, &["--no-ship"]);

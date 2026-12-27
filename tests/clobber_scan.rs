@@ -118,7 +118,7 @@ impl Epoch {
 
     fn line(&self, card: &str, state: &str) -> Value {
         let person = self.people.iter().any(|p| p == card);
-        let lane = if person { "owner" } else { "build" };
+        let lane = if person { "disputes" } else { "build" };
         json!({"card": card, "lane": lane, "stale": [], "state": state, "waits_on": []})
     }
 

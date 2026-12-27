@@ -2030,7 +2030,7 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
         &[
             ("new", "codex-exec", "model-a", "high"),
             ("idle", "codex-exec", "model-b", "low"),
-            ("OwNeR", "codex-exec", "model-b", "low"),
+            ("DiSpUtEs", "codex-exec", "model-b", "low"),
             ("MaC", "codex-exec", "model-b", "low"),
             ("AdMiN", "codex-exec", "model-b", "low"),
             ("shared", "codex-exec", "model-b", "low"),
@@ -2081,7 +2081,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
         assert_eq!(claims["sub"], name);
         assert!((rig.now + 86_400..=now + 86_400).contains(&claims["exp"].as_u64().unwrap()));
     }
-    for name in ["OwNeR", "MaC", "AdMiN", "human", "shared", "other"] {
+    for name in ["DiSpUtEs", "MaC", "AdMiN", "human", "shared", "other"] {
         assert!(!dir.join(format!("{name}.jwt")).exists(), "{name}");
     }
     calls(&api, "/asks", 1);
@@ -3147,6 +3147,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
         }
         api.answer(req)
     });
+    // The second pass can outlast the first worker's 503 retries. Keep its claim
+    // pending through selection, then let it finish so the next worker can claim.
+    let pending = api.hold(1, |req| req.path.ends_with("/claims"));
     let runner = if matches!(
         next,
         NextPass::Restarted | NextPass::RestartedWithoutTarget | NextPass::RestartedAfterRelease
@@ -3164,6 +3167,11 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     } else {
         rig.run(&api, "1")
     };
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let starts = calls(&api, "/starts", 2);
+    assert_eq!(claim["launch"], starts[0].json()["launch"]);
+    assert_eq!(claim["card"], first_card);
+    pending.send(()).unwrap();
     let reported = calls(&api, "/asks", 1);
     runner.stop();
     assert_eq!(requests(&api, "/starts").len(), 2);

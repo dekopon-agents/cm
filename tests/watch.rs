@@ -63,7 +63,7 @@ fn board(cards: Vec<Value>) -> (u16, String) {
 }
 
 fn line(card: &str) -> Value {
-    json!({"card":card,"state":"planned","lane":"owner","stale":[],"waits_on":[]})
+    json!({"card":card,"state":"planned","lane":"disputes","stale":[],"waits_on":[]})
 }
 
 fn shown(line: Value, actor: &str) -> (u16, String) {
@@ -129,7 +129,7 @@ fn a_round_cap_waits_for_grace_and_for_its_own_adjudicator() {
             };
             return (
                 200,
-                json!({"yields":[{"card":card,"lane":"owner","kind":"round_cap",
+                json!({"yields":[{"card":card,"lane":"disputes","kind":"round_cap",
                 "subject":"a","opened":41,"age":age}]})
                 .to_string(),
             );
@@ -204,8 +204,8 @@ fn routine_owner_work_ships_and_heartbeats_only_log_then_escalation_wakes_once()
     assert!(next.contains("card=new"), "{next}");
     let log = fs::read_to_string(root.join("actions")).unwrap();
     for message in [
-        "filed by triage",
-        "filed by plan",
+        "work on disputes: triage filed by triage",
+        "work on disputes: plan filed by plan",
         "shipped done",
         "shipped quick",
     ] {
@@ -330,7 +330,7 @@ fn a_reported_outage_does_not_hide_a_later_epoch_on_restart() {
     let api = StandIn::start(|req, _| match req.path.split('/').nth(3).unwrap() {
         "g" if req.path.ends_with("/yields") => (
             200,
-            json!({"yields":[{"card":"waiting","lane":"owner","kind":"round_cap",
+            json!({"yields":[{"card":"waiting","lane":"disputes","kind":"round_cap",
                     "opened":1,"age":1801}]})
             .to_string(),
         ),
@@ -370,7 +370,7 @@ fn discovery_and_repeated_epoch_selection_read_only_the_right_epochs() {
             if req.path == "/v1/epochs/two/yields" {
                 return (
                     200,
-                    json!({"yields":[{"card":"b","lane":"owner","kind":"round_cap",
+                    json!({"yields":[{"card":"b","lane":"disputes","kind":"round_cap",
                     "opened":2,"age":1}]})
                     .to_string(),
                 );
@@ -453,7 +453,7 @@ fn a_later_failed_read_does_not_hide_a_yield_or_repeat_it_after_restart() {
             return (
                 200,
                 json!({"yields":[{"card":"ask","kind":"round_cap",
-                "lane":"owner","age":2000,"opened":opened}]})
+                "lane":"disputes","age":2000,"opened":opened}]})
                 .to_string(),
             );
         }

@@ -163,10 +163,10 @@ enum Command {
     Limbo(LimboCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
-    /// Answer a named card on owner (read and owner work tokens). Replace uses
+    /// Answer a named card on disputes (read and disputes work tokens). Replace uses
     /// gh to check for landed work and remove ship's queued entry.
     Answer(work::answer::Args),
-    /// Leave a claim note for the card's next worker (work token).
+    /// Leave a claim note for the card's next agent (work token).
     /// Use `cm card note` to write without a claim.
     Note {
         #[command(flatten)]
@@ -194,7 +194,7 @@ enum Command {
     /// A bug card's result (work token). Replace also needs read and uses gh to
     /// check for landed work and remove ship's queued entry.
     BugResult(work::BugResultArgs),
-    /// The worker cannot go on: files a bug card the card waits on (work token).
+    /// File a bug card when the agent cannot continue. The current card waits on it (work token).
     Ask(work::CloseArgs),
     /// Give the card back (work token, or run for a claim it started).
     Release(work::ReleaseArgs),
@@ -202,7 +202,7 @@ enum Command {
     /// still counts until another claim takes it. For a report that may still be on its way;
     /// otherwise give the card back (work token, or run for a claim it started).
     Lapse(work::LapseArgs),
-    /// One worker, start to finish (work token): claim the card into the worktree as `claim
+    /// One agent, start to finish (work token): claim the card into the worktree as `claim
     /// --worktree` does, run the command there with the packet on its standard input, and report
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. For review and preflight, the harness must show that a command ran, even if it
@@ -274,7 +274,7 @@ Example settings.toml prices in USD per million tokens
     /// read too, and plan to file a stopped line's stop card).
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
-    /// refusals count; or --new-line if it isn't. A child on owner or mac takes neither. A line
+    /// refusals count; or --new-line if it isn't. A child on disputes or mac takes neither. A line
     /// refused twice registers nothing, as `card create`.
     ///
     /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
@@ -294,19 +294,19 @@ Example settings.toml prices in USD per million tokens
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
     Demand,
-    /// Record a worker start and print its launch id (run token).
+    /// Record an agent start and print its launch id (run token).
     Start {
         #[arg(long)]
         lane: Id,
     },
-    /// Pause a lane and file its bug card on `owner` (run token).
+    /// Pause a lane and file its bug card on `disputes` (run token).
     Fault {
         #[arg(long)]
         lane: Id,
         #[arg(long)]
         reason: String,
     },
-    /// File a stall's bug card on `owner` (run token).
+    /// File a stall's bug card on `disputes` (run token).
     Stall {
         #[arg(long)]
         lane: Id,
@@ -318,8 +318,8 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check 5-hour and weekly usage and start the lane table's model
-    /// workers and ships. With --once, print the start counts and exit non-zero
+    /// With --loop, renew tokens, check 5-hour and weekly usage and start the lane table's
+    /// agents and ships. With --once, print the start counts and exit non-zero
     /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
@@ -356,7 +356,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     ShipWorker(run::ShipWorker),
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
-    /// Every live card, the lanes, the costs (read token).
+    /// Live cards with disputes first, the lanes and the costs (read token).
     Board {
         /// Append the newest 50 finished cards, including archived ones.
         #[arg(long)]
@@ -367,7 +367,8 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     },
     /// What holds a card, its gates and the next action (read token).
     ///
-    /// Later stages come from the local lane table configured for cm work.
+    /// Builders do cards. Readers handle preflight, review and adjudication. Researchers run
+    /// studies and evals. Later stages come from the local lane table configured for cm work.
     Why {
         card: Id,
         /// Lane table file. Defaults to the user's cm config or lanes.toml beside it.
@@ -376,7 +377,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     },
     /// A card's packet: a claim's with --generation, else one built from the card (read token).
     ///
-    /// With --generation, that claim's packet as its worker was handed it (or with a work
+    /// With --generation, that claim's packet as its agent received it (or with a work
     /// token, --lane and --claim). Without, one cm builds from the card's view and the view of
     /// the card it is filed on and of the cards their histories name (its gates among them): its text, standing
     /// and history, every verdict's findings and every submission's revision. The last plain
@@ -431,7 +432,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
-    /// Escalate a yield to the owner, with its why: `decide escalate` (adjudicate token).
+    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate token).
     Escalate {
         #[arg(long)]
         card: Id,
@@ -551,10 +552,14 @@ enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
     ///
-    /// The table is read at HEAD, and must be the one origin/main holds now. Before cm sends
-    /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
-    /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
-    /// no live card, and its name can't be used again in that epoch.
+    /// The table is read at HEAD, and must be the one origin/main holds now. As the reason
+    /// for the change, cm sends the subject and full ID of the published commit that last
+    /// changed the table file, or just the ID if the subject is empty. Each changed table
+    /// costs one snapshot.
+    ///
+    /// Before cm sends the table to a running epoch, it prints the lanes the table adds and
+    /// drops (read). Without a read token it says it can't compare, and sends it. A lane is
+    /// dropped only once it holds no live card, and its name can't be used again in that epoch.
     ///
     /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
     /// an alias such as opus is refused before anything is sent.
@@ -690,13 +695,13 @@ enum CardCommand {
     /// --follows or --replaces, read too).
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
-    /// refusals count; or --new-line if it isn't. A card on owner or mac takes neither.
+    /// refusals count; or --new-line if it isn't. A card on disputes or mac takes neither.
     ///
     /// With --follows, before anything is pushed or registered, it counts the refusals of that
     /// card's line. Once the line was refused twice (a preflight's fix, or a review's round
     /// cap) since it last shipped or the owner last answered for it, nothing is registered: the
     /// line is printed as `cm card show --line` prints it, and its stop card `<line>-stopped`
-    /// is filed on owner unless one is waiting.
+    /// is filed on disputes unless one is waiting.
     ///
     /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
     /// card is refused, changing nothing. So is a body line starting `Importance:` that gives
@@ -858,7 +863,7 @@ enum CardCommand {
         name: Id,
         /// The full id of the commit that holds the owner's answer (admin, read). It carries
         /// the owner's own answer only, and restarts that card's line: the refusals before it
-        /// no longer count. Put it on the version that failed; a card on owner or mac is
+        /// no longer count. Put it on the version that failed; a card on disputes or mac is
         /// refused.
         #[arg(long, value_name = "COMMIT", conflicts_with = "name")]
         answer: Option<String>,
@@ -1023,7 +1028,7 @@ impl Ctx {
     }
 }
 
-/// The stream of cm's own that a line, or a worker's standard output, goes to.
+/// The stream of cm's own that a line, or an agent's standard output, goes to.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Out {
     Stdout,
@@ -1407,5 +1412,27 @@ mod tests {
     #[test]
     fn the_command_line_is_well_formed() {
         super::Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn public_help_calls_agents_by_role() {
+        fn check(command: &mut clap::Command) {
+            for help in [command.render_help(), command.render_long_help()] {
+                let text = help.to_string().to_ascii_lowercase();
+                for word in ["worker", "reviewer", "adjudicator"] {
+                    assert!(!text.contains(word), "{help}");
+                }
+                assert!(
+                    !text.contains("on owner") && !text.contains("on `owner`"),
+                    "{help}"
+                );
+            }
+            for sub in command.get_subcommands_mut() {
+                if !sub.is_hide_set() && sub.get_name() != "help" {
+                    check(sub);
+                }
+            }
+        }
+        check(&mut super::Cli::command());
     }
 }

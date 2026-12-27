@@ -26,7 +26,7 @@ pub(crate) enum Closed {
 /// not start for ever.
 pub(crate) async fn close(held: &Held, dir: Option<&Path>) -> Result<Closed, Error> {
     let mut reason =
-        "the worker ended without reporting, as one does when it is killed or its computer restarts"
+        "the agent ended without reporting, as one does when it is killed or its computer restarts"
             .to_owned();
     let mut refused = None;
     if let Some(dir) = dir {
@@ -42,7 +42,7 @@ pub(crate) async fn close(held: &Held, dir: Option<&Path>) -> Result<Closed, Err
                 }
                 Err(Error::Refused(problem)) => {
                     reason = format!(
-                        "the worker ended with its {} unsent, and the API refused it: {problem}",
+                        "the agent ended with its {} unsent, and the API refused it: {problem}",
                         kept.report.route()
                     );
                     refused = Some(dir);

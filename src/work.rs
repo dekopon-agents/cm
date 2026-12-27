@@ -36,7 +36,7 @@ use types::{CardKind, RecipeKind};
 pub struct ClaimArgs {
     #[arg(long)]
     lane: Id,
-    /// The launch a start recorded for this worker. Without it, a hand claim: cm makes a
+    /// The launch a start recorded for this agent. Without it, a hand claim: cm makes a
     /// launch id, records the start with the work token, and prints the id.
     #[arg(long)]
     launch: Option<Id>,
@@ -44,7 +44,7 @@ pub struct ClaimArgs {
     /// Required with --worktree.
     #[arg(long)]
     card: Option<Id>,
-    /// The commit of the target repository the worker's checkout is at (without --worktree).
+    /// The commit of the target repository the agent's checkout is at (without --worktree).
     #[arg(long, conflicts_with = "worktree")]
     base: Option<String>,
     /// Put this worktree on the card's commit and lay out `.cm/` there.
@@ -1697,7 +1697,7 @@ pub struct SubmitArgs {
     #[command(flatten)]
     holder: Holder,
     /// What changed and how it was tested, for readers of the target repository. In a
-    /// worktree it is the commit message of what the worker left uncommitted, and the
+    /// worktree it is the commit message of what the builder left uncommitted, and the
     /// pull request's body.
     #[arg(long)]
     summary: Option<String>,
@@ -2636,7 +2636,7 @@ pub struct WorkArgs {
     /// Defaults to trees.noindex/<lane>/<launch> beside the runner settings file.
     #[arg(long)]
     worktree: Option<PathBuf>,
-    /// Send the report kept in `.cm/unsent.json` without starting a worker. A receipt
+    /// Send the report kept in `.cm/unsent.json` without starting an agent. A receipt
     /// or a final refusal removes the file. With no answer it stays.
     /// From the worktree, run `cm work --resend --worktree .`.
     #[arg(long, requires = "worktree", conflicts_with = "worker")]
@@ -2692,7 +2692,7 @@ pub struct Worker {
     attempt_roots: Vec<PathBuf>,
     #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
     clone_origins: Option<Box<CloneOrigins>>,
-    /// Earlier workers on this lane that may still be claiming the head.
+    /// Earlier agents on this lane that may still be claiming the head.
     #[arg(long, hide = true)]
     after_start: Vec<PathBuf>,
     /// The runner's per-launch setup outcome file.
@@ -2973,6 +2973,11 @@ async fn one(
     let generation = file.generation;
     let pins = file.pins.clone();
     let kind = file.card_kind;
+    let agent = match kind {
+        CardKind::Preflight | CardKind::Review => "reader",
+        CardKind::Ship | CardKind::Check => "script",
+        CardKind::Work | CardKind::Bug => crate::lanes::work_agent(file.lane.as_str()),
+    };
     let card = file.card.clone();
     let note = worker
         .start_note
@@ -3134,7 +3139,7 @@ async fn one(
             }
             Err(error) => {
                 trace.failed(Failure::Harness);
-                let stop = Error::Input(format!("the worker's command did not run: {error}"));
+                let stop = Error::Input(format!("the {agent}'s command did not run: {error}"));
                 return trace
                     .in_scope(stopped((&held, &card), stop, Stop::Work(None)))
                     .await;
@@ -3152,15 +3157,16 @@ async fn one(
                 });
             }
             Ran::Exited(status) if !status.success() => {
-                format!("the worker's command failed: {status}")
+                format!("the {agent}'s command failed: {status}")
             }
             Ran::Cut { .. } => {
-                "the claim's lease had ten minutes left, so cm killed the worker's command"
-                    .to_owned()
+                format!(
+                    "the claim's lease had ten minutes left, so cm killed the {agent}'s command"
+                )
             }
-            Ran::Exited(status) => format!("the worker's command ended with {status}"),
+            Ran::Exited(status) => format!("the {agent}'s command ended with {status}"),
         };
-        let mut outcome = harness::said(dir, kind);
+        let mut outcome = harness::said(dir, kind, agent);
         if matches!(
             outcome,
             Outcome::Verdict {
@@ -3272,7 +3278,7 @@ fn change(dir: &Path, file: &ClaimFile) -> Option<String> {
         Ok(text) => Some(format!("\n\n{text}")),
         Err(error) => {
             eprintln!(
-                "cm work: {}: the reviewer gets the packet without the change's diff and files: {}",
+                "cm work: {}: the reader gets the packet without the change's diff and files: {}",
                 file.card,
                 one_line(&error.to_string())
             );

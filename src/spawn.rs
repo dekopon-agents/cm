@@ -281,7 +281,7 @@ fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
         let child = tokio::process::Command::from(command).spawn();
         if let Err(cause) = restore() {
             // Never report a successful launch as a failed spawn.
-            eprintln!("cm run: restoring the signal mask after worker launch: {cause}");
+            eprintln!("cm run: restoring the signal mask after agent launch: {cause}");
         }
         child
     }
@@ -723,7 +723,7 @@ impl HarnessPipe {
                 Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
                 Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {}
                 Err(cause) => {
-                    eprintln!("cm work: reading the worker's stdout: {cause}");
+                    eprintln!("cm work: reading the agent's stdout: {cause}");
                     self.0 = None;
                 }
             }
@@ -922,9 +922,9 @@ impl fmt::Display for CleanupError {
             }
             Self::SentSignal { signal, cause } => write!(f, "sending {signal:?} to group: {cause}"),
             Self::Reaping(cause) => write!(f, "reaping child: {cause}"),
-            Self::Looking(cause) => write!(f, "looking for what the worker left: {cause}"),
+            Self::Looking(cause) => write!(f, "looking for what the agent left: {cause}"),
             Self::StillRunning { left, cause } => {
-                write!(f, "{left} the worker left still running after KILL")?;
+                write!(f, "{left} the agent left still running after KILL")?;
                 cause.iter().try_for_each(|cause| write!(f, ": {cause}"))
             }
         }

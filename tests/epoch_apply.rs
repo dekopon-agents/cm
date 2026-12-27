@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 const APPLY: &str = "PUT /v1/epochs/demo";
 const BOARD: &str = "GET /v1/epochs/demo/board";
+const EXAMPLE: &str = "cm --epoch demo epoch apply epochs/demo.toml";
 
 /// A table with these model lanes.
 fn table(lanes: &[&str]) -> String {
@@ -55,19 +56,29 @@ impl Scene {
     }
 
     fn apply(&self, api: &StandIn) -> Output {
-        let file = self.work.join("epochs/demo.toml");
-        let args = ["--epoch", "demo", "epoch", "apply", file.to_str().unwrap()];
-        cm(&api.url, &self.dir.path().join("tokens"), &args)
+        cm_command()
+            .current_dir(&self.work)
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", self.dir.path().join("tokens"))
+            .args(EXAMPLE.split_whitespace().skip(1))
+            .output()
+            .unwrap()
     }
 }
 
-/// An API that takes every recipe, and answers the board read and the table as given.
+/// Take every recipe, but require a reason even on an identical reapply.
 fn api(board: (u16, String), applied: (u16, String)) -> StandIn {
     StandIn::start(move |req, _| {
         if board_read(req) {
             return board.clone();
         }
         if req.method == "PUT" && req.path == "/v1/epochs/demo" {
+            if req.json()["reason"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return (400, problem("blank", "give a reason for the table"));
+            }
             return applied.clone();
         }
         assert!(req.path.starts_with("/v1/revisions/"), "{}", req.path);
@@ -102,6 +113,82 @@ fn routes(api: &StandIn) -> Vec<String> {
 fn move_main(work: &Path, change: impl FnOnce()) {
     change();
     sh(work, &["checkout", "-q", "--detach", "HEAD~1"]);
+}
+
+fn puts(api: &StandIn) -> Vec<Value> {
+    api.requests()
+        .iter()
+        .filter(|r| r.method == "PUT" && r.path == "/v1/epochs/demo")
+        .map(Request::json)
+        .collect()
+}
+
+#[test]
+fn the_apply_example_sends_the_subject_and_revision_that_last_changed_the_table() {
+    let help = cm_command()
+        .args(["epoch", "apply", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = text(&help).0;
+    assert!(
+        help.contains(EXAMPLE) && help.contains("reason") && help.contains("subject"),
+        "{help}"
+    );
+
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    let fresh = api((404, problem("no_such_epoch", "no epoch demo")), applied());
+    let start = sh(&scene.work, &["rev-parse", "HEAD"]);
+    let out = scene.apply(&fresh);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let row = |name: &str| {
+        json!({
+            "worker": "model",
+            "kit": {"harness": "codex", "model": "model-a", "effort": "high",
+                    "recipe": {"template": "frame", "rules": [], "skills": []}},
+            "limits": {"capacity": 1, "lease": 3600, "attempts": 3},
+            "lane": {"name": name, "asks": 2, "preflight": null, "after": [], "adopts": false}
+        })
+    };
+    assert_eq!(
+        puts(&fresh),
+        [json!({"lanes": [row("lane-a")], "reason": format!("start ({start})")})]
+    );
+
+    let changed = commit(
+        &scene.work,
+        &[("epochs/demo.toml", &table(&["lane-a", "lane-b"]))],
+        "Add a second lane for checks\n\nDetails stay in Git.",
+    );
+    let api = api(board(&["lane-a"]), applied());
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let body = json!({
+        "lanes": [row("lane-a"), row("lane-b")],
+        "reason": format!("Add a second lane for checks ({changed})")
+    });
+
+    commit(&scene.work, &[("notes.md", "notes\n")], "Update the notes");
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(puts(&api), [body.clone(), body]);
+}
+
+#[test]
+fn a_table_commit_without_a_subject_sends_its_revision_as_the_reason() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin"]);
+    std::fs::write(scene.work.join("epochs/demo.toml"), table(&["lane-b"])).unwrap();
+    sh(
+        &scene.work,
+        &["commit", "-qa", "--allow-empty-message", "-m", ""],
+    );
+    sh(&scene.work, &["push", "-q", "origin", "HEAD:main"]);
+    let changed = sh(&scene.work, &["rev-parse", "HEAD"]);
+    commit(&scene.work, &[("notes.md", "notes\n")], "Update the notes");
+    let api = api(board(&["lane-a"]), applied());
+    let out = scene.apply(&api);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(puts(&api)[0]["reason"], changed);
 }
 
 #[test]
@@ -220,23 +307,27 @@ fn an_apply_that_starts_an_epoch_has_nothing_to_compare() {
 }
 
 #[test]
-fn a_refused_drop_or_return_of_a_lane_prints_the_apis_sentence() {
+fn a_refused_apply_prints_the_apis_sentence_without_retrying() {
     let refusals = [
+        (400, "blank", "give a reason for the table"),
         (
+            409,
             "lane_holds_cards",
             "lane-b still holds card-7: move it with cm card edit --lane",
         ),
         (
+            409,
             "lane_was_dropped",
             "lane-a was dropped from this epoch: give the lane a new name",
         ),
     ];
-    for (code, sentence) in refusals {
+    for (status, code, sentence) in refusals {
         let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
-        let api = api(board(&["lane-b"]), (409, problem(code, sentence)));
+        let api = api(board(&["lane-b"]), (status, problem(code, sentence)));
         let out = scene.apply(&api);
         let said = text(&out).1;
         assert!(!out.status.success(), "{said}");
         assert!(said.contains(&format!("{code}: {sentence}")), "{said}");
+        assert_eq!(puts(&api).len(), 1);
     }
 }
