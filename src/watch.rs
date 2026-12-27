@@ -56,6 +56,11 @@ enum Cause {
         settings: PathBuf,
         reset: u64,
     },
+    SetupHold {
+        settings: PathBuf,
+        lane: String,
+        reason: String,
+    },
     GaugeUnread {
         settings: PathBuf,
         account: String,
@@ -166,6 +171,13 @@ impl Local {
             active.push(Cause::SpendLimit {
                 settings: settings.clone(),
                 reset,
+            });
+        }
+        for (lane, reason) in &status.setup_holds {
+            active.push(Cause::SetupHold {
+                settings: settings.clone(),
+                lane: lane.clone(),
+                reason: reason.clone(),
             });
         }
         for account in &status.unread {

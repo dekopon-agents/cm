@@ -1294,6 +1294,7 @@ test "$(git rev-parse HEAD)" = {base}
 test "$(cat {file})" = "{text}"
 test ! -e untracked
 test -z "$(git status --porcelain)"
+{CODEX_COMMAND}
 printf '%s' '{answer}' > .cm/result.json
 "#
             ),

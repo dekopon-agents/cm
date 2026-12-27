@@ -305,15 +305,7 @@ fn a_fetch_cut_short_is_set_up_again_and_reviewed_without_a_fault() {
     let judged = sh(&x, &["rev-parse", "HEAD"]);
     let origin = rig.path("x/origin.git");
     repositories::settings(&rig, &format!("\"a/x\" = {origin:?}"));
-    tool(
-        &rig.path("bin"),
-        "harness",
-        r#"
-set -e
-cat > packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
-    );
+    tool(&rig.path("bin"), "harness", repositories::ACCEPT);
     let state = rig.basic(Vec::new());
     let events = RefCell::new(state.events.clone());
     let served = judged.clone();
@@ -1237,6 +1229,25 @@ fn nothing_claimable_frees_the_card_and_budget_on_the_next_pass() {
 
 #[test]
 fn three_blocked_reads_back_off_then_fix_spends_a_round() {
+    reader_backoff(
+        "could not open the code",
+        r#"echo '{"verdict":"accept","findings":[],"blocked":"could not open the code"}' > .cm/result.json"#,
+    );
+}
+
+#[test]
+fn three_failed_starts_hold_the_review_until_a_command_exits() {
+    reader_backoff(
+        "codex-exec: no command ran: spawn failed",
+        r#"
+echo '{"type":"item.started","item":{"type":"command_execution","id":"one","exit_code":null}}'
+echo '{"type":"item.completed","item":{"type":"command_execution","id":"one","status":"failed","exit_code":null,"aggregated_output":"spawn failed"}}'
+echo '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#,
+    );
+}
+
+fn reader_backoff(reason: &str, blocked: &str) {
     let rig = Rig::new();
     let state = rig.basic(Vec::new());
     let entries = RefCell::new(state.events.clone());
@@ -1251,11 +1262,12 @@ fn three_blocked_reads_back_off_then_fix_spends_a_round() {
 cat >/dev/null
 echo '{"usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}'
 if [ -f "$HOME/fix" ]; then
-    echo '{"verdict":"fix","findings":[{"row":"checks","text":"missing test"}],"blocked":null}'
+    echo '{"type":"item.completed","item":{"type":"command_execution","id":"two","status":"failed","exit_code":1}}'
+    echo '{"verdict":"fix","findings":[{"row":"checks","text":"missing test"}],"blocked":null}' > .cm/result.json
 else
-    echo '{"verdict":"accept","findings":[],"blocked":"could not open the code"}'
-fi > .cm/result.json
-"#,
+    BLOCKED
+fi
+"#.replace("BLOCKED", blocked).as_str(),
     );
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
@@ -1311,13 +1323,15 @@ fi > .cm/result.json
             json!({"input_tokens":10,"cached_input_tokens":4,"output_tokens":2})
         );
     }
+    until(|| (rig.status()["setup_holds"]["build"] == reason).then_some(()));
     let results = calls(&api, "/result", 1);
+    until(|| rig.status()["setup_holds"]["build"].is_null().then_some(()));
     let log = text(&runner.stop()).1;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].json()["verdict"], "fix");
     assert_eq!(requests(&api, "/starts").len(), 4);
     assert!(
-        log.contains("setup failing (3 in a row): could not open the code"),
+        log.contains(&format!("setup failing (3 in a row): {reason}")),
         "{log}"
     );
     let third = &requests(&api, "/starts")[2].json();

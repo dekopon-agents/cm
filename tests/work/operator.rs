@@ -952,11 +952,7 @@ fn manual_card_starts_behind_the_head_or_takes_a_descendant() {
         let mut claim = reply(kind, "claim-operator", &op.base, FAR);
         claim["card"] = json!(taken);
         if kind == "review" {
-            tool(
-                &op.path("bin"),
-                "harness",
-                r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
-            );
+            tool(&op.path("bin"), "harness", ACCEPT);
         }
         token(&op.tokens, "demo", "read", None);
         // A review of a commit reads its own card.
@@ -2482,11 +2478,7 @@ fn a_claim_takes_its_base_from_the_card_it_is_given_not_the_one_it_names() {
         let mut claim = reply("preflight", "claim-operator", &op.base, FAR);
         claim["card"] = json!("child~pre~1");
         claim["target"] = json!({"repository":"o/tools","branch":"card/demo/child"});
-        tool(
-            &op.path("bin"),
-            "harness",
-            r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
-        );
+        tool(&op.path("bin"), "harness", ACCEPT);
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/starts") {
                 return started(req);
@@ -2550,11 +2542,7 @@ fn a_replace_review_retried_by_hand_checks_its_clone_against_the_card_files_orig
     claim["card"] = json!("card-1");
     claim["target"] = json!({"repository":"o/r","branch":"card/demo/card-1"});
     claim["judges"] = json!({"kind":"commit","commit":replaced});
-    tool(
-        &op.path("bin"),
-        "harness",
-        r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
-    );
+    tool(&op.path("bin"), "harness", ACCEPT);
     let lost = std::cell::Cell::new(false);
     let api = StandIn::start(move |req, _| match req.path.as_str() {
         VIEW => (200, review.clone()),
@@ -2743,10 +2731,7 @@ fn interrupted_manual_preflight_retries_at_the_mapped_tip() {
         tool(
             &op.path("bin"),
             "harness",
-            r#"
-cat > .cm/packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
+            &format!("cat > .cm/packet-seen\n{ACCEPT}"),
         );
         tool(
             &op.path("bin"),
@@ -3708,6 +3693,11 @@ fn both_harnesses_and_a_retry_after_a_refusal_read_the_same_change() {
         }
         let head = change::branch(&op.work, &op.base, &[("src.txt", "b\n")]);
         let refuse = if claude { "" } else { REFUSAL };
+        let command = if claude {
+            CLAUDE_COMMAND
+        } else {
+            CODEX_COMMAND
+        };
         tool(
             &op.path("bin"),
             "harness",
@@ -3715,6 +3705,7 @@ fn both_harnesses_and_a_retry_after_a_refusal_read_the_same_change() {
                 r#"cat >> "$HOME/seen"
 echo run >> "$HOME/runs"
 if [ -n '{refuse}' ] && [ "$(grep -c . "$HOME/runs")" = 1 ]; then echo '{refuse}'; exit 1; fi
+{command}
 printf '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json"#
             ),
         );
@@ -3828,4 +3819,115 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tok
     assert_eq!(of_captured.1, [None, None]);
     assert_eq!(of_captured.0, of_worker.0);
     assert_eq!(attempts(&op.tokens.join("state")).len(), 1);
+}
+
+/// Reduced from the December 26 event sequence. The host failed before the turn began.
+#[test]
+fn a_host_that_never_started_cannot_approve_a_review() {
+    let op = Operator::new(false, FILES);
+    op.settings(r#"["codex", "exec", "-"]"#);
+    std::fs::write(op.path("events"), include_str!("host-start.jsonl")).unwrap();
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"
+case " $* " in *" --json "*) ;; *) exit 2 ;; esac
+cat >/dev/null
+cat "$HOME/events"
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#,
+    );
+    let claim = reply("review", "claim-operator", &op.base, FAR);
+    let head = change::branch(&op.work, &op.base, &[("src.txt", "b\n")]);
+    let api = api(change::judging(claim, &head), |req, _| {
+        if req.path.ends_with("/starts") {
+            return Some(started(req));
+        }
+        req.path
+            .ends_with("/result")
+            .then(|| (200, receipt("judged")))
+    });
+    let out = op
+        .work(&api)
+        .args(["--until-dry", "--cards", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent: Vec<_> = results(&api)
+        .into_iter()
+        .filter(|req| !req.path.ends_with("/starts"))
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/release"), "{:?}", text(&out));
+    let body = sent[0].json();
+    assert_eq!(body["setup"], true);
+    assert_eq!(body["usage"]["output_tokens"], 2, "{body}");
+    let reason = body["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("codex-exec") && reason.contains("Failed to start code-mode host"),
+        "{reason}"
+    );
+    assert!(text(&out).0.contains("given back"));
+}
+
+#[test]
+fn claude_preflight_needs_a_bash_result_and_counts_a_missing_file() {
+    for ran in [false, true] {
+        let op = Operator::new(false, FILES);
+        op.settings(r#"["harness", "-p", "--output-format=json", "--", "prompt"]"#);
+        let profile = op.claude();
+        op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+        let calls = include_str!("../run_loop/claude/two-calls.jsonl");
+        let mut lines = calls.lines().skip(4);
+        let call = lines.next().unwrap();
+        let result = if ran {
+            lines.next().unwrap()
+        } else {
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"spawn failed"}]}}"#
+        };
+        std::fs::write(op.path("events"), format!("{call}\n{result}\n")).unwrap();
+        tool(
+            &op.path("bin"),
+            "harness",
+            r#"
+cat >/dev/null
+echo "$*" > "$HOME/args"
+cat "$HOME/events"
+echo '{"type":"result","is_error":false}'
+printf '{"verdict":"fix","findings":[{"row":"new","text":"missing file"}],"blocked":null}' > .cm/result.json
+"#,
+        );
+        let claim = reply("preflight", "claim-operator", &op.base, FAR);
+        let api = api(claim, |req, _| {
+            if req.path.ends_with("/starts") {
+                return Some(started(req));
+            }
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let out = op.work(&api).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent: Vec<_> = results(&api)
+            .into_iter()
+            .filter(|req| !req.path.ends_with("/starts"))
+            .collect();
+        assert_eq!(sent.len(), 1);
+        let body = sent[0].json();
+        if ran {
+            assert_eq!(body["verdict"], "fix", "{body}");
+        } else {
+            assert!(sent[0].path.ends_with("/release"), "{body}");
+            assert_eq!(body["setup"], true);
+            let reason = body["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("claude-print") && reason.contains("spawn failed"),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(op.path("args")).unwrap().trim(),
+            "-p --output-format stream-json --verbose -- prompt"
+        );
+    }
 }

@@ -301,6 +301,7 @@ pub(super) async fn run(
             let accounts = &config.as_ref().ok()?.accounts;
             Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
         };
+        notices.status.setup_holds = setups.model_holds();
         notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;

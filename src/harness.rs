@@ -3,6 +3,7 @@
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
 pub(crate) mod attempt;
+mod commands;
 pub(crate) mod evidence;
 mod reads;
 mod refused;
@@ -67,6 +68,8 @@ pub struct Run {
     pub(crate) seen: evidence::Seen,
     /// How many commands the harness's judge refused.
     pub(crate) refused: u64,
+    /// Why this invocation cannot supply a review or preflight verdict.
+    pub(crate) no_command: Option<String>,
 }
 
 impl Run {
@@ -197,7 +200,21 @@ pub fn ran(
     ends: Ends<'_>,
     authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
-    let command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
+    let mut command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
+    let commands = match (ends, launch.card_kind) {
+        (Ends::WithResult { kit, .. }, Some(CardKind::Review | CardKind::Preflight)) => {
+            let harness = kit.map(|k| k.harness.as_str()).or(match launch.account {
+                Some("codex") => Some("codex-exec"),
+                _ if launch.claude(None) => Some("claude-print"),
+                _ => None,
+            });
+            if harness == Some("claude-print") {
+                commands::stream_json(&mut command);
+            }
+            Some(commands::Commands::new(harness))
+        }
+        _ => None,
+    };
     let [program, args @ ..] = &command[..] else {
         return Err(Error::Input("no command to run".to_owned()));
     };
@@ -214,6 +231,9 @@ pub fn ran(
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
+            if commands.is_some() && !options_only().any(|arg| arg == "--json") {
+                command.arg("--json");
+            }
             match ends {
                 // Review sets both destinations itself.
                 Ends::Review { .. } => {}
@@ -265,6 +285,7 @@ pub fn ran(
         options,
         trace,
         launch,
+        commands,
         attempt: attempt::begin(launch, ends, &packet_hash),
         output: match ends {
             Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
@@ -323,6 +344,7 @@ pub(crate) fn wrapped(
         options,
         trace,
         launch,
+        commands: None,
         attempt: None,
         output: Output::Whole,
         cutoff: None,
@@ -373,6 +395,7 @@ struct Harness<'a> {
     options: &'a [String],
     trace: &'a Span,
     launch: Launch<'a>,
+    commands: Option<commands::Commands>,
     attempt: Option<attempt::Attempt>,
     output: Output,
     cutoff: Option<u64>,
@@ -395,6 +418,7 @@ fn supervise(
         options,
         trace,
         launch,
+        mut commands,
         attempt,
         output,
         cutoff,
@@ -455,6 +479,9 @@ fn supervise(
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
+        }
+        if let Some(commands) = &mut commands {
+            commands.read(line);
         }
         evidence.read(line);
         items.read(line);
@@ -572,6 +599,7 @@ fn supervise(
         used_tokens,
         seen,
         refused: refused.seen(),
+        no_command: commands.and_then(|c| c.blocked(executable.unwrap_or("worker"))),
     })
 }
 
@@ -689,6 +717,7 @@ mod tests {
             used_tokens: false,
             seen: Default::default(),
             refused: 0,
+            no_command: None,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -728,6 +757,7 @@ mod tests {
             used_tokens: false,
             seen: Default::default(),
             refused: 0,
+            no_command: None,
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
                     .to_string()
