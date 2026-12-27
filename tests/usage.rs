@@ -279,14 +279,78 @@ fn usage_reads_only_the_selected_loops_records_without_consuming_them() {
         assert_eq!(login["refused_at"].is_number(), held, "{login}");
         assert_eq!(fs::read_to_string(&file).unwrap(), record);
     }
-    fs::write(dir.join("logins"), r#"{"notices":{"codex":"SignedOut"}}"#).unwrap();
+    let saved = r#"{"notices":{"codex":"SignedOut"}}"#;
+    fs::write(dir.join("logins"), saved).unwrap();
     let out = cmd.output().unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     assert_eq!(
         api.admissions().last().unwrap().json()["logins"][0],
         json!({"account":"codex","signed_out":true})
     );
+    tool(
+        root,
+        "codex",
+        r#"test "$*" = "login status" && echo 'Logged in' >&2"#,
+    );
+    check(&mut cmd, true, 1);
+    let login = &api.admissions().last().unwrap().json()["logins"][0];
+    assert_eq!(login["signed_out"], false);
+    assert!(login["reading"].is_object(), "{login}");
+    assert_eq!(fs::read_to_string(dir.join("logins")).unwrap(), saved);
     fs::write(root.join("other.toml"), "").unwrap();
+    tool(root, "codex", "exit 2");
     check(cmd.args(["--settings", "other.toml"]), true, 1);
     assert!(notice.is_file());
+}
+
+#[test]
+fn confirmed_login_clears_only_worker_sign_outs_seen_before_the_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(root, "codex", &api);
+    let settings = root.join("cm/settings.toml");
+    let key = common::sha256(&format!("{}\0{}", api.url, settings.display()));
+    let state = root.join("state/cm/demo");
+    let dir = state.join("refusals").join(key);
+    fs::create_dir_all(&dir).unwrap();
+    cmd.env("XDG_STATE_HOME", root.join("state"))
+        .env("USED", "2");
+    let file = dir.join("earlier.json");
+    let record = json!({
+        "account":"codex", "at":std::time::UNIX_EPOCH, "used_tokens":false, "hold":"SignedOut"
+    })
+    .to_string();
+    fs::write(&file, &record).unwrap();
+    tool(root, "codex", "echo 'Logged in' >&2");
+    check(&mut cmd, true, 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), record);
+
+    // Another refusal for the same login arrives while admission is in flight.
+    quota::refuse_during_admit(&api, &state, &settings, "SignedOut");
+    let line = check(&mut cmd, false, 1);
+    assert!(line.contains("signed out during setup"), "{line}");
+    for request in api.admissions() {
+        let login = &request.json()["logins"][0];
+        assert_eq!(login["signed_out"], false);
+        assert!(login["reading"].is_object(), "{login}");
+    }
+
+    // A report appearing during the probe must already reach the API.
+    tool(
+        root,
+        "codex",
+        r#"printf '%s' "$RECORD" > "$REPORT"
+echo 'Logged in' >&2"#,
+    );
+    let out = cmd
+        .env("RECORD", record)
+        .env("REPORT", dir.join("another.json"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.admissions().last().unwrap().json()["logins"][0],
+        json!({"account":"codex","signed_out":true})
+    );
 }

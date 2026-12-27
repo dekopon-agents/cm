@@ -1,5 +1,5 @@
 //! Only observations are reusable. Every launch needs its own API answer.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -11,8 +11,8 @@ use crate::api::{
 use crate::error::Error;
 use crate::id::Id;
 use crate::plan::{call, with};
-use crate::run::login::{Sample, hostname};
-use crate::run::refusal::{Snapshot, folder};
+use crate::run::login::{Sample, Status, hostname};
+use crate::run::refusal::{SignOut, Snapshot, folder};
 use crate::run::wait::{Notices, Read};
 use crate::tokens;
 
@@ -109,6 +109,7 @@ enum Observation {
 async fn observe(
     logins: &[Login],
     history: &mut Logins,
+    mut before: Option<&mut Snapshot>,
     mut notices: Option<&mut Notices>,
     mut interrupt: Option<&mut super::Interrupt>,
 ) -> Result<(), Error> {
@@ -167,6 +168,11 @@ async fn observe(
         let account = login.account();
         let name = account.to_string();
         history.observe(account, &probe);
+        if matches!(probe.status, Status::SignedIn)
+            && let Some(previous) = before.as_deref_mut()
+        {
+            previous.confirm(&name, history);
+        }
         if history.signed_out(&name) {
             if notices.is_none() {
                 eprintln!("cm: {account} {}", account.signed_out());
@@ -203,6 +209,7 @@ pub(crate) struct Permission {
     pub(super) reason: String,
     pub(super) switch: Option<String>,
     refused: Option<SystemTime>,
+    cleared: Option<BTreeSet<SignOut>>,
     records: PathBuf,
     until: Option<u64>,
 }
@@ -232,7 +239,7 @@ impl Permission {
         let name = self.account();
         let snapshot = Snapshot::read(&self.records)?;
         Ok(self.changed(
-            snapshot.signed_out.contains(&name),
+            snapshot.signed_out_since(&name, self.cleared.as_ref()),
             snapshot.latest.get(&name).copied(),
         ))
     }
@@ -372,6 +379,7 @@ async fn ask(
         reason: candidate.reason.clone(),
         switch,
         refused: latest(name),
+        cleared: history.cleared.get(name).cloned(),
         records: records.to_path_buf(),
         until: answer.until,
     }))
@@ -388,18 +396,26 @@ pub(super) async fn standalone(
         .await
         .map_err(|e| Error::Input(format!("quota accounts: {e}")))?;
     let local = provider.local(&registered, only)?;
+    let dir = folder(&crate::setup::state_dir(epoch)?, "refusals", settings)?;
+    // A positive probe supersedes only evidence already present before setup.
+    // Keep the loop's records intact and check again both before admit and at dispatch.
+    let mut before = Snapshot::read(&dir)?;
     for login in &local {
         let account = login.account();
-        if history.signed_out(&account.to_string()) {
-            history.observe(account, &Probe::ask(login.dir()));
+        let name = account.to_string();
+        if history.signed_out(&name) {
+            let probe = Probe::ask(login.dir());
+            history.observe(account, &probe);
+            if matches!(probe.status, Status::SignedIn) {
+                before.confirm(&name, history);
+            }
         }
     }
-    observe(&local, history, None, None).await?;
-    let dir = folder(&crate::setup::state_dir(epoch)?, "refusals", settings)?;
+    observe(&local, history, Some(&mut before), None, None).await?;
     let mut snapshot = Snapshot::read(&dir)?;
     for login in &local {
         let name = login.account().to_string();
-        if snapshot.signed_out.contains(&name) {
+        if snapshot.signed_out_since(&name, history.cleared.get(&name)) {
             history.worker_signed_out(&name);
         }
         if let Some(at) = history.usage.get(&name) {
@@ -468,6 +484,7 @@ impl Pass<'_> {
             observe(
                 &local,
                 &mut self.refusals.logins,
+                None,
                 Some(self.notices),
                 Some(self.interrupt),
             )

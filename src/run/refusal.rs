@@ -120,11 +120,19 @@ pub(super) fn folder(root: &Path, kind: &str, settings: &Path) -> Result<PathBuf
     Ok(root.join(kind).join(crate::git::sha256(key.as_bytes())))
 }
 
+// A worker can report again for the same login while admission is in flight.
+// The loop's saved notice has only the snapshot's modification time.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SignOut {
+    Notice(SystemTime),
+    Worker(PathBuf, SystemTime),
+}
+
 /// Only the loop consumes command notices, marks records ended and saves login
 /// changes. Standalone commands read the same evidence without racing those writes.
 #[derive(Default)]
 pub(super) struct Snapshot {
-    pub(super) signed_out: BTreeSet<String>,
+    signed_out: BTreeMap<String, BTreeSet<SignOut>>,
     pub(super) latest: BTreeMap<String, SystemTime>,
 }
 
@@ -146,7 +154,11 @@ impl Snapshot {
             };
             match record.hold {
                 Hold::SignedOut => {
-                    snapshot.signed_out.insert(record.account);
+                    snapshot
+                        .signed_out
+                        .entry(record.account)
+                        .or_default()
+                        .insert(SignOut::Worker(path, record.at));
                 }
                 Hold::Ended => {}
                 Hold::Clean if old_enough(record.at) => {}
@@ -154,10 +166,28 @@ impl Snapshot {
             }
         }
         // The loop saves the sign-out before marking the record ended.
-        if let Some((_, saved)) = setup::read::<Logins>(&dir.join("logins"))? {
-            snapshot.signed_out.extend(saved.missing());
+        if let Some((at, saved)) = setup::read::<Logins>(&dir.join("logins"))? {
+            for name in saved.missing() {
+                snapshot
+                    .signed_out
+                    .entry(name)
+                    .or_default()
+                    .insert(SignOut::Notice(at));
+            }
         }
         Ok(snapshot)
+    }
+
+    pub(super) fn signed_out_since(&self, name: &str, cleared: Option<&BTreeSet<SignOut>>) -> bool {
+        self.signed_out
+            .get(name)
+            .is_some_and(|reports| cleared.is_none_or(|old| !reports.is_subset(old)))
+    }
+
+    pub(super) fn confirm(&mut self, name: &str, history: &mut Logins) {
+        if let Some(reports) = self.signed_out.remove(name) {
+            history.cleared.insert(name.to_owned(), reports);
+        }
     }
 
     pub(super) fn refused(&mut self, account: String, at: SystemTime) {

@@ -171,6 +171,9 @@ pub(crate) struct Logins {
     // A manual run can work several cards. Its refusals outlive the sample cache.
     #[serde(skip)]
     pub(super) usage: BTreeMap<String, SystemTime>,
+    // A standalone command can confirm recovery before the loop next runs.
+    #[serde(skip)]
+    pub(super) cleared: BTreeMap<String, BTreeSet<super::refusal::SignOut>>,
     #[serde(skip)]
     pub(super) clean: BTreeMap<String, SystemTime>,
     notices: BTreeMap<String, Notice>,
