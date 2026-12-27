@@ -252,3 +252,41 @@ fn the_api_can_use_shared_evidence_but_cannot_redirect_a_named_check() {
         );
     }
 }
+
+#[test]
+fn usage_reads_only_the_selected_loops_records_without_consuming_them() {
+    use std::time::{Duration, SystemTime};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let api = StandIn::start::<String>(|_, _| unreachable!());
+    let mut cmd = gauge(root, "codex", &api);
+    let settings = root.join("cm/settings.toml");
+    let key = common::sha256(&format!("{}\0{}", api.url, settings.display()));
+    let dir = root.join("state/cm/demo/refusals").join(key);
+    fs::create_dir_all(&dir).unwrap();
+    cmd.env("XDG_STATE_HOME", root.join("state"));
+    let file = dir.join("earlier.json");
+    let notice = dir.join("earlier.commands");
+    fs::write(&notice, r#""for the loop""#).unwrap();
+    for (age, used, held) in [(300, "1", true), (1801, "100", true), (1801, "1", false)] {
+        let at = SystemTime::now() - Duration::from_secs(age);
+        let record =
+            json!({"account":"codex","at":at,"used_tokens":false,"hold":"Retry"}).to_string();
+        fs::write(&file, &record).unwrap();
+        check(cmd.env("USED", used), !held, 1);
+        let login = &api.admissions().last().unwrap().json()["logins"][0];
+        assert_eq!(login["refused_at"].is_number(), held, "{login}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), record);
+    }
+    fs::write(dir.join("logins"), r#"{"notices":{"codex":"SignedOut"}}"#).unwrap();
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.admissions().last().unwrap().json()["logins"][0],
+        json!({"account":"codex","signed_out":true})
+    );
+    fs::write(root.join("other.toml"), "").unwrap();
+    check(cmd.args(["--settings", "other.toml"]), true, 1);
+    assert!(notice.is_file());
+}

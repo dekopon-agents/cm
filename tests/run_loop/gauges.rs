@@ -827,7 +827,9 @@ fn a_second_worker_needs_permission_even_before_the_first_expires() {
 #[test]
 fn expiry_during_client_setup_stops_the_first_send() {
     let rig = Rig::new();
-    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let mut state = rig.basic(vec![lane_demand("build", 1)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let api = state.serve();
     let boundary = wall_seconds() + 3;
     api.on_quota(move |req, _| {
         (
@@ -847,6 +849,7 @@ fn expiry_during_client_setup_stops_the_first_send() {
     let log = text(&runner.stop()).1;
     assert!(log.contains("permission expired"), "{log}");
     assert!(start_lanes(&api).is_empty());
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
 }
 
 #[test]
@@ -945,4 +948,88 @@ fn the_admitted_login_replaces_the_parent_profile_only_for_claude() {
         let seen = rig.path(&format!("trees.noindex/{lane}/{launch}/edit-diff-seen"));
         assert_eq!(fs::read_to_string(seen).unwrap(), watcher);
     }
+}
+
+#[test]
+fn one_provider_hold_covers_the_queue_and_a_full_lane_for_one_pass() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "one"), ("test", "one")]);
+    rig.reads("one", "bad JSON");
+    let mut state = rig.basic(vec![
+        lane("test", &["full"], 0, 0),
+        lane("review", &["a", "b", "c"], 1, 0),
+        lane("build", &["ready"], 1, 0),
+    ]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let api = state.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["build"], "{log}");
+    assert_eq!(api.admissions().len(), 2);
+    assert_eq!(
+        rig.gauge_calls()
+            .iter()
+            .filter(|c| **c == rig.claude_args("one"))
+            .count(),
+        2
+    );
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+}
+
+#[test]
+fn a_failed_gauge_is_omitted_on_each_fresh_ask_in_the_pass() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", "bad JSON");
+    let api = rig.basic(vec![lane_demand("review", 2)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["review", "review"], "{log}");
+    let asks = api.admissions();
+    assert_eq!(asks.len(), 2);
+    for req in asks {
+        assert_eq!(
+            req.json()["logins"][0],
+            json!({"account":"claude:one","signed_out":false})
+        );
+    }
+    assert_eq!(
+        rig.gauge_calls()
+            .iter()
+            .filter(|c| **c == rig.claude_args("one"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn registration_followed_by_a_missing_folder_reports_both_remedies() {
+    let rig = Rig::new();
+    rig.configure(&[("review", "claude-print", "claude-model-a", "high")]);
+    let api = rig.basic(vec![lane_demand("review", 1)]).serve();
+    let registered = Cell::new(false);
+    api.on_quota(move |req, _| {
+        assert_eq!(req.method, "GET");
+        (
+            200,
+            quota::accounts(if registered.replace(true) {
+                &["claude:example"]
+            } else {
+                &[]
+            }),
+        )
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let log = text(&runner.stop()).1;
+    assert_eq!(log.matches("cm quota account add").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("no registered Claude login here").count(),
+        1,
+        "{log}"
+    );
+    assert!(start_lanes(&api).is_empty());
 }

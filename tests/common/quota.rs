@@ -168,3 +168,23 @@ pub fn assert_scope(request: &Request, scope: &str) {
         scope
     );
 }
+
+/// A detached worker leaves a record after cm has sent its evidence, before dispatch.
+pub fn refuse_during_admit(
+    api: &StandIn,
+    state: &std::path::Path,
+    settings: &std::path::Path,
+    hold: &'static str,
+) {
+    let key = super::sha256(&format!("{}\0{}", api.url, settings.display()));
+    let dir = state.join("refusals").join(key);
+    api.on_quota(move |req, _| {
+        if req.method == "GET" {
+            return (200, accounts(&["codex"]));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = json!({"account":"codex","at":std::time::SystemTime::now(),"used_tokens":false,"hold":hold});
+        std::fs::write(dir.join("earlier.json"), record.to_string()).unwrap();
+        (200, grant("codex", 4102444800))
+    });
+}

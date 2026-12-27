@@ -503,3 +503,37 @@ echo '[{"usage":{"secondary":{"usedPercent":1}}}]'"#,
         assert_eq!(err.matches(message).count(), 1, "{err}");
     }
 }
+
+#[test]
+fn until_dry_reports_usage_refusal_before_reusing_a_cached_reading() {
+    let lane = Lane::new(&["card-1", "card-1"], EMPTY, false).harness(
+        r#"cat >/dev/null
+echo "${CLAUDE_CONFIG_DIR##*/}" >> "$HOME/ran"
+if test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-testing"; then
+    echo '{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","result":"Limit reached. Try later.","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'
+    exit 1
+fi
+echo '{"ask":"Which one?"}' > .cm/result.json"#,
+    );
+    lane.op.claude();
+    std::fs::create_dir(lane.op.path(".claude-second")).unwrap();
+    tool(
+        &lane.op.path("bin"),
+        "codexbar",
+        r#"echo '[{"usage":{"secondary":{"usedPercent":1}}}]'"#,
+    );
+    let out = lane.run(&["--cards", "2"]);
+    let requests = lane.api.admissions();
+    assert_eq!(requests.len(), 2, "{:?}", text(&out));
+    let first = &requests[0].json()["logins"][0];
+    let next = &requests[1].json()["logins"][0];
+    assert!(first["refused_at"].is_null());
+    assert!(next["refused_at"].is_number(), "{next}");
+    assert_eq!(first["reading"], next["reading"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(lane.sent("/release").len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(lane.op.path("ran")).unwrap(),
+        ".claude-testing\n.claude-second\n"
+    );
+}

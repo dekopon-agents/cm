@@ -152,6 +152,7 @@ pub enum Error {
         lane: Id,
         problems: Vec<String>,
     },
+    MissingQuotaLogin(String),
     WorkerStartHeld {
         lane: Id,
         reason: String,
@@ -313,6 +314,7 @@ impl Error {
             | Self::SpendResetCancelled
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
+            | Self::MissingQuotaLogin(_)
             | Self::WorkerStartHeld { .. }
             | Self::OtherEngine { .. }
             | Self::UsageHeld { .. }
@@ -377,7 +379,7 @@ impl fmt::Display for Error {
             }
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
-            Self::Input(why) => f.write_str(why),
+            Self::Input(why) | Self::MissingQuotaLogin(why) => f.write_str(why),
             Self::Landing(stop) => stop.fmt(f),
             Self::Address { source, why } => {
                 let source = match source {

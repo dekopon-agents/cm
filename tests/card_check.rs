@@ -1011,3 +1011,22 @@ fn signed_out_check_stops_before_judging() {
     assert_eq!(api.other_requests().len(), 1);
     draft.cleaned();
 }
+
+#[test]
+fn late_worker_refusal_stops_draft_before_spawn() {
+    let (draft, api) = (Draft::new(), api());
+    let dir = draft.root.path();
+    common::quota::refuse_during_admit(
+        &api,
+        &dir.join("state/cm/demo"),
+        &dir.join("settings.toml"),
+        "Retry",
+    );
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    let err = text(&out).1;
+    assert!(err.contains("codex refused during setup"), "{err}");
+    assert!(!out.status.success());
+    assert!(!dir.join("checkout").exists());
+    assert_eq!(api.other_requests().len(), 1);
+    draft.cleaned();
+}

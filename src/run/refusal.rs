@@ -120,10 +120,70 @@ pub(super) fn folder(root: &Path, kind: &str, settings: &Path) -> Result<PathBuf
     Ok(root.join(kind).join(crate::git::sha256(key.as_bytes())))
 }
 
+/// Only the loop consumes command notices, marks records ended and saves login
+/// changes. Standalone commands read the same evidence without racing those writes.
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub(super) signed_out: BTreeSet<String>,
+    pub(super) latest: BTreeMap<String, SystemTime>,
+}
+
+impl Snapshot {
+    pub(super) fn read(dir: &Path) -> Result<Self, Error> {
+        let mut snapshot = Self::default();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snapshot),
+            Err(e) => return Err(Error::io(dir, e)),
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| Error::io(dir, e))?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some((_, record)) = setup::read::<Record>(&path)? else {
+                continue;
+            };
+            match record.hold {
+                Hold::SignedOut => {
+                    snapshot.signed_out.insert(record.account);
+                }
+                Hold::Ended => {}
+                Hold::Clean if old_enough(record.at) => {}
+                _ => snapshot.refused(record.account, record.at),
+            }
+        }
+        // The loop saves the sign-out before marking the record ended.
+        if let Some((_, saved)) = setup::read::<Logins>(&dir.join("logins"))? {
+            snapshot.signed_out.extend(saved.missing());
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) fn refused(&mut self, account: String, at: SystemTime) {
+        let latest = self.latest.entry(account).or_insert(at);
+        *latest = (*latest).max(at);
+    }
+}
+
+fn old_enough(at: SystemTime) -> bool {
+    at.elapsed().is_ok_and(|age| age >= RETRY)
+}
+
+impl Logins {
+    fn clean_since(&self, name: &str, at: SystemTime) -> bool {
+        self.clean.get(name).is_some_and(|taken| *taken > at)
+    }
+
+    pub(super) fn report(&self, name: &str, at: SystemTime) -> bool {
+        !old_enough(at) || !self.clean_since(name, at)
+    }
+}
+
 pub(super) struct Refusals {
     pub(super) logins: Logins,
-    dir: PathBuf,
-    latest: BTreeMap<String, SystemTime>,
+    pub(super) dir: PathBuf,
+    pub(super) latest: BTreeMap<String, SystemTime>,
     ended: BTreeSet<PathBuf>,
 }
 
@@ -143,10 +203,12 @@ impl Refusals {
     // individual refusals, so one arriving during a probe still wins at start.
     pub(super) fn begin_pass(&mut self) -> Result<(), Error> {
         let samples = std::mem::take(&mut self.logins.samples);
+        let clean = std::mem::take(&mut self.logins.clean);
         self.logins = setup::read(&self.dir.join("logins"))?
             .map(|(_, saved)| saved)
             .unwrap_or_default();
         self.logins.samples = samples;
+        self.logins.clean = clean;
         self.refresh()
     }
 
@@ -165,10 +227,6 @@ impl Refusals {
         })
     }
 
-    pub(super) fn latest(&self, account: &str) -> Option<SystemTime> {
-        self.latest.get(account).copied()
-    }
-
     /// Keep a later clean observation across restarts, including one made
     /// before the thirty minutes are up. A newer refusal starts over.
     pub(super) fn refresh(&mut self) -> Result<(), Error> {
@@ -176,7 +234,6 @@ impl Refusals {
         self.logins.save(&logins)?;
 
         let mut active = BTreeMap::new();
-        let now = SystemTime::now();
         let io = |error| Error::io(&self.dir, error);
         for entry in fs::read_dir(&self.dir).map_err(io)? {
             let path = entry.map_err(io)?.path();
@@ -202,21 +259,12 @@ impl Refusals {
                     continue;
                 }
                 _ => {
-                    let clean = self
-                        .logins
-                        .samples
-                        .get(&record.account)
-                        .is_some_and(|sample| {
-                            sample.taken > record.at
-                                && sample.reading.windows.iter().all(|w| w.used_percent < 100.)
-                        });
+                    let clean = self.logins.clean_since(&record.account, record.at);
                     if clean && !matches!(record.hold, Hold::Clean) {
                         record.hold = Hold::Clean;
                         setup::write(&path, &record)?;
                     }
-                    if !matches!(record.hold, Hold::Clean)
-                        || !now.duration_since(record.at).is_ok_and(|age| age >= RETRY)
-                    {
+                    if !matches!(record.hold, Hold::Clean) || !old_enough(record.at) {
                         let at = active.entry(record.account).or_insert(record.at);
                         *at = (*at).max(record.at);
                         continue;

@@ -54,6 +54,7 @@ struct Judge {
     lane: Id,
     command: Line,
     provider: Provider,
+    settings: PathBuf,
 }
 
 struct Attempt {
@@ -229,6 +230,7 @@ impl CheckDraft {
             lane,
             command,
             provider,
+            settings: self.settings,
         };
         worktree::lay_out_packet(dir, CardKind::Preflight, &made.packet)?;
         // Let the supervisor stop and reap the judge before removing its checkout.
@@ -296,12 +298,14 @@ impl Judge {
             lane,
             command,
             provider,
+            settings,
         } = self;
         let gate = tokio::runtime::Handle::current().block_on(admission::worker(
             epoch,
             &lane,
             provider,
             None,
+            &settings,
             &mut super::Logins::default(),
         ))?;
         if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {

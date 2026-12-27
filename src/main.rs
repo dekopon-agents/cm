@@ -242,7 +242,8 @@ cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Check runner settings for retired keys. Order and reserves live in the API.
+        /// Include local refusals for this loop and check its settings for retired keys.
+        /// Defaults to the configured settings path for refusals. Order and reserves live in the API.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },

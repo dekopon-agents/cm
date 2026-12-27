@@ -3097,8 +3097,8 @@ async fn one(
                 {
                     if loop_worker && let Some(watch) = &worker.refusal {
                         watch.refused(&refusal, run.used_tokens);
-                    } else if matches!(refusal, harness::Refusal::SignedOut) {
-                        history.get_mut().worker_signed_out(account);
+                    } else {
+                        history.get_mut().worker_refused(account, &refusal);
                     }
                     (!run.used_tokens).then_some(refusal)
                 } else {

@@ -4,7 +4,7 @@
 mod adjudicate;
 mod admission;
 pub(super) use admission::Provider;
-use admission::{Decision, Permission};
+use admission::{Decision, Permission, Stop};
 mod check;
 mod cleanup;
 mod ended;
@@ -292,6 +292,7 @@ pub(super) async fn run(
             idle: &mut idle,
             stepped_over: &mut stepped_over,
             account_holds: BTreeSet::new(),
+            stopped: BTreeMap::new(),
             named_blocks: BTreeMap::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
@@ -513,6 +514,7 @@ pub(super) struct Pass<'a> {
     idle: &'a mut Idle,
     stepped_over: &'a mut step_over::SteppedOver,
     account_holds: BTreeSet<String>,
+    stopped: BTreeMap<Provider, Stop>,
     named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
@@ -1096,7 +1098,14 @@ impl<'p> Pass<'p> {
         };
         let mut landing =
             step_over::Landing::new(epoch, config, board, &events.entries, demand.received);
+        let mut full = Vec::new();
         'lanes: for mut plan in planned {
+            if plan.row.capacity_left == Some(0) {
+                if let Ready::Model(model) = plan.ready {
+                    full.push((&plan.row.lane, model.engines));
+                }
+                continue;
+            }
             let lane = plan.row.lane.as_str();
             let ready = &plan.ready;
             for &card in &plan.cards {
@@ -1147,21 +1156,25 @@ impl<'p> Pass<'p> {
                             return in_flight;
                         }
                         match self.pick(epoch, engine.provider).await {
-                            Some(Decision::Start(start)) => {
+                            Ok(start) => {
                                 grant = start;
                                 (Worker::Model(model, engine, &grant.login), Some(&grant))
                             }
-                            decision => {
+                            Err(stop) => {
                                 self.account_holds.insert(lane.to_owned());
-                                if let Some(Decision::Hold { detail, ceiling }) = decision {
-                                    if ceiling && !plan.unknown_target {
-                                        self.block_cards(
-                                            lane,
-                                            std::iter::once(card),
-                                            format!("held by {detail}"),
-                                        );
+                                let blocker = match stop {
+                                    Stop::Held { detail, ceiling } => {
+                                        let reason = ceiling.then(|| format!("held by {detail}"));
+                                        self.notices.accounts_hold(lane, detail);
+                                        reason
                                     }
-                                    self.notices.accounts_hold(lane, detail);
+                                    Stop::Missing(why) => Some(why),
+                                    Stop::Unavailable => None,
+                                };
+                                if !plan.unknown_target
+                                    && let Some(reason) = blocker
+                                {
+                                    self.block_cards(lane, std::iter::once(card), reason);
                                 }
                                 continue;
                             }
@@ -1199,6 +1212,7 @@ impl<'p> Pass<'p> {
                         if let Some(permission) = &permission
                             && let Err(error) = permission.current(self.refusals)
                         {
+                            self.account_holds.insert(lane.to_owned());
                             tracing::info!(lane, card, "cm run: {error}");
                             return None;
                         }
@@ -1252,6 +1266,16 @@ impl<'p> Pass<'p> {
                         );
                     }
                 }
+            }
+        }
+        // A lane without capacity made no request. A hold observed elsewhere
+        // still explains its wait if it covers every one of its engines.
+        for (lane, engines) in full {
+            if engines
+                .iter()
+                .all(|engine| self.stopped.contains_key(&engine.provider))
+            {
+                self.account_holds.insert(lane.clone());
             }
         }
         in_flight
@@ -1902,10 +1926,12 @@ impl Login {
 pub(crate) async fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
     settings.map(read_settings).transpose()?;
+    let settings = settings.map_or_else(|| ctx.config()?.settings(), |p| Ok(p.to_owned()))?;
     let decision = admission::standalone(
         ctx.epoch()?,
         account.provider(),
         Some(name),
+        &settings,
         &mut Logins::default(),
     )
     .await?;
@@ -1918,10 +1944,10 @@ pub(crate) async fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Res
             });
         }
         Decision::Start(permission) => {
-            if permission.expired() {
+            if let Some(why) = permission.standalone_hold()? {
                 return Err(Error::UsageHeld {
                     account: name.to_owned(),
-                    reason: "quota permission expired. Retry for a new decision".into(),
+                    reason: format!("{why}. Retry for a new decision"),
                 });
             }
             permission.reason
@@ -1941,8 +1967,21 @@ pub(crate) struct ReviewPlan {
 }
 
 impl ReviewPlan {
-    pub(crate) async fn admit(&self, epoch: &Id, lane: &Id) -> Result<Permission, Error> {
-        admission::worker(epoch, lane, self.provider, None, &mut Logins::default()).await
+    pub(crate) async fn admit(
+        &self,
+        epoch: &Id,
+        lane: &Id,
+        settings: &Path,
+    ) -> Result<Permission, Error> {
+        admission::worker(
+            epoch,
+            lane,
+            self.provider,
+            None,
+            settings,
+            &mut Logins::default(),
+        )
+        .await
     }
 }
 
@@ -2020,7 +2059,8 @@ enum ManualStart {
     Metered {
         provider: Provider,
         only: Option<Login>,
-        picked: OnceCell<Permission>,
+        settings: PathBuf,
+        picked: OnceCell<Box<Permission>>,
     },
 }
 
@@ -2105,6 +2145,10 @@ impl WorkerPlan {
         self.start = ManualStart::Metered {
             provider: login.account().provider(),
             only: Some(login),
+            settings: settings.map_or_else(
+                || crate::config::Config::read()?.settings(),
+                |p| Ok(p.to_owned()),
+            )?,
             picked: OnceCell::new(),
         };
         Ok(())
@@ -2137,6 +2181,7 @@ impl WorkerPlan {
         let ManualStart::Metered {
             provider,
             only,
+            settings,
             picked,
         } = &self.start
         else {
@@ -2144,8 +2189,8 @@ impl WorkerPlan {
         };
         let name = only.as_ref().map(|l| l.account().to_string());
         let permission =
-            admission::worker(epoch, lane, *provider, name.as_deref(), history).await?;
-        Ok(Some(picked.get_or_init(|| permission)))
+            admission::worker(epoch, lane, *provider, name.as_deref(), settings, history).await?;
+        Ok(Some(picked.get_or_init(|| Box::new(permission))))
     }
 
     pub(crate) fn switch(&self) -> Option<&str> {
@@ -2219,6 +2264,9 @@ pub(crate) fn manual(
                     ManualStart::Metered {
                         provider: engine.provider,
                         only: None,
+                        settings: settings
+                            .ok_or_else(|| Error::Input("model work needs runner settings".into()))?
+                            .to_owned(),
                         picked: OnceCell::new(),
                     },
                 ),

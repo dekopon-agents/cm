@@ -1367,3 +1367,47 @@ fn a_named_wait_ends_at_the_ceilings_even_for_an_account_its_vendor_refused() {
         ],
     );
 }
+
+#[test]
+fn missing_provider_registration_or_folder_ends_named_work_after_a_transient_failure() {
+    for registered in [false, true] {
+        let rig = Rig::new();
+        rig.configure(&[("review", "claude-print", "claude-model-a", "high")]);
+        let state = rig.basic(vec![lane("review", &["A", "B"], 1, 0)]);
+        let pass = Cell::new(0);
+        let api = serve(move |req| match req.path.as_str() {
+            "/health" => health("0.2.11"),
+            BOARD => {
+                pass.set(pass.get() + 1);
+                if pass.get() > 4 {
+                    return live(json!([]));
+                }
+                live(json!([card("A", "review"), card("B", "review")]))
+            }
+            _ => state.answer(req),
+        });
+        let reads = Cell::new(0);
+        api.on_quota(move |req, _| {
+            assert_eq!(req.method, "GET");
+            let n = reads.replace(reads.get() + 1);
+            if n < 2 {
+                return (503, problem("unavailable", "accounts offline"));
+            }
+            (
+                200,
+                quota::accounts(if registered { &["claude:example"] } else { &[] }),
+            )
+        });
+        let log = text(&named(&rig, &api).finish()).1;
+        assert!(requests(&api, "/starts").is_empty(), "{log}");
+        assert_eq!(requests(&api, BOARD).len(), 4, "{log}");
+        let why = if registered {
+            "no registered Claude login here"
+        } else {
+            "cm quota account add"
+        };
+        for card in ["A", "B"] {
+            logging::has(&log, &[&format!("cm run: {card} "), why]);
+        }
+    }
+}

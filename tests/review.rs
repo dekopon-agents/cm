@@ -104,6 +104,7 @@ cat > "$HOME/packet"
 quoted=$(printf '%s\n' "$RESULT" | sed 's/[\\"]/\\&/g' | awk '{printf "%s%s", s, $0; s="\\n"}')
 case "${LATE:-}" in
     result|receipt) echo existing > "$HOME/out/$LATE.json" ;;
+    spend) mkdir "$HOME/cm/spend.jsonl" ;;
     git) mv .git .git-away ;;
     output) mv "$HOME/out" "$HOME/moved"; echo occupied > "$HOME/out" ;;
 esac
@@ -591,11 +592,8 @@ fn completed_reviews_survive_spend_git_and_result_errors() {
     ] {
         let r = Review::new();
         let root = r.home.path();
-        let mut cmd = r.command("out");
-        if failure == "spend" {
-            cmd.env("XDG_STATE_HOME", root.join("brief"));
-        }
-        let out = cmd
+        let out = r
+            .command("out")
             .args(["--pull", "7", "--lane", lane])
             .env("RESULT", fix.to_string())
             .env("LATE", failure)
@@ -605,6 +603,9 @@ fn completed_reviews_survive_spend_git_and_result_errors() {
         assert!(!out.status.success() && stdout.is_empty(), "{stderr}");
         assert!(!root.join("out/receipt.json").exists());
         assert!(!std::path::Path::new(r.read("dirs").trim()).exists());
+        if failure == "spend" {
+            assert!(stderr.contains("spend.jsonl"), "{stderr}");
+        }
         if failure == "result" {
             assert_eq!(r.read("out/result.json"), "existing\n");
         }
@@ -971,4 +972,25 @@ fn signed_out_review_stops_after_checkout_before_spawn() {
     );
     assert!(r.home.path().join("checked-after-clone").exists());
     common::quota::assert_scope(&admissions[0], "read");
+}
+
+#[test]
+fn late_worker_sign_out_stops_review_before_spawn() {
+    let r = Review::new();
+    let root = r.home.path();
+    common::quota::refuse_during_admit(
+        &r.api,
+        &root.join("cm/example"),
+        &root.join("cm/settings.toml"),
+        "SignedOut",
+    );
+    let out = r
+        .command("held")
+        .args(["--pull", "7", "--lane", "review-gpt"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(err.contains("codex signed out during setup"), "{err}");
+    assert!(!out.status.success());
+    assert!(!root.join("dirs").exists());
 }

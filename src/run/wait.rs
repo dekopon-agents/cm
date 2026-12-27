@@ -81,7 +81,7 @@ pub(super) struct Notices {
     /// The epoch's state directory, for the lock on the status file.
     dir: PathBuf,
     lanes: BTreeMap<String, Reason>,
-    failed: BTreeSet<Read>,
+    failed: BTreeMap<Read, String>,
     unread: BTreeMap<String, Window>,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
@@ -122,7 +122,7 @@ impl Notices {
             unread: BTreeMap::new(),
             spend_limit: None,
             lanes: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             adjudication: None,
         })
     }
@@ -175,7 +175,15 @@ impl Notices {
                 }
                 self.failed.remove(&read);
             }
-            Err(error) if self.failed.insert(read) => {
+            Err(error) => {
+                let detail = one_line(error);
+                // Registration, local folders and the API itself can fail in
+                // succession. Each calls for a different remedy.
+                if let Some(previous) = self.failed.insert(read, detail.clone())
+                    && (!matches!(read, Read::Admit(_)) || previous == detail)
+                {
+                    return;
+                }
                 let name = match read {
                     Read::Demand => "demand",
                     Read::Events => "events",
@@ -190,12 +198,8 @@ impl Notices {
                     Read::Accounts | Read::Admit(_) => "owner note: ",
                     _ => "",
                 };
-                tracing::info!(
-                    "cm run: {prefix}{name}: {}. Skipping starts",
-                    one_line(error)
-                );
+                tracing::info!("cm run: {prefix}{name}: {detail}. Skipping starts");
             }
-            Err(_) => {}
         }
     }
 
@@ -229,7 +233,7 @@ impl Notices {
     }
 
     pub(super) fn spend_held(&self) -> bool {
-        self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
+        self.status.held_since_reset.is_some() || self.failed.contains_key(&Read::Spend)
     }
 
     pub(super) fn sign_outs(&mut self, accounts: Vec<String>) {

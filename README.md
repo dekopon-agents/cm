@@ -468,9 +468,9 @@ verdict, a bug card's result or an ask in between starts that count again. What 
 `cm work` before its claim, such as an account at its reserve, ends the run with the same error,
 and so does a report kept unsent.
 
-The API refuses a claim on a paused lane as it does one on an empty lane. With the epoch's `read`
-token cm reads the board and says which it is. Without one it says the lane may be empty, waiting
-or paused, and still exits 0.
+Model admission needs the epoch's `read` token before the first claim. The API refuses a claim
+on a paused lane as it does on an empty one. cm uses the same token to check the board. If that
+read fails, cm says the lane may be empty, waiting or paused and exits 0.
 
 A start that finds nothing never pauses the lane: [the runner](#runner) counts only its own.
 
@@ -582,9 +582,10 @@ standing loop's `holding starts` line and the refusal of a second motorcade quot
 The run follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
-the spend limit or either account ceiling, once every account the lane lists is at one. It
-waits for running workers, pending starts, lane capacity, hourly ceilings and unreadable
-gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
+the spend limit or missing logins. A provider needs at least one registered account with a
+local login folder. A named run also ends if the API holds every available login at a five-hour
+or weekly ceiling. It waits for running workers, pending starts, lane capacity, hourly ceilings,
+temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate's
 repository has no merge queue and takes no direct commits, the named run asks for a merge by
 hand once the checks pass, as the loop does. SIGTERM drains it as it does a loop, and it logs
@@ -902,8 +903,10 @@ the warning is due and tries again daily if the end is unknown.
 Use `cm usage codex` or `cm usage claude:example` to ask whether that account can
 start one more job. The command needs an epoch and its read token. It prints the API's
 reason and exits non-zero if held. The answer reserves nothing. `--settings` checks the
-file for obsolete settings. `cm work`, `cm review` and `cm card check` use the same
-admission route with read. Draft checks still use plan for planning and delivery.
+file for obsolete settings and selects the loop whose local refusals to include. By default
+cm looks for refusals for the configured settings path. `cm work`, `cm review` and
+`cm card check` use the same admission route with read and check again for new refusals
+and sign-outs just before dispatch. Draft checks still use plan for planning and delivery.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
@@ -933,6 +936,7 @@ unless the loop is holding all starts for spend.
 A worker or adjudicator can report a vendor refusal even after the loop renews itself.
 The loop sends the latest usage refusal for that login for at least 30 minutes and until
 a later local reading has every window below 100%. It keeps that evidence across restarts.
+`cm work --until-dry` also reports its own refusals between cards for the life of the command.
 A refusal before any token use costs no attempt.
 
 ### Migrating runner settings

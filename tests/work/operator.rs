@@ -3758,3 +3758,26 @@ printf '{"verdict":"fix","findings":[{"row":"new","text":"missing file"}],"block
         );
     }
 }
+
+#[test]
+fn late_worker_refusal_stops_the_first_start_or_recorded_claim() {
+    for args in [&[][..], &["--launch", "recorded"]] {
+        let op = Operator::new(false, FILES);
+        let api = work_api(op.claim());
+        quota::refuse_during_admit(
+            &api,
+            &op.tokens.join("state/cm/demo"),
+            &op.path("config/cm/settings.toml"),
+            "Retry",
+        );
+        let out = op.work(&api).args(args).output().unwrap();
+        let err = text(&out).1;
+        assert!(
+            err.contains("codex refused during setup"),
+            "{args:?}: {err}"
+        );
+        assert!(!out.status.success());
+        assert_eq!(api.admissions().len(), 1);
+        assert!(api.other_requests().is_empty());
+    }
+}

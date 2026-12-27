@@ -524,7 +524,8 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
     worktree::lay_out_packet(dir, CardKind::Review, &packet)?;
 
     uninterrupted(cancel)?;
-    let gate = tokio::runtime::Handle::current().block_on(plan.admit(epoch, &args.lane))?;
+    let gate =
+        tokio::runtime::Handle::current().block_on(plan.admit(epoch, &args.lane, &settings))?;
     let account = gate.account();
     eprintln!("cm review: {account} may start ({})", gate.reason());
     let id = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;

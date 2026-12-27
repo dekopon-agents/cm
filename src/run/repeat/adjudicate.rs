@@ -22,7 +22,7 @@ use std::time::Duration;
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{
-    Config, Decision, Folders, Pass, Permission, Provider, Refusals, Watch, detach, note,
+    Config, Folders, Pass, Permission, Provider, Refusals, Stop, Watch, detach, note,
     worker_command,
 };
 use crate::Ctx;
@@ -451,12 +451,12 @@ impl<'p> Pass<'p> {
                 break;
             }
             let permission = match self.pick(epoch, duty.provider).await {
-                Some(Decision::Start(grant)) => grant,
-                Some(Decision::Hold { detail, .. }) => {
+                Ok(grant) => grant,
+                Err(Stop::Held { detail, .. }) => {
                     hold = Some(detail);
                     break;
                 }
-                None => break,
+                Err(Stop::Missing(_) | Stop::Unavailable) => break,
             };
             if self.spend_held().await || self.halted().await {
                 return;

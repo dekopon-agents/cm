@@ -1,4 +1,6 @@
 //! Only observations are reusable. Every launch needs its own API answer.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::{Account, Login, Logins, Pass, Probe, Refusals, gauge};
@@ -10,6 +12,7 @@ use crate::error::Error;
 use crate::id::Id;
 use crate::plan::{call, with};
 use crate::run::login::{Sample, hostname};
+use crate::run::refusal::{Snapshot, folder};
 use crate::run::wait::{Notices, Read};
 use crate::tokens;
 
@@ -70,14 +73,14 @@ impl Provider {
                 Self::Codex => "codex",
                 Self::Claude => "claude:example",
             });
-            return Err(Error::Input(format!(
+            return Err(Error::MissingQuotaLogin(format!(
                 "no registered account. Run cm quota account add {} --provider {} --reason 'register login'",
                 crate::work::shell_word(example),
                 self.name()
             )));
         }
         if local.is_empty() {
-            return Err(Error::Input("no registered Claude login here. Check cm quota account list and ~/.claude-<profile>".into()));
+            return Err(Error::MissingQuotaLogin("no registered Claude login here. Check cm quota account list and ~/.claude-<profile>".into()));
         }
         Ok(local)
     }
@@ -115,11 +118,12 @@ async fn observe(
         if history.signed_out(&name) {
             continue;
         }
-        let cached = history.samples.get(&name).is_some_and(|s| {
-            s.taken
-                .elapsed()
-                .is_ok_and(|age| age < Duration::from_secs(300))
-        });
+        let cached = history.unread.contains(&name)
+            || history.samples.get(&name).is_some_and(|s| {
+                s.taken
+                    .elapsed()
+                    .is_ok_and(|age| age < Duration::from_secs(300))
+            });
         let login = login.clone();
         tasks.spawn_blocking(move || {
             let dir = login.dir();
@@ -176,10 +180,16 @@ async fn observe(
             match sample {
                 Ok(s) => {
                     tracing::debug!(%account, ?s.reading, "quota gauge read");
+                    if s.reading.windows.iter().all(|w| w.used_percent < 100.) {
+                        history.clean.insert(name.clone(), s.taken);
+                    }
                     history.samples.insert(name, s);
                 }
                 Err(error) => {
                     history.samples.remove(&name);
+                    if notices.is_some() {
+                        history.unread.insert(name);
+                    }
                     tracing::debug!(%account, %error, "gauge unread");
                 }
             }
@@ -193,6 +203,7 @@ pub(crate) struct Permission {
     pub(super) reason: String,
     pub(super) switch: Option<String>,
     refused: Option<SystemTime>,
+    records: PathBuf,
     until: Option<u64>,
 }
 
@@ -200,7 +211,7 @@ impl Permission {
     pub(crate) fn account(&self) -> String {
         self.login.account().to_string()
     }
-    pub(crate) fn dir(&self) -> Option<&std::path::Path> {
+    pub(crate) fn dir(&self) -> Option<&Path> {
         self.login.dir()
     }
     pub(crate) fn reason(&self) -> &str {
@@ -208,38 +219,58 @@ impl Permission {
     }
 
     pub(crate) fn check(&self, lane: &Id) -> Result<(), Error> {
-        if self.expired() {
+        if let Some(reason) = self.standalone_hold()? {
             return Err(Error::WorkerStartHeld {
                 lane: lane.clone(),
-                reason: format!(
-                    "{} quota permission expired. Retry for a new decision",
-                    self.login.account()
-                ),
+                reason: format!("{} {reason}. Retry for a new decision", self.account()),
             });
         }
         Ok(())
     }
 
-    pub(super) fn expired(&self) -> bool {
-        self.until.is_some_and(|end| tokens::now() >= end)
+    pub(super) fn standalone_hold(&self) -> Result<Option<&'static str>, Error> {
+        let name = self.account();
+        let snapshot = Snapshot::read(&self.records)?;
+        Ok(self.changed(
+            snapshot.signed_out.contains(&name),
+            snapshot.latest.get(&name).copied(),
+        ))
+    }
+
+    fn changed(&self, signed_out: bool, latest: Option<SystemTime>) -> Option<&'static str> {
+        if signed_out {
+            Some("signed out during setup")
+        } else if latest > self.refused {
+            Some("refused during setup")
+        } else if self.until.is_some_and(|end| tokens::now() >= end) {
+            Some("quota permission expired during setup")
+        } else {
+            None
+        }
     }
 
     pub(super) fn current(&self, refusals: &mut Refusals) -> Result<(), Error> {
         refusals.refresh()?;
-        let name = self.login.account().to_string();
-        let why = if refusals.logins.signed_out(&name) {
-            "signed out during setup"
-        } else if refusals.latest(&name) > self.refused {
-            "refused during setup"
-        } else if self.expired() {
-            "quota permission expired during setup"
-        } else {
-            return Ok(());
-        };
-        Err(Error::Input(format!(
-            "{name} {why}. Trying again next pass"
-        )))
+        let name = self.account();
+        if let Some(why) = self.changed(
+            refusals.logins.signed_out(&name),
+            refusals.latest.get(&name).copied(),
+        ) {
+            return Err(Error::Input(format!(
+                "{name} {why}. Trying again next pass"
+            )));
+        }
+        Ok(())
     }
+}
+
+/// A hold can defer the rest of this provider's queue until the next pass.
+/// A permission is consumed by one start and never goes into this map.
+#[derive(Clone)]
+pub(super) enum Stop {
+    Missing(String),
+    Held { detail: String, ceiling: bool },
+    Unavailable,
 }
 
 pub(super) enum Decision {
@@ -252,9 +283,10 @@ async fn ask(
     provider: Provider,
     local: Vec<Login>,
     history: &Logins,
-    refusals: Option<&Refusals>,
+    refusals: &BTreeMap<String, SystemTime>,
+    records: &Path,
 ) -> Result<Decision, Error> {
-    let latest = |name: &str| refusals.and_then(|r| r.latest(name));
+    let latest = |name: &str| refusals.get(name).copied();
     let logins = local
         .iter()
         .map(|login| {
@@ -265,14 +297,14 @@ async fn ask(
                 .get(&account)
                 .filter(|_| !signed_out)
                 .map(|sample| sample.reading.clone());
-            let refused_at = latest(&account).map(|at| {
-                at.duration_since(SystemTime::UNIX_EPOCH)
-                    .inspect_err(
-                        |error| tracing::debug!(%account, %error, "refusal predates Unix epoch"),
-                    )
-                    .unwrap_or_default()
-                    .as_secs()
-            });
+            let refused_at = latest(&account)
+                .filter(|at| history.report(&account, *at))
+                .map(|at| {
+                    at.duration_since(SystemTime::UNIX_EPOCH)
+                        .inspect_err(|error| tracing::debug!(%account, %error, "refusal predates Unix epoch"))
+                        .unwrap_or_default()
+                        .as_secs()
+                });
             QuotaLogin {
                 account,
                 signed_out,
@@ -340,6 +372,7 @@ async fn ask(
         reason: candidate.reason.clone(),
         switch,
         refused: latest(name),
+        records: records.to_path_buf(),
         until: answer.until,
     }))
 }
@@ -348,6 +381,7 @@ pub(super) async fn standalone(
     epoch: &Id,
     provider: Provider,
     only: Option<&str>,
+    settings: &Path,
     history: &mut Logins,
 ) -> Result<Decision, Error> {
     let registered = accounts(epoch)
@@ -361,7 +395,18 @@ pub(super) async fn standalone(
         }
     }
     observe(&local, history, None, None).await?;
-    ask(epoch, provider, local, history, None)
+    let dir = folder(&crate::setup::state_dir(epoch)?, "refusals", settings)?;
+    let mut snapshot = Snapshot::read(&dir)?;
+    for login in &local {
+        let name = login.account().to_string();
+        if snapshot.signed_out.contains(&name) {
+            history.worker_signed_out(&name);
+        }
+        if let Some(at) = history.usage.get(&name) {
+            snapshot.refused(name, *at);
+        }
+    }
+    ask(epoch, provider, local, history, &snapshot.latest, &dir)
         .await
         .map_err(|e| Error::Input(format!("quota admit: {e}")))
 }
@@ -371,9 +416,10 @@ pub(super) async fn worker(
     lane: &Id,
     provider: Provider,
     only: Option<&str>,
+    settings: &Path,
     history: &mut Logins,
 ) -> Result<Permission, Error> {
-    let reason = match standalone(epoch, provider, only, history).await {
+    let reason = match standalone(epoch, provider, only, settings, history).await {
         Ok(Decision::Start(permission)) => return Ok(permission),
         Ok(Decision::Hold { detail, .. }) => detail,
         Err(error) => error.to_string(),
@@ -385,7 +431,30 @@ pub(super) async fn worker(
 }
 
 impl Pass<'_> {
-    pub(super) async fn pick(&mut self, epoch: &Id, provider: Provider) -> Option<Decision> {
+    pub(super) async fn pick(
+        &mut self,
+        epoch: &Id,
+        provider: Provider,
+    ) -> Result<Permission, Stop> {
+        if let Some(stop) = self.stopped.get(&provider) {
+            return Err(stop.clone());
+        }
+        let stop = match self.try_pick(epoch, provider).await {
+            Some(Ok(Decision::Start(grant))) => return Ok(grant),
+            Some(Ok(Decision::Hold { detail, ceiling })) => Stop::Held { detail, ceiling },
+            Some(Err(Error::MissingQuotaLogin(why))) => Stop::Missing(why),
+            // try_pick has already reported the failed read.
+            Some(Err(_)) | None => Stop::Unavailable,
+        };
+        self.stopped.insert(provider, stop.clone());
+        Err(stop)
+    }
+
+    async fn try_pick(
+        &mut self,
+        epoch: &Id,
+        provider: Provider,
+    ) -> Option<Result<Decision, Error>> {
         let registered = self
             .config
             .ok()?
@@ -412,14 +481,15 @@ impl Pass<'_> {
                 provider,
                 local,
                 &self.refusals.logins,
-                Some(self.refusals),
+                &self.refusals.latest,
+                &self.refusals.dir,
             )
             .await
             .map(Some)
         }
         .await;
         self.notices.read(Read::Admit(provider), &result);
-        result.ok().flatten()
+        result.transpose()
     }
 
     pub(super) fn started_on(&mut self, permission: &Permission) {

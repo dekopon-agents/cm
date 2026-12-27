@@ -1,8 +1,9 @@
 //! The vendor alone can confirm a sign-out or clear one. Never print its output,
 //! credential fields, or deserialization errors (which can include field values).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -164,6 +165,14 @@ enum Notice {
 pub(crate) struct Logins {
     #[serde(skip)]
     pub(super) samples: BTreeMap<String, Sample>,
+    // A loop reloads Logins at each pass, dropping this pass's failed probes.
+    #[serde(skip)]
+    pub(super) unread: BTreeSet<String>,
+    // A manual run can work several cards. Its refusals outlive the sample cache.
+    #[serde(skip)]
+    pub(super) usage: BTreeMap<String, SystemTime>,
+    #[serde(skip)]
+    pub(super) clean: BTreeMap<String, SystemTime>,
     notices: BTreeMap<String, Notice>,
     last_claude: Option<String>,
     #[serde(skip)]
@@ -286,6 +295,15 @@ impl Logins {
         if before != Some(&next) {
             self.notices.insert(key, next);
             self.changed = true;
+        }
+    }
+
+    pub(crate) fn worker_refused(&mut self, name: &str, refusal: &crate::harness::Refusal) {
+        match refusal {
+            crate::harness::Refusal::SignedOut => self.worker_signed_out(name),
+            crate::harness::Refusal::Usage(_) => {
+                self.usage.insert(name.to_owned(), SystemTime::now());
+            }
         }
     }
 

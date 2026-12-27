@@ -819,7 +819,7 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
 }
 
 #[test]
-fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
+fn a_worker_refusal_holds_adjudication_and_manual_usage() {
     let rig = Rig::new();
     let more = [PRICES, PRICE, &rig.lane_settings("build", "")].concat();
     rig.adjudicating_with("", r#"["harness"]"#, &more);
@@ -843,7 +843,9 @@ fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
         .args(["usage", "codex", "--settings", "settings.toml"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("the vendor refused: usage limit"));
+    assert!(api.admissions().last().unwrap().json()["logins"][0]["refused_at"].is_number());
     let start = requests(&api, "/starts")[0].json();
     refusals::age(&rig, start["launch"].as_str().unwrap(), 1800);
     let runner = rig.run(&api, "60");
