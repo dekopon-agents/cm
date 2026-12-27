@@ -786,6 +786,31 @@ kill -KILL "$$""#;
     assert_eq!(sent[0].json()["usage"]["output_tokens"], 2);
 }
 
+#[test]
+fn a_failed_command_names_the_agent_that_held_the_card() {
+    for (kind, lane, agent) in [
+        ("work", "build", "builder"),
+        ("work", "study", "researcher"),
+        ("work", "eval", "researcher"),
+        ("preflight", "screen", "reader"),
+        ("review", "audit", "reader"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), lane, FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |_, _| None);
+        let out = run((&api.url, &tokens), &work, lane, &[], "exit 1", &[], None);
+        assert!(out.status.success(), "{lane}: {:?}", text(&out));
+        let sent = results(&api);
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.contains(&format!(
+                "the {agent}'s command failed: exit status: 1, and the {agent} left no result"
+            )),
+            "{lane}: {reason}"
+        );
+    }
+}
+
 /// A missing or invalid result gives the claim back with the command's exit and the result's
 /// problem. An earlier attempt's result has already been cleared.
 #[test]
@@ -946,7 +971,7 @@ fn a_command_that_outlives_its_lease_is_killed_with_all_it_started() {
     let (sent, stderr) = run_to_cutoff(&work, &tokens, &base, worker, None);
     assert_eq!(attempts(&tokens.join("state"))[0]["outcome"], "cutoff");
     assert!(
-        stderr.contains(": ended 2 processes the worker left running: "),
+        stderr.contains(": ended 2 processes the agent left running: "),
         "{stderr}"
     );
     assert!(sent.path.ends_with("/release"));

@@ -89,7 +89,7 @@ fn interval(every: u64) -> Duration {
 /// Whether anything this loop started is still running. Between passes only, as it reaps.
 fn working() -> bool {
     spawn::reap_detached().unwrap_or_else(|cause| {
-        tracing::warn!("cm run: reaping workers: {cause}");
+        tracing::warn!("cm run: reaping agents: {cause}");
         true
     })
 }
@@ -479,7 +479,7 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
     tokens::renew(&key, epoch, 6 * 3600)?;
     let dir = tokens::folder(epoch)?;
     // A person row takes precedence even if it follows a model or script with the same ID.
-    let mut excluded = BTreeSet::from(["owner", "mac", "admin"].map(String::from));
+    let mut excluded = BTreeSet::from([crate::lanes::DISPUTES, "mac", "admin"].map(String::from));
     for row in rows {
         if let types::LaneRow::PersonLane(row) = row {
             excluded.insert(row.lane.name.to_ascii_lowercase());
@@ -1447,7 +1447,7 @@ impl Settings {
                 folders,
             ),
             (
-                "cm keeps the adjudicator's logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines",
+                "cm keeps adjudication logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines",
                 duty,
             ),
             (
@@ -2593,7 +2593,7 @@ fn detach(
         harness = kit.map(|kit| kit.harness.as_str()),
         model = kit.map(|kit| kit.model.as_str()),
         effort = kit.map(|kit| kit.effort.as_str()),
-        "worker launched"
+        "agent launched"
     );
     Ok(())
 }
@@ -2929,7 +2929,7 @@ mod settings_tests {
             "[lanes.build]\norigin = 'https://secret@example.invalid/r'\nworktrees = 5\nlogs = ''\nprofile = 98765\n[lanes.ship]\ncheckout = '/w'\nlogs = 'l'\n[adjudicate]\nlogs = []\nsessions = 's'\n[adjudicate.epochs.demo]\nharness = 'h'\nmodel = 'm'\neffort = 'e'\nprofile = 'p'",
             "cm clones a repository from the address its name makes, so a lane has no `origin` or `checkout`. Delete these lines: `origin` under [lanes.build], `checkout` under [lanes.ship]. \
              cm keeps a lane's clones in trees.noindex/<lane> and its logs in logs/<lane>, beside the settings file. Delete these lines: `worktrees` under [lanes.build], `logs` under [lanes.build], `logs` under [lanes.ship]. \
-             cm keeps the adjudicator's logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines: `logs` under [adjudicate], `sessions` under [adjudicate]. \
+             cm keeps adjudication logs in adjudicate/logs and its sessions in adjudicate/sessions, beside the settings file. Delete these lines: `logs` under [adjudicate], `sessions` under [adjudicate]. \
              The API orders Claude logins provider-wide. Delete these lines: `profile` under [lanes.build], `profile` under [adjudicate.epochs.demo]",
         );
         for (table, key, why) in [

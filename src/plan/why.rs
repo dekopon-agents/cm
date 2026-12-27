@@ -15,7 +15,7 @@ use crate::api::types::{
     StateView, StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
-use crate::lanes::Lanes;
+use crate::lanes::{DISPUTES, Lanes, work_agent};
 use crate::{Ctx, Error};
 
 #[derive(Serialize)]
@@ -461,14 +461,25 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
             Some(Place::Held(HoldView::LastAttemptHold(_))) => {
                 format!("the next claim files a cap bug and skips {card}")
             }
-            Some(Place::Held(HoldView::CappedHold(_))) => format!("wait for the owner on {card}"),
+            Some(Place::Held(HoldView::CappedHold(hold))) => {
+                if hold.counter == api::types::CounterWord::Rounds {
+                    format!("wait for {DISPUTES} on {card}")
+                } else {
+                    format!("wait for a decision on {card}")
+                }
+            }
             _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
             other => {
                 report.demand = Some(DemandRead::read().await);
+                let who = match step.role {
+                    Role::Gate { .. } if same(lane, crate::run::SHIP) => "script",
+                    Role::Preflight { .. } | Role::Gate { .. } => "reader",
+                    Role::Work | Role::Bug { .. } => work_agent(lane),
+                };
                 if matches!(other, Some(Place::Held(HoldView::FullHold(_)))) {
-                    format!("wait for a {lane} worker to free a slot")
+                    format!("wait for a {who} to free a slot on {lane}")
                 } else {
-                    format!("wait for the {lane} worker on {card}")
+                    format!("wait for the {who} on {card} ({lane})")
                 }
             }
         });
@@ -508,7 +519,7 @@ impl Step {
     fn decision(&self) -> Option<&str> {
         match self.queue.as_ref()? {
             Place::Claimable { .. }
-                if same(&self.lane, "owner")
+                if same(&self.lane, DISPUTES)
                     && matches!(self.role, Role::Bug { why } if why != WhyWord::Hand) =>
             {
                 Some(&self.card)

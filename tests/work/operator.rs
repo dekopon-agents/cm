@@ -3419,7 +3419,7 @@ fn an_unnamed_manual_claim_for_another_engine_goes_back_and_a_given_command_runs
     assert_eq!(release.json()["setup"], true);
     assert_eq!(
         release.json()["reason"],
-        "card-1 is to run on claude-print claude-second at high, and this worker was started on \
+        "card-1 is to run on claude-print claude-second at high, and this agent was started on \
          codex-exec test-model at low. It ran nothing. To start card-1 on its own engine, give \
          --card card-1"
     );

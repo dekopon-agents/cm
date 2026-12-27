@@ -2,7 +2,7 @@
 //! says which card it follows, or that it starts a line. Before `cm card create` or `cm child`
 //! registers a card that follows another, the line's refusals since it last shipped or the
 //! owner last answered for it are counted. At two cm registers nothing, and puts one question
-//! to the owner instead: a stop card on the `owner` lane holding the line. For `cm decide
+//! to the owner instead: a stop card on the `disputes` lane holding the line. For `cm decide
 //! replace`, the adjudicator escalates the yield instead of filing.
 
 use std::fmt;
@@ -17,11 +17,12 @@ use crate::api::types::{
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::{Id, same};
+use crate::lanes::DISPUTES;
 use crate::plan::{Header, call, view, with};
 use crate::reason::one_line;
 
 /// The lanes where a card waits for a person.
-const PEOPLE: [&str; 2] = ["owner", "mac"];
+const PEOPLE: [&str; 2] = [DISPUTES, "mac"];
 
 /// The refusals since the line last shipped or was answered that stop it.
 const STOPS_AT: usize = 2;
@@ -94,7 +95,7 @@ struct Counted {
     restart: Restart,
     /// The refusals since the restart.
     refusals: usize,
-    /// The cards on `owner` named like its stop card, filed since the restart and live, newest
+    /// The cards on `disputes` named like its stop card, filed since the restart and live, newest
     /// first.
     live: Vec<Created>,
     /// Every card the epoch's events created.
@@ -203,7 +204,7 @@ async fn count(epoch: &Id, line: LineView, checkout: &mut Checkout) -> Result<Co
     for made in named {
         let seen = call!(read, get_card, epoch.as_str(), &made.card)
             .map_err(|why| untold(epoch, &made.card, &why))?;
-        if !same(&seen.line.lane, "owner") {
+        if !same(&seen.line.lane, DISPUTES) {
             continue;
         }
         match seen.line.state {
@@ -360,7 +361,7 @@ struct Stop {
 
 #[derive(Debug)]
 enum End {
-    /// Filed now, on `owner`.
+    /// Filed now, on `disputes`.
     Filed,
     /// Already waiting for the owner: nothing filed.
     Waiting,
@@ -381,7 +382,7 @@ impl fmt::Display for Stopped {
             "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}."
         )?;
         match end {
-            End::Filed => write!(f, "\nfiled {card} on owner in epoch {epoch}")?,
+            End::Filed => write!(f, "\nfiled {card} on {DISPUTES} in epoch {epoch}")?,
             End::Waiting => write!(f, "\n{card} is already waiting: nothing filed")?,
             End::Unfiled { text, why } => {
                 return write!(
@@ -582,7 +583,7 @@ impl Checkout {
         git::pinned_card(&self.main()?.root, pin, &file, &name)
     }
 
-    /// Whether a card on `owner` named like a line's stop card is one: the file it was
+    /// Whether a card on `disputes` named like a line's stop card is one: the file it was
     /// registered from has the class `owner-question`. Its title is its writer's own.
     fn asks_the_owner(&mut self, epoch: &Id, made: &Created) -> Result<bool, Error> {
         let header = self
@@ -624,7 +625,7 @@ impl Filing {
         Ok(None)
     }
 
-    /// Writes the line's stop card and files it on `owner` with the plan token, its file beside
+    /// Writes the line's stop card and files it on `disputes` with the plan token, its file beside
     /// the newest version's at its current pin. Whatever stops the filing is said, with the
     /// card's text. With the id it was filed as, or would have been.
     async fn file(&mut self) -> (String, End) {
@@ -755,7 +756,7 @@ impl Filing {
     }
 
     /// Puts the stop card's file alone on origin's main at `path`, without moving the
-    /// checkout, and creates the card on `owner`.
+    /// checkout, and creates the card on `disputes`.
     async fn register(&mut self, card: &str, path: &str, text: &str) -> Result<(), Error> {
         let epoch = &self.counted.epoch;
         // Without a plan token, nothing is pushed.
@@ -764,7 +765,7 @@ impl Filing {
         let body = types::CardBody {
             file: git::put_on_main(&self.checkout.main()?.root, path, text)?,
             follows: None,
-            lane: "owner".to_owned(),
+            lane: DISPUTES.to_owned(),
         };
         call!(plan, create_card, epoch.as_str(), id.as_str(), &body)?;
         Ok(())

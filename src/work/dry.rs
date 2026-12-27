@@ -18,7 +18,7 @@ use crate::{Ctx, Out, telemetry};
 #[derive(clap::Args)]
 pub struct DryArgs {
     /// Take one card after another until the lane has none, is full or is paused, then exit 0.
-    /// Each card gets its own launch, clone and worker, and costs what one cm work does.
+    /// Each card gets its own launch, clone and agent, and costs what one cm work does.
     /// Standard output gets one line a card and a last line saying why it ended (with --json,
     /// one object each). The rest goes to standard error. Two claims in a row that are given
     /// back end it with an error, and so does what ends a plain cm work before its claim.

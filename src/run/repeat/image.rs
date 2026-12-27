@@ -592,7 +592,7 @@ impl Refresh {
         };
         // A handoff leaves the previous process's workers to this one.
         if let Err(cause) = spawn::reap_detached() {
-            tracing::warn!("cm run: reaping workers: {cause}");
+            tracing::warn!("cm run: reaping agents: {cause}");
         }
         tracing::info!(
             "cm run: running {refresh}, copied to {}. {}",
@@ -748,12 +748,12 @@ async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
     let mut children = signal(SignalKind::child());
     loop {
         if let Err(cause) = spawn::reap_detached() {
-            tracing::warn!("cm run: reaping workers: {cause}");
+            tracing::warn!("cm run: reaping agents: {cause}");
             return wait.await;
         }
         let children = match &mut children {
             Err(cause) => {
-                tracing::warn!("cm run: listening for worker exits: {cause}");
+                tracing::warn!("cm run: listening for agent exits: {cause}");
                 return wait.await;
             }
             Ok(children) => children,

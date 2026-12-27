@@ -20,7 +20,7 @@ impl Pass<'_> {
     /// became of its claim.
     pub(in crate::run) fn end_leftovers(&self) {
         let launches = leftovers::launches().unwrap_or_else(|error| {
-            tracing::info!("cm run: cannot look for what ended workers left running: {error}");
+            tracing::info!("cm run: cannot look for what ended agents left running: {error}");
             Default::default()
         });
         for launch in launches {
@@ -37,7 +37,7 @@ impl Pass<'_> {
                 Ok(None) => {}
                 Err(error) => tracing::info!(
                     %launch,
-                    "cm run: cannot tell whether the worker of launch {launch} has ended: {error}"
+                    "cm run: cannot tell whether the agent for launch {launch} has ended: {error}"
                 ),
             }
         }
@@ -86,7 +86,7 @@ impl Pass<'_> {
                 Ok(None) => {}
                 Ok(Some(Closed::Sent(route))) => tracing::info!(
                     lane, card, %launch,
-                    "cm run: sent the {route} a worker for {card} saved before it ended"
+                    "cm run: sent the {route} an agent for {card} saved before it ended"
                 ),
                 Ok(Some(Closed::Released(reason))) => {
                     tracing::info!(lane, card, %launch, "cm run: released {card}: {reason}")
@@ -94,7 +94,7 @@ impl Pass<'_> {
                 Err(error) => {
                     tracing::info!(
                         lane, card, %launch,
-                        "cm run: cannot close the claim an ended worker left on {card}: {error}"
+                        "cm run: cannot close the claim an ended agent left on {card}: {error}"
                     );
                     // A silent API must not hold up starts once for each worker.
                     if error.retried() {
@@ -143,7 +143,7 @@ async fn close(
         let log = setup::log_path(&config.folders.logs(lane), launch);
         if !log.try_exists().map_err(|error| Error::io(&log, error))? {
             tracing::debug!(
-                "cm run: another loop started this worker: no {}",
+                "cm run: another loop started this agent: no {}",
                 log.display()
             );
             return Ok(None);

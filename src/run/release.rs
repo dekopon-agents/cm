@@ -114,7 +114,7 @@ pub(super) struct Release {
     /// Which endings the webhook is told of. Left out, every one.
     tell: Option<Tell>,
     /// A folder in a checkout of the card files' repository, on its `main`: an owner card the
-    /// release files is written there, pushed and registered on the `owner` lane.
+    /// release files is written there, pushed and registered on the `disputes` lane.
     owner_cards: Option<PathBuf>,
     /// `[release.<name>.deploy]`: deploys each release once it is ready.
     deploy: Option<deploy::Settings>,
@@ -2832,7 +2832,7 @@ async fn file_owner_card(epoch: &Id, s: &Release, held: &Held) -> Result<Id, Err
 }
 
 /// Writes `text`, headed as the card it is filed as, in `owner_cards` as the owner card
-/// `card`'s file, pushes it to its repository's `main` and creates the card on the `owner`
+/// `card`'s file, pushes it to its repository's `main` and creates the card on the `disputes`
 /// lane.
 async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, Error> {
     let folder = s.owner_cards.as_ref().ok_or_else(|| {
@@ -2849,7 +2849,7 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     let body = types::CardBody {
         file: git::publish(&draft)?,
         follows: None,
-        lane: "owner".to_owned(),
+        lane: crate::lanes::DISPUTES.to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
     Ok(card)

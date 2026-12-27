@@ -509,7 +509,11 @@ fn failed_blocked_invalid_or_editing_runs_are_charged_without_a_receipt() {
     let r = Review::new();
     for (key, value, why) in [
         ("EXIT", "2", "harness ended"),
-        ("EDIT", "true", "changed HEAD or a file Git tracks"),
+        (
+            "EDIT",
+            "true",
+            "the reader changed HEAD or a file Git tracks",
+        ),
         ("RESULT", "{}", "invalid review result"),
         (
             "RESULT",
