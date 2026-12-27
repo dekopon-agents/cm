@@ -37,12 +37,32 @@ const root = { user: "U1", ts: "10.000001", text: "expected", files: [{ id: "F1"
 const bot = { user: "U0", ts: "11.000001", text: "working" };
 const answer = { ...bot, text: "done" };
 
+// Slack assigns fresh IDs on each read. Include nested blocks and attachment tables.
+function withBlockIds(messages) {
+    const read = count("conversations.replies");
+    let index = 0;
+    function visit(value) {
+        if (!value || typeof value !== "object") return;
+        if (value.type) value.block_id ??= `${read}-${index++}`;
+        Object.values(value).forEach(visit);
+    }
+    visit(messages);
+    return messages;
+}
+
 function replies(fields) {
     const n = count("conversations.replies");
     switch (scenario) {
         case "silent":
         case "slow":
         case "expired": return [root];
+        case "ordinary": return [root, { ...answer, blocks: [{ type: "markdown", text: "done" }] }];
+        case "changing_text": return [root, { ...answer, text: `done ${n}` }];
+        case "changing_action": return [root, { ...answer, attachments: [{ blocks: [
+            { type: "actions", block_id: "buttons", elements: [
+                { type: "button", action_id: `click-${n}`, text: { type: "plain_text", text: "Click" } }
+            ] }
+        ] }] }];
         case "attachments":
             return [root, { ...answer, attachments: [{ blocks: [
                 { type: "table", rows: [[
@@ -130,7 +150,7 @@ global.fetch = async (url, options) => {
                 return ok({ messages: [], response_metadata: { next_cursor: "more" } });
             }
             if (scenario === "read_error") return ok({ ok: false, error: marker });
-            return ok({ messages: replies(fields), response_metadata: {
+            return ok({ messages: withBlockIds(replies(fields)), response_metadata: {
                 next_cursor: scenario === "blocks" && !fields.cursor ? "next" : ""
             } });
         default: throw new Error(method);

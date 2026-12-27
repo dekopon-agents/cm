@@ -35,6 +35,12 @@ async request => {
 
         if (action === "replies") {
             stage = "read";
+            // Slack can generate a different block_id on every read of the same block.
+            function removeBlockIds(value) {
+                if (!value || typeof value !== "object") return;
+                delete value.block_id;
+                Object.values(value).forEach(removeBlockIds);
+            }
             const messages = [];
             let cursor = "";
             do {
@@ -42,10 +48,11 @@ async request => {
                 if (!page.ok) return { kind: stage };
                 for (const m of page.messages) {
                     if (m.subtype === "tombstone" || m.subtype === "message_deleted") continue;
+                    const blocks = [...(m.blocks ?? []),
+                        ...(m.attachments ?? []).flatMap(a => a.blocks ?? [])];
+                    removeBlockIds(blocks);
                     messages.push({
-                        ts: m.ts, user: m.user ?? null, text: m.text ?? "",
-                        blocks: [...(m.blocks ?? []),
-                            ...(m.attachments ?? []).flatMap(a => a.blocks ?? [])],
+                        ts: m.ts, user: m.user ?? null, text: m.text ?? "", blocks,
                         edited: m.edited?.ts ?? null,
                         files: (m.files ?? []).map(f => ({ id: f.id ?? null, name: f.name ?? null }))
                     });
