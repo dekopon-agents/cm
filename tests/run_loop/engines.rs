@@ -323,11 +323,11 @@ fn a_claim_for_another_engine_goes_back_as_a_setup_failure() {
         let reason = released[0].json()["reason"].as_str().unwrap().to_owned();
         let expected = match claimed_on {
             Some(_) => {
-                "card is to run on claude-print claude-model-b at low, and this worker was \
+                "card is to run on claude-print claude-model-b at low, and this agent was \
                  started on codex-exec model-a at high. It ran nothing"
             }
             None => {
-                "card is to run on the lane's first engine, and this worker was started on \
+                "card is to run on the lane's first engine, and this agent was started on \
                  claude-print claude-model-b at low. It ran nothing"
             }
         };

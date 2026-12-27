@@ -320,7 +320,7 @@ impl History {
                     super::logging::diagnostic!(
                         lane = MERGE,
                         launch = launch,
-                        "cm run: cannot take a merge worker's line: {error}"
+                        "cm run: cannot take a merge builder's line: {error}"
                     );
                 }
             }
@@ -609,7 +609,7 @@ fn worker_state(log: &Path, lane: &str, launch: &str) -> Worker {
             super::logging::diagnostic!(
                 lane = lane,
                 launch = launch,
-                "cm run: cannot check setup worker: {error}"
+                "cm run: cannot check setup agent: {error}"
             );
             Worker::Unknown
         }

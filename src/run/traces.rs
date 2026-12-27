@@ -97,7 +97,7 @@ impl Traces {
 
 fn say(file: &mut File, error: &Error) {
     if !std::mem::replace(&mut file.said, true) {
-        tracing::info!("cm run: cannot take how a worker's trace exports ended: {error}");
+        tracing::info!("cm run: cannot take how an agent's trace exports ended: {error}");
     }
 }
 

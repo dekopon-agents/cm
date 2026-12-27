@@ -2309,7 +2309,7 @@ fn stays_up(was: Option<&str>, declared: &str) {
     );
     let created = requests(&api, &format!("/v1/epochs/demo/cards/{CARD}"));
     assert_eq!(created.len(), 1, "{log}");
-    assert_eq!(created[0].json()["lane"], "owner");
+    assert_eq!(created[0].json()["lane"], "disputes");
     let file = sh(
         &rig.path("ledger/origin.git"),
         &["show", &format!("main:cards/{CARD}.md")],

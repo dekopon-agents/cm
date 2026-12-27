@@ -201,21 +201,21 @@ it replaced other, whose file was at 2222222222222222222222222222222222222222
 now waiting on both: later
 ```
 
-It is one write or none, so no worker can claim an old card in between. The new card starts again
+It is one write or none, so no agent can claim an old card in between. The new card starts again
 at preflight, even if `cm card check` accepted its draft, and takes the place in line of the
 earliest card it replaces. The old cards keep their files and history, and `cm card show` names
 the other side from either card. Each named card must be waiting, never claimed, with no bug card
 on it, and in the new card's repository. The command needs the plan and read tokens, and one of
 `--follows` and `--new-line` as any create does.
 
-cm reads the named cards before it pushes anything, and stops there if a worker has one. If the
+cm reads the named cards before it pushes anything, and stops there if an agent has one. If the
 API refuses, no card changed, but the new file is on origin's main, and cm prints the commit. Run
 the same command again to register the file as it is, or after a lost reply: the new card is
 registered once.
 
 ## Changing an epoch's lanes
 
-Edit the epoch's lane table or a template, rule or skill it names, and look at what its workers
+Edit the epoch's lane table or a template, rule or skill it names, and look at what its agents
 would be handed before you publish it:
 
 ```sh
@@ -318,9 +318,13 @@ to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
 marks the next stage. Missing or conflicting plans leave later stages unknown.
 A merge's later gates aren't worked out here.
 
+A builder does a work card. A reader handles preflight, review or adjudication.
+On `study` and `eval`, a researcher does the work. When a card waits for an agent,
+`cm why` names the role and the lane.
+
 A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
 over waiting. The preview requires planned work the card can pass. When waiting
-for a worker, cm tries `/health` once for the age of the last demand read.
+for an agent, cm tries `/health` once for the age of the last demand read.
 Even a manual `cm demand` updates that age. Only the operator can tell you
 whether the loop is stopped. JSON reports `demand` as `{"seconds_ago":300}`,
 `"never"` or `"unavailable"`, and `null` when no lookup was needed.
@@ -403,7 +407,7 @@ cm work --lane build --until-dry --cards 3 --for 2h
 ```
 
 `--until-dry` does what `cm work` does, one card after another. Each card gets its own launch,
-clone and worker, and cm reads the lane table, the settings and the account's windows again for
+clone and agent, and cm reads the lane table, the settings and the account's windows again for
 each. The clones stay, as `cm work` leaves them. It exits 0 when the lane has nothing to claim, is full or is paused. With `--cards N` it
 also ends after N cards, and with `--for` once that long has passed when it would start another
 card. It never cuts off a card under way. It takes no `--launch`, `--card`, `--worktree`,
@@ -411,11 +415,11 @@ card. It never cuts off a card under way. It takes no `--launch`, `--card`, `--w
 
 Standard output gets one line a card as it ends, with what it reported and the whole minutes it
 took, then one line saying why the run ended. With `--json` each is one object. Everything else,
-the worker's own output included, goes to standard error.
+the agent's own output included, goes to standard error.
 
 ```
 card-1: submission, 24 min
-card-2: given back, 3 min: the worker's command failed: exit status: 1, and the worker left no result in .cm/result.json: No such file or directory (os error 2)
+card-2: given back, 3 min: the builder's command failed: exit status: 1, and the builder left no result in .cm/result.json: No such file or directory (os error 2)
 card-3: ask, 11 min
 build is empty: no card on it can be claimed now
 ```
@@ -453,7 +457,7 @@ cm clones the repository from the same address the runner uses. Pull requests ne
 `gh` to read the base and head commits.
 
 The reviewer runs in a temporary detached clone with its harness line as a lane's reviewer
-has it, [permissions](#what-workers-may-do) included, so it can build and test there. cm sets
+has it, [permissions](#what-agents-may-do) included, so it can build and test there. cm sets
 only where the result goes. `codex exec` gets `--output-last-message`, `--output-schema` and
 `--json`, in place of its own, also behind a program that passes them on, such as `env codex exec`.
 A script that writes the command itself gets no option: cm reads the answer from `.cm/result.json`
@@ -503,10 +507,10 @@ identity error.
 copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Three starts in a row on a lane that make no claim within ten minutes pause it with a fault. Only
-starts the loop recorded, with the `run` token, count. A worker that records its own start with
+starts the loop recorded, with the `run` token, count. An agent that records its own start with
 the lane's work token, as `cm work` does without `--launch`, may just have found the lane empty or
-full, so its starts neither count nor break the row. A lane served only by such workers is
-therefore never paused for workers that die before they claim.
+full, so its starts neither count nor break the row. A lane served only by such agents is
+therefore never paused for agents that die before they claim.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --key <file>`. A pass starts every 60 seconds unless you give
@@ -517,15 +521,15 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 `StandardErrorPath` at the same absolute path to `loop.log`.
 
 To stop a loop for the night or for maintenance, send its process SIGTERM. It logs `cm run:
-draining` once and starts nothing more: no worker, ship, merge or adjudicator, no release or
+draining` once and starts nothing more: no agent, ship or merge, no release or
 deploy, and no move to a newer cm. It keeps passing while work it started still runs, renewing
-tokens and recording how each worker ended, and goes on with a release or deploy already under way
+tokens and recording how each agent ended, and goes on with a release or deploy already under way
 without waiting for its end. A deploy's one real turn is asked by the next loop, unless it was
 already sent: then the drain waits for its answer. Behind a motorcade that wait lasts until the
 motorcade ends. A drain still files faults and makes the daily copy. Once nothing it started is
 running it logs `cm run: drained` and exits 0. That can take an hour or more. A second SIGTERM, or
 Ctrl-C at any time, exits at the next step and leaves the work running with nobody renewing its
-tokens. Workers that an earlier process of the loop started don't hold the exit.
+tokens. Agents that an earlier process of the loop started don't hold the exit.
 
 When the owner calls a motorcade, `cm motorcade` drives the cards the owner names before
 everything else, with the lane settings of the standing loop (requires cm-api 0.2.11 or newer).
@@ -542,7 +546,7 @@ The run follows gates, bugs and children of A and B through shipment. It exits w
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
 the spend limit or either account ceiling, once every account the lane lists is at one. It
-waits for running workers, pending starts, lane capacity, hourly ceilings and unreadable
+waits for running agents, pending starts, lane capacity, hourly ceilings and unreadable
 gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate's
 repository has no merge queue and takes no direct commits, the named run asks for a merge by
@@ -552,7 +556,7 @@ the cards it left unfinished.
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
-finishes its current pass, holds new starts and lets existing workers finish. It resumes
+finishes its current pass, holds new starts and lets existing agents finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
 the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
@@ -563,7 +567,7 @@ otherwise once that work has ended, whether or not the named run has. The named 
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
-script in the table. New and renewed tokens last 24 hours. The loop skips `owner`, `mac`,
+script in the table. New and renewed tokens last 24 hours. The loop skips `disputes`, `mac`,
 `admin` and any ID listed as a person, even if another row uses that ID for a model or
 script. IDs are compared without regard to ASCII case.
 
@@ -572,7 +576,7 @@ model and effort. Keep it in a Git checkout of the card files' repository: cm re
 files from there. A `claude-print` kit, its `also` engines included, names each model by its
 full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
 can change without an edit. The runner settings map each harness to its command. Model lanes use either `codex-exec` or `claude-print`.
-For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
+For lanes with `adopts = true`, the runner starts `cm work --direct`. The agent checks that
 `.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
 A kit can list more engines in `also`, and a card can name one of their models:
@@ -592,10 +596,10 @@ the first engine's is held. A card that can't be read waits for the next pass. E
 its harness in `[harnesses]` and an account: a lane with one that lacks either starts nothing and
 is held as a fault that names the harness. `codex-exec` ignores `profiles`, so a
 Claude lane needs nothing more for a Codex engine. If the card's model changes between that read
-and the claim, the worker runs nothing and gives the claim back as a setup failure, which spends
+and the claim, the agent runs nothing and gives the claim back as a setup failure, which spends
 no attempt. The next pass reads the card again.
 
-Each loop starts its workers from its own copy of cm, in `loops/<n>` under the epoch's runner
+Each loop starts its agents from its own copy of cm, in `loops/<n>` under the epoch's runner
 state, so a `brew upgrade` or `brew cleanup` changes nothing for a loop that is running.
 Add `--refresh-from-brew` to have the loop follow releases. An epoch has one such loop on a
 machine, and its copies and the record of the last version that worked are always in
@@ -615,13 +619,13 @@ api check`, which compares the API document the release was built from with the 
 `/openapi.json` and refuses a release that cannot read every answer the API can send, and the
 copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
 the copy, using the same arguments and the epoch, lane table, settings file and interval it
-started with, even if the defaults in your config have changed since. Running workers finish on
+started with, even if the defaults in your config have changed since. Running agents finish on
 the version they started with.
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
 adjudicators, that could start nothing with these settings, but not a lane they pause. It also
-tries the [permissions](#what-workers-may-do) on the installed harnesses, without a model. It
+tries the [permissions](#what-agents-may-do) on the installed harnesses, without a model. It
 starts no work, calls no API and keeps nothing it writes, so you can run it on an edited settings
 file too:
 
@@ -635,7 +639,7 @@ While that loop runs, a second one with the option for the same epoch is refused
 cm: another loop with --refresh-from-brew already runs for demo on this machine: stop it first, or start this one without the option
 ```
 
-Workers of a stopped loop do not count, so a restart need not wait for them.
+Agents of a stopped loop do not count, so a restart need not wait for them.
 
 A restarted loop runs the version its launcher names. If that is not the last one that finished a
 pass here, the loop first checks it as a refresh does, against the version Homebrew installed it
@@ -683,7 +687,7 @@ ceiling = 0              # paused
 Every model lane in the lane table runs, and so does `ship`, whether or not the settings have a
 table for it. A lane's table is for a difference: its own `profiles` or `ceiling`, or what `ship`
 needs to know about a repository. To keep a lane quiet, or to leave it to another loop, set
-`ceiling = 0` in its table: it starts nothing, its running workers finish, and the log says
+`ceiling = 0` in its table: it starts nothing, its running agents finish, and the log says
 once that the settings pause it.
 
 The loop keeps its folders beside the settings file, and makes them as it needs them. A lane's is
@@ -698,7 +702,7 @@ its name in lower case:
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
 A lane those settings kept quiet by leaving it out now starts, unless it gets `ceiling = 0`.
-If yours were somewhere else, let the workers finish, then move each folder to its new place or
+If yours were somewhere else, let the agents finish, then move each folder to its new place or
 link it there, before you start the loop: it looks for saved reports and earlier attempts only
 there.
 
@@ -708,7 +712,7 @@ fault, `model example-model has no [prices] row`, and starts nothing on it until
 the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
 Ships start once the lane table has a `ship` lane. After claiming, each ship
-worker makes its own temporary clone of the gate's repository. If the clone fails, the worker
+script makes its own temporary clone of the gate's repository. If the clone fails, the script
 gives the claim back with a reason that names the repository and its address, without spending
 an attempt. The loop skips shipping on the next pass that sees the gate available again, then
 retries with backoff. It saves that skip beside the launch log. Another successful setup resets
@@ -717,7 +721,7 @@ the backoff but leaves the skip in place.
 The loop fills the ship capacity in the lane table as demand allows. Each ship
 uses the ship token and the target repository's merge queue, writes to
 `logs/ship/<launch>.log` and can finish after the loop exits. A restarted loop
-counts workers still holding their log locks against that capacity.
+counts ships still holding their log locks against that capacity.
 Ship lands a card only through a merge queue on the target branch, or in a repository that
 takes direct commits (below). Anywhere else it judges the checks the same way, and once they
 pass it asks about that card alone, naming the pull request and the reviewed head to merge by
@@ -792,11 +796,11 @@ sets the shared default. Zero there pauses all starts.
 
 The loop charges a start when its claim is released or lapses without a submission,
 verdict, bug result or ask. Unresolved starts reserve slots. A counter reset leaves
-a claim active. Model workers started together claim in order, including a retry
+a claim active. Agents started together claim in order, including a retry
 with a client base. Once a claim succeeds, checkout and work can overlap with
-the next claim. A worker that exits without a claim frees its card and slot on
+the next claim. An agent that exits without a claim frees its card and slot on
 the next pass. For ten minutes after a start, both modes check events for a claim
-that arrived after demand and leave its card and slot to that worker. Until a
+that arrived after demand and leave its card and slot to that agent. Until a
 claim arrives, the loop can recover the requested card from the launch’s
 `.setup.card` file beside its log. For pending starts it cannot identify, including
 older launches without this record, it skips the first remaining cards in demand order. The one-off count still charges every start in the last hour.
@@ -813,14 +817,14 @@ that still have one, naming each lane and line to delete.
 
 If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
 on this machine by absolute path. When the
-loop's workers and ships clone that origin, they take the objects the copy holds from there and
+loop's agents and ships clone that origin, they take the objects the copy holds from there and
 the rest from the origin. The new clone keeps its own
 objects, so the copy can change or go away. The commit still comes from the origin, so an old
 copy only saves less time. If the path holds no repository Git can use, such as a missing or
 shallow one, the clone is an ordinary one. Manual starts do not use these entries.
 
 A `claude-print` lane needs a login: `profiles` under `[run]` lists the ones every Claude lane and
-the adjudicator may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
+the adjudicator may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Agents on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
 starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
 watcher, a `git fsmonitor--daemon` that can outlive its session.
@@ -838,11 +842,11 @@ profiles = ["second"]
 
 A Claude lane with no login named in either place is held, and the log says so.
 
-Each pass starts the lane's workers on the first account with room: one below both ceilings, or
+Each pass starts the lane's agents on the first account with room: one below both ceilings, or
 unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
 room does it use the first account a live `push_through` lets start. A later account's gauge is
 read only when every earlier one is held or needs a push-through. If the account runs out during
-a pass, its engine's starts end there and the next pass picks again. A running worker is never
+a pass, its engine's starts end there and the next pass picks again. A running agent is never
 moved. An empty list, a name given twice or a missing directory stops the lanes that use the
 list, and no other.
 
@@ -874,7 +878,7 @@ If neither window is present or any present window lacks a numeric `usedPercent`
 the whole reading fails. cm retries a failed read once immediately. If both
 attempts fail, the account starts no new work even with `push_through`, unless a
 `gauge_override` described below stands in for the reading. Running
-workers and other accounts continue. The loop logs one owner note per affected
+agents and other accounts continue. The loop logs one owner note per affected
 account and logs the first successful read, even if usage is still at the ceiling.
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
@@ -885,15 +889,15 @@ Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `ga
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
-It records pass starts and durations, each worker's PID, log path, harness, model and effort, token renewals, faults and stalls.
+It records pass starts and durations, each agent's PID, log path, harness, model and effort, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
-Only the loop uses this filter. Harness output still goes to the worker's launch log.
+Only the loop uses this filter. Harness output still goes to the agent's launch log.
 
 For each lane with work left, the loop logs
 a hold once for a fault, a pause in the settings, an account gauge or an hourly ceiling. A different
 account, window or time when a slot frees changes the reason. Changes in gauge readings,
-resets and error wording do not. A worker launch, a pass with no claimable cards on
+resets and error wording do not. An agent launch, a pass with no claimable cards on
 the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 A lane with several `profiles` is held only when every one of them is, and its one line gives
@@ -916,7 +920,7 @@ To authorize starts past a weekly gauge ceiling, add a top-level `push_through` 
 settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
 authorization for the next pass.
 
-A vendor usage refusal stops all new workers and adjudicators on that account even with
+A vendor usage refusal stops all new agents on that account, including adjudicators, even with
 `push_through` or `gauge_override`, until the last full window resets or a reading shows
 all windows below 100%, or for 30 minutes if no window was full.
 The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
@@ -951,33 +955,33 @@ gauge is unread, and refuses an `until` more than seven days away. A real readin
 wins. An override at or over the account's weekly ceiling allows no start, even with `push_through`.
 The loop logs one owner note when an override starts standing in and one when it has ended.
 
-A model worker claims without a base commit, then clones the claim's target repository. A claim
+An agent claims without a base commit, then clones the claim's target repository. A claim
 that names no repository, and a review of a `replace`, get the card files' repository, cloned
 from the origin of the checkout the lane table is in.
 
-If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
+If a loop agent's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
 cm removes what that try left and clones once more without `[references]`. A second failure
 gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
 those starts, with Git's error in the setup record, until you remove its `[references]` line.
 
 The lane table must be in a Git checkout of the card files' repository, with an `origin` that
 follows the same rules as the others. The loop refuses to start on any other table, as does
-`--check`. If the API refuses a claim with `no_base`, the worker takes the first claimable card in
+`--check`. If the API refuses a claim with `no_base`, the agent takes the first claimable card in
 the lane's queue, or with `--card` the first that is that card or under it. It reads the card's
 `repo` from its file in that checkout, at the commit the card is registered at, and accepts only
 the bytes that match the registered hash. A gate or bug card's file is the one of the card it is
-about. The worker then clones that repository and claims again under the same launch with its
-`main` tip. If the checkout lacks the commit, the worker fetches that commit from `origin`, and
+about. The agent then clones that repository and claims again under the same launch with its
+`main` tip. If the checkout lacks the commit, the agent fetches that commit from `origin`, and
 no branch or file there changes. If the file can't be read, nothing is claimed: the start is a
 setup failure that names the card, the commit and the checkout, and is retried with backoff.
 A manual `cm work` does the same with its own lane table.
 
 If the claim's target has another address than the one cloned, because the card was edited in
-between, the worker gives the claim back before starting the harness. This release and releases
+between, the agent gives the claim back before starting the harness. This release and releases
 for clone, fetch or checkout failures after claiming spend no attempt (API 0.2.2). If a
 preflight is claimed before cloning and has no target base, its verdict names the selected
 origin's main tip. If Git leaves a
-new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
+new launch directory, the agent can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
 A bug card's `replace` names the commit where its most recently created child in front was
@@ -987,20 +991,20 @@ the child's create event because the review needs the successor's card file.
 it must match the registered commit. A `resume` or a lane bug's result still defaults to
 the worktree's `HEAD`.
 
-A `resume` or `replace` says why in one line: `reason` in a worker's `.cm/result.json`,
+A `resume` or `replace` says why in one line: `reason` in an agent's `.cm/result.json`,
 `--reason` with `cm bug-result`, or `--summary` with `cm answer`, which also keeps it as a
-claim note. A worker's `resume` or `replace` without one gives the claim back. A lane bug's
+claim note. An agent's `resume` or `replace` without one gives the claim back. A lane bug's
 result has none.
 
-When a worker lays out a review's, ship gate's or preflight's worktree and origin
-refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
+When a reader lays out a review's, ship gate's or preflight's worktree and origin
+refuses the commit as an object it does not hold (Git's `not our ref`), the reader gives the
 claim back once and the next pass pauses the lane with a fault naming the commit and the
 origin. Any other failed fetch is an ordinary setup failure, retried with backoff.
 
 Only `cm run --loop` starts merge work. When a ship gate reports
-`conflict`, the merge worker checks out the accepted head from origin in a fresh clone.
+`conflict`, the builder on `merge` checks out the accepted head from origin in a fresh clone.
 It can resume at a later branch tip if the first commit after the accepted head on the
-first-parent line merges main into it. The worker submits to the existing pull request
+first-parent line merges main into it. The builder submits to the existing pull request
 only if the branch still points to its starting tip. Merge clones never supply or
 inherit work from other attempts.
 
@@ -1031,26 +1035,26 @@ The loop steps over a waiting merge while another card's change to the same repo
 about to land and would leave it with a conflict it doesn't have with `main` now. It starts
 the next card in line instead, and this one once that change has landed or left ship, or after
 three hours. A change is about to land when its ship gate is being worked or waits on nothing,
-or when a merge worker has it. The loop compares the submitted heads in a bare clone of its own,
+or when a builder on `merge` has it. The loop compares the submitted heads in a bare clone of its own,
 under `landing` in the epoch's state folder. The log names the change and a file. If Git can't
 compare them, the merge starts and the log says why. `cm motorcade` never steps over one.
 
-Workers fetch and push through the origin they cloned. Each worker uses
+Agents fetch and push through the origin they cloned. Each agent uses
 an independent clone at `trees.noindex/<lane>/<launch>` and appends output to
 `logs/<lane>/<launch>.log`.
 For ordinary work on a branch, the next attempt starts in its own clone with the commits
 on that branch from the newest matching earlier clone. If the earlier clone has that
 branch checked out and no merge in progress, `cm` commits its pending changes in the
-new clone before the worker starts. If no matching clone remains, the retry starts from
+new clone before the agent starts. If no matching clone remains, the retry starts from
 origin. All other attempts, including direct work, start clean.
 If a restore leaves two matching clones for the same earlier generation of a card, `cm`
 releases each retry as ambiguous until someone moves the stale clone out of `trees.noindex`.
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
-API retries and launches its worker if confirmed. Workers already launched finish independently.
+API retries and launches its agent if confirmed. Agents already launched finish independently.
 
-A worker that is killed, or that ends with its report unsent, leaves its claim open. On each
+An agent that is killed, or that ends with its report unsent, leaves its claim open. On each
 pass the loop looks at the open claims of the launches it started, ships included. If the
-launch's log is on this machine and no process holds its lock, the worker has ended: the loop
+launch's log is on this machine and no process holds its lock, the agent has ended: the loop
 sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
 the loop releases the claim with the reason, which spends an attempt, and the card can start
 again on the next pass. If the API doesn't answer, the claim and the report stay for the next
@@ -1059,29 +1063,29 @@ model lane's launch whose log is not in this loop's own `logs/<lane>`: the loop 
 with settings in another folder, knows where its clone is. The loop also leaves a claim, and says
 so on each pass, if it cannot read the saved report or the settings.
 
-When a worker's harness ends, on its own, at the lease cutoff or on a cancellation, `cm` ends
+When an agent's harness ends, on its own, at the lease cutoff or on a cancellation, `cm` ends
 every process the harness started that is still running, in other process groups too. If there
 were any, the launch's log says so in one line, with the launch, the card, how many and the
 programs' names. Two programs that others share stay: the compiler cache's
 `kache-engine daemon run` and Git's `git fsmonitor--daemon`. If the
-worker itself was killed, the loop does this on its next pass, whatever became of the worker's
+agent itself was killed, the loop does this on its next pass, whatever became of the agent's
 claim, and says so in its own log. That goes for an adjudicator too. `cm` finds the processes by
 `CM_HARNESS_RUN` in their environment, and while the harness runs by their parents and process groups.
-A service a worker is meant to leave behind has to be started by something else, such as `launchctl`.
+A service an agent is meant to leave behind has to be started by something else, such as `launchctl`.
 
-A worker with a finished result reads `main` and the pull request before it pushes a branch. If
+A builder with a finished result reads `main` and the pull request before it pushes a branch. If
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
 the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
 If the card is cancelled in the meantime, it pushes and reports nothing.
 It finds, reads, opens and edits the pull request through the REST API of the host `origin` names,
 with `gh api`, so it also submits from a machine whose GitHub proxy refuses GraphQL.
 
-When a loop pass sees a card cancellation, it asks that card's worker to stop, even
+When a loop pass sees a card cancellation, it asks that card's agent to stop, even
 after a loop restart. The harness gets the same five-second grace period as at lease
-cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
-worker stops polling without sending a verdict or removing an existing queue entry.
+cutoff. The agent leaves the clone intact and skips reporting. A cancelled ship
+script stops polling without sending a verdict or removing an existing queue entry.
 
-After a worker exits, the standing loop removes Git-ignored scratch files from its
+After an agent exits, the standing loop removes Git-ignored scratch files from its
 clone, including logs under an ignored `target/`. Ignored `.gitignore` files stay, also
 inside ignored folders, because they can be all that makes untracked work visible. Keep
 work you want to recover in tracked or unignored files. Once the card finishes, the loop
@@ -1093,8 +1097,8 @@ even after the branch is deleted. Remote-tracking refs alone prove nothing.
 A clone whose scratch it cannot clear, such as one Git cannot read, also stays on disk.
 The loop logs either kind once, then leaves that clone alone until it starts again.
 The same cleanup applies to individual clones in an adjudicator session. Session
-notes and records stay. Ship clones and hand-launched workers are exempt.
-A pass cleans up after it has started its workers, and clears every clone's scratch before it
+notes and records stay. Ship clones and hand-launched agents are exempt.
+A pass cleans up after it has started its agents, and clears every clone's scratch before it
 removes the first clone. Cleanup stops between clones once it has taken 30 seconds of a pass, and
 the next pass goes on with the clones it did not reach, so old clones or a slow origin don't hold
 up starts.
@@ -1119,17 +1123,17 @@ counting unclaimed starts for the watchdog. At ten consecutive failures, the loo
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
 
-### What workers may do
+### What agents may do
 
-Workers run without a sandbox, and a model of the harness's own judges what looks risky. One file,
+Agents run without a sandbox, and a model of the harness's own judges what looks risky. One file,
 `permissions.toml` in the folder above the lane table's, tells the judges of both harnesses what
 is ours and what is fine. cm reads it whenever it reads the lane table, so an edit reaches the
-next worker without a restart. Each list may be left out, and any other key is an error:
+next agent without a restart. Each list may be left out, and any other key is an error:
 
 ```toml
 trusted = ["Every repository in github.com/example belongs to the owner."]
-allow = ["Building and testing in the worker's own clone."]
-stop = ["Starting a release."]   # unless the worker's task asks for exactly that
+allow = ["Building and testing in the agent's own clone."]
+stop = ["Starting a release."]   # unless the agent's task asks for exactly that
 look_at = [["git", "push"], ["kubectl"]]   # the first words of commands Codex shows its judge
 ```
 
@@ -1143,13 +1147,13 @@ claude-print = ["claude", "-p", "--model", "{model}", "{permissions}"]
 ```
 
 - **`claude-print`** gets `--permission-mode auto --setting-sources project --settings <path>`. The
-  path is `.cm/claude-settings.json` in the worker's folder, which only its owner can read. It
+  path is `.cm/claude-settings.json` in the agent's folder, which only its owner can read. It
   holds `claude-settings.json` from beside `permissions.toml`, if there is one, with `autoMode`
   added: `trusted` as `environment`, `allow` as `allow` and `stop` as `soft_deny`, each after
   Claude's own list. Claude's judge sees every command, so it gets no `look_at`.
 - **`codex-exec`** gets `--ignore-user-config --strict-config -s danger-full-access`, so the
   settings in your own `config.toml` don't count, and `-c` settings that turn on its reviewer for
-  approvals, make `auto_review.policy` from the three lists and trust the worker's folder. Codex
+  approvals, make `auto_review.policy` from the three lists and trust the agent's folder. Codex
   shows its judge only `rm -f` and what a rule names, so cm writes a rule for each prefix of
   `look_at` to `.codex/rules/cm.rules` in that folder. Git ignores that one file. If the repository
   has a file of that name, the start fails and the file stays.
@@ -1184,7 +1188,7 @@ cm run: lane build, card card-1: its harness refused 2 commands, printed in /srv
 
 Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and
 hyphens for the name. The loop reads the settings each pass and uses `gh` on `PATH`
-after starting workers. Each asset cuts independently when `every` cards have
+after starting agents. Each asset cuts independently when `every` cards have
 landed on its repository's `main` since its newest tag.
 
 ```toml
@@ -1267,7 +1271,7 @@ Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
 still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
-checkout of the card files' repository on its `main`, pushes it and creates it on the `owner`
+checkout of the card files' repository on its `main`, pushes it and creates it on the `disputes`
 lane with the plan token, then cuts no release, and adopts no preview, until a newer core tag
 appears. Filing needs both `owner_cards` and the plan token. Without either, the release holds
 all the same, nothing is written, and each pass logs why the card was not filed. A file already
@@ -1541,7 +1545,7 @@ happens. The raise opens when all of these hold:
 - `main`'s pin file still holds that release's pin lines, and exactly one line like `line`, with an
   older version. The line never goes down;
 - the loop first ran `{client}` or newer at least six hours ago and nothing older since, so the
-  workers it started on an older version have finished. `deploy.json` keeps the time under `ran`
+  agents it started on an older version have finished. `deploy.json` keeps the time under `ran`
   while the row has a `client` table. A restart or a handoff to a newer cm does not start it again,
   and time on a newer cm counts for an older one the loop goes back to.
 
@@ -1625,7 +1629,7 @@ new start. It reads unsent runs first, then adds the stage totals from one reque
 for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover
 every page. If the API has stored a run but cm lacks its receipt, the limit can count it
 twice until a retry succeeds.
-In-flight starts and workers finish, so the recorded total can go over the limit.
+In-flight starts and agents finish, so the recorded total can go over the limit.
 Unknown costs do not count. If a file or API read fails, the loop holds starts
 until it can read again. The loop skips stall filing during either hold.
 
@@ -1638,7 +1642,7 @@ a line exists, it uses the reset file's modification time.
 The loop checks again on the next pass. The limit does not apply to `cm run --once`
 or manual `cm work`.
 
-When a worker, adjudicator or standalone review ends, cm appends one JSON line to
+When a card run, adjudication or standalone review ends, cm appends one JSON line to
 `$XDG_STATE_HOME/cm/spend.jsonl`
 (default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
 seconds, epoch, card, lane, launch, harness, model, effort, `session_id`, last usage and
@@ -1654,7 +1658,7 @@ fresh run ID. The line also keeps the packet hash, pins, client version and
 the harness's own JSON in `record`. For Claude this is the
 whole last line that supplied usage, which can include the result text.
 `session_id` names the transcript, `<session_id>.jsonl` under `projects/` in the
-worker's Claude profile. With `stream-json` it can be available even if the run
+agent's Claude profile. With `stream-json` it can be available even if the run
 stops before the result. For Codex, when `thread.started` is
 present, `record` is an array with that event followed by the last usage event
 if any, and `session_id` is the thread ID.
@@ -1693,8 +1697,8 @@ keeps acknowledgements. A failed send leaves the run for the next loop pass or
 `cm spend`, which retry outstanding sends in file order. A request over the API's
 1 MiB limit stays whole and counted locally. Later runs can still go through. A run
 whose epoch has no token folder here stays unsent, and only its count says so.
-A worker or standalone review sends with its lane's work token and an adjudicator
-with its session token. A captured run goes with an admin token ([below](#runs-cm-does-not-start)).
+For a card or standalone review, cm sends with the lane's work token. For adjudication,
+it uses the session token. A captured run goes with an admin token ([below](#runs-cm-does-not-start)).
 For retries cm looks for the same grant and falls back to the run token.
 A loop configured to adjudicate can sign a short-lived retry for its own epoch
 after session cleanup, without keeping another token file.
@@ -1749,7 +1753,7 @@ Processes the command leaves behind are ended with it.
 - Claude prints its cost. Codex's comes from `[prices]` in the runner settings, chosen as `cm spend
   push` chooses them.
 - A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
-- Its `shape` is as a worker's, with the current folder in place of the worktree and without
+- Its `shape` is as an agent's, with the current folder in place of the worktree and without
   `packet_bytes` and `added_bytes`, since cm gave it no packet. An imported session has none.
 
 What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
@@ -1784,9 +1788,9 @@ loop on the machine runs a release that has it.
 
 ### Reconciling harness attempts
 
-Run `cm spend attempts` to list local worker, adjudication, review and draft-check starts
+Run `cm spend attempts` to list local card, adjudication, review and draft-check starts
 across all epochs, including starts before a spend reset. Each invocation gets a
-fresh ID before spawn. A worker retry after a refusal points to its previous ID
+fresh ID before spawn. An agent retrying after a refusal points to its previous ID
 in `retry_of`. Adjudication retries share the yield's opening event when known.
 Drafts carry a check ID without a launch.
 
@@ -1834,8 +1838,8 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
 
 - A listed yield wakes only when its age exceeds `--yield-grace` (1800 seconds)
   and no watched loop is adjudicating that opening of the yield. This includes
-  round caps on `owner`.
-- Other planned cards on `owner`, including escalations, wake immediately.
+  round caps on `disputes`.
+- Other planned cards on `disputes`, including escalations, wake immediately.
   Work filed by `triage` or `plan` goes to the log once instead.
 - A loop wakes when its last successful demand read is older than `--stale`
   (900 seconds). Until the first success, time runs from the loop's first pass.
@@ -1900,7 +1904,7 @@ so you can look up its work separately.
 ### A child card's file
 
 `cm child` registers a card under a bug or carding card's claim. Without `--at` it publishes the
-card's file itself, so the worker commits and pushes nothing:
+card's file itself, so the builder commits and pushes nothing:
 
 ```sh
 cm child --worktree . --launch "$launch" --on build --front --follows topic --file cards/rain/topic-2.md
@@ -1937,7 +1941,7 @@ cm card create --lane build --new-line --file cards/topic.md
 cm card create --lane build --follows topic --file cards/topic-2.md
 ```
 
-With neither, or both, the card is refused before anything is pushed. A card on `owner` or `mac`
+With neither, or both, the card is refused before anything is pushed. A card on `disputes` or `mac`
 is no version of a line and takes neither. The card of `cm decide replace` follows the card its
 yield is filed on.
 
@@ -1959,12 +1963,12 @@ Before cm registers a card that follows another, it counts the line's refusals s
 three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
 the owner has since answered. Below two it goes on, and prints the owner's answer if the count
 restarts from one. At two it registers and pushes nothing. It prints the line and files a stop
-card, `<line>-stopped`, on `owner`, its file beside the newest version's, alone on origin's main
+card, `<line>-stopped`, on `disputes`, its file beside the newest version's, alone on origin's main
 without moving the checkout. If one filed since the restart is waiting, cm names it and files
 nothing; if it can't file one, it prints the card's text and why. A line that can't be read
 registers nothing.
 
-A card on `owner` named `<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question`
+A card on `disputes` named `<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question`
 is the line's stop card whatever its title, so one filed by hand counts. cm reads the class from
 the card's file at its pin, so `cm card show --line` counts past an answered stop card only in the
 checkout that holds the card files. When it can't count, there or on a failed read, it prints the
@@ -1979,7 +1983,7 @@ cm card note --card topic-2 --answer "$commit" --note "keep the first half and t
 ```
 
 `--answer` is the full id of the commit that holds the answer, and `--note` the owner's words. Use
-it for the owner's own answer only. A card on `owner` or `mac` is refused.
+it for the owner's own answer only. A card on `disputes` or `mac` is refused.
 
 `cm card cancel` and `cm card bug` read first and send nothing when they would end work in
 progress. A cancel is refused when the card, or with `--dependents cancel` a card that waits on
@@ -2048,10 +2052,10 @@ cm skips blank lines, trims whitespace around the name and value, and keeps the 
 for each name (case insensitive). Everything after the first `=` is part of the value.
 A bad line or a wider mode stops the loop at startup. The error names the file and each
 bad line without printing values. The loop reads `[telemetry]` at startup and at a handoff.
-Workers receive the endpoint and file path and read the file again. If it has become
-unusable, the worker reports the error and continues without traces.
+Agents receive the endpoint and file path and read the file again. If it has become
+unusable, the agent reports the error and continues without traces.
 
-When an export of cm's own spans fails, in the loop or in a worker it started, the loop's log
+When an export of cm's own spans fails, in the loop or in an agent it started, the loop's log
 says so once, by its next pass. When one succeeds after that, it says how many failed:
 
 ```text
@@ -2067,16 +2071,16 @@ ID. For example, the build of `parent~child` and its gate `parent~child~review~1
 both carry `cm.work_card=parent~child`. Each span records the full claimed piece in
 `cm.card` alongside `cm.epoch`, `cm.lane` and `cm.launch_id`. The start and claim
 also carry `cm.requested_card` when the caller named a card.
-The worker exports the original start interval
+The agent exports the original start interval
 once the API identifies the piece. Idle passes and starts without a known claim
 send nothing. The resource names the sender as `cm`, `cm-worker-codex` or
 `cm-worker-claude`. Its `service.version` identifies the cm build sending the spans.
 
 A command run by `cm capture` has a `cm.capture` span, whose `cm.launch_id` is its run's ID.
 Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set error
-status and `error.type` without including the worker's response. A worker can fail
+status and `error.type` without including the agent's response. An agent can fail
 with `preparation_failed` and still release the claim successfully. A failed send
-sets `report_failed` on the report span. Configured workers
+sets `report_failed` on the report span. Configured agents
 record `cm.harness`, `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
 `cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
@@ -2084,7 +2088,7 @@ The counts of the line's `shape` are under `cm.shape.*` on the span of the run, 
 `cm.shape.model_calls` and `cm.shape.tool_calls.<name>`, without the paths or the reasons.
 Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
-A saved report keeps the original worker account for `cm work --resend`.
+A saved report keeps the original agent account for `cm work --resend`.
 
 Every request to the cm API from a traced command carries the `traceparent` of the span it
 was made in, and its `tracestate` if it has one. Retries repeat the same header, and
@@ -2102,9 +2106,9 @@ from trailing `~gate~number` and `~bug~number` suffixes. Reports without a known
 launch or card still run but emit no span.
 
 For each traced Codex or Claude Code launch, cm starts a temporary loopback relay
-and passes the worker the trace context of `cm.worker`. Only cm knows the runner's
+and passes the agent the trace context of `cm.worker`. Only cm knows the runner's
 collector URL and headers. The relay accepts trace batches up to 4 MiB, replaces
-worker resources with the runner's resource attributes and launch labels, and applies
+agent resources with the runner's resource attributes and launch labels, and applies
 those labels to every span. Other span attributes are preserved. The relay builds a
 fresh request with the runner's headers and follows no redirects. This also applies to
 `cm work` with a configured harness. An unknown command supplied explicitly receives
@@ -2119,7 +2123,7 @@ inherits the runner's exporter settings, even when tracing is disabled or invali
 cm does not edit either harness's configuration.
 
 Company settings can send Claude Code's own telemetry elsewhere, and cm leaves that alone.
-To see a Claude worker's replies and tool calls in its card's trace anyway, set its
+To see a Claude agent's replies and tool calls in its card's trace anyway, set its
 harness in the runner's `settings.toml` to print its messages as they happen:
 
 ```toml
@@ -2141,13 +2145,13 @@ arrives and sends these spans under `cm.worker`, with the same labels. With
   began. The run's total is on `cm.worker`.
 
 A subagent's spans carry the ID of the `Agent` call that started it in `cm.agent_call`. They
-overlap the worker's own spans, so leave them out when adding up its time. The spans never
-include prompts, tool input or tool output. The worker's log does hold them, because cm
+overlap the agent's own spans, so leave them out when adding up its time. The spans never
+include prompts, tool input or tool output. The agent's log does hold them, because cm
 passes on everything the harness prints.
 
 When any `OTEL_*` variable or a `[telemetry]` endpoint is present, the runner turns off
 prompt logging and OTLP log export even if tracing is disabled or misconfigured. With none
-set, the harness arguments and environment stay unchanged. Packets go to the worker on
+set, the harness arguments and environment stay unchanged. Packets go to the agent on
 standard input. Use the final collector URL because cm's HTTP exporter follows no redirects.
 
 ## Adjudication
@@ -2177,7 +2181,7 @@ cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
 
 cm reads the file at the commit, which origin/main must hold. Its filename without the
 extension names the new card, which follows the card the yield is filed on unless its lane is
-`owner` or `mac`. Before checking the why, cm uses the read token to
+`disputes` or `mac`. Before checking the why, cm uses the read token to
 [count that line's refusals](#a-card-line-refused-twice). It prints the owner's answer if the
 count restarts from one. At two refusals cm prints the line, sends no move and files no stop
 card. Otherwise the move includes the file and lane as for `cm child --front` and replaces the

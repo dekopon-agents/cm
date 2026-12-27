@@ -173,7 +173,7 @@ impl ClaimFile {
 /// a check card is refused as soon as the reply names one.
 pub(crate) fn no_check_worker() -> Error {
     Error::Input(
-        "no worker or person judges a check card: the ship script does, on the lane ship, in \
+        "no agent or person judges a check card: the ship script does, on the lane ship, in \
          `cm run --loop` or `cm run --once --worktree <checkout>`"
             .to_owned(),
     )
@@ -262,7 +262,7 @@ pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
             Ok(file)
         }
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::Input(format!(
-            "{} is in use by another worker. Retry when it finishes",
+            "{} is in use by another agent. Retry when it finishes",
             dir.display()
         ))),
         Err(std::fs::TryLockError::Error(error)) => Err(io(error)),

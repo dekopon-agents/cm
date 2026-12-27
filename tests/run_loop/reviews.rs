@@ -486,7 +486,7 @@ fn a_released_round_warns_again_and_notes_follow_the_events() {
                 release.json()["reason"]
                     .as_str()
                     .unwrap()
-                    .contains("worker's command failed")
+                    .contains("builder's command failed")
             );
         }
         assert_eq!(

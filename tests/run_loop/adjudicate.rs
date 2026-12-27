@@ -74,7 +74,7 @@ fi
 const PRICE: &str = "[prices.model-j]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
 
 pub(super) fn yield_line(card: &str, opened: u64) -> Value {
-    json!({"card": card, "kind": "round_cap", "lane": "owner", "subject": "a",
+    json!({"card": card, "kind": "round_cap", "lane": "disputes", "subject": "a",
         "opened": opened, "age": 60})
 }
 
@@ -87,7 +87,7 @@ pub(super) fn yield_view(card: &str) -> Value {
         "seat": {"band": "bug", "position": 1},
         "standing": {"kind": "planned"}, "submissions": 0},
         "history": [],
-        "line": {"card": card, "lane": "owner", "stale": [], "state": "planned", "waits_on": []},
+        "line": {"card": card, "lane": "disputes", "stale": [], "state": "planned", "waits_on": []},
         "lineage": "l-1"});
     if card == YIELD {
         view["line"]["subject"] = json!("a");
@@ -395,7 +395,7 @@ kill -KILL "$PPID"
         .find_map(|line| line.strip_prefix("cm run: adjudicate: started "))
         .and_then(|line| line.split(' ').next())
         .unwrap();
-    let line = format!("launch {launch}, card {YIELD}: ended 1 process the worker left running: ");
+    let line = format!("launch {launch}, card {YIELD}: ended 1 process the agent left running: ");
     assert_eq!(log.matches(&line).count(), 1, "{log}");
 }
 

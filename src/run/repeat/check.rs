@@ -393,7 +393,7 @@ fn verdict(dir: &Path, run: &harness::Run) -> Result<CheckVerdictBody, Error> {
             return Err(Error::Input("preflight judge interrupted".into()));
         }
     }
-    let (verdict, findings, blocked) = match harness::said(dir, CardKind::Preflight) {
+    let (verdict, findings, blocked) = match harness::said(dir, CardKind::Preflight, "reader") {
         Outcome::Verdict {
             verdict: VerdictWord::Accept,
             findings,

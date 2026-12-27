@@ -29,7 +29,7 @@ const RESULT: &[&str] = &[
     "bug-result",
     "replace",
     "--lane",
-    "owner",
+    "disputes",
     "--claim",
     "claim-1",
     "--reason",
@@ -96,12 +96,12 @@ impl Scene {
         for scope in ["read", "admin", "plan"] {
             token(&tokens, "demo", scope, None);
         }
-        token(&tokens, "demo", "work", Some("owner"));
+        token(&tokens, "demo", "work", Some("disputes"));
         let log = w.path("gh/log");
         let attempts = Cell::new(0);
         let clears = Cell::new(0);
         let reads = Cell::new(0);
-        let mut bug = view(BUG, "owner", json!({"kind":"bug","why":"hand"}), &[], 1);
+        let mut bug = view(BUG, "disputes", json!({"kind":"bug","why":"hand"}), &[], 1);
         bug["line"]["subject"] = json!(WORK);
         if args == RESULT {
             bug["line"]["state"] = json!("working");
@@ -206,7 +206,7 @@ impl Scene {
                     assert!(body["reason"].as_str().is_some_and(|s| !s.is_empty()));
                     let name = if path == CHECKED {
                         assert_eq!(body["form"], "checked");
-                        "owner"
+                        "disputes"
                     } else {
                         "plan"
                     };
@@ -225,7 +225,7 @@ impl Scene {
                 }
                 _ if path.ends_with("/starts") => (
                     200,
-                    json!({"lane":"owner","launch":req.json()["launch"]}).to_string(),
+                    json!({"lane":"disputes","launch":req.json()["launch"]}).to_string(),
                 ),
                 _ if path.ends_with("/claims") => {
                     let claim = json!({"kind":"claimed","repeated":false,"claim":"claim-1",
@@ -331,7 +331,7 @@ fn cancel_and_replace_remove_read_clear_then_retry_the_same_write() {
 fn saved_replace(w: &World) -> PathBuf {
     std::fs::create_dir(w.path(".cm")).unwrap();
     let unsent = w.path(".cm/unsent.json");
-    std::fs::write(&unsent,json!({"signer":"lane","epoch":"demo","lane":"owner","claim":"claim-1","launch":"one","card":BUG,
+    std::fs::write(&unsent,json!({"signer":"lane","epoch":"demo","lane":"disputes","claim":"claim-1","launch":"one","card":BUG,
         "report":{"route":"submit_result","files":[],"body":{"kind":"result","result":"replace","reason":"split","adopts":[],
             "revision":{"kind":"commit","commit":COMMIT}}}}).to_string()).unwrap();
     unsent
@@ -691,7 +691,7 @@ fn replace_worker(w: &World) -> Vec<&str> {
     vec![
         "work",
         "--lane",
-        "owner",
+        "disputes",
         "--launch",
         "one",
         "--card",

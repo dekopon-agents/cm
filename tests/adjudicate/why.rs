@@ -172,7 +172,7 @@ fn preview_keeps_the_entire_queue_in_json() {
         &[
             "waits on ~pre~1",
             "\n  ~pre~1 on screen: planned, preflight open, 5 claimable ahead\n    - one\n    - two\n    - three\n    ... and 2 more\nlocal plan:",
-            "next: wait for the screen worker on a~pre~1",
+            "next: wait for the reader on a~pre~1 (screen)",
         ],
     );
     let step = &data["steps"][1];
@@ -207,7 +207,7 @@ fn waiting_preflight() {
             "held: preflight",
             "\n  pre on screen: planned, preflight open",
             "1 claimable ahead\n    - other",
-            "next: wait for the screen worker on pre",
+            "next: wait for the reader on pre (screen)",
         ],
     );
     assert_eq!(data["demand"]["seconds_ago"], 599);
@@ -231,7 +231,7 @@ fn a_live_preflight_conflicts_with_a_table_without_one() {
         &[
             "preflight open",
             "local plan: later stages unknown (preflight conflicts with screen)",
-            "next: wait for the screen worker on pre",
+            "next: wait for the reader on pre (screen)",
         ],
     );
     assert_eq!(
@@ -272,7 +272,7 @@ lane = {{ name = "draft", asks = 0, preflight = false, after = {after}, adopts =
             "a on draft: planned, claimable",
             "pre on screen: cancelled, preflight closed",
             &format!("local plan: {plan}\n"),
-            "next: wait for the draft worker on a",
+            "next: wait for the builder on a (draft)",
         ],
         &["--lanes", file.to_str().unwrap()],
         Some(0),
@@ -326,7 +326,7 @@ fn demand_reads_are_facts_not_runner_status() {
                 "1 claimable ahead",
                 description,
                 "The operator knows whether the loop is stopped.",
-                "next: wait for the screen worker on pre",
+                "next: wait for the reader on pre (screen)",
             ],
             &[],
             age,
@@ -340,8 +340,8 @@ fn two_deep() {
     let data = explain(
         vec![
             work("a", "build", &[("b", "build")]),
-            work("b", "build", &[("c", "owner")]),
-            work("c", "owner", &[]),
+            work("b", "build", &[("c", "disputes")]),
+            work("c", "disputes", &[]),
         ],
         vec![
             queue(
@@ -351,14 +351,14 @@ fn two_deep() {
                     ("b", json!({"kind":"waits","cards":["c"]})),
                 ],
             ),
-            queue("owner", &[("c", Value::Null)]),
+            queue("disputes", &[("c", Value::Null)]),
         ],
         None,
         &[
             "a on build: planned, waits on b",
             "\n  b on build: planned, waits on c",
-            "\n    c on owner: planned",
-            "next: wait for owner on c",
+            "\n    c on disputes: planned",
+            "next: wait for disputes on c",
         ],
     );
     let steps = data["steps"].as_array().unwrap();
@@ -366,12 +366,12 @@ fn two_deep() {
     assert_eq!(steps.len(), 3);
     assert_eq!(steps[1]["queue"]["held"]["cards"], json!(["c"]));
     assert_eq!(steps[2]["for_card"], "b");
-    assert_eq!(steps[2]["lane"], "owner");
+    assert_eq!(steps[2]["lane"], "disputes");
     assert_eq!(steps[2]["state"], "planned");
 }
 
 #[test]
-fn a_free_dependency_waits_for_its_worker() {
+fn a_free_dependency_waits_for_its_builder() {
     let mut busy = work("busy", "test", &[]);
     busy["line"]["state"] = json!("working");
     busy["detail"]["standing"] =
@@ -395,7 +395,7 @@ fn a_free_dependency_waits_for_its_worker() {
             "busy on test: working, held: leased",
             "free on review: planned",
             "local plan: check on ci",
-            "next: wait for the review worker on free",
+            "next: wait for the builder on free (review)",
         ],
     );
     assert_eq!(data["steps"][1]["state"], "working");
@@ -433,7 +433,7 @@ fn explicit_lanes_override_config_without_advising_manual_work() {
         Some("invalid"),
         &[
             "local plan: no later stages",
-            "next: wait for the review worker on a",
+            "next: wait for the builder on a (review)",
         ],
         &["--lanes", path],
         Some(0),
@@ -500,12 +500,24 @@ fn review_after(table: Option<&str>, end: &[&str], submit: Value, opened: Value)
 }
 
 #[test]
+fn study_and_eval_wait_for_researchers() {
+    for lane in ["study", "EvAl"] {
+        explain(
+            vec![work("a", lane, &[])],
+            vec![queue(lane, &[("a", Value::Null)])],
+            None,
+            &[&format!("next: wait for the researcher on a ({lane})")],
+        );
+    }
+}
+
+#[test]
 fn current_review() {
     let data = review(
         Some(TABLE),
         &[
             "local plan: audit -> land on ship",
-            "next: wait for the review worker on pending",
+            "next: wait for the reader on pending (review)",
         ],
     );
     assert_eq!(
@@ -523,7 +535,7 @@ fn missing_or_conflicting_plan() {
             table,
             &[
                 "local plan: later stages unknown",
-                "next: wait for the review worker on pending",
+                "next: wait for the reader on pending (review)",
             ],
         );
         assert!(data["local_plan"]["unknown"].is_string());
@@ -534,7 +546,7 @@ fn missing_or_conflicting_plan() {
 #[test]
 fn refused() {
     let (mut a, mut pre) = preflight();
-    a["line"]["waits_on"] = json!([{"card":"decision","lane":"owner"}]);
+    a["line"]["waits_on"] = json!([{"card":"decision","lane":"disputes"}]);
     pre["line"]["state"] = json!("shipped");
     pre["detail"]["standing"] = json!({"kind":"judged","verdict":"fix"});
     let mut bug = bug_on("decision", "a", vec![]);
@@ -546,13 +558,13 @@ fn refused() {
                 "build",
                 &[("a", json!({"kind":"waits","cards":["decision"]}))],
             ),
-            queue("owner", &[("decision", Value::Null)]),
+            queue("disputes", &[("decision", Value::Null)]),
         ],
         None,
         &[
             "waits on decision",
             "preflight refused (fix)",
-            "decision on owner: planned, bug (refusal)",
+            "decision on disputes: planned, bug (refusal)",
             "next: cm moves --card decision --epoch demo",
         ],
     );
@@ -566,7 +578,7 @@ fn lane_and_counter_holds() {
         (
             json!({"kind":"full"}),
             "full",
-            "wait for a build worker to free a slot",
+            "wait for a builder to free a slot on build",
         ),
         (
             json!({"kind":"capped","counter":"rounds"}),
@@ -618,7 +630,7 @@ fn a_continue_opens_the_current_submission() {
     );
     review_after(
         None,
-        &["next: wait for the review worker on pending"],
+        &["next: wait for the reader on pending (review)"],
         again,
         verdict(22, "check", "accept", "green", &["pending", "accepted"]),
     );
@@ -636,7 +648,7 @@ fn a_forced_ship_accepts_and_opens_the_next_reviews() {
         Some(TABLE),
         &[
             "local plan: audit -> land on ship",
-            "next: wait for the review worker on pending",
+            "next: wait for the reader on pending (review)",
         ],
         submitted(20, "a", 2, &["check"]),
         ship,
@@ -650,8 +662,8 @@ fn a_shared_dependency_is_named_twice_but_expanded_once() {
             work("a", "build", &[("b", "build"), ("c", "build")]),
             work("b", "build", &[("d", "test")]),
             work("c", "build", &[("d", "test")]),
-            work("d", "test", &[("e", "owner")]),
-            work("e", "owner", &[]),
+            work("d", "test", &[("e", "disputes")]),
+            work("e", "disputes", &[]),
         ],
         vec![
             queue(
@@ -663,16 +675,16 @@ fn a_shared_dependency_is_named_twice_but_expanded_once() {
                 ],
             ),
             queue("test", &[("d", json!({"kind":"waits","cards":["e"]}))]),
-            queue("owner", &[("e", Value::Null)]),
+            queue("disputes", &[("e", Value::Null)]),
         ],
         None,
         &[
             "a on build: planned, waits on b c",
             "\n  b on build: planned, waits on d",
             "\n    d on test: planned, waits on e",
-            "\n      e on owner: planned",
+            "\n      e on disputes: planned",
             "\n  c on build: planned, waits on d",
-            "next: wait for owner on e",
+            "next: wait for disputes on e",
         ],
     );
     assert_eq!(data["steps"].as_array().unwrap().len(), 5);
@@ -695,7 +707,7 @@ fn merge_leaves_later_gates_unknown() {
             "preflight accepted",
             "local plan: later stages unknown",
             "a merge's later gates aren't worked out here",
-            "next: wait for the merge worker on a",
+            "next: wait for the builder on a (merge)",
         ],
     );
     assert_eq!(data["steps"][1]["waits_on"], json!([]));
@@ -719,7 +731,7 @@ fn a_required_preflight_needs_a_card_or_a_covering_check() {
         &[
             "local plan: later stages unknown",
             "requires preflight on screen",
-            "next: wait for the build worker on a",
+            "next: wait for the builder on a (build)",
         ],
     );
     assert!(data["local_plan"]["unknown"].is_string());
@@ -733,7 +745,7 @@ fn a_required_preflight_needs_a_card_or_a_covering_check() {
         Some(&table),
         &[
             "local plan: check on ci",
-            "next: wait for the build worker on a",
+            "next: wait for the builder on a (build)",
         ],
     );
 }
@@ -767,21 +779,24 @@ fn gates_ahead_are_not_passable_work() {
         vec![work("a", "build", &[])],
         vec![q],
         None,
-        &["1 claimable ahead", "next: wait for the build worker on a"],
+        &[
+            "1 claimable ahead",
+            "next: wait for the builder on a (build)",
+        ],
     );
 }
 
 #[test]
-fn a_decision_beats_a_worker_wait_but_a_hand_filing_does_not() {
+fn a_decision_beats_an_agent_wait_but_a_hand_filing_does_not() {
     for (why, next) in [
         ("ask", "cm moves --card bug --epoch demo"),
-        ("hand", "wait for the test worker on busy"),
+        ("hand", "wait for the builder on busy (test)"),
     ] {
         let mut bug = bug_on("bug", "a", vec![]);
         bug["detail"]["role"]["why"] = json!(why);
         explain_with(
             vec![
-                work("a", "build", &[("busy", "test"), ("bug", "owner")]),
+                work("a", "build", &[("busy", "test"), ("bug", "disputes")]),
                 work("busy", "test", &[]),
                 bug,
             ],
@@ -791,7 +806,7 @@ fn a_decision_beats_a_worker_wait_but_a_hand_filing_does_not() {
                     &[("a", json!({"kind":"waits","cards":["busy","bug"]}))],
                 ),
                 queue("test", &[("busy", Value::Null)]),
-                queue("owner", &[("bug", Value::Null)]),
+                queue("disputes", &[("bug", Value::Null)]),
             ],
             None,
             &[&format!("next: {next}")],
@@ -841,7 +856,7 @@ fn health_failure_costs_one_get_and_preserves_the_wait() {
     );
     let data = read_once(&api);
     assert_eq!(api.requests().len(), 3);
-    assert_eq!(data["next"], "wait for the build worker on a");
+    assert_eq!(data["next"], "wait for the builder on a (build)");
     assert_eq!(data["demand"], "unavailable");
 }
 
@@ -861,7 +876,7 @@ fn disagreeing_reads_get_one_retry_and_no_action_if_still_changing() {
             assert!(data["next"].is_null());
         } else {
             assert_eq!(api.requests().len(), 5);
-            assert_eq!(data["next"], "wait for the build worker on a");
+            assert_eq!(data["next"], "wait for the builder on a (build)");
         }
     }
 }
@@ -895,13 +910,16 @@ fn a_lapsed_claim_ahead_is_not_planned_work() {
             &[("other", Value::Null), ("a", Value::Null)],
         )],
         None,
-        &["1 claimable ahead", "next: wait for the build worker on a"],
+        &[
+            "1 claimable ahead",
+            "next: wait for the builder on a (build)",
+        ],
     );
 }
 
 fn fault(lane: &str) -> Value {
     let mut card = yield_view();
-    card["line"] = json!({"card":"fault","lane":"owner","state":"planned","subject_lane":lane,"waits_on":[],"stale":[]});
+    card["line"] = json!({"card":"fault","lane":"disputes","state":"planned","subject_lane":lane,"waits_on":[],"stale":[]});
     card["detail"]["role"] =
         json!({"kind":"bug","why":"fault","filed":{"kind":"fault","body":"ab12"}});
     card["history"] = json!([]);
@@ -911,7 +929,7 @@ fn fault(lane: &str) -> Value {
 #[test]
 fn an_escalated_fault_waits_for_its_owner() {
     let mut fault = fault("build");
-    fault["line"]["waits_on"] = json!([{"card":"escalation","lane":"owner"}]);
+    fault["line"]["waits_on"] = json!([{"card":"escalation","lane":"disputes"}]);
     let mut escalation = bug_on("escalation", "fault", vec![]);
     escalation["detail"]["role"]["why"] = json!("hand");
     let data = explain(
@@ -919,7 +937,7 @@ fn an_escalated_fault_waits_for_its_owner() {
         vec![
             queue("build", &[("a", json!({"kind":"paused","bugs":["fault"]}))]),
             queue(
-                "owner",
+                "disputes",
                 &[
                     ("fault", json!({"kind":"waits","cards":["escalation"]})),
                     ("escalation", Value::Null),
@@ -929,9 +947,9 @@ fn an_escalated_fault_waits_for_its_owner() {
         None,
         &[
             "held: paused by fault",
-            "\n  fault on owner: planned, bug (fault), waits on escalation",
-            "\n    escalation on owner:",
-            "next: wait for owner on escalation",
+            "\n  fault on disputes: planned, bug (fault), waits on escalation",
+            "\n    escalation on disputes:",
+            "next: wait for disputes on escalation",
         ],
     );
     assert_eq!(data["steps"][1]["for_card"], "a");
@@ -939,7 +957,7 @@ fn an_escalated_fault_waits_for_its_owner() {
 }
 
 #[test]
-fn a_pause_beats_a_worker_wait() {
+fn a_pause_beats_an_agent_wait() {
     explain(
         vec![
             work("a", "build", &[("ready", "test"), ("held", "ci")]),
@@ -954,13 +972,13 @@ fn a_pause_beats_a_worker_wait() {
             ),
             queue("test", &[("ready", Value::Null)]),
             queue("ci", &[("held", json!({"kind":"paused","bugs":["fault"]}))]),
-            queue("owner", &[("fault", Value::Null)]),
+            queue("disputes", &[("fault", Value::Null)]),
         ],
         None,
         &[
             "ready on test: planned, claimable",
             "paused by fault",
-            "fault on owner: planned, bug (fault), claimable",
+            "fault on disputes: planned, bug (fault), claimable",
             "next: cm moves --card fault --epoch demo",
         ],
     );
@@ -1004,7 +1022,7 @@ fn a_new_pause_or_wait_invalidates_promotion() {
         board["lanes"] = json!([{"lane":"build","paused":paused}]);
         board["cards"] = json!([a["line"], work("b", "build", &[])["line"]]);
         if !paused {
-            board["cards"][0]["waits_on"] = json!([{"card":"bug","lane":"owner"}]);
+            board["cards"][0]["waits_on"] = json!([{"card":"bug","lane":"disputes"}]);
         }
         assert_changing(
             a,
@@ -1023,7 +1041,7 @@ fn the_ship_step_shows_only_a_live_machine_wait_in_text_and_json() {
     gate["detail"]["role"]["gate"] = json!("ship");
     gate["detail"]["notes"] = common::machine_notes();
     let queues = vec![queue("ship", &[("a", Value::Null)])];
-    let next = "next: wait for the ship worker on a";
+    let next = "next: wait for the script on a (ship)";
     let data = explain(
         vec![gate.clone()],
         queues.clone(),

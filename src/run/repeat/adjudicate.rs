@@ -629,7 +629,7 @@ fn start(
         .args([
             "--kit",
             &serde_json::to_string(&duty.priced)
-                .map_err(|e| Error::Input(format!("passing the kit to the worker: {e}")))?,
+                .map_err(|e| Error::Input(format!("passing the kit to the reader: {e}")))?,
         ])
         .arg("--tokens")
         .arg(&tokens);
@@ -766,7 +766,7 @@ fn stalled_why(
     toml::to_string(&why).map_err(|e| Error::Input(format!("the why does not encode: {e}")))
 }
 
-/// The worker the loop starts for one session: it builds the packet with the session's
+/// The reader the loop starts for one session: it builds the packet with the session's
 /// tokens, hands the harness the prompt on its standard input, and removes the tokens when
 /// the harness ends, however it ends.
 #[derive(clap::Args)]
@@ -781,7 +781,7 @@ pub(crate) struct AdjudicateWorker {
     /// The `cm-adjudicator` skill, handed over as read.
     #[arg(long)]
     skill: PathBuf,
-    /// The session's token folder, which the worker removes when the session ends.
+    /// The session's token folder, which the reader removes when the session ends.
     #[arg(long)]
     tokens: PathBuf,
     /// The harness, model, effort and price its spend is recorded with.

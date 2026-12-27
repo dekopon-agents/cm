@@ -287,7 +287,7 @@ pub fn ran(
             && !added.is_empty()
         {
             eprintln!(
-                "cm work: the worker closed its standard input before all {} added bytes: {cause}",
+                "cm work: the agent closed its standard input before all {} added bytes: {cause}",
                 added.len()
             );
         }
@@ -478,7 +478,7 @@ fn supervise(
             if output != Output::Kept
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
-                eprintln!("cm work: passing on the worker's stdout: {cause}");
+                eprintln!("cm work: passing on the agent's stdout: {cause}");
             }
             if cut {
                 return;
@@ -927,11 +927,11 @@ pub enum Outcome {
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
 /// does not match, or sets both of its pair or neither, is no result.
-pub fn said(dir: &Path, kind: CardKind) -> Outcome {
+pub fn said(dir: &Path, kind: CardKind, agent: &str) -> Outcome {
     let path = dir.join(RESULT);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
-        Err(e) => return Outcome::Missing(format!("the worker left no result in {RESULT}: {e}")),
+        Err(e) => return Outcome::Missing(format!("the {agent} left no result in {RESULT}: {e}")),
     };
     let unmatched = |e: serde_json::Error| {
         Outcome::Invalid(format!(
@@ -985,7 +985,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
         },
         // Unreachable in practice: the claim's intake gives a check claim back.
         CardKind::Check => {
-            Outcome::Invalid("the ship script judges a check card, not a worker".to_owned())
+            Outcome::Invalid("the ship script judges a check card, not an agent".to_owned())
         }
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
             match crate::strict::from_slice(&text) {

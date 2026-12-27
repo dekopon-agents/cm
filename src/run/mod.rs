@@ -115,7 +115,7 @@ pub struct RunArgs {
     /// formula, a version that is not newer, one that fails cm api check or --check with these
     /// arguments and a Homebrew that fails each keep the running version, with the reason
     /// logged once. A restart checks a version this loop has not run the same way, and goes
-    /// back to the last that worked. Without this option the loop and its workers keep the
+    /// back to the last that worked. Without this option the loop and its agents keep the
     /// version they started with.
     #[arg(long, requires = "loop")]
     refresh_from_brew: bool,
@@ -152,7 +152,7 @@ pub struct RunArgs {
     ///
     /// Set ceiling under [lanes.<name>] to limit that lane's wasted starts per hour, or under
     /// [run] for every lane (default: 6). ceiling = 0 under [lanes.<name>] pauses that lane: it
-    /// starts nothing, and its running workers finish.
+    /// starts nothing, and its running agents finish.
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
     ///
@@ -893,7 +893,7 @@ async fn file_faults(ctx: &Ctx, epoch: &Id, faulted: &mut [LaneFault]) -> Filing
     Ok(())
 }
 
-/// Duty 5: file at most one stall on `owner` per lane, in claimable order. A card's day
+/// Duty 5: file at most one stall on `disputes` per lane, in claimable order. A card's day
 /// starts at the epoch's newest write or the end of its lapsed lease, whichever is later.
 /// A card that was held is read, and a write in its history newer than the events counts
 /// too. A claim and release after the last read cannot be seen: the stall's write carries no

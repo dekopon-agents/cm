@@ -86,7 +86,7 @@ fn interval(every: u64) -> Duration {
 /// Whether anything this loop started is still running. Between passes only, as it reaps.
 fn working() -> bool {
     spawn::reap_detached().unwrap_or_else(|cause| {
-        tracing::warn!("cm run: reaping workers: {cause}");
+        tracing::warn!("cm run: reaping agents: {cause}");
         true
     })
 }
@@ -447,7 +447,7 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
     tokens::renew(&key, epoch, 6 * 3600)?;
     let dir = tokens::folder(epoch)?;
     // A person row takes precedence even if it follows a model or script with the same ID.
-    let mut excluded = BTreeSet::from(["owner", "mac", "admin"].map(String::from));
+    let mut excluded = BTreeSet::from([crate::lanes::DISPUTES, "mac", "admin"].map(String::from));
     for row in rows {
         if let types::LaneRow::PersonLane(row) = row {
             excluded.insert(row.lane.name.to_ascii_lowercase());

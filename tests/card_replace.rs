@@ -628,7 +628,7 @@ fn the_help_says_when_replacing_helps_and_what_it_costs() {
     let help = printed(&out);
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "One write, so no worker can claim an old card in between. The new card starts again at \
+        "One write, so no agent can claim an old card in between. The new card starts again at \
          preflight and takes the place in line of the earliest card it replaces. The old cards \
          keep their files and history.",
         "Each card must be waiting, never claimed, with no bug card on it, and in the new card's \

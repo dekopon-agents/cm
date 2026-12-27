@@ -561,7 +561,7 @@ fn a_start_the_program_refuses_gives_the_card_back_and_the_repositorys_own_file_
     runner.stop();
     let reason = release["reason"].as_str().unwrap();
     assert!(
-        reason.contains("the worker's command failed: exit status: 1"),
+        reason.contains("the builder's command failed: exit status: 1"),
         "{reason}"
     );
     let log = fs::read_dir(rig.path("logs/build")).unwrap();

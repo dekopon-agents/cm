@@ -2025,7 +2025,7 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
         &[
             ("new", "codex-exec", "model-a", "high"),
             ("idle", "codex-exec", "model-b", "low"),
-            ("OwNeR", "codex-exec", "model-b", "low"),
+            ("DiSpUtEs", "codex-exec", "model-b", "low"),
             ("MaC", "codex-exec", "model-b", "low"),
             ("AdMiN", "codex-exec", "model-b", "low"),
             ("shared", "codex-exec", "model-b", "low"),
@@ -2076,7 +2076,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
         assert_eq!(claims["sub"], name);
         assert!((rig.now + 86_400..=now + 86_400).contains(&claims["exp"].as_u64().unwrap()));
     }
-    for name in ["OwNeR", "MaC", "AdMiN", "human", "shared", "other"] {
+    for name in ["DiSpUtEs", "MaC", "AdMiN", "human", "shared", "other"] {
         assert!(!dir.join(format!("{name}.jwt")).exists(), "{name}");
     }
     calls(&api, "/asks", 1);

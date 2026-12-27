@@ -501,7 +501,7 @@ impl fmt::Display for Error {
                     .map_or_else(|| "the lane's first engine".to_owned(), engine);
                 write!(
                     f,
-                    "{card} is to run on {claimed}, and this worker was started on {}. It ran nothing",
+                    "{card} is to run on {claimed}, and this agent was started on {}. It ran nothing",
                     engine(&engines.started)
                 )?;
                 match unnamed {

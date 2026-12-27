@@ -21,6 +21,18 @@ use crate::api::types::{
 use crate::error::Error;
 use crate::strict::{resolve, variant};
 
+/// The person lane for refusals and disagreements.
+pub(crate) const DISPUTES: &str = "disputes";
+
+/// Who does a work card. Gate cards have readers even when they check a study.
+pub(crate) fn work_agent(lane: &str) -> &'static str {
+    if crate::id::same(lane, "study") || crate::id::same(lane, "eval") {
+        "researcher"
+    } else {
+        "builder"
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Table {
@@ -266,7 +278,7 @@ lane = { name = "lane-a", asks = 2, preflight = false, after = [], adopts = fals
 [[lanes]]
 worker = "person"
 kit = false
-lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false }
+lane = { name = "disputes", asks = 0, preflight = false, after = [], adopts = false }
 "#;
 
     #[test]
@@ -316,7 +328,7 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
         for named in [
             "row 1 (lane-a): model opus ",
             "row 1 (lane-a): model sonnet ",
-            "row 2 (owner): model opus[1m] ",
+            "row 2 (disputes): model opus[1m] ",
         ] {
             assert!(both.contains(named), "{both}");
         }
