@@ -3862,10 +3862,9 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     let body = sent[0].json();
     assert_eq!(body["setup"], true);
     assert_eq!(body["usage"]["output_tokens"], 2, "{body}");
-    let reason = body["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("codex-exec") && reason.contains("Failed to start code-mode host"),
-        "{reason}"
+    assert_eq!(
+        body["reason"],
+        "the reader could not check the subject: codex-exec: no command ran: code-mode host failed to start"
     );
     assert!(text(&out).0.contains("given back"));
 }
@@ -3883,7 +3882,7 @@ fn claude_preflight_needs_a_bash_result_and_counts_a_missing_file() {
         let result = if ran {
             lines.next().unwrap()
         } else {
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"spawn failed"}]}}"#
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"spawn failed: 'check --token private-marker'"}]}}"#
         };
         std::fs::write(op.path("events"), format!("{call}\n{result}\n")).unwrap();
         tool(
@@ -3919,10 +3918,9 @@ printf '{"verdict":"fix","findings":[{"row":"new","text":"missing file"}],"block
         } else {
             assert!(sent[0].path.ends_with("/release"), "{body}");
             assert_eq!(body["setup"], true);
-            let reason = body["reason"].as_str().unwrap();
-            assert!(
-                reason.contains("claude-print") && reason.contains("spawn failed"),
-                "{reason}"
+            assert_eq!(
+                body["reason"],
+                "the reader could not check the subject: claude-print: no command ran: command failed to start"
             );
         }
         assert_eq!(

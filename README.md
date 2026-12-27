@@ -398,7 +398,9 @@ For review and preflight, cm also gives the claim back this way if the harness's
 show no command ran. A nonzero exit counts, including a failed test or a missing file.
 A request to run a command, a refusal or a failure to start it does not count. cm requests
 `--json` for `codex exec` and `--output-format stream-json --verbose` for Claude.
-Wrappers must pass the events through on standard output.
+Wrappers must pass the events through on standard output. The release reason names the
+harness and the kind of error. Check the launch log for the full diagnostic, which can
+include the command and its arguments.
 
 ### One card after another
 

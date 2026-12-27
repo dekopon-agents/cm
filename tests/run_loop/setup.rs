@@ -1238,10 +1238,10 @@ fn three_blocked_reads_back_off_then_fix_spends_a_round() {
 #[test]
 fn three_failed_starts_hold_the_review_until_a_command_exits() {
     reader_backoff(
-        "codex-exec: no command ran: spawn failed",
+        "codex-exec: no command ran: command failed to start",
         r#"
 echo '{"type":"item.started","item":{"type":"command_execution","id":"one","exit_code":null}}'
-echo '{"type":"item.completed","item":{"type":"command_execution","id":"one","status":"failed","exit_code":null,"aggregated_output":"spawn failed"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","id":"one","status":"failed","exit_code":-1,"aggregated_output":"Failed to create unified exec process: No file descriptors available (os error 24): \"check --token private-marker\""}}'
 echo '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 "#,
     );
@@ -1318,6 +1318,10 @@ fi
     let releases = calls(&api, "/release", 3);
     for req in releases {
         assert_eq!(req.json()["setup"], true);
+        assert_eq!(
+            req.json()["reason"],
+            format!("the reader could not check the subject: {reason}")
+        );
         assert_eq!(
             req.json()["usage"],
             json!({"input_tokens":10,"cached_input_tokens":4,"output_tokens":2})
