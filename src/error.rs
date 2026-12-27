@@ -40,6 +40,7 @@ pub struct EngineMismatch {
 pub enum Error {
     /// The API refused the call; nothing was written.
     Refused(Problem),
+    Landing(crate::run::landing::Stop),
     /// The API refused the call's token: a renewed token may be answered otherwise.
     Token(Problem),
     /// The API refused this `cm` as too old.
@@ -277,6 +278,7 @@ impl Error {
         match self {
             Self::Unavailable(_) | Self::Unreachable(_) => true,
             Self::Refused(_)
+            | Self::Landing(_)
             | Self::Token(_)
             | Self::Upgrade { .. }
             | Self::UnknownKey { .. }
@@ -375,6 +377,7 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::Landing(stop) => stop.fmt(f),
             Self::Address { source, why } => {
                 let source = match source {
                     AddressSource::Environment => "CM_API",

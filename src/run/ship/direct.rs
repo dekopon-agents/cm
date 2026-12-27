@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::forge::{Forge, Pull, State};
-use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Pass};
+use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Mark, Pass};
 use crate::error::{DIRECT_GRANT, Error};
 use crate::git::{self, Oid, Pushed};
 use crate::work::direct_grant;
@@ -190,6 +190,33 @@ enum Runs {
     },
 }
 
+/// Every attempt for this reviewed head, including a push whose reply was lost.
+pub(super) fn attempts<'a>(
+    notes: &'a [String],
+    head: &'a str,
+) -> impl Iterator<Item = (Oid, Option<Oid>)> + 'a {
+    landings(notes, head).map(|landing| {
+        let revert = reverted(notes, &landing.landed).map(|(commit, _)| commit);
+        (landing.landed, revert)
+    })
+}
+
+fn landings<'a>(notes: &'a [String], head: &'a str) -> impl Iterator<Item = Landing> + 'a {
+    notes
+        .iter()
+        .rev()
+        .filter_map(|text| landing(text))
+        .filter(move |l| l.head == head && l.branch == MAIN)
+}
+
+/// The newest revert noted for `landed`: the revert and why.
+fn reverted(notes: &[String], landed: &Oid) -> Option<(Oid, String)> {
+    notes.iter().rev().find_map(|note| {
+        let (of, revert, why) = reverting(note)?;
+        (of == landed.as_str()).then(|| (revert, why.to_owned()))
+    })
+}
+
 impl Pass<'_> {
     /// The direct landing's pass, ended as the queue's is.
     pub(super) async fn direct(mut self, workflows: Vec<String>, wait: u32) -> Result<End, Error> {
@@ -200,11 +227,7 @@ impl Pass<'_> {
     /// The landing on main a landing note names that main holds, if any. Every note counts:
     /// an ask closes none of them. A note naming another branch is not this script's.
     fn landed(&self, tip: &Oid) -> Result<Option<Landing>, Error> {
-        for note in self.notes.iter().rev() {
-            let Some(landing) = landing(note).filter(|l| l.head == self.head() && l.branch == MAIN)
-            else {
-                continue;
-            };
+        for landing in landings(&self.notes, self.head()) {
             if holds(self.forge.dir, &landing.landed, tip)? {
                 return Ok(Some(landing));
             }
@@ -212,12 +235,16 @@ impl Pass<'_> {
         Ok(None)
     }
 
-    /// The newest revert noted for `landed`: the revert and why.
-    fn reverted(&self, landed: &Oid) -> Option<(Oid, String)> {
-        self.notes.iter().rev().find_map(|note| {
-            let (of, revert, why) = reverting(note)?;
-            (of == landed.as_str()).then(|| (revert, why.to_owned()))
-        })
+    pub(super) async fn check_direct(&self) -> Result<(), Halt> {
+        let tip = git::remote_tip(self.forge.dir, MAIN)?;
+        if let Some(found) = self.landed(&tip)? {
+            return Err(Halt::Out(format!(
+                "The change landed as {}. Check its runs before retrying.",
+                found.landed
+            )));
+        }
+        self.mark(Mark::Clear("Main holds no attempted landing."))
+            .await
     }
 
     /// `R` in the clone, from the pull request's ref or by its id.
@@ -240,12 +267,19 @@ impl Pass<'_> {
             Some(landing) => (landing, workflows),
             None => match self.put(&pull).await? {
                 Ok(put) => put,
-                Err(end) => return Ok(end),
+                Err(end) => {
+                    if matches!(end, End::Fix(_) | End::Conflict(_)) {
+                        self.clear_queue(&pull, false).await?;
+                    }
+                    return Ok(end);
+                }
             },
         };
-        if let Some((revert, why)) = self.reverted(&landing.landed) {
+        if let Some((revert, why)) = reverted(&self.notes, &landing.landed) {
             let tip = git::remote_tip(self.forge.dir, MAIN)?;
             if holds(self.forge.dir, &revert, &tip)? {
+                self.mark(Mark::Clear(&format!("Reverted on main as {revert}.")))
+                    .await?;
                 return Ok(broken(&why, &revert));
             }
             return self.revert(&landing, why).await;
@@ -328,6 +362,7 @@ impl Pass<'_> {
                 self.reviewed
             ))
             .await?;
+            self.mark(Mark::Set).await?;
             if self.push(&landed, &tip)? {
                 let landing = Landing {
                     head: self.head().to_owned(),
@@ -461,6 +496,14 @@ impl Pass<'_> {
             self.note(format!("{REVERTING}{landed} as {revert}: {why}"))
                 .await?;
             if self.push(&revert, &tip)? {
+                let read = git::remote_tip(dir, MAIN)?;
+                if !holds(dir, &revert, &read)? {
+                    return Err(Halt::Out(format!(
+                        "{why}. Main at {read} does not show revert {revert}. Check the push before retrying."
+                    )));
+                }
+                self.mark(Mark::Clear(&format!("Reverted on main as {revert}.")))
+                    .await?;
                 return Ok(broken(&why, &revert));
             }
         }

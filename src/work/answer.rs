@@ -245,7 +245,7 @@ async fn send_report(
     let trace = Reserved::new();
     let result = trace
         .scope(api::patiently_with(
-            || report.send(held, Signer::Lane),
+            || report.send(held, Signer::Lane, launch.card),
             || retried = true,
         ))
         .await;

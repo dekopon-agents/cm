@@ -263,12 +263,38 @@ impl Report {
         &'a self,
         held: &'a Held,
         signer: Signer,
+        card: Option<&'a str>,
     ) -> Result<impl Future<Output = Result<types::Written, Error>> + 'a, Error> {
         let client = held.client(signer)?;
         let (epoch, claim) = (held.epoch().as_str(), held.claim());
         Ok(async move {
             match self {
-                Self::SubmitResult { body, .. } => call!(client, submit_result, epoch, claim, body),
+                Self::SubmitResult { body, .. } => {
+                    let send = async || call!(client, submit_result, epoch, claim, body);
+                    if matches!(body, types::ResultBody::BugResult(bug) if bug.result == Some(types::RemedyWord::Replace))
+                    {
+                        let bug = match card {
+                            Some(card) => card.to_owned(),
+                            None => held.claimed_bug().await?.ok_or_else(|| {
+                                Error::Input(
+                                    "Check which bug card the claim holds before replacing it."
+                                        .to_owned(),
+                                )
+                            })?,
+                        };
+                        let subject = crate::line::bug_subject(&bug).ok_or_else(|| {
+                            Error::Input(format!("Use replace on a card's bug. Check {bug}."))
+                        })?;
+                        let work = crate::run::landing::subject(held.epoch(), &subject).await?;
+                        let action = crate::run::landing::Action::BugClaim {
+                            client: &client,
+                            claim,
+                        };
+                        crate::run::landing::guard(held.epoch(), action, &[work], send).await
+                    } else {
+                        send().await
+                    }
+                }
                 Self::Release { body } => call!(client, release, epoch, claim, body),
                 Self::Ask { body } => call!(client, ask, epoch, claim, body),
             }
@@ -398,7 +424,7 @@ async fn answered(
     patience: Duration,
 ) -> Result<types::Written, Error> {
     let result = trace
-        .scope(send_report(held, signer, report, patience))
+        .scope(send_report(held, signer, report, patience, launch.card))
         .await;
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
@@ -463,8 +489,9 @@ async fn send_report(
     signer: Signer,
     report: &Report,
     patience: Duration,
+    card: Option<&str>,
 ) -> Result<types::Written, Error> {
-    let once = || api::within(patience, || report.send(held, signer));
+    let once = || api::within(patience, || report.send(held, signer, card));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],

@@ -47,6 +47,16 @@ pub(super) fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, 
     (200, reply.to_string())
 }
 
+pub(super) fn marked(req: &Request) -> (u16, String) {
+    assert!(req.path.ends_with("/cards/change/landing"));
+    assert_eq!(req.json(), json!({"form":"set","lineage":"l-1"}));
+    let receipt = json!({"kind":"edited","card":"change"});
+    (
+        200,
+        json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+    )
+}
+
 pub(super) fn gate(card: &str) -> (u16, String) {
     let view = json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
@@ -54,7 +64,7 @@ pub(super) fn gate(card: &str) -> (u16, String) {
             "role":{"kind":"after","gate":"ship","stage":2,"submission":1,"pin":1,"moves":0,
                 "read":{"kind":"patch","patch":"0".repeat(40)}},
             "seat":{"band":"gate","position":1},"standing":{"kind":"planned"}},
-        "line":{"card":card,"lane":"ship","stale":[],"state":"planned","waits_on":[]},
+        "line":{"card":card,"subject":"change","lane":"ship","stale":[],"state":"planned","waits_on":[]},
         "history":[],"lineage":"l-1"
     });
     (200, view.to_string())
@@ -200,8 +210,11 @@ fn ship_repositories(cards: &'static [&str], capacity: u32, first: FirstClone) {
             let (head, _) = &commits[card];
             return ship_claim(card, card, &format!("o/{card}"), head);
         }
-        if path.contains("/cards/") {
+        if req.method == "GET" && path.contains("/cards/") {
             return gate(path.rsplit('/').next().unwrap());
+        }
+        if path.ends_with("/landing") {
+            return marked(req);
         }
         if path.ends_with("/notes") || path.ends_with("/result") || path.ends_with("/release") {
             let card = path
@@ -527,6 +540,7 @@ esac
                 return (200, json!({"lanes":[row]}).to_string());
             }
             path if path.ends_with(CLAIM) => return claim(&head),
+            path if path.ends_with("/landing") => return marked(req),
             path if path.contains("/cards/") => return gate(GATE),
             path if path.ends_with("/notes") => {
                 return (
@@ -1163,6 +1177,9 @@ esac
         }
         if path.ends_with(CLAIM) {
             return ship_claim("one", "one", "O/one", &reviewed);
+        }
+        if path.ends_with("/landing") {
+            return marked(req);
         }
         if path.contains("/cards/") {
             return gate(path.rsplit('/').next().unwrap());
