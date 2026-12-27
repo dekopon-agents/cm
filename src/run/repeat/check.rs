@@ -11,8 +11,8 @@ use super::{AccountEntries, Login, WorkerGate, logins, read_lanes, read_settings
 use crate::api::{
     self,
     types::{
-        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, Pin, Problem,
-        ProblemPlainCode, VerdictWord,
+        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, Problem,
+        ProblemPlainCode, RecipePin, VerdictWord,
     },
 };
 use crate::git::{self, Oid};
@@ -52,7 +52,7 @@ pub(crate) struct CheckDraft {
 struct Judge {
     check: String,
     engine: EngineRow,
-    pins: Vec<Pin>,
+    pins: Vec<RecipePin>,
     lane: Id,
     command: Line,
     logins: Vec<Login<String>>,

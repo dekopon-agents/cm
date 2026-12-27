@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::Out;
-use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
+use crate::api::types::{
+    CardKind, EngineRow, FindingBody, Pin, RecipePin, RemedyWord, VerdictWord,
+};
 use crate::error::Error;
 use crate::permissions::{self, Line};
 use crate::reason::{Decision, Reason};
@@ -153,7 +155,7 @@ pub(crate) enum Ends<'a> {
     Draft {
         cancel: &'a Path,
         check: &'a str,
-        pins: &'a [Pin],
+        pins: &'a [RecipePin],
         engine: &'a EngineRow,
     },
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
