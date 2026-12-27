@@ -757,6 +757,15 @@ impl Lanes {
         }
     }
 
+    /// The model setup holds the operator sees in the log, including a retry in flight.
+    pub(super) fn model_holds(&self) -> BTreeMap<String, String> {
+        self.held
+            .iter()
+            .filter(|(key, _)| *key != super::SHIP)
+            .map(|(_, hold)| (hold.lane.clone(), hold.reason.clone()))
+            .collect()
+    }
+
     pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
         for (key, hold) in &self.held {
             // Ship failures are reported per launch when the outcome arrives.

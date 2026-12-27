@@ -606,3 +606,22 @@ fn signed_out_wakes_once_per_login_and_rearms_after_recovery() {
         "{line}"
     );
 }
+
+#[test]
+fn a_setup_hold_wakes_once_with_the_lane_and_harness_error() {
+    let dir = rig();
+    let mut held = status(now());
+    let reason = "codex-exec: no command ran: host unavailable";
+    held["setup_holds"] = json!({"check":reason});
+    save(dir.path(), "loop", &held);
+    let api = StandIn::start(|req, _| quiet(req));
+    let args = ["--loop", "loop", "--json"];
+    let line = || serde_json::from_str::<Value>(&wake(dir.path(), &api, &args)).unwrap();
+    let first = line();
+    assert_eq!(first["kind"], "setup_hold");
+    assert_eq!(first["lane"], "check");
+    assert_eq!(first["reason"], reason);
+    held["unread"] = json!(["codex"]);
+    save(dir.path(), "loop", &held);
+    assert_eq!(line()["kind"], "gauge_unread");
+}

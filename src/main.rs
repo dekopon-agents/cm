@@ -199,7 +199,9 @@ enum Command {
     /// One worker, start to finish (work token): claim the card into the worktree as `claim
     /// --worktree` does, run the command there with the packet on its standard input, and report
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
-    /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
+    /// would. For review and preflight, the harness must show that a command ran, even if it
+    /// exited with an error. Otherwise cm gives the claim back without spending an attempt.
+    /// A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
     /// before the report, with what stopped it. Only `cm run --loop` starts merge work
     /// in a fresh clone and submits its resolution to the existing pull request.
@@ -349,7 +351,14 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
     /// Every live card, the lanes, the costs (read token).
-    Board,
+    Board {
+        /// Append the newest 50 finished cards, including archived ones.
+        #[arg(long)]
+        archived: bool,
+        /// Read every page of finished cards, 50 per request.
+        #[arg(long, requires = "archived")]
+        all: bool,
+    },
     /// What holds a card, its gates and the next action (read token).
     ///
     /// Later stages come from the local lane table configured for cm work.
@@ -581,7 +590,11 @@ enum EpochCommand {
 #[derive(Subcommand)]
 enum LimboCommand {
     /// Show arrivals in order, including cards that have since moved on (read).
-    List,
+    List {
+        /// Include arrivals whose original cards have been archived.
+        #[arg(long)]
+        archived: bool,
+    },
 }
 
 // Clap can waive a required argument when it conflicts with one already given.
@@ -590,6 +603,40 @@ const SINGLE_REPIN: [&str; 3] = ["card", "file", "at"];
 
 #[derive(Subcommand)]
 enum CardCommand {
+    /// Archive shipped or cancelled work cards and lane bugs (plan).
+    ///
+    /// Name up to 500 cards or give an age. Their gates and bugs go with them.
+    /// This moves no file. Undo it with cm card unarchive.
+    ///
+    /// By age, cm sends one request per 500 eligible cards, oldest first. It skips
+    /// parked cards, cards brought back and cards with live gates or bugs. Run the
+    /// same command again after an interruption to finish the rest.
+    #[command(
+        group(clap::ArgGroup::new("selection").required(true).args(["card", "ended_before"])),
+        after_help = "Examples:\n  cm card archive one two --reason \"finished together\"\n  cm card archive --ended-before 7d --reason \"finished more than a week ago\""
+    )]
+    Archive {
+        /// Up to 500 card ids in this epoch.
+        card: Vec<Id>,
+        /// Select cards older than this age, such as 30m, 24h or 7d.
+        #[arg(long, allow_hyphen_values = true, value_parser = tokens::seconds, value_name = "DURATION")]
+        ended_before: Option<i64>,
+        /// One line for the card history.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Bring back up to 500 archived cards in one request (plan).
+    ///
+    /// They stay shipped or cancelled. Archiving by age skips cards brought back.
+    #[command(after_help = "Example:\n  cm card unarchive one --reason \"keep visible\"")]
+    Unarchive {
+        /// Card ids in this epoch.
+        #[arg(required = true)]
+        card: Vec<Id>,
+        /// One line for the card history.
+        #[arg(long)]
+        reason: String,
+    },
     /// Move connected planned work cards together (read and plan, or admin after submission).
     ///
     /// Run on main in the card files' checkout. To enter an epoch, cm rewrites the pinned
@@ -1077,7 +1124,15 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
-        Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
+        Command::Limbo(LimboCommand::List { archived }) => plan::limbo(&ctx, archived).await,
+        Command::Card(CardCommand::Archive {
+            card,
+            ended_before,
+            reason,
+        }) => plan::archive(&ctx, card, ended_before, reason).await,
+        Command::Card(CardCommand::Unarchive { card, reason }) => {
+            plan::unarchive(&ctx, card, reason).await
+        }
         Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
         Command::Idea(command) => plan::ideas::run(&ctx, command).await,
         Command::Card(CardCommand::Promises { file, declaration }) => {
@@ -1183,7 +1238,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
         Command::Watch(args) => args.run(&ctx, cli.epoch).await,
-        Command::Board => plan::board(&ctx).await,
+        Command::Board { archived, all } => plan::board(&ctx, archived, all).await,
         Command::Packet {
             card,
             generation: Some(generation),

@@ -50,6 +50,14 @@ fn refused(live: Value) -> String {
 fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accepted() {
     let live = document();
     let schemas = &live["components"]["schemas"];
+    for (path, method, operation) in [
+        ("archive", "post", "archive_cards"),
+        ("unarchive", "post", "unarchive_cards"),
+        ("ended", "get", "get_ended"),
+    ] {
+        let route = format!("/v1/epochs/{{epoch}}/{path}");
+        assert_eq!(live["paths"][route][method]["operationId"], operation);
+    }
     assert!(
         schemas["MoveWord"]["enum"]
             .as_array()
@@ -87,6 +95,8 @@ fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accep
     );
     let codes = &live["components"]["schemas"]["Problem_Plain"]["properties"]["code"]["enum"];
     for code in [
+        "archive_live",
+        "archive_subject",
         "move_open",
         "move_split",
         "move_stale",

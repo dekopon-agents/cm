@@ -288,13 +288,13 @@ fn quota_help_explains_idle_and_paid_use_and_the_set_example_runs() {
 }
 
 /// Both windows, a weekly window alone, windows without a reset, and never read.
-fn accounts(read_at: u64) -> Value {
+fn accounts(read_at: u64, age_minutes: u64) -> Value {
     let live = json!({"state": "live"});
     let window =
         |name: &str, used: f64| json!({"window": name, "used_percent": used, "resets_at": RESET});
     let reading = |windows: Value| {
         Some(json!({
-            "read_at": read_at, "age_minutes": (now() - read_at) / 60, "windows": windows
+            "read_at": read_at, "age_minutes": age_minutes, "windows": windows
         }))
     };
     let mut both = account(
@@ -334,7 +334,7 @@ fn accounts(read_at: u64) -> Value {
 fn list_prints_each_accounts_state_reserves_and_reading() {
     // Two hours and a half minute ago, so the age reads the same however slow the run is.
     let read_at = now() - 7_230;
-    let api = StandIn::start(move |_, _| (200, accounts(read_at).to_string()));
+    let api = StandIn::start(move |_, _| (200, accounts(read_at, 120).to_string()));
     let out = quota(&api, "read", &["account", "list"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -381,7 +381,7 @@ fn list_prints_each_accounts_state_reserves_and_reading() {
 #[test]
 fn list_as_json_is_the_apis_answer_with_each_readings_age() {
     let read_at = now() - 90;
-    let expected = accounts(read_at);
+    let expected = accounts(read_at, 1);
     let response = expected.to_string();
     let api = StandIn::start(move |_, _| (200, response.clone()));
     let before = now();

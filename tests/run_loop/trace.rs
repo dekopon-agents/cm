@@ -130,6 +130,7 @@ if packet.endswith("stage work"):
     Path("source").write_text("new content")
     result = {"summary": "Update source"}
 elif "stage " in packet:
+    print('{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}')
     result = {"verdict":"accept","findings":[],"blocked":None}
 else:
     result = {"ask": packet}
@@ -1746,10 +1747,13 @@ fn check_resend(case: &'static str, span: &str) {
     tool(
         &rig.path("bin"),
         "harness",
-        r#"
+        &format!(
+            r#"
 cat > packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
+{CLAUDE_COMMAND}
+printf '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json
+"#
+        ),
     );
     let work = "work~child~2";
     let piece = if case == "verdict" {

@@ -17,6 +17,7 @@ struct Card {
     lane: &'static str,
     position: u64,
     state: &'static str,
+    archived: bool,
     bug: bool,
     relies: Vec<&'static str>,
     edits: u32,
@@ -28,6 +29,7 @@ fn card(id: &'static str, lane: &'static str, position: u64, state: &'static str
         lane,
         position,
         state,
+        archived: false,
         bug: false,
         relies: Vec::new(),
         edits: 0,
@@ -50,13 +52,17 @@ fn view(c: &Card) -> Value {
         "shipped" => json!({"kind": "done", "submission": {"adopts": []}}),
         _ => json!({"kind": "planned"}),
     };
-    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+    let mut seen = json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
         "edits": c.edits, "generation": 1, "notes": [], "role": role,
         "seat": {"band": if c.bug { "bug" } else { "work" }, "position": c.position},
         "standing": standing, "submissions": 0},
         "history": [],
         "line": {"card": c.id, "lane": c.lane, "stale": [], "state": c.state, "waits_on": []},
-        "lineage": "l-1"})
+        "lineage": "l-1"});
+    if c.archived {
+        seen["line"]["archived"] = json!({"at": 42, "actor": "planner", "reason": "done"});
+    }
+    seen
 }
 
 /// Serves `cards`. After the first swap it applies, the card `claim` names is claimed.
@@ -192,6 +198,26 @@ fn a_dry_run_says_the_same_and_sends_no_write() {
     assert!(edits(&api).is_empty());
     assert!(api.requests().iter().all(|r| r.method == "GET"));
     assert_eq!(order(&cards, "lane-a"), ["c1", "c2", "c3", "c4"]);
+}
+
+#[test]
+fn an_archived_shipment_does_not_hold_up_card_first() {
+    let mut cards = four();
+    cards[3].relies.push("done");
+    let mut shipped = card("done", "lane-b", 3, "shipped");
+    shipped.archived = true;
+    cards.push(shipped);
+    let (api, cards) = api(cards, None);
+    let (out, _dir) = first(&api, &["--json", "--card", "c4"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(order(&cards, "lane-a"), ["c4", "c1", "c2", "c3"]);
+    let said: Value = serde_json::from_str(&text(&out).0).unwrap();
+    assert_eq!(said["relies_on"], json!([]));
+    assert!(
+        api.requests()
+            .iter()
+            .any(|r| r.path.ends_with("/cards/done"))
+    );
 }
 
 #[test]
