@@ -3,6 +3,7 @@
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
 pub(crate) mod attempt;
+mod commands;
 pub(crate) mod evidence;
 mod reads;
 mod refused;
@@ -67,36 +68,61 @@ pub struct Run {
     pub(crate) seen: evidence::Seen,
     /// How many commands the harness's judge refused.
     pub(crate) refused: u64,
+    /// Why this invocation cannot supply a review or preflight verdict.
+    pub(crate) no_command: Option<String>,
+}
+
+pub(crate) enum Refusal {
+    Usage(String),
+    SignedOut,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TurnError {
+    message: Option<String>,
+    code: Option<Value>,
 }
 
 impl Run {
-    pub(crate) fn turn_failure(&self) -> Option<String> {
+    fn turn_error(&self) -> Option<TurnError> {
         #[derive(Deserialize, Serialize)]
         struct Event {
             #[serde(rename = "type")]
             kind: String,
-            error: Failure,
-        }
-
-        #[derive(Deserialize, Serialize)]
-        struct Failure {
-            message: String,
+            error: TurnError,
         }
 
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
-        (event.kind == "turn.failed").then_some(event.error.message)
+        (event.kind == "turn.failed").then_some(event.error)
+    }
+
+    pub(crate) fn turn_failure(&self) -> Option<String> {
+        self.turn_error()?.message
     }
 
     /// Match the provider's final event, never text in a reply or a partial stream.
-    pub(crate) fn usage_refusal(&self, account: &str) -> Option<String> {
+    pub(crate) fn account_refusal(&self, account: &str) -> Option<Refusal> {
         let Ran::Exited(status) = self.status else {
             return None;
         };
         let code = status.code()?;
         if account == "codex" {
-            return self
-                .turn_failure()
-                .filter(|message| message.starts_with("You've hit your usage limit"));
+            let error = self.turn_error()?;
+            const REUSED: &str = "refresh_token_reused";
+            if code != 0
+                && (error.code.as_ref().and_then(Value::as_str) == Some(REUSED)
+                    || error.message.as_deref().is_some_and(|message| {
+                        message
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|word| word == REUSED)
+                    }))
+            {
+                return Some(Refusal::SignedOut);
+            }
+            let message = error.message?;
+            return message
+                .starts_with("You've hit your usage limit")
+                .then_some(Refusal::Usage(message));
         }
         if !account.starts_with("claude:") || code != 1 {
             return None;
@@ -105,16 +131,25 @@ impl Run {
         struct ResultLine {
             r#type: String,
             is_error: bool,
-            api_error_status: u16,
-            api_error: String,
+            api_error_status: Value,
+            api_error: Option<String>,
+            total_cost_usd: Option<Value>,
             result: Option<String>,
         }
         let event = whole::<ResultLine>(std::str::from_utf8(&self.last_line).ok()?).ok()?;
-        (event.r#type == "result"
-            && event.is_error
-            && event.api_error_status == 429
-            && event.api_error == "usage_limit_reached")
-            .then(|| event.result.unwrap_or(event.api_error))
+        if event.r#type != "result" || !event.is_error {
+            return None;
+        }
+        if event.api_error_status.is_null()
+            && event.total_cost_usd.as_ref().and_then(Value::as_f64) == Some(0.0)
+            && event.result.as_deref()
+                == Some("Failed to authenticate: OAuth session expired and could not be refreshed")
+        {
+            return Some(Refusal::SignedOut);
+        }
+        let error = event.api_error?;
+        (event.api_error_status == 429 && error == "usage_limit_reached")
+            .then(|| Refusal::Usage(event.result.unwrap_or(error)))
     }
 
     /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
@@ -138,6 +173,8 @@ pub(crate) enum Ends<'a> {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
     WithResult {
+        /// Announce a manual change of profile only once the harness starts.
+        switch: Option<&'a str>,
         cancel: Option<&'a Path>,
         lease_until: Option<u64>,
         generation: u64,
@@ -197,7 +234,21 @@ pub fn ran(
     ends: Ends<'_>,
     authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
-    let command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
+    let mut command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
+    let commands = match (ends, launch.card_kind) {
+        (Ends::WithResult { kit, .. }, Some(CardKind::Review | CardKind::Preflight)) => {
+            let harness = kit.map(|k| k.harness.as_str()).or(match launch.account {
+                Some("codex") => Some("codex-exec"),
+                _ if launch.claude(None) => Some("claude-print"),
+                _ => None,
+            });
+            if harness == Some("claude-print") {
+                commands::stream_json(&mut command);
+            }
+            Some(commands::Commands::new(harness))
+        }
+        _ => None,
+    };
     let [program, args @ ..] = &command[..] else {
         return Err(Error::Input("no command to run".to_owned()));
     };
@@ -214,6 +265,9 @@ pub fn ran(
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
+            if commands.is_some() && !options_only().any(|arg| arg == "--json") {
+                command.arg("--json");
+            }
             match ends {
                 // Review sets both destinations itself.
                 Ends::Review { .. } => {}
@@ -265,6 +319,7 @@ pub fn ran(
         options,
         trace,
         launch,
+        commands,
         attempt: attempt::begin(launch, ends, &packet_hash),
         output: match ends {
             Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
@@ -278,7 +333,11 @@ pub fn ran(
                 .map_err(|e| Error::Input(format!("no randomness: {e}")))?,
         ),
     };
-    let mut run = supervise(harness, authorize, move |mut stdin| {
+    let switch = match ends {
+        Ends::WithResult { switch, .. } => switch,
+        _ => None,
+    };
+    let mut run = supervise(harness, authorize, switch, move |mut stdin| {
         let sent = stdin
             .write_all(&packet)
             .and_then(|()| stdin.write_all(added.as_bytes()));
@@ -292,6 +351,12 @@ pub fn ran(
             );
         }
     })?;
+    if matches!(ends, Ends::Review { .. } | Ends::Draft { .. })
+        && let Some(account) = launch.account
+        && matches!(run.account_refusal(account), Some(Refusal::SignedOut))
+    {
+        crate::run::Logins::default().worker_signed_out(account);
+    }
     run.packet_hash = Some(packet_hash);
     if run.refused > 0 {
         eprintln!(
@@ -323,6 +388,7 @@ pub(crate) fn wrapped(
         options,
         trace,
         launch,
+        commands: None,
         attempt: None,
         output: Output::Whole,
         cutoff: None,
@@ -336,6 +402,7 @@ pub(crate) fn wrapped(
     supervise(
         harness,
         || Ok(()),
+        None,
         |mut stdin| {
             let copied = std::io::copy(&mut std::io::stdin().lock(), &mut stdin);
             // A command need not read all it is given.
@@ -373,6 +440,7 @@ struct Harness<'a> {
     options: &'a [String],
     trace: &'a Span,
     launch: Launch<'a>,
+    commands: Option<commands::Commands>,
     attempt: Option<attempt::Attempt>,
     output: Output,
     cutoff: Option<u64>,
@@ -384,6 +452,7 @@ struct Harness<'a> {
 fn supervise(
     harness: Harness<'_>,
     authorize: impl FnOnce() -> Result<(), Error>,
+    switch: Option<&str>,
     feed: impl FnOnce(ChildStdin) + Send + 'static,
 ) -> Result<Run, Error> {
     let Harness {
@@ -395,6 +464,7 @@ fn supervise(
         options,
         trace,
         launch,
+        mut commands,
         attempt,
         output,
         cutoff,
@@ -420,6 +490,9 @@ fn supervise(
             }
         })?;
     let started = Instant::now();
+    if let Some(message) = switch {
+        eprintln!("cm work: {message}");
+    }
     let mut evidence = evidence::Events::default();
     let mut items = Items::default();
     let mut refused = refused::Refused::default();
@@ -455,6 +528,9 @@ fn supervise(
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
+        }
+        if let Some(commands) = &mut commands {
+            commands.read(line);
         }
         evidence.read(line);
         items.read(line);
@@ -572,6 +648,7 @@ fn supervise(
         used_tokens,
         seen,
         refused: refused.seen(),
+        no_command: commands.and_then(|c| c.blocked(executable.unwrap_or("reader"))),
     })
 }
 
@@ -689,6 +766,7 @@ mod tests {
             used_tokens: false,
             seen: Default::default(),
             refused: 0,
+            no_command: None,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -728,23 +806,43 @@ mod tests {
             used_tokens: false,
             seen: Default::default(),
             refused: 0,
+            no_command: None,
             last_line:
                 json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
                     .to_string()
                     .into_bytes(),
         };
-        assert!(run.usage_refusal("codex").is_some());
-        assert!(run.usage_refusal("claude:blue").is_none());
-        for status in [
-            Ran::Cancelled,
-            Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
-            Ran::Cut {
-                cutoff: 1,
-                program: "codex".into(),
-            },
+        assert!(run.account_refusal("codex").is_some());
+        assert!(run.account_refusal("claude:blue").is_none());
+        let limit = run.last_line.clone();
+        for line in [
+            limit,
+            br#"{"type":"turn.failed","error":{"message":"refresh_token_reused"}}"#.to_vec(),
+            br#"{"type":"turn.failed","error":{"code":"refresh_token_reused"}}"#.to_vec(),
         ] {
-            run.status = status;
-            assert!(run.usage_refusal("codex").is_none());
+            run.last_line = line;
+            run.status = Ran::Exited(ExitStatus::from_raw(256));
+            assert!(run.account_refusal("codex").is_some());
+            for status in [
+                Ran::Cancelled,
+                Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
+                Ran::Cut {
+                    cutoff: 1,
+                    program: "codex".into(),
+                },
+            ] {
+                run.status = status;
+                assert!(run.account_refusal("codex").is_none());
+            }
+        }
+        run.status = Ran::Exited(ExitStatus::from_raw(256));
+        for other in [
+            json!({"type":"turn.completed","error":{"code":"refresh_token_reused"}}),
+            json!({"type":"turn.failed","error":{"message":"not_refresh_token_reused"}}),
+            json!({"type":"item.completed","item":{"text":"refresh_token_reused"}}),
+        ] {
+            run.last_line = other.to_string().into_bytes();
+            assert!(run.account_refusal("codex").is_none());
         }
     }
 

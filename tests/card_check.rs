@@ -105,6 +105,7 @@ printf '[{"usage":{"secondary":{"usedPercent":%s,"resetsAt":"2099-01-01T00:00:00
             dir,
             "claude",
             r#"
+if [ "$*" = "auth status" ]; then exit 2; fi
 echo "$CLAUDE_CONFIG_DIR" > "$OUT/profile"
 exec "$OUT/codex" "$@"
 "#,
@@ -114,6 +115,7 @@ exec "$OUT/codex" "$@"
             "codex",
             r#"
 set -eu
+if [ "$*" = "login status" ]; then exit 2; fi
 pwd > "$OUT/checkout"
 if test "${INTERRUPT:-}" = yes; then
     kill -INT "$PPID"
@@ -1101,4 +1103,24 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
     assert!(out.status.success(), "{:?}", text(&out));
     let profile = dir.join(".claude-judge");
     assert_eq!(draft.read("profile").trim(), profile.to_str().unwrap());
+}
+
+#[test]
+fn signed_out_check_stops_before_judging() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    tool(dir, "codexbar", "exit 1");
+    tool(dir, "claude", r#"echo '{"loggedIn":false}'"#);
+    let api = engine_api("claude-print");
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    let err = text(&out).1;
+    assert!(
+        !out.status.success()
+            && err.contains("signed out")
+            && err.contains("CLAUDE_CONFIG_DIR=~/.claude-judge claude auth login"),
+        "{err}"
+    );
+    assert!(!dir.join("checkout").exists());
+    assert_eq!(api.requests().len(), 1);
+    draft.cleaned();
 }

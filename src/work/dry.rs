@@ -120,6 +120,7 @@ pub(super) async fn run(ctx: &Ctx, worker: &Worker, limits: Limits) -> Result<()
     let began = Instant::now();
     let mut cards = 0;
     let mut before = None;
+    let mut history = std::cell::RefCell::default();
     let end = loop {
         if let Some(most) = limits.cards.filter(|most| cards >= most.get()) {
             break End::Cards(most);
@@ -129,7 +130,7 @@ pub(super) async fn run(ctx: &Ctx, worker: &Worker, limits: Limits) -> Result<()
         }
         let launch = Launch::resolve(None)?;
         let started = Instant::now();
-        let turn = one(ctx, Out::Stderr, worker, &launch, None);
+        let turn = one(ctx, Out::Stderr, worker, &launch, None, &mut history);
         let (card, said) = match Box::pin(telemetry::next_launch(turn)).await {
             Ok(Turn::Worked { card, said }) => (card, said),
             Ok(Turn::Unclaimed(taken)) => match taken.reply {

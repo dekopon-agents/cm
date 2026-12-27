@@ -10,8 +10,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::gauge::{Account, VendorWindow as Window, Windows};
+use super::login::Logins;
 use super::setup::log_path;
 use crate::error::Error;
+use crate::harness::Refusal;
 use crate::id::Id;
 use crate::permissions;
 use crate::setup;
@@ -38,17 +40,20 @@ impl Watch {
         serde_json::to_string(self).map_err(|error| Error::Input(error.to_string()))
     }
 
-    pub(crate) fn refused(&self, used_tokens: bool) {
+    pub(crate) fn refused(&self, refusal: &Refusal, used_tokens: bool) {
         let at = SystemTime::now();
         let record = Record {
             account: self.account.clone(),
             at,
             used_tokens,
             // A stale gauge from a previous window cannot immediately release a new refusal.
-            hold: Hold::New(self.windows.at(at)),
+            hold: match refusal {
+                Refusal::SignedOut => Hold::SignedOut,
+                Refusal::Usage(_) => Hold::New(self.windows.at(at)),
+            },
         };
         if let Err(error) = setup::write(&self.path, &record) {
-            super::logging::diagnostic!("cm: cannot record usage refusal: {error}");
+            super::logging::diagnostic!("cm: cannot record account refusal: {error}");
         }
     }
 
@@ -140,6 +145,7 @@ struct Record {
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 enum Hold {
+    SignedOut,
     New(Windows),
     Full(Windows),
     Retry,
@@ -149,7 +155,7 @@ enum Hold {
 impl Record {
     fn update(&mut self, reading: Windows, now: SystemTime) {
         let previous = match self.hold {
-            Hold::Ended => return,
+            Hold::SignedOut | Hold::Ended => return,
             Hold::Full(windows) | Hold::New(windows) => windows,
             Hold::Retry => Windows::default(),
         };
@@ -190,6 +196,7 @@ pub(super) fn folder(root: &Path, kind: &str, settings: &Path) -> Result<PathBuf
 }
 
 pub(super) struct Refusals {
+    pub(super) logins: Logins,
     dir: PathBuf,
     // Never apply an old low reading to a newer refusal.
     readings: BTreeMap<String, (SystemTime, Windows)>,
@@ -202,11 +209,21 @@ impl Refusals {
         let dir = folder(root, "refusals", settings)?;
         fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
         Ok(Self {
+            logins: Logins::default(),
             dir,
             readings: BTreeMap::new(),
             held: BTreeSet::new(),
             ended: BTreeSet::new(),
         })
+    }
+
+    // Only the loop owning this pass writes the login notices. Workers leave
+    // individual refusals, so one arriving during a probe still wins at start.
+    pub(super) fn begin_pass(&mut self) -> Result<(), Error> {
+        self.logins = setup::read(&self.dir.join("logins"))?
+            .map(|(_, saved)| saved)
+            .unwrap_or_default();
+        self.refresh()
     }
 
     pub(super) fn watch(
@@ -235,7 +252,7 @@ impl Refusals {
     }
 
     pub(super) fn held(&self, account: &str) -> bool {
-        self.held.contains(account)
+        self.logins.signed_out(account) || self.held.contains(account)
     }
 
     /// Recheck between starts too. A saved active hold has already been announced,
@@ -243,6 +260,8 @@ impl Refusals {
     pub(super) fn refresh(&mut self) -> Result<(), Error> {
         // Compare the whole stretch before and after the refresh. A second refusal
         // or a better gauge reading may change the deadline after the first notice.
+        let logins = self.dir.join("logins");
+        self.logins.save(&logins)?;
         let mut announced = BTreeMap::new();
         let mut active = BTreeMap::new();
         let now = SystemTime::now();
@@ -267,7 +286,15 @@ impl Refusals {
                 .map(|(_, windows)| *windows)
                 .unwrap_or_default();
             let old_end = record.end();
-            record.update(reading, now);
+            if matches!(before, Hold::SignedOut) {
+                let account =
+                    Account::parse(&record.account).map_err(|why| Error::Input(why.to_string()))?;
+                self.logins.refused(account);
+                self.logins.save(&logins)?;
+                record.hold = Hold::Ended;
+            } else {
+                record.update(reading, now);
+            }
             if before != record.hold {
                 setup::write(&path, &record)?;
             }

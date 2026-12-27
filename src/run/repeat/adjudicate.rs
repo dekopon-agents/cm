@@ -535,6 +535,7 @@ impl<'p> Pass<'p> {
                 self.refusals,
             ) {
                 Ok(launch) => {
+                    self.started_on(login, &duty.logins, gates);
                     let account = login.account().to_string();
                     tracing::info!(
                         card = line.card,
@@ -858,12 +859,11 @@ impl AdjudicateWorker {
             || Ok(()),
         )?;
         (self.refusal).commands(run.refused, launch, run.attempt_id.as_ref());
-        if account
+        if let Some(refusal) = account
             .as_deref()
-            .and_then(|name| run.usage_refusal(name))
-            .is_some()
+            .and_then(|name| run.account_refusal(name))
         {
-            self.refusal.refused(run.used_tokens);
+            self.refusal.refused(&refusal, run.used_tokens);
             if !run.used_tokens {
                 let marker = exemption(&self.logs, self.launch.as_str());
                 if let Err(error) = fs::write(&marker, []) {

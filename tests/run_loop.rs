@@ -144,6 +144,8 @@ impl Rig {
         rig.github("o/r", "origin.git");
         tool(&rig.path("bin"), "harness", HARNESS);
         tool(&rig.path("bin"), "codexbar", CODEXBAR);
+        tool(&rig.path("bin"), "codex", "exit 2");
+        tool(&rig.path("bin"), "claude", "exit 2");
         rig.configure(&[("build", "codex-exec", "model-a", "high")]);
         rig
     }
@@ -1294,6 +1296,7 @@ test "$(git rev-parse HEAD)" = {base}
 test "$(cat {file})" = "{text}"
 test ! -e untracked
 test -z "$(git status --porcelain)"
+{CODEX_COMMAND}
 printf '%s' '{answer}' > .cm/result.json
 "#
             ),

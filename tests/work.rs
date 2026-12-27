@@ -38,6 +38,9 @@ fn reply(kind: &str, claim: &str, base: &str, lease: u64) -> Value {
     reply
 }
 
+const ACCEPT: &str = r#"echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}'
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
+
 const FAR: u64 = 4_000_000_000;
 
 /// A write's answer with a receipt of `kind`, spelt as the document gives it.
@@ -1158,7 +1161,8 @@ fn a_fix_verdict_is_posted_after_exit_one() {
             .ends_with("/result")
             .then(|| (200, receipt("judged")))
     });
-    let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}],"blocked":null}' > .cm/result.json
+    let script = r#"echo '{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1}}'
+printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}],"blocked":null}' > .cm/result.json
 exit 1"#;
     let bin = dir.path().join("bin");
     log_grant_reads(dir.path(), &bin);
@@ -1334,7 +1338,7 @@ fn a_gate_whose_worktree_moved_gives_the_claim_back() {
     let (work, tokens, _) = scene(dir.path(), "review", FILES);
     let judged = commit(&work, &[("src.txt", "b\n")], "the change under review");
     let api = api(reply("review", "claim-1", &judged, FAR), |_, _| None);
-    let script = r#"git checkout -q --detach HEAD~1; printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
+    let script = &format!("git checkout -q --detach HEAD~1; {ACCEPT}");
     let out = run((&api.url, &tokens), &work, "review", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
@@ -1444,8 +1448,7 @@ fn a_linked_worktree_keeps_its_cm_through_the_reset() {
             .ends_with("/result")
             .then(|| (200, receipt("judged")))
     });
-    let script = r#"test -f .cm/claim.json && test -f .cm/packet.md || exit 9
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
+    let script = &format!("test -f .cm/claim.json && test -f .cm/packet.md || exit 9\n{ACCEPT}");
     let out = run(
         (&api.url, &tokens),
         &linked,
@@ -1522,7 +1525,7 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
         &work,
         "review",
         &[],
-        r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
+        ACCEPT,
         &[("CM_PATIENCE_SECONDS", "2")],
         None,
     );
@@ -2620,7 +2623,7 @@ fn a_kept_report_is_whole_or_absent() {
                 .ends_with("/result")
                 .then(|| (503, problem("store", "down")))
         });
-        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let script = format!("{CODEX_COMMAND}\nprintf '%s' '{result}' > .cm/result.json");
         let out = cm_work(
             &["sh", "-c", limit],
             (&down.url, &tokens),
@@ -3113,6 +3116,7 @@ sleep 60 & echo $! > .cm/left.part; mv .cm/left.part .cm/left; sleep 60"#;
         r#"test ! -e .cm/result.json || exit 7
 test -z "$(git status --porcelain)" || exit 8
 test "$(git rev-parse HEAD)" = {judged} || exit 9
+{CODEX_COMMAND}
 printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}],"blocked":null}}' > .cm/result.json"#
     );
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
@@ -3336,7 +3340,7 @@ fn kept_verdict(dir: &Path) -> (PathBuf, PathBuf, String) {
         &work,
         "review",
         &[],
-        r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
+        ACCEPT,
         &[("CM_PATIENCE_SECONDS", "0")],
         None,
     );

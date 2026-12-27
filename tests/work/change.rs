@@ -4,6 +4,7 @@ use super::*;
 
 const PACKET: &str = "Do the work.\n";
 const JUDGED: &str = r#"cat > "$SEEN"
+echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}'
 printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
 
 struct Pull {

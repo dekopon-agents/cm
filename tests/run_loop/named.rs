@@ -86,7 +86,13 @@ effort = "low"
             r#"
 case "$(cat)" in
     # The review judges a pull request, so its change follows the packet.
-    preflight|review*"diff --git a/source b/source"*) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
+    preflight|review*"diff --git a/source b/source"*)
+        if [ -n "$CLAUDE_CONFIG_DIR" ]; then
+            {CLAUDE_COMMAND}
+        else
+            {CODEX_COMMAND}
+        fi
+        echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
     build) echo '{{"ask":"test worker finished"}}' > .cm/result.json ;;
     bug) echo '{{"result":"none"}}' > .cm/result.json ;;
     work) {} ;;

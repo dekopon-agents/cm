@@ -29,6 +29,7 @@ enum Reason {
 
 #[derive(PartialEq, Eq)]
 enum Cause {
+    SignedOut,
     Refused,
     /// The only account's, read or not: its own notes say which.
     Gauge(Window),
@@ -40,6 +41,7 @@ enum Cause {
 fn accounts_held(held: &[(Account<'_>, Why<'_>)]) -> (Vec<(String, Cause)>, String) {
     let reason = held.iter().map(|(account, why)| {
         let cause = match why {
+            Why::SignedOut => Cause::SignedOut,
             Why::Refused => Cause::Refused,
             Why::Gauge(only) if held.len() == 1 => Cause::Gauge(only.window),
             Why::Gauge(held) if held.read => Cause::Ceiling(held.window),
@@ -81,6 +83,10 @@ pub(crate) struct Status {
     pub running: Vec<Running>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
+    #[serde(default)]
+    pub signed_out: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup_holds: BTreeMap<String, String>,
     #[serde(flatten)]
     pub releases: Releases,
 }
@@ -143,6 +149,8 @@ impl Notices {
                 running: Vec::new(),
                 held_since_reset: None,
                 unread: BTreeSet::new(),
+                signed_out: Vec::new(),
+                setup_holds: BTreeMap::new(),
                 releases,
             },
             unread: BTreeMap::new(),
@@ -266,6 +274,13 @@ impl Notices {
         self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
+    pub(super) fn sign_outs(&mut self, accounts: Vec<String>) {
+        for account in &accounts {
+            self.unread.remove(account);
+        }
+        self.status.signed_out = accounts;
+    }
+
     /// An unread gauge, with the error and the account's override, is said once until the
     /// override's standing changes or the gauge reads again.
     pub(super) fn gauge(
@@ -349,7 +364,7 @@ impl Notices {
 
     pub(super) fn adjudication_accounts(&mut self, held: &[(Account<'_>, Why<'_>)]) {
         // The refusal's own line already says it for a list of one.
-        if let [(_, Why::Refused)] = held {
+        if let [(_, Why::Refused | Why::SignedOut)] = held {
             self.adjudication = None;
             return;
         }
@@ -374,7 +389,7 @@ impl Notices {
 
     pub(super) fn accounts_hold(&mut self, lane: &str, held: &[(Account<'_>, Why<'_>)]) {
         // The refusal's own line already says it for a list of one.
-        if let [(_, Why::Refused)] = held {
+        if let [(_, Why::Refused | Why::SignedOut)] = held {
             return;
         }
         let (reason, detail) = accounts_held(held);

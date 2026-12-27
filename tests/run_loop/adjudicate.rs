@@ -42,6 +42,7 @@ fi
 /// folder that is no Git checkout unless told to skip the check, reports a million input
 /// tokens, and escalates when told to.
 const CODEX: &str = r#"
+if [ "$*" = "login status" ]; then exit 2; fi
 cat > prompt-seen
 printf '%s\n' "$@" > args-seen
 prev=
@@ -1143,4 +1144,61 @@ fn an_adjudicators_failed_trace_export_reaches_the_loops_log() {
     exports::taken(&rig);
     passes(&api, 2);
     exports::one_outage(&text(&runner.stop()).1);
+}
+
+#[test]
+fn signed_out_adjudicator_is_exempt_from_stalls_and_skips_stale_usage() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 1");
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        &format!("cat >/dev/null\necho '{}'\nexit 1", refusals::REUSED),
+    );
+    tool(
+        &rig.path("bin"),
+        "codex",
+        r#"test "$*" = "login status" || exit 2
+echo 'Not logged in' >&2
+exit 1"#,
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    until(|| rig.sessions().first().cloned());
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+    assert_eq!(log.matches("codex login --device-auth").count(), 1, "{log}");
+    assert!(
+        !requests(&api, MOVES).iter().any(|req| req.method == "POST"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_idle_adjudicator_warns_about_a_known_login_expiry_without_a_gauge() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    create(&rig.path("home/.claude-blue"));
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("codex-exec", "claude-print")
+        .replace("model-j", "claude-model-j");
+    rig.settings(&(settings + "\nprofiles = ['blue']\n"));
+    let end = gauges::stamp(rig.now + 7200);
+    tool(
+        &rig.path("bin"),
+        "claude",
+        &format!(r#"echo '{{"loggedIn":true,"loginExpiresAt":"{end}"}}'"#),
+    );
+    let (api, _) = serve(&rig, vec![]);
+    let runner = rig.run(&api, "1");
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        log.matches(&format!("claude:blue login expires at {end}"))
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!rig.path("home/gauge-calls").exists());
 }

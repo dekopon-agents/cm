@@ -821,3 +821,8 @@ pub fn machine_notes() -> serde_json::Value {
 
 pub const MACHINE_WAIT: &str =
     "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";
+
+/// A stand-in command's events for harness scripts that return a verdict.
+pub const CODEX_COMMAND: &str = r#"echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","status":"completed","exit_code":0}}'"#;
+pub const CLAUDE_COMMAND: &str = r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"one","name":"Bash"}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"one","content":"ok","is_error":false}]}}'"#;

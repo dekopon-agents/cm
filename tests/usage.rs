@@ -380,3 +380,55 @@ fn settings_help_explains_both_reserves() {
         }
     }
 }
+
+#[test]
+fn signed_out_usage_prints_the_login_command_even_with_an_override() {
+    for (account, program, status, command) in [
+        (
+            "claude:example",
+            "claude",
+            r#"
+test "$*" = 'auth status' && test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-example" || exit 2
+echo '{"loggedIn":false,"other":"private-value"}'
+"#,
+            "CLAUDE_CONFIG_DIR=~/.claude-example claude auth login",
+        ),
+        (
+            "codex",
+            "codex",
+            r#"
+test "$*" = 'login status' && test -z "${CLAUDE_CONFIG_DIR+x}" || exit 2
+echo 'Not logged in' >&2
+exit 1
+"#,
+            "codex login --device-auth",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = gauge(dir.path(), account);
+        tool(dir.path(), program, status);
+        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let until = format!(
+            "{}T{:02}:{:02}:{:02}Z",
+            at.date(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        );
+        fs::write(
+            dir.path().join("cm/settings.toml"),
+            format!("{LIVE}\ngauge_override = [{{account='{account}',used=1,until='{until}'}}]"),
+        )
+        .unwrap();
+        let line = check(cmd.args(SETTINGS).env("USED", "null"), false, 2);
+        for part in [account, "signed out on", command] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(
+            !line.contains("private-value") && !line.contains("unread"),
+            "{line}"
+        );
+        tool(dir.path(), program, "echo 'not clear' >&2; exit 1");
+        assert!(check(&mut cmd, true, 2).contains("gauge override"));
+    }
+}
