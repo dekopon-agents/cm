@@ -565,7 +565,11 @@ profiles = [
 
 Use absolute paths and keep login data and instruction text out of TOML. Each
 `config_dir` holds a Claude subscription login. Give `account` the same name the loop
-uses for that subscription, even with separate login folders. Before each launch cm checks
+uses for that subscription, even with separate login folders. Claude and `codexbar`
+inherit only `HOME` and `PATH` from the service. cm sets `CLAUDE_CONFIG_DIR` for the
+selected profile and disables content logging.
+
+Before each launch cm checks
 `claude auth status` and the selected login's `codexbar` gauge against the account's local
 `[reserve]`. Use the same epoch, API address, state directory and settings path as the
 loop so the service sees its saved account holds. After the gauge and last API poll,

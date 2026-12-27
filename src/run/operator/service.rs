@@ -18,7 +18,7 @@ use crate::run::{
     gauge::{self, Admission},
     refusal, repeat,
 };
-use crate::spawn::{Class, Mode, Spec, Terminal};
+use crate::spawn::{BaseEnv, Class, Mode, Spec, Terminal};
 use crate::tokens::{Token, now};
 use crate::work::shell_word;
 use crate::{Error, Id};
@@ -158,23 +158,15 @@ fn claude(profile: &Profile) -> Spec {
 }
 
 fn subscription(program: &str) -> Spec {
-    let mut command = Spec::new(program);
-    crate::telemetry::strip_exporters(&mut command);
-    crate::telemetry::disable_content_logging(&mut command);
-    // An inherited API key or provider selection must not override this login.
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
-        command.env_remove(key);
+    // Keep tool discovery and the local home, without passing the service's
+    // credentials or provider settings to Claude, its tools or the gauge.
+    let mut command = Spec::with_env(program, BaseEnv::Empty);
+    for key in ["HOME", "PATH"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
+    crate::telemetry::disable_content_logging(&mut command);
     command
 }
 

@@ -1264,7 +1264,7 @@ impl Span {
 
 /// Remove the parent's export destinations and credentials even when its
 /// telemetry failed to start. Return whether a harness needs overrides.
-pub(crate) fn strip_exporters(command: &mut Spec) -> bool {
+fn strip_exporters(command: &mut Spec) -> bool {
     command
         .env_remove(ACCOUNT)
         .env_remove(START)

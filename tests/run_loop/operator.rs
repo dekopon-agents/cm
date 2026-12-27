@@ -651,22 +651,41 @@ fn a_new_fresh_request_hides_an_old_same_profile_link() {
 }
 
 #[test]
-fn operator_children_never_inherit_exporters_or_prompt_logging() {
+fn operator_children_only_receive_the_subscription_environment() {
     let (rig, api) = setup();
     for tool_name in ["claude", "codexbar"] {
         let script = fs::read_to_string(rig.path(&format!("bin/{tool_name}"))).unwrap();
         let guard = r#"
-if env | grep -Eq '^(OTEL_EXPORTER_|CM_TRACES_|OTEL_TRACES_EXPORTER=)' ||
+if env | grep -Eq '^(OTEL_EXPORTER_|CM_TRACES_|OTEL_TRACES_EXPORTER=|CM_TOKEN_DIR=)|=private-fixture$' ||
+    test "${PATH%%:*}" != "${HOME%/*}/bin" ||
+    test "$CLAUDE_CONFIG_DIR" != "${HOME%/*}/blue" ||
+    { test "$1" = --remote-control && test "$TERM:$FORCE_HYPERLINK" != xterm-256color:1; } ||
     test "$OTEL_LOGS_EXPORTER:$OTEL_METRICS_EXPORTER" != none:none ||
     test "$OTEL_LOG_USER_PROMPTS:$OTEL_LOG_ASSISTANT_RESPONSES:$OTEL_LOG_TOOL_CONTENT:$OTEL_LOG_TOOL_DETAILS:$OTEL_LOG_RAW_API_BODIES:$ENABLE_BETA_TRACING_DETAILED" != 0:0:0:0:0:0; then
-    echo "$1" >> "$HOME/leaked"
+    echo "$1 unexpected environment" >> "$HOME/checked"
+else
+    echo "$1" >> "$HOME/checked"
 fi
-echo "$1" >> "$HOME/checked"
 "#;
         tool(&rig.path("bin"), tool_name, &format!("{guard}\n{script}"));
     }
+    let mut command = rig.cmd(&api);
+    for key in [
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OPENAI_API_KEY",
+        "GH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "TERM",
+        "FORCE_HYPERLINK",
+        "UNRELATED_SETTING",
+    ] {
+        command.env(key, "private-fixture");
+    }
     let runner = Runner(Some(
-        rig.cmd(&api)
+        command
+            .env("CM_OPERATOR_POLL_MS", "200")
             .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=fixture")
             .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=fixture")
             .env("CM_TRACES_HEADERS_FILE", "fixture")
@@ -680,10 +699,12 @@ echo "$1" >> "$HOME/checked"
     seen(&api, |_| true);
     control(&rig, &api, &["start", "desk"]);
     linked(&api, 0);
+    fs::write(rig.path("blue/dead"), "").unwrap();
+    fs::write(rig.path("expired"), "").unwrap();
+    seen(&api, |r| r["login"] == "sign_in_required");
     runner.stop();
     let checked = fs::read_to_string(rig.path("home/checked")).unwrap();
-    assert_eq!(checked.lines().count(), 4, "{checked}");
-    assert!(!rig.path("home/leaked").exists(), "{checked}");
+    assert_eq!(checked, "auth\n--version\nusage\n--remote-control\nauth\n");
 }
 
 #[test]

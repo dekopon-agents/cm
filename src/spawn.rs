@@ -52,10 +52,17 @@ impl Mode<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BaseEnv {
+    Inherit,
+    Empty,
+}
+
 #[derive(Clone)]
 pub(crate) struct Spec {
     program: OsString,
     args: Vec<OsString>,
+    base: BaseEnv,
     env: Vec<(OsString, Option<OsString>)>,
     dir: Option<PathBuf>,
 }
@@ -66,9 +73,14 @@ pub(crate) struct Spec {
 )]
 impl Spec {
     pub(crate) fn new(program: impl Into<OsString>) -> Self {
+        Self::with_env(program, BaseEnv::Inherit)
+    }
+
+    pub(crate) fn with_env(program: impl Into<OsString>, base: BaseEnv) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),
+            base,
             env: Vec::new(),
             dir: None,
         }
@@ -111,6 +123,9 @@ impl Spec {
         command.args(&self.args);
         if let Some(dir) = &self.dir {
             command.current_dir(dir);
+        }
+        if matches!(self.base, BaseEnv::Empty) {
+            command.env_clear();
         }
         for (key, value) in &self.env {
             match value {
@@ -179,7 +194,7 @@ impl Spec {
     /// The group watcher also owns cleanup if cm itself is killed.
     pub(crate) fn terminal(&self) -> io::Result<Terminal> {
         let (master, slave) = terminal_pair()?;
-        let (watch, group) = Watcher::start()?;
+        let (watch, group) = Watcher::start(self.base)?;
         let mut command = self.command();
         command
             .stdin(slave.try_clone()?)
@@ -202,8 +217,8 @@ impl Spec {
         run: Option<leftovers::Run>,
         authorize: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Supervised, Error> {
-        let (watch, group) =
-            Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
+        let (watch, group) = Watcher::start(self.base)
+            .map_err(|cause| tool_error("the process group's watcher", cause))?;
         if let Some(run) = &run {
             run.mark(self);
         }
@@ -384,8 +399,8 @@ impl Watcher {
         clippy::disallowed_methods,
         reason = "start the group leader and watcher"
     )]
-    fn start() -> io::Result<(Self, ProcessGroup)> {
-        let mut leader = Spec::new("/bin/cat")
+    fn start(base: BaseEnv) -> io::Result<(Self, ProcessGroup)> {
+        let mut leader = Spec::with_env("/bin/cat", base)
             .command()
             .process_group(0)
             .stdin(Stdio::piped())
@@ -397,7 +412,7 @@ impl Watcher {
             .take()
             .ok_or(io::ErrorKind::BrokenPipe.into())
             .and_then(|hold| {
-                Spec::new("/bin/sh")
+                Spec::with_env("/bin/sh", base)
                     .args(["-c", WATCH_GROUP, "group-watcher"])
                     .arg(group.0.to_string())
                     .env("LC_ALL", "C")
