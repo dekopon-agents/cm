@@ -843,6 +843,46 @@ fn a_terminal_interrupt_does_not_reach_a_run() {
     assert_eq!(out.stdout, b"uninterrupted");
 }
 
+#[tokio::test]
+#[allow(
+    unsafe_code,
+    reason = "queue an interrupt before the detached child's launch hook"
+)]
+async fn a_detached_worker_discards_only_the_launch_interrupt() {
+    let mut command = shell("echo ready; kill -INT $$; exit 1").command();
+    command.stdout(Stdio::piped());
+    // SAFETY: Only async-signal-safe calls in the child. Queue the same signal
+    // a group interrupt leaves pending during setpgid, without a timing race.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR
+                || libc::kill(libc::getpid(), libc::SIGINT) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // SAFETY: A null input set queries the calling thread's mask without changing it.
+    let check_unblocked = || unsafe {
+        let mut mask = std::mem::zeroed();
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask),
+            0
+        );
+        assert_eq!(libc::sigismember(&mask, libc::SIGINT), 0);
+    };
+    let child = spawn_detached(command).unwrap();
+    check_unblocked();
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.stdout, b"ready\n", "{out:?}");
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+
+    let error = spawn_detached(Command::new("")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    check_unblocked();
+}
+
 #[test]
 fn inherited_sigchld_ignore_is_reset_before_running_tools() {
     let test = "spawn::tests::inherited_sigchld_ignore_is_reset_before_running_tools";

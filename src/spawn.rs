@@ -171,13 +171,8 @@ impl Spec {
     /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
     pub(crate) fn detached(&self, out: File, err: File) -> io::Result<Option<u32>> {
         let mut command = self.command();
-        command
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err);
-        let mut command = tokio::process::Command::from(command);
-        Ok(command.spawn()?.id())
+        command.stdin(Stdio::null()).stdout(out).stderr(err);
+        Ok(spawn_detached(command)?.id())
     }
 
     /// With a `run`, what the command leaves running in any group ends when it does.
@@ -205,6 +200,55 @@ impl Spec {
             group,
             left: run.map(|run| leftovers::Watch::new(run, group)),
         })
+    }
+}
+
+/// A terminal interrupt between fork and setpgid belongs to the loop alone.
+#[allow(
+    unsafe_code,
+    clippy::disallowed_methods,
+    reason = "protect the detached worker until it leaves the loop's group"
+)]
+fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
+    // Block only on the spawning thread so the child inherits the block from
+    // birth. The loop still receives its SIGINT, at latest when we restore.
+    // SAFETY: Both sets have storage for a sigset_t. The child hook runs after
+    // std sets the process group and uses only async-signal-safe operations.
+    unsafe {
+        let mut interrupt = std::mem::zeroed();
+        let mut previous = std::mem::zeroed();
+        if libc::sigemptyset(&mut interrupt) == -1
+            || libc::sigaddset(&mut interrupt, libc::SIGINT) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let error = libc::pthread_sigmask(libc::SIG_BLOCK, &interrupt, &mut previous);
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        let restore = move || {
+            let error = libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+            match error {
+                0 => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(error)),
+            }
+        };
+        command.process_group(0).pre_exec(move || {
+            // Ignoring SIGINT discards a pending group interrupt. Undo the
+            // ignore before unblocking because SIG_IGN survives exec.
+            if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR
+            {
+                return Err(io::Error::last_os_error());
+            }
+            restore()
+        });
+        let child = tokio::process::Command::from(command).spawn();
+        if let Err(cause) = restore() {
+            // Never report a successful launch as a failed spawn.
+            eprintln!("cm run: restoring the signal mask after worker launch: {cause}");
+        }
+        child
     }
 }
 
