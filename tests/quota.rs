@@ -27,6 +27,7 @@ fn quota(api: &StandIn, scope: &str, args: &[&str]) -> Output {
 
 fn account(name: &str, credential: Value, reading: Option<Value>) -> Value {
     let mut account = json!({"account": name, "provider": "anthropic-subscription",
+        "place": 1, "logins": [],
         "reserves": {"five_hour": 0.0, "weekly": 12.5}, "credential": credential,
         "made": 1_000, "made_by": "admin", "changed": 2_000, "changed_by": "admin",
         "reason": "a new subscription"});
@@ -133,16 +134,16 @@ fn add_refuses_a_reserve_it_cannot_send_before_any_request() {
 }
 
 /// Both windows, a weekly window alone, windows without a reset, and never read.
-fn accounts(read_at: u64) -> Value {
+fn accounts(read_at: u64, age_minutes: u64) -> Value {
     let live = json!({"state": "live"});
     let window =
         |name: &str, used: f64| json!({"window": name, "used_percent": used, "resets_at": RESET});
     json!({"accounts": [
-        account("claude:both", live.clone(), Some(json!({"read_at": read_at,
+        account("claude:both", live.clone(), Some(json!({"read_at": read_at, "age_minutes": age_minutes,
             "windows": [window("five_hour", 12.5), window("weekly", 40.0)]}))),
-        account("claude:week", live, Some(json!({"read_at": read_at,
+        account("claude:week", live, Some(json!({"read_at": read_at, "age_minutes": age_minutes,
             "windows": [window("weekly", 7.0)]}))),
-        account("claude:no-reset", json!({"state": "refused"}), Some(json!({"read_at": read_at,
+        account("claude:no-reset", json!({"state": "refused"}), Some(json!({"read_at": read_at, "age_minutes": age_minutes,
             "windows": [{"window": "five_hour", "used_percent": 0.0},
                 {"window": "weekly:large", "used_percent": 3.0}]}))),
         account("claude:never", json!({"state": "vault_unreachable", "cause": "timeout"}), None),
@@ -153,7 +154,7 @@ fn accounts(read_at: u64) -> Value {
 fn list_prints_each_accounts_state_reserves_and_reading() {
     // Two hours and a half minute ago, so the age reads the same however slow the run is.
     let read_at = now() - 7_230;
-    let api = StandIn::start(move |_, _| (200, accounts(read_at).to_string()));
+    let api = StandIn::start(move |_, _| (200, accounts(read_at, 120).to_string()));
     let out = quota(&api, "read", &["account", "list"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -194,7 +195,7 @@ fn list_prints_each_accounts_state_reserves_and_reading() {
 #[test]
 fn list_as_json_is_the_apis_answer_with_each_readings_age() {
     let read_at = now() - 90;
-    let api = StandIn::start(move |_, _| (200, accounts(read_at).to_string()));
+    let api = StandIn::start(move |_, _| (200, accounts(read_at, 1).to_string()));
     let before = now();
     let out = quota(&api, "read", &["account", "list", "--json"]);
     let (stdout, stderr) = text(&out);
@@ -212,7 +213,7 @@ fn list_as_json_is_the_apis_answer_with_each_readings_age() {
             ),
         }
     }
-    assert_eq!(answer, accounts(read_at));
+    assert_eq!(answer, accounts(read_at, 1));
 }
 
 #[test]

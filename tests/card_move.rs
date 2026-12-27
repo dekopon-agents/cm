@@ -46,6 +46,7 @@ struct Scene {
     views: Vec<Value>,
     extra: Vec<Value>,
     entries: Vec<Value>,
+    archived: Vec<u64>,
     refusal: Option<(&'static str, &'static str)>,
 }
 
@@ -69,7 +70,17 @@ impl Scene {
                 }
                 "/v1/epochs/rain/board" => source.clone(),
                 "/v1/epochs/sun/board" => target.clone(),
-                "/v1/limbo" => json!({"entries":self.entries}),
+                "/v1/limbo" => {
+                    let entries: Vec<_> = self
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            req.path == "/v1/limbo?archived=true"
+                                || !self.archived.contains(&entry["seq"].as_u64().unwrap())
+                        })
+                        .collect();
+                    json!({"entries":entries})
+                }
                 "/v1/moves" => {
                     if let Some((code, words)) = self.refusal {
                         return (409, problem(code, words));
@@ -349,7 +360,7 @@ fn arrivals(rig: &Rig) -> Vec<Value> {
 }
 
 #[test]
-fn limbo_lists_all_arrivals_in_order_and_restores_only_live_entries_at_their_paths() {
+fn limbo_includes_archived_arrivals_on_request_and_restores_the_whole_parked_pair() {
     let rig = Rig::new(MACHINE);
     let mut entries = arrivals(&rig);
     let custom = commit(&rig.work, &[("archive/old.md", ONE)], "archive");
@@ -357,6 +368,7 @@ fn limbo_lists_all_arrivals_in_order_and_restores_only_live_entries_at_their_pat
     entries[1]["file"] = pin("one", &custom, ONE);
     let api = Scene {
         entries: entries.clone(),
+        archived: vec![1],
         ..Default::default()
     }
     .serve();
@@ -369,12 +381,17 @@ fn limbo_lists_all_arrivals_in_order_and_restores_only_live_entries_at_their_pat
     };
     assert_eq!(
         list(&[]),
+        "cmrn:rain:card/one blue 11 next time\ncmrn:rain:card/three blue 12 on hold\n"
+    );
+    assert_eq!(
+        list(&["--archived"]),
         "cmrn:rain:card/two green 10 later\ncmrn:rain:card/one blue 11 next time\ncmrn:rain:card/three blue 12 on hold\n"
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&list(&["--json"])).unwrap(),
+        serde_json::from_str::<Value>(&list(&["--archived", "--json"])).unwrap(),
         json!({"entries":entries})
     );
+    assert_eq!(api.requests()[0].path, "/v1/limbo");
     let mut args = vec![
         "--to",
         "SUN",
@@ -385,6 +402,9 @@ fn limbo_lists_all_arrivals_in_order_and_restores_only_live_entries_at_their_pat
         "cmrn:rain:card/ONE",
     ];
     rig.refused(&api, &args, "cmrn:rain:card/two");
+    args[6] = "cmrn:rain:card/two";
+    rig.refused(&api, &args, "cmrn:rain:card/one");
+    args[6] = "cmrn:rain:card/ONE";
     args.push("cmrn:rain:card/two");
     let out = rig.run(&api, &args);
     assert!(out.status.success(), "{:?}", text(&out));
@@ -404,10 +424,30 @@ fn limbo_lists_all_arrivals_in_order_and_restores_only_live_entries_at_their_pat
 }
 
 #[test]
+fn an_archived_card_can_leave_limbo_alone() {
+    let rig = Rig::new(MACHINE);
+    let api = Scene {
+        entries: vec![arrivals(&rig).remove(1)],
+        archived: vec![2],
+        ..Default::default()
+    }
+    .serve();
+    let out = rig.run(
+        &api,
+        &["--from", "limbo", "--to", "sun", "cmrn:rain:card/one"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let body = sent(&api);
+    assert_eq!(body["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(body["cards"][0]["id"], "cmrn:rain:card/one");
+}
+
+#[test]
 fn health_names_open_epochs_and_show_names_both_moves() {
     let mut card = view("two", pin("two", "0", TWO), &[]);
     card["detail"]["role"]["moved_from"] = json!({"reference":"cmrn:fog:card/two@abc","hash":"00"});
     card["line"]["state"] = json!("cancelled");
+    card["line"]["archived"] = json!({"actor":"planner","at":120,"reason":"moved on"});
     card["detail"]["standing"] = json!({"kind":"cancelled","moved":mark()});
     let api = Scene {
         views: vec![card],
@@ -422,11 +462,9 @@ fn health_names_open_epochs_and_show_names_both_moves() {
         &["--epoch", "rain", "card", "show", "--card", "two"],
     );
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(
-        text(&out)
-            .0
-            .contains("moved from cmrn:fog:card/two, moved to cmrn:sun:card/three")
-    );
+    assert!(text(&out).0.contains(
+        "archived (cancelled), moved from cmrn:fog:card/two, moved to cmrn:sun:card/three"
+    ));
     let out = cm(&api.url, dir.path(), &["health"]);
     assert!(
         text(&out).0.contains("open epochs: rain, sun"),

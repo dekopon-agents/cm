@@ -38,8 +38,12 @@ pub(super) fn name(pin: &types::Pin) -> &str {
         .map_or(&pin.reference, |(name, _)| name)
 }
 
-pub async fn limbo(ctx: &Ctx) -> Result<(), Error> {
-    let list = call!(with(ctx.epoch()?, "read")?, get_limbo)?;
+pub async fn limbo(ctx: &Ctx, archived: bool) -> Result<(), Error> {
+    let list = call!(
+        with(ctx.epoch()?, "read")?,
+        get_limbo,
+        archived.then_some(true)
+    )?;
     if !ctx.json && list.entries.is_empty() {
         return Ok(());
     }
@@ -175,7 +179,7 @@ impl Selection {
     }
 
     async fn limbo(read: &Client, names: &[String]) -> Result<Self, Error> {
-        let list = call!(read, get_limbo)?;
+        let list = call!(read, get_limbo, Some(true))?;
         let mut live: Vec<_> = list
             .entries
             .into_iter()
@@ -193,7 +197,7 @@ impl Selection {
         for old in names {
             let Some(index) = live.iter().position(|e| same(name(&e.file), old)) else {
                 problems.push(format!(
-                    "{old} is not in limbo. Give the old name from cm limbo list"
+                    "{old} is not in limbo. Give the old name from cm limbo list --archived"
                 ));
                 continue;
             };

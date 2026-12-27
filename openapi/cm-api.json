@@ -57,7 +57,7 @@
       },
       "AdmitReading": {
         "additionalProperties": false,
-        "description": "The usage a permission was judged on. An owner's has no `read_at` and one weekly window.",
+        "description": "The usage a permission was judged on.",
         "properties": {
           "confidence": {
             "$ref": "#/components/schemas/ConfidenceWord"
@@ -75,6 +75,7 @@
           }
         },
         "required": [
+          "read_at",
           "confidence",
           "windows"
         ],
@@ -95,6 +96,74 @@
           "if-it-refused"
         ],
         "type": "string"
+      },
+      "ArchiveBody": {
+        "additionalProperties": false,
+        "description": "Give exactly one of 1 to 500 local card names or a cutoff in Unix seconds.",
+        "properties": {
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ended_before": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ArchiveBody",
+        "type": "object"
+      },
+      "ArchiveMark": {
+        "additionalProperties": false,
+        "description": "The work card's or lane bug's mark, shared by its gate and bug cards.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "actor",
+          "reason"
+        ],
+        "title": "ArchiveMark",
+        "type": "object"
+      },
+      "ArchiveReply": {
+        "additionalProperties": false,
+        "description": "Only names changed by this call. For ended_before, left counts eligible\ncards beyond this batch.",
+        "properties": {
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "left": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cards"
+        ],
+        "title": "ArchiveReply",
+        "type": "object"
       },
       "BandWord": {
         "enum": [
@@ -147,7 +216,7 @@
             "type": "array"
           },
           "moved": {
-            "description": "Outgoing moves, separate from the live cards.",
+            "description": "Outgoing moves of cards that have not been archived.",
             "items": {
               "$ref": "#/components/schemas/Departure"
             },
@@ -259,6 +328,9 @@
         "additionalProperties": false,
         "description": "A card as the board shows it. A gate card's subject and a card's bug card's subject\nare in `subject`; a lane's bug card's lane is in `subject_lane`. `stale` is every\nreference a work card holds that points behind the newest revision the store was\ngiven, `[]` for none: it is shown, and stops nothing.",
         "properties": {
+          "archived": {
+            "$ref": "#/components/schemas/ArchiveMark"
+          },
           "card": {
             "type": "string"
           },
@@ -351,7 +423,7 @@
       },
       "CardView": {
         "additionalProperties": false,
-        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.\n`history` is every write that changed the card or whose receipt names it.\n`transitions` is what each changed, from what to what and why, and `lanes` the lanes the\ncard went down, both oldest first. They begin at `transitions_from`, the first write of\nthe epoch recorded so, left out while there is none; earlier writes are in `history`\nalone.",
+        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.\n`history` is every write that changed the card or whose receipt names it.\nArchive changes list just this card and the batch count. The events route lists all names.\n`transitions` is what each changed, from what to what and why, and `lanes` the lanes the\ncard went down, both oldest first. They begin at `transitions_from`, the first write of\nthe epoch recorded so, left out while there is none; earlier writes are in `history`\nalone.",
         "properties": {
           "detail": {
             "$ref": "#/components/schemas/Detail"
@@ -1281,10 +1353,9 @@
         "type": "string"
       },
       "ConfidenceWord": {
-        "description": "exact: the vendor's. owner: a gauge_override stood in.",
+        "description": "The vendor's reading.",
         "enum": [
-          "exact",
-          "owner"
+          "exact"
         ],
         "type": "string"
       },
@@ -1907,6 +1978,81 @@
         "title": "EditBody_ToLane",
         "type": "object"
       },
+      "Ended": {
+        "additionalProperties": false,
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/EndedCard"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cards",
+          "left_out"
+        ],
+        "title": "Ended",
+        "type": "object"
+      },
+      "EndedCard": {
+        "additionalProperties": false,
+        "description": "Times are Unix seconds. Older endings may be approximate. Undated cards\ncome last, with ties in either group broken by card name.",
+        "properties": {
+          "archived_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "ended_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "merge_commit": {
+            "type": "string"
+          },
+          "moved_to": {
+            "description": "The destination card's full name, or \"limbo\" while parked.",
+            "type": "string"
+          },
+          "replaced_by": {
+            "description": "The new card that superseded this one, or the children a bug handed on.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/Ending"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "lane",
+          "state"
+        ],
+        "title": "EndedCard",
+        "type": "object"
+      },
+      "Ending": {
+        "enum": [
+          "shipped",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "EngineRow": {
         "additionalProperties": false,
         "description": "One thing a lane's workers run on. A card names it by its `model`.",
@@ -2004,11 +2150,18 @@
           },
           {
             "$ref": "#/components/schemas/EventView_CheckVerdictView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_ArchiveView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_UnarchiveView"
           }
         ],
-        "description": "A write as `step` applied it, a variant for each verb; or a draft's check or its\nverdict, which change no card.",
+        "description": "A write as `step` applied it, a draft's check or verdict, or a change to archive marks.",
         "discriminator": {
           "mapping": {
+            "archive": "#/components/schemas/EventView_ArchiveView",
             "ask": "#/components/schemas/EventView_AskView",
             "cancel": "#/components/schemas/EventView_CancelView",
             "card_note": "#/components/schemas/EventView_CardNoteEvent",
@@ -2026,10 +2179,46 @@
             "restore": "#/components/schemas/EventView_RestoreView",
             "submit": "#/components/schemas/EventView_SubmitView",
             "supersede": "#/components/schemas/EventView_SupersedeView",
+            "unarchive": "#/components/schemas/EventView_UnarchiveView",
             "verdict": "#/components/schemas/EventView_VerdictView"
           },
           "propertyName": "verb"
         },
+        "type": "object"
+      },
+      "EventView_ArchiveView": {
+        "additionalProperties": false,
+        "description": "The names archived, or in one history just its name and the batch count.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "count": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "archive"
+            ],
+            "example": "archive",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "reason"
+        ],
+        "title": "EventView_ArchiveView",
         "type": "object"
       },
       "EventView_AskView": {
@@ -2611,6 +2800,41 @@
           "reason"
         ],
         "title": "EventView_SupersedeView",
+        "type": "object"
+      },
+      "EventView_UnarchiveView": {
+        "additionalProperties": false,
+        "description": "The names brought back, or in one history just its name and the batch count.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "count": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "unarchive"
+            ],
+            "example": "unarchive",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "reason"
+        ],
+        "title": "EventView_UnarchiveView",
         "type": "object"
       },
       "EventView_VerdictView": {
@@ -3462,31 +3686,6 @@
         "title": "GateRow",
         "type": "object"
       },
-      "GaugeOverrideBody": {
-        "additionalProperties": false,
-        "description": "The owner's own reading of an account's week, used only while its usage is unread.",
-        "properties": {
-          "account": {
-            "type": "string"
-          },
-          "until": {
-            "description": "RFC 3339.",
-            "type": "string"
-          },
-          "used": {
-            "description": "Percent of the week used, from 0 to 100.",
-            "format": "double",
-            "type": "number"
-          }
-        },
-        "required": [
-          "account",
-          "used",
-          "until"
-        ],
-        "title": "GaugeOverrideBody",
-        "type": "object"
-      },
       "Health": {
         "additionalProperties": false,
         "properties": {
@@ -3532,7 +3731,9 @@
         "enum": [
           "five_hour",
           "weekly",
-          "unread"
+          "unread",
+          "signed_out",
+          "refused"
         ],
         "type": "string"
       },
@@ -4733,6 +4934,13 @@
         "title": "Logged",
         "type": "object"
       },
+      "LoginWord": {
+        "enum": [
+          "works",
+          "signed_out"
+        ],
+        "type": "string"
+      },
       "LoopBody": {
         "additionalProperties": false,
         "description": "What only the runner's loop knows, all of it each time: `[]` for none. The API keeps the\nlast one in memory and shows it on the owner's page with its age.",
@@ -4814,6 +5022,30 @@
           "needs_somebody"
         ],
         "title": "LoopRelease",
+        "type": "object"
+      },
+      "MachineLogin": {
+        "additionalProperties": false,
+        "description": "Last report from this machine since the API started.",
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "reported_at": {
+            "description": "Unix seconds at the API.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LoginWord"
+          }
+        },
+        "required": [
+          "machine",
+          "state",
+          "reported_at"
+        ],
+        "title": "MachineLogin",
         "type": "object"
       },
       "MachineWait": {
@@ -5447,6 +5679,8 @@
             "already_worked": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
             "always_ask": "#/components/schemas/Problem_Plain",
+            "archive_live": "#/components/schemas/Problem_Plain",
+            "archive_subject": "#/components/schemas/Problem_Plain",
             "bad_candidate": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_idea": "#/components/schemas/Problem_Plain",
@@ -5707,6 +5941,8 @@
               "lane_was_dropped",
               "model_named",
               "repo_named",
+              "archive_live",
+              "archive_subject",
               "move_open",
               "move_split",
               "move_stale",
@@ -5824,25 +6060,6 @@
         "title": "Pruned",
         "type": "object"
       },
-      "PushThroughBody": {
-        "additionalProperties": false,
-        "description": "Lets an account start past its weekly reserve until a time.",
-        "properties": {
-          "account": {
-            "type": "string"
-          },
-          "until": {
-            "description": "RFC 3339, such as 2026-12-14T12:00:00Z. For codex, within an hour of the reset the\nvendor reports.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "account",
-          "until"
-        ],
-        "title": "PushThroughBody",
-        "type": "object"
-      },
       "QueueLine": {
         "additionalProperties": false,
         "description": "One card in belt order: its place from the front, 1 first, its band and\nplace in the band, whether a claim may take it now and, if not, what holds it.",
@@ -5875,7 +6092,7 @@
       },
       "QuotaAccount": {
         "additionalProperties": false,
-        "description": "Registration and last change times are Unix seconds. The reading is\nomitted until the first usage read, or once history expires.",
+        "description": "Registration and last change times are Unix seconds. The reading is\nomitted until the first usage read. Place and reserves include the live setting.",
         "properties": {
           "account": {
             "type": "string"
@@ -5890,12 +6107,23 @@
           "credential": {
             "$ref": "#/components/schemas/QuotaCredential"
           },
+          "logins": {
+            "items": {
+              "$ref": "#/components/schemas/MachineLogin"
+            },
+            "type": "array"
+          },
           "made": {
             "format": "uint64",
             "type": "integer"
           },
           "made_by": {
             "type": "string"
+          },
+          "place": {
+            "description": "One-based within this provider.",
+            "format": "uint64",
+            "type": "integer"
           },
           "provider": {
             "type": "string"
@@ -5908,12 +6136,17 @@
           },
           "reserves": {
             "$ref": "#/components/schemas/QuotaReserves"
+          },
+          "temporary": {
+            "$ref": "#/components/schemas/QuotaTemporary"
           }
         },
         "required": [
           "account",
           "provider",
+          "place",
           "reserves",
+          "logins",
           "credential",
           "made",
           "made_by",
@@ -5974,7 +6207,7 @@
             "type": "string"
           },
           "candidates": {
-            "description": "Every account asked about, in the order sent.",
+            "description": "Every account asked about, in the provider's effective order.",
             "items": {
               "$ref": "#/components/schemas/QuotaCandidate"
             },
@@ -5998,32 +6231,26 @@
       },
       "QuotaAdmitBody": {
         "additionalProperties": false,
-        "description": "The accounts a start could go to, in the order preferred, and the owner's exceptions as\nthe runner's settings hold them. Send `[]` for no exceptions. One for an account not\nasked about is ignored.",
         "properties": {
-          "accounts": {
-            "description": "Registered accounts of one provider, each once.",
+          "logins": {
+            "description": "Each registered login on this machine once, in any order.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/QuotaLogin"
             },
             "type": "array"
           },
-          "gauge_override": {
-            "items": {
-              "$ref": "#/components/schemas/GaugeOverrideBody"
-            },
-            "type": "array"
+          "machine": {
+            "type": "string"
           },
-          "push_through": {
-            "items": {
-              "$ref": "#/components/schemas/PushThroughBody"
-            },
-            "type": "array"
+          "provider": {
+            "description": "anthropic-subscription or openai-chatgpt-subscription.",
+            "type": "string"
           }
         },
         "required": [
-          "accounts",
-          "push_through",
-          "gauge_override"
+          "provider",
+          "machine",
+          "logins"
         ],
         "title": "QuotaAdmitBody",
         "type": "object"
@@ -6073,10 +6300,47 @@
         "title": "QuotaCredential",
         "type": "object"
       },
+      "QuotaLogin": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "reading": {
+            "$ref": "#/components/schemas/QuotaSample"
+          },
+          "refused_at": {
+            "description": "Unix seconds. Keep sending for at least 30 minutes and until a later\nreading has every window below 100%.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "signed_out": {
+            "description": "True only when the program says it is signed out. Omit reading on gauge failure.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "account",
+          "signed_out"
+        ],
+        "title": "QuotaLogin",
+        "type": "object"
+      },
+      "QuotaPlace": {
+        "enum": [
+          "first",
+          "last"
+        ],
+        "type": "string"
+      },
       "QuotaReading": {
         "additionalProperties": false,
         "description": "Only the windows reported together at read_at (Unix seconds).",
         "properties": {
+          "age_minutes": {
+            "format": "uint64",
+            "type": "integer"
+          },
           "read_at": {
             "format": "uint64",
             "type": "integer"
@@ -6090,6 +6354,7 @@
         },
         "required": [
           "read_at",
+          "age_minutes",
           "windows"
         ],
         "title": "QuotaReading",
@@ -6156,6 +6421,88 @@
           "weekly"
         ],
         "title": "QuotaReserves",
+        "type": "object"
+      },
+      "QuotaSample": {
+        "additionalProperties": false,
+        "properties": {
+          "read_at": {
+            "description": "Unix seconds. A future reading counts as the time first received.\nKeep the same machine and read_at when resending a cached sample.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaWindow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "read_at",
+          "windows"
+        ],
+        "title": "QuotaSample",
+        "type": "object"
+      },
+      "QuotaSetBody": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "past_full": {
+            "description": "Allow paid use past the weekly ceiling. Never lifts the five-hour limit.\nImplies until reset. For Codex the end must be within an hour of the reset.",
+            "type": "boolean"
+          },
+          "place": {
+            "$ref": "#/components/schemas/QuotaPlace"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reserves": {
+            "$ref": "#/components/schemas/ReserveBody"
+          },
+          "until": {
+            "description": "Omit for a standing change. Use reset or an RFC 3339 time to replace\nthe temporary setting, or now to end it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "reason"
+        ],
+        "title": "QuotaSetBody",
+        "type": "object"
+      },
+      "QuotaTemporary": {
+        "additionalProperties": false,
+        "properties": {
+          "past_full": {
+            "type": "boolean"
+          },
+          "place": {
+            "$ref": "#/components/schemas/QuotaPlace"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reserves": {
+            "$ref": "#/components/schemas/ReserveBody"
+          },
+          "until": {
+            "description": "RFC 3339, fixed when the setting was made.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reserves",
+          "past_full",
+          "until",
+          "reason"
+        ],
+        "title": "QuotaTemporary",
         "type": "object"
       },
       "QuotaWindow": {
@@ -8926,6 +9273,27 @@
         "title": "TriageCard",
         "type": "object"
       },
+      "UnarchiveBody": {
+        "additionalProperties": false,
+        "description": "Bring back 1 to 500 named cards. Age sweeps leave them out thereafter.",
+        "properties": {
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cards",
+          "reason"
+        ],
+        "title": "UnarchiveBody",
+        "type": "object"
+      },
       "Usage": {
         "additionalProperties": false,
         "description": "The tokens the harness reported for the claim.",
@@ -8963,7 +9331,7 @@
         "type": "string"
       },
       "VerbWord": {
-        "description": "A write's verb; or `start` for a worker start, `check` for a draft's check and\n`check_verdict` for its verdict.",
+        "description": "A write's verb, including archive and unarchive for changes to archive marks.",
         "enum": [
           "create",
           "supersede",
@@ -8985,7 +9353,9 @@
           "close",
           "prune",
           "check",
-          "check_verdict"
+          "check_verdict",
+          "archive",
+          "unarchive"
         ],
         "type": "string"
       },
@@ -9130,7 +9500,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.5.0"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -9384,6 +9754,59 @@
         "summary": "Start an epoch or update its lane table.",
         "tags": [
           "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/archive": {
+      "post": {
+        "operationId": "archive_cards",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArchiveReply"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Archive finished work cards and lane bugs, including their gates and bugs.\nSend {\"cards\":[\"work\"],\"reason\":\"complete\"} or replace cards with\nended_before (Unix seconds) for the oldest 500 eligible cards. Age selection\nskips parked cards, returned cards and cards with live gates or bugs.",
+        "tags": [
+          "Plan"
         ]
       }
     },
@@ -11322,6 +11745,59 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/ended": {
+      "get": {
+        "operationId": "get_ended",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ended"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Finished work cards and lane bugs, including archived ones, newest first.\nWhile left_out is positive, send the last card name as after for the next 50.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/events": {
       "get": {
         "operationId": "list_events",
@@ -11835,7 +12311,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Ask which account may start work now (a read token, or a run, work or adjudicate\ntoken of the epoch). For example,\n{\"accounts\":[\"claude:demo\",\"claude:spare\"],\"push_through\":[],\"gauge_override\":[]}.\nUsage over five minutes old is read again first, so an answer can wait on the\nprovider. The first account in your order that is not held gets the start. One with\na live push_through gets it only when none may start without. It reserves nothing:\nask again just before each start.",
+        "summary": "Ask which account may start work now (a read token, or a run, work or adjudicate\ntoken of the epoch). For example,\n{\"provider\":\"anthropic-subscription\",\"machine\":\"builder\",\"logins\":[{\"account\":\"claude:demo\",\"signed_out\":false}]}.\nNew readings are shared across machines. Signed-out logins are held on this machine.\nUsage over five minutes old is read again first, so an answer can wait on the\nprovider. The first login with room in the API order gets the start. One with\npast_full gets it only when none may start without. Admission reserves nothing, so\nask again just before each start.",
         "tags": [
           "Read"
         ]
@@ -12026,6 +12502,59 @@
         "summary": "One run's kit request and harness observations. The id is 32 hex digits.\nA missing run or a run outside this epoch returns no_such_run (404).",
         "tags": [
           "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/unarchive": {
+      "post": {
+        "operationId": "unarchive_cards",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/UnarchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArchiveReply"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nA card already visible stays as it was.",
+        "tags": [
+          "Plan"
         ]
       }
     },
@@ -12326,6 +12855,18 @@
     "/v1/limbo": {
       "get": {
         "operationId": "get_limbo",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "archived",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12348,7 +12889,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "All arrivals in order, including entries that have moved on.",
+        "summary": "Arrivals in order, including entries that moved on. Send archived=true\nto include archived cards too.",
         "tags": [
           "Read"
         ]
@@ -12542,6 +13083,47 @@
           }
         },
         "summary": "Read an account's login from its 1Password item again and refresh it once (admin).\nFor example, {\"account\":\"claude:demo\",\"reason\":\"a new login\"}. Send it after putting\na login in the item, or after emptying it to take the login away. `state` is `live`\nonce the vendor has refreshed the login and the item holds the new one. An answer can\ntake a minute. It waits for no usage read.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/quota/set": {
+      "post": {
+        "operationId": "set_quota",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaSetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaAccount"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Change a subscription account's place or reserves (admin). For example,\n{\"account\":\"claude:demo\",\"place\":\"first\",\"reserves\":{\"weekly\":3},\"until\":\"reset\",\"reason\":\"finish the week\"}.\nOmit until for a standing change. A temporary change replaces the previous one.\nUse until now to clear it. A reserve only applies when the reading includes\nthat window. To keep a login idle, reserve 100 in both windows and leave past_full off.\nOnly use past_full on the owner's word. It can cost money beyond the subscription.",
         "tags": [
           "Admin"
         ]

@@ -156,6 +156,29 @@ statement must say what is promised. cm checks the structure and the lowercase S
 the exact draft bytes. It does not judge the claims. After an edit, review the promises
 and update the digest. On failure, cm names the problem on stderr and exits nonzero.
 
+## Archiving finished cards
+
+With the plan token, archive shipped or cancelled work cards and lane bugs by name
+or age. Their gates and bugs go with them. Archiving moves no files and leaves
+shipped dependencies satisfied.
+
+```sh
+cm card archive one two --reason "finished together"
+cm card archive --ended-before 7d --reason "finished more than a week ago"
+cm board --archived
+cm card unarchive one --reason "keep visible"
+```
+
+Give up to 500 names per command. By age, cm fixes the cutoff once and archives
+up to 500 cards per request, oldest first. It skips parked cards, cards brought
+back and cards with live gates or bugs. If a request fails, cm counts only
+confirmed changes. Run the same command again to finish the rest.
+
+With the read token, `cm board --archived` adds the newest 50 finished cards
+after the live board. Add `--all` for every page. With `--json`, `board` holds
+the live board, `ended` the finished rows and `left_out` the number still unread.
+`cm card show --card one` says who archived the card and why.
+
 ## Moving planned cards
 
 `cm health` lists the open epochs. Run `cm card move` on `main` in the card files'
@@ -178,8 +201,9 @@ replace its earlier output in a new commit. Local edits to the destination files
 stop the move. `cm card show` gives the other name on each side of a move.
 
 Use `--to limbo` to park the cards without writing files. `cm limbo list` shows
-arrivals in order, including entries that have since moved on. To restore parked
-cards, give the old names from that list.
+arrivals in order, including entries that have since moved on. Add `--archived`
+to include archived cards. To restore parked cards, give the old names from
+that list. A move checks dependencies in both directions, including archived entries.
 
 ```sh
 cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
