@@ -22,6 +22,39 @@
         "title": "AcceptBody",
         "type": "object"
       },
+      "AcceptedRevision": {
+        "additionalProperties": false,
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "mark": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "name",
+          "commit",
+          "path",
+          "hash",
+          "mark"
+        ],
+        "title": "AcceptedRevision",
+        "type": "object"
+      },
       "AdmitReading": {
         "additionalProperties": false,
         "description": "The usage a permission was judged on. An owner's has no `read_at` and one weekly window.",
@@ -626,7 +659,7 @@
           },
           "pins": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           }
@@ -768,7 +801,7 @@
           },
           "pins": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           }
@@ -2171,7 +2204,7 @@
           },
           "pins": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           },
@@ -2506,7 +2539,7 @@
         "properties": {
           "adopts": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           },
@@ -2953,7 +2986,7 @@
             "type": "string"
           },
           "rubric": {
-            "$ref": "#/components/schemas/Pin"
+            "$ref": "#/components/schemas/RecipePin"
           },
           "text": {
             "type": "string"
@@ -3272,7 +3305,7 @@
         "properties": {
           "adopts": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           },
@@ -5528,6 +5561,9 @@
             "run_exists": "#/components/schemas/Problem_Plain",
             "ship_in_flight": "#/components/schemas/Problem_Plain",
             "slot_kind": "#/components/schemas/Problem_Plain",
+            "source_full": "#/components/schemas/Problem_Plain",
+            "source_owned": "#/components/schemas/Problem_Plain",
+            "source_unavailable": "#/components/schemas/Problem_Plain",
             "stale_accept": "#/components/schemas/Problem_Plain",
             "stale_call": "#/components/schemas/Problem_Plain",
             "stale_edit": "#/components/schemas/Problem_Plain",
@@ -5709,6 +5745,9 @@
               "unknown_row",
               "history_unavailable",
               "not_closed",
+              "source_owned",
+              "source_unavailable",
+              "source_full",
               "stale_accept",
               "not_yield",
               "not_listed",
@@ -6790,6 +6829,27 @@
           "skill"
         ],
         "type": "string"
+      },
+      "RecipePin": {
+        "additionalProperties": false,
+        "description": "A recipe revision as recorded at the time of a check, finding or submission.\nImported files name their source repository. Ordinary uploads omit it.",
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "hash"
+        ],
+        "title": "RecipePin",
+        "type": "object"
       },
       "RecipeRow": {
         "additionalProperties": false,
@@ -7983,6 +8043,52 @@
         "title": "SkippedReviewView",
         "type": "object"
       },
+      "SourceBody": {
+        "additionalProperties": false,
+        "description": "A public GitHub repository on the server's allowlist and one full commit ID.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/SourcePath"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "commit",
+          "files"
+        ],
+        "title": "SourceBody",
+        "type": "object"
+      },
+      "SourcePath": {
+        "additionalProperties": false,
+        "description": "A name such as `rule/rust`, a literal repository-relative path, and the current\nmark from GET /v1/revisions. Omit replaces only for a name with no mark.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "replaces": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "SourcePath",
+        "type": "object"
+      },
       "StallBody": {
         "additionalProperties": false,
         "properties": {
@@ -8313,7 +8419,7 @@
         "properties": {
           "adopts": {
             "items": {
-              "$ref": "#/components/schemas/Pin"
+              "$ref": "#/components/schemas/RecipePin"
             },
             "type": "array"
           },
@@ -9024,7 +9130,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.4.10"
+    "version": "0.5.0"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -12482,6 +12588,40 @@
         ]
       }
     },
+    "/v1/revisions": {
+      "get": {
+        "operationId": "accepted_revisions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AcceptedRevision"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Read all accepted recipes and their current marks, including ordinary uploads.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
     "/v1/revisions/{kind}/{id}": {
       "put": {
         "operationId": "register_revision",
@@ -12613,6 +12753,50 @@
           }
         },
         "summary": "Make a registered template, rule or skill revision the accepted one by hand.\n`replaces` is the mark the caller read, none when the name had none: an accept\nnaming a mark the name no longer holds is `stale_accept`. The same body resent by\nthe same caller is answered as before and writes nothing; another caller sending\nthat body is `stale_accept`, and records its own accept by naming the current mark.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/sources": {
+      "post": {
+        "operationId": "accept_source",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AcceptedRevision"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Accept all files of a public source together. Include every name previously\naccepted from this repository. Read GET /v1/revisions after stale_accept.\nOnly a complete retry by the same actor returns the original marks.\nA cache miss fetches the exact commit from GitHub before the transaction.",
         "tags": [
           "Admin"
         ]

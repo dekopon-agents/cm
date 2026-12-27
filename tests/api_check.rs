@@ -81,6 +81,10 @@ fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accep
         live["paths"]["/v1/epochs/{epoch}/quota/admit"]["post"]["operationId"],
         "admit_quota"
     );
+    assert_eq!(
+        schemas["CheckMade"]["properties"]["pins"]["items"]["$ref"],
+        "#/components/schemas/RecipePin"
+    );
     let codes = &live["components"]["schemas"]["Problem_Plain"]["properties"]["code"]["enum"];
     for code in [
         "move_open",
@@ -89,6 +93,9 @@ fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accep
         "no_such_run",
         "lane_holds_cards",
         "lane_was_dropped",
+        "source_full",
+        "source_owned",
+        "source_unavailable",
     ] {
         assert!(codes.as_array().unwrap().contains(&json!(code)));
     }

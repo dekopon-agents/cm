@@ -27,19 +27,24 @@ fn hash(text: &str) -> String {
         .collect()
 }
 
-fn made() -> String {
+fn made() -> Value {
     json!({"check":"check1","packet":PACKET,"hash":hash(PACKET),"pins":[{"reference":"rule/test@rev","hash":"01"}],
         "engine":{"harness":"codex-exec","model":"test-model","effort":"high"}})
-    .to_string()
 }
 
 fn api() -> StandIn {
-    engine_api("codex-exec")
+    check_api(made())
 }
 
-fn engine_api(harness: &'static str) -> StandIn {
+fn engine_api(harness: &str) -> StandIn {
+    let mut reply = made();
+    reply["engine"]["harness"] = json!(harness);
+    check_api(reply)
+}
+
+fn check_api(reply: Value) -> StandIn {
     StandIn::start(move |_, n| match n {
-        0 => (200, made().replace("codex-exec", harness)),
+        0 => (200, reply.to_string()),
         1 => (
             200,
             json!({"line":"topic","refusals":2,"limit":5,"checks":[]}).to_string(),
@@ -282,7 +287,7 @@ fn accepts_disk_bytes_at_the_requested_base() {
     assert_eq!(row["check"], "check1");
     assert!(row["launch"].is_null() && row["card"].is_null());
     assert_eq!(row["packet_sha256"], hash(PACKET));
-    let reply: Value = serde_json::from_str(&made()).unwrap();
+    let reply = made();
     assert_eq!(row["pins"], reply["pins"]);
     assert_eq!(row["requested"], reply["engine"]);
     assert_eq!(row["outcome"], json!({"exit":0}));
@@ -305,6 +310,37 @@ fn accepts_disk_bytes_at_the_requested_base() {
         schema["required"],
         json!(["verdict", "findings", "blocked"])
     );
+}
+
+#[test]
+fn the_attempt_keeps_the_repository_only_on_the_imported_pin() {
+    let draft = Draft::new();
+    let mut reply = made();
+    reply["pins"] = json!([
+        {"reference":"rule/imported@rev","hash":"02","repository":"o/recipes"},
+        {"reference":"rule/test@rev","hash":"01"}
+    ]);
+    let api = check_api(reply.clone());
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(draft.sent(&api, &draft.tip)["verdict"], "accept");
+    let rows = common::attempts(&draft.root.path().join("state"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["pins"], reply["pins"]);
+}
+
+#[test]
+fn the_judge_never_starts_for_an_unknown_pin_field() {
+    let draft = Draft::new();
+    let mut reply = made();
+    reply["pins"][0]["extra"] = json!(true);
+    let api = check_api(reply);
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out).1.contains("$.pins[0].extra"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 1);
+    assert!(!draft.root.path().join("checkout").exists());
+    draft.cleaned();
 }
 
 #[test]
@@ -493,6 +529,28 @@ fn interrupted_check_reaps_the_judge_without_reporting() {
 }
 
 #[test]
+fn source_problems_are_refusals_but_an_unknown_code_is_a_bad_reply() {
+    let draft = Draft::new();
+    let refused = |code: &'static str| {
+        let api = StandIn::start(move |_, _| (409, problem(code, "cannot import")));
+        let out = draft.command(&api, ACCEPT).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert_eq!(api.requests().len(), 1);
+        assert!(!draft.root.path().join("checkout").exists());
+        draft.cleaned();
+        text(&out).1
+    };
+    for code in ["source_full", "source_owned", "source_unavailable"] {
+        assert_eq!(
+            refused(code),
+            format!("cm: refused {code}: cannot import\n")
+        );
+    }
+    let error = refused("source_unknown");
+    assert!(error.contains("check_draft answered"), "{error}");
+}
+
+#[test]
 fn check_limit_stops_before_the_judge() {
     let draft = Draft::new();
     let api = StandIn::start(|_, _| (409, problem("check_limit", "topic, by prior")));
@@ -513,7 +571,9 @@ fn check_limit_stops_before_the_judge() {
 #[test]
 fn refuses_a_changed_packet_and_does_not_repeat_a_failed_write() {
     let draft = Draft::new();
-    let bad = StandIn::start(|_, _| (200, made().replace("Read the target", "Changed")));
+    let mut reply = made();
+    reply["packet"] = json!("Changed");
+    let bad = check_api(reply);
     let out = draft.command(&bad, ACCEPT).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).1.contains("sha256"), "{:?}", text(&out));
@@ -522,7 +582,7 @@ fn refuses_a_changed_packet_and_does_not_repeat_a_failed_write() {
     draft.cleaned();
 
     let failed = StandIn::start(|_, n| match n {
-        0 => (200, made()),
+        0 => (200, made().to_string()),
         _ => (503, problem("store", "try later")),
     });
     let out = draft.command(&failed, FIX).output().unwrap();

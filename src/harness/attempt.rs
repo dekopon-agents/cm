@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Ends, Launch, Ran, evidence::Evidence};
-use crate::api::types::{CardKind, EngineRow, Pin};
+use crate::api::types::{CardKind, EngineRow, Pin, RecipePin};
 use crate::spend::Kit;
 use crate::{Ctx, Error, Id, setup, tokens};
 
@@ -26,7 +26,7 @@ struct Start {
     #[serde(flatten)]
     stage: Stage,
     requested: Option<EngineRow>,
-    pins: Vec<Pin>,
+    pins: Vec<RecipePin>,
     packet_sha256: String,
     /// The bytes sent after the packet. Absent from a record an older cm wrote.
     #[serde(default)]
@@ -113,6 +113,16 @@ fn requested(kit: &Kit) -> EngineRow {
     }
 }
 
+fn ordinary_pins(pins: &[Pin]) -> Vec<RecipePin> {
+    pins.iter()
+        .map(|pin| RecipePin {
+            reference: pin.reference.clone(),
+            hash: pin.hash.clone(),
+            repository: None,
+        })
+        .collect()
+}
+
 pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> Option<Attempt> {
     let (stage, requested, pins) = match ends {
         Ends::WithResult {
@@ -127,7 +137,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
                 retry_of: retry_of.cloned(),
             },
             kit.map(requested),
-            pins,
+            ordinary_pins(pins),
         ),
         Ends::WithWrite {
             generation,
@@ -138,9 +148,9 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
         } => (
             Stage::Adjudication { generation, opened },
             Some(requested(kit)),
-            pins,
+            ordinary_pins(pins),
         ),
-        Ends::Review { kit, .. } => (Stage::Review, Some(requested(kit)), &[] as &[Pin]),
+        Ends::Review { kit, .. } => (Stage::Review, Some(requested(kit)), Vec::new()),
         Ends::Draft {
             check,
             engine,
@@ -151,7 +161,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
                 check: check.to_owned(),
             },
             Some(engine.clone()),
-            pins,
+            pins.to_vec(),
         ),
     };
     let write = || {
@@ -166,7 +176,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
             launch: launch.id.map(str::to_owned),
             stage,
             requested,
-            pins: pins.to_vec(),
+            pins,
             packet_sha256: packet_sha256.to_owned(),
             added_bytes: Some(ends.added().len()),
         };
