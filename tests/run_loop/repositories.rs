@@ -321,6 +321,7 @@ fn a_replace_posts_the_registered_child_commit_for_review_in_the_card_files_repo
     let rig = Rig::new();
     let subject = repository(&rig.path("x"), &[("source", "in x\n")]);
     let cards = rig.path("cards/work");
+    let work = filed(&rig, "x", "a/x");
     let registered = commit(&cards, &[("demo/new.md", "new\n")], "the successor");
     commit(&cards, &[("later", "later\n")], "advance the card files");
     let origin = rig.path("cards/origin.git");
@@ -388,6 +389,7 @@ esac
                 state.demand["lanes"][0] = lane("build", &[BUG, REVIEW], 1, 0);
                 state.answer(req)
             }
+            "/v1/epochs/demo/cards/x" => (200, work.clone()),
             "/v1/epochs/demo/cards/x~bug~1~review~1" => {
                 (200, reviews_result(REVIEW, "replace").to_string())
             }
