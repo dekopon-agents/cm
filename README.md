@@ -272,8 +272,13 @@ cm --epoch demo epoch apply epochs/demo.toml
 ```
 
 cm reads the table at `HEAD` and sends nothing unless `origin/main` holds the same table now, so
-an old checkout can't drop a lane added since. Before it sends the table to a running epoch, it
-prints each lane the table adds or drops on standard error:
+an old checkout can't drop a lane added since. Write why the table changes in the commit subject.
+The API requires a reason to start or change a table. cm uses the subject and full ID of the
+published commit that last changed that file, or just the ID if the subject is empty. Later
+commits to other files leave the reason unchanged. Each changed table costs one snapshot.
+
+Before it sends the table to a running epoch, cm prints each lane the table adds or drops on
+standard error:
 
 ```text
 cm: the table adds lane lane-c

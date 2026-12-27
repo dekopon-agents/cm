@@ -3034,17 +3034,15 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
         }
         api.answer(req)
     });
-    // Keep the first claim pending through the restart. Copying a debug binary
-    // can outlast the worker's retry budget, which would free its slot.
-    let restart = matches!(
+    // The second pass can outlast the first worker's 503 retries. Keep its claim
+    // pending through selection, then let it finish so the next worker can claim.
+    let pending = api.hold(1, |req| req.path.ends_with("/claims"));
+    let runner = if matches!(
         next,
         NextPass::Restarted | NextPass::RestartedWithoutTarget | NextPass::RestartedAfterRelease
-    );
-    let pending = restart.then(|| api.hold(1, |req| req.path.ends_with("/claims")));
-    let runner = if restart {
+    ) {
         let runner = rig.run(&api, "60");
         calls(&api, "/health", 1);
-        calls(&api, "/claims", 1);
         runner.stop();
         if matches!(next, NextPass::RestartedWithoutTarget) {
             // Launches made by older versions have only the log and setup outcome.
@@ -3056,12 +3054,11 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     } else {
         rig.run(&api, "1")
     };
-    if let Some(pending) = pending {
-        // Only selection needs to see a pending claim. Release the reply
-        // before waiting for the second worker to finish.
-        calls(&api, "/starts", 2);
-        pending.send(()).unwrap();
-    }
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let starts = calls(&api, "/starts", 2);
+    assert_eq!(claim["launch"], starts[0].json()["launch"]);
+    assert_eq!(claim["card"], first_card);
+    pending.send(()).unwrap();
     let reported = calls(&api, "/asks", 1);
     assert_eq!(api.admissions().len(), 2);
     runner.stop();

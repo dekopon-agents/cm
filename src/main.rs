@@ -544,10 +544,14 @@ enum EpochCommand {
     /// Seed or update the epoch from a lane table: register its recipe files (plan),
     /// accept the first revision of any name with none accepted (admin), apply it (admin).
     ///
-    /// The table is read at HEAD, and must be the one origin/main holds now. Before cm sends
-    /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
-    /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
-    /// no live card, and its name can't be used again in that epoch.
+    /// The table is read at HEAD, and must be the one origin/main holds now. As the reason
+    /// for the change, cm sends the subject and full ID of the published commit that last
+    /// changed the table file, or just the ID if the subject is empty. Each changed table
+    /// costs one snapshot.
+    ///
+    /// Before cm sends the table to a running epoch, it prints the lanes the table adds and
+    /// drops (read). Without a read token it says it can't compare, and sends it. A lane is
+    /// dropped only once it holds no live card, and its name can't be used again in that epoch.
     ///
     /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
     /// an alias such as opus is refused before anything is sent.
