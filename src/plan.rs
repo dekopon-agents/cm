@@ -1,5 +1,6 @@
 //! The plan, run, read and admin commands on the generated client.
 
+mod archive;
 mod first;
 mod header;
 pub mod ideas;
@@ -9,6 +10,7 @@ mod replace;
 mod sweep;
 mod trail;
 mod why;
+pub use archive::{archive, unarchive};
 pub use first::first;
 pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
@@ -671,7 +673,8 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             .iter()
             .map(|w| format!("{} ({})", w.card, w.lane))
             .collect();
-        let mut text = format!("{} on {}: {}", line.card, line.lane, line.state);
+        let state = archive::state(line.state, line.archived.is_some());
+        let mut text = format!("{} on {}: {state}", line.card, line.lane);
         if let Some(commit) = &seen.merge_commit {
             text.push_str(&format!(", merged as {commit}"));
         }
@@ -696,6 +699,14 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
+        if let Some(mark) = &line.archived {
+            text.push_str(&format!(
+                "\narchived by {} at {}: {}",
+                mark.actor,
+                crate::line::utc(mark.at),
+                mark.reason
+            ));
+        }
         text.push_str(&trail::plain(&seen));
         text.push_str(&format!("\n{} events in its history", seen.history.len()));
         // Only history gives both kinds of note a sequence, even within one second.
@@ -809,10 +820,10 @@ pub async fn copy(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(ctx.epoch()?, "run")?, write_copy)?)
 }
 
-pub async fn board(ctx: &Ctx) -> Result<(), Error> {
+pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), Some(true))?;
-    ctx.show(&board, || {
+    let live = || {
         let mut rows: Vec<String> = board
             .cards
             .iter()
@@ -853,7 +864,23 @@ pub async fn board(ctx: &Ctx) -> Result<(), Error> {
             Err(error) => eprintln!("cm board: cannot read local setup alerts: {error}"),
         }
         rows.join("\n")
-    })
+    };
+    if !archived {
+        return ctx.show(&board, live);
+    }
+    let ended = archive::ended(epoch, all).await?;
+    #[derive(serde::Serialize)]
+    struct History<'a> {
+        board: &'a types::Board,
+        ended: &'a [types::EndedCard],
+        left_out: u64,
+    }
+    let out = History {
+        board: &board,
+        ended: &ended.cards,
+        left_out: ended.left_out,
+    };
+    ctx.show(&out, || archive::append(live(), &ended))
 }
 
 pub async fn packet(

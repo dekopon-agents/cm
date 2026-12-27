@@ -276,6 +276,28 @@ fn shown(seen: Value) -> String {
 }
 
 #[test]
+fn card_show_marks_an_archived_shipment_until_it_is_brought_back() {
+    let mut seen = view();
+    seen["line"]["state"] = json!("shipped");
+    seen["detail"]["standing"] = json!({"kind":"done","submission":{"adopts":[]}});
+    seen["line"]["archived"] = json!({"at":120,"actor":"planner","reason":"finished together"});
+    seen["history"] = json!([{"seq":2,"at":120,"actor":"planner","verb":"archive",
+        "event":{"verb":"archive","card":"card-9","count":2,"reason":"finished together"}}]);
+    let archived = shown(seen.clone());
+    assert!(archived.starts_with("card-9 on build: archived (shipped)\narchived by planner at 1970-01-01 00:02 UTC: finished together\n"), "{archived}");
+    assert!(archived.contains("1 events in its history"));
+    seen["line"].as_object_mut().unwrap().remove("archived");
+    seen["history"].as_array_mut().unwrap().push(json!({
+        "seq":3,"at":180,"actor":"planner","verb":"unarchive",
+        "event":{"verb":"unarchive","card":"card-9","count":1,"reason":"keep visible"}
+    }));
+    let back = shown(seen);
+    assert!(back.starts_with("card-9 on build: shipped\n"), "{back}");
+    assert!(!back.contains("archived"));
+    assert!(back.contains("2 events in its history"));
+}
+
+#[test]
 fn card_show_prints_each_transition_of_a_card_shipped_after_a_review_round() {
     let (planned, working) = (stood("planned", "build", 0), stood("working", "build", 1));
     let submitted = stood("submitted", "build", 1);
