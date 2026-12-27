@@ -36,6 +36,10 @@ pub(crate) async fn close(held: &Held, dir: Option<&Path>) -> Result<Closed, Err
                     Unsent::remove(dir)?;
                     return Ok(Closed::Sent(kept.report.route()));
                 }
+                Err(Error::Landing(stop)) => {
+                    reason = stop.to_string();
+                    refused = Some(dir);
+                }
                 Err(Error::Refused(problem)) => {
                     reason = format!(
                         "the worker ended with its {} unsent, and the API refused it: {problem}",

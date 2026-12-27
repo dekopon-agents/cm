@@ -457,12 +457,12 @@ pub async fn cancel(
             &body
         )
     };
-    ctx.answer(&landing::guard(epoch, Action::Cancel, &views, send).await?)
+    ctx.answer(&landing::guard(epoch, Action::Cancel(body.dependents), &views, send).await?)
 }
 
 /// Every live card that waits on `card`, directly or not, as the board shows them: work
 /// cards, not the gate and bug cards that are made on a subject.
-fn waiting_on(board: &[types::CardLine], card: &str) -> Vec<String> {
+pub(crate) fn waiting_on(board: &[types::CardLine], card: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut next = vec![card.to_owned()];
     while let Some(on) = next.pop() {
@@ -1155,7 +1155,7 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
                     views.push(call!(read, get_card, epoch.as_str(), &name)?);
                 }
             }
-            landing::guard(epoch, Action::Cancel, &views, send).await?
+            landing::guard(epoch, Action::Cancel(cancel.dependents), &views, send).await?
         }
         types::ForceBody::Ship(ship) if ship.result == Some(types::RemedyWord::Replace) => {
             let subject = seen.line.subject.as_deref().ok_or_else(|| {

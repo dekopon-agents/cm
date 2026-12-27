@@ -1,12 +1,12 @@
 //! A cancel or a bug replacement may end work only after ship has let go of it.
 //! Read the work before the forge, then send exactly that read with the clear.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
 use super::forge::{self, Forge, Pull, State};
-use super::{Queue, Whose, direct, gate_notes};
+use super::{Halt, Pass, Queue, Whose, direct, gate_notes};
 use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::error::Error;
@@ -17,7 +17,14 @@ use types::{CardView, EventView, ProblemPlainCode, RevisionBody, RoleView, Writt
 
 #[derive(Debug)]
 pub enum Stop {
-    Working(String),
+    Working {
+        card: String,
+        gate: Option<String>,
+    },
+    Unverified {
+        card: String,
+        why: String,
+    },
     Landed {
         card: String,
         commit: String,
@@ -36,10 +43,24 @@ pub enum Stop {
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Working(card) => write!(
-                f,
-                "The ship gate for {card} is working. Retry when it is idle."
-            ),
+            Self::Working { card, gate } => {
+                write!(f, "The ship gate for {card} is working. ")?;
+                if let Some(gate) = gate {
+                    write!(
+                        f,
+                        "To stop it, run cm force --card {gate} release --reason 'Stop shipment of {card}' and retry the cancel or replacement immediately, before ship claims it again."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Find the working gate with cm board, release it with cm force --card <gate> release --reason 'Stop shipment of {card}' and retry immediately."
+                    )
+                }
+            }
+            Self::Unverified { card, why } => {
+                write!(f, "{why} ")?;
+                manual_help(f, card)
+            }
             Self::Landed { card, commit, next } => {
                 write!(f, "{card} has landed as {commit}. {next}")
             }
@@ -47,16 +68,26 @@ impl fmt::Display for Stop {
                 f,
                 "{card} is still queued. {entry}. Check the entry with its owner before retrying."
             ),
-            Self::Pending { card, pull } => write!(
-                f,
-                "The queue has not confirmed the outcome for {card}. Check {pull} and retry."
-            ),
+            Self::Pending { card, pull } => {
+                write!(
+                    f,
+                    "The queue has not confirmed the outcome for {card}. Check {pull}. "
+                )?;
+                manual_help(f, card)
+            }
         }
     }
 }
 
+fn manual_help(f: &mut fmt::Formatter<'_>, card: &str) -> fmt::Result {
+    write!(
+        f,
+        "Only after verifying that nothing is queued or pending and no change remains on main, run cm card clear-landing --card {card} --reason '<what you verified>' and retry."
+    )
+}
+
 pub(crate) enum Action<'a> {
-    Cancel,
+    Cancel(types::DependentsWord),
     Replace,
     BugClaim { client: &'a Client, claim: &'a str },
 }
@@ -64,7 +95,7 @@ pub(crate) enum Action<'a> {
 impl Action<'_> {
     fn landed(&self, card: &str, commit: &str) -> Error {
         let next = match self {
-            Self::Cancel => "Check main and settle the shipment before cancelling.",
+            Self::Cancel(_) => "Check main and settle the shipment before cancelling.",
             Self::Replace | Self::BugClaim { .. } => "Use resume or a forced ship.",
         };
         Error::Landing(Stop::Landed {
@@ -81,7 +112,7 @@ impl Action<'_> {
         checked: types::CheckedLanding,
     ) -> Result<Written, Error> {
         match self {
-            Self::Cancel | Self::Replace => call!(
+            Self::Cancel(_) | Self::Replace => call!(
                 with(epoch, "plan")?,
                 clear_landing,
                 epoch.as_str(),
@@ -108,7 +139,11 @@ fn marked(seen: &CardView) -> bool {
     matches!(&seen.detail.role, RoleView::WorkView(work) if work.landing == Some(true))
 }
 
-fn checked(seen: &CardView, reason: String) -> Result<types::CheckedLanding, Error> {
+async fn checked(
+    epoch: &Id,
+    seen: &CardView,
+    reason: String,
+) -> Result<types::CheckedLanding, Error> {
     let card = &seen.line.card;
     let RoleView::WorkView(work) = &seen.detail.role else {
         return Err(Error::Input(format!(
@@ -120,9 +155,13 @@ fn checked(seen: &CardView, reason: String) -> Result<types::CheckedLanding, Err
             "{card} has no landing mark to clear."
         )));
     }
-    let ship_generation = work
-        .ship_generation
-        .ok_or_else(|| Error::Landing(Stop::Working(card.clone())))?;
+    let Some(ship_generation) = work.ship_generation else {
+        let gate = gates(epoch, seen).await?.into_iter().find(|g| g.working);
+        return Err(Error::Landing(Stop::Working {
+            card: card.clone(),
+            gate: gate.map(|g| g.card),
+        }));
+    };
     Ok(types::CheckedLanding {
         lineage: seen.lineage.clone(),
         generation: seen.detail.generation,
@@ -136,7 +175,7 @@ pub(crate) async fn manual(ctx: &Ctx, card: &Id, reason: String) -> Result<(), E
     let reason = Reason::given(Flag::Reason, Some(reason))?;
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
-    let body = checked(&seen, reason.into_text())?;
+    let body = checked(epoch, &seen, reason.into_text()).await?;
     ctx.answer(&call!(
         with(epoch, "plan")?,
         clear_landing,
@@ -222,28 +261,40 @@ fn occupied(card: &str, pull: &Pull) -> Error {
 
 /// A merge by hand has no mark. Only this read is best effort.
 fn unmarked(action: &Action<'_>, seen: &CardView) -> Result<(), Error> {
-    let Some(RevisionBody::PullBody(submitted)) = submissions(seen).into_values().next_back()
-    else {
-        return Ok(());
-    };
+    let mut checked = BTreeSet::new();
     let card = &seen.line.card;
-    match forge(&submitted.pull).and_then(|f| read(&f)) {
-        Err(why) => eprintln!(
-            "cm: couldn't check whether {card} landed. Continuing without that check. {why}"
-        ),
-        Ok(pull) => {
-            unmerged(action, card, &pull)?;
-            if pull.merge_queue_entry.is_some() {
-                return Err(occupied(card, &pull));
+    for revision in submissions(seen).into_values().rev() {
+        let RevisionBody::PullBody(submitted) = revision else {
+            continue;
+        };
+        if !checked.insert(&submitted.pull) {
+            continue;
+        }
+        match forge(&submitted.pull).and_then(|f| read(&f)) {
+            Err(why) => eprintln!(
+                "cm: couldn't check whether {card} landed. Continuing without that check. {why}"
+            ),
+            Ok(pull) => {
+                unmerged(action, card, &pull)?;
+                if pull.merge_queue_entry.is_some() {
+                    return Err(occupied(card, &pull));
+                }
             }
         }
     }
     Ok(())
 }
 
+struct ShipGate {
+    card: String,
+    working: bool,
+    submission: u32,
+    notes: Vec<String>,
+}
+
 /// Follow the cards opened by the submission and each review, including a
 /// gate named only by a judgment. A later submission can have an empty gate.
-async fn gates(epoch: &Id, work: &CardView) -> Result<Vec<(u32, Vec<String>)>, Error> {
+async fn gates(epoch: &Id, work: &CardView) -> Result<Vec<ShipGate>, Error> {
     let mut found = Vec::new();
     let mut asked = vec![work.line.card.clone()];
     let mut next = crate::adjudicate::named(&[work], &asked);
@@ -263,13 +314,18 @@ async fn gates(epoch: &Id, work: &CardView) -> Result<Vec<(u32, Vec<String>)>, E
             continue;
         }
         if let RoleView::AfterView(after) = &gate.detail.role {
-            if same(&after.gate, crate::run::SHIP) {
-                found.push((after.submission, gate_notes(&gate)));
+            if same(&gate.line.lane, crate::run::SHIP) {
+                found.push(ShipGate {
+                    card,
+                    submission: after.submission,
+                    working: gate.line.state == types::StateWord::Working,
+                    notes: gate_notes(&gate),
+                });
             }
             next.extend(crate::adjudicate::named(&[&gate], &asked));
         }
     }
-    found.sort_by_key(|(submission, _)| *submission);
+    found.sort_by_key(|gate| gate.submission);
     Ok(found)
 }
 
@@ -280,51 +336,119 @@ fn on_main(forge: &Forge<'_>, commit: &crate::git::Oid) -> Result<bool, Error> {
     })
 }
 
+/// Bind a gate to the head it judged, even after another submission or a continue.
+fn attempt<'a>(
+    card: &str,
+    gate: &'a ShipGate,
+    revisions: &BTreeMap<u32, &'a RevisionBody>,
+) -> Result<(&'a str, Queue<'a>), Error> {
+    let Some(RevisionBody::PullBody(pr)) = revisions.get(&gate.submission) else {
+        return Err(Error::Landing(Stop::Unverified {
+            card: card.to_owned(),
+            why: format!(
+                "Check {card}'s submission {}. Its ship gate has no pull request to verify.",
+                gate.submission
+            ),
+        }));
+    };
+    Ok((
+        &pr.pull,
+        Queue {
+            notes: &gate.notes,
+            head: &pr.head,
+        },
+    ))
+}
+
+impl Pass<'_> {
+    /// A mark covers the work, including earlier submissions. The live pass
+    /// already has the current notes and the read that settled its queue.
+    pub(super) async fn check_attempts(
+        &self,
+        current: &Pull,
+        dequeued: bool,
+    ) -> Result<bool, Halt> {
+        let mut main = None;
+        let mut attempted = self.check_direct(&self.queue(), &mut main)?;
+        if self.submission == 1 {
+            return Ok(attempted);
+        }
+        let card = self.subject()?;
+        let work = call!(
+            with(self.epoch, "read")?,
+            get_card,
+            self.epoch.as_str(),
+            card
+        )?;
+        let revisions = submissions(&work);
+        for gate in gates(self.epoch, &work).await? {
+            if same(&gate.card, &self.card) {
+                continue;
+            }
+            let (url, queue) = attempt(card, &gate, &revisions)?;
+            let previous = forge(url)?;
+            if !same(&previous.repo, &self.forge.repo) {
+                return Err(Halt::Out(format!(
+                    "Check the earlier shipment of {card} in {} before retrying.",
+                    previous.repo
+                )));
+            }
+            attempted |= self.check_direct(&queue, &mut main)?;
+            if queue.arming().is_none() {
+                continue;
+            }
+            attempted = true;
+            let settled = if previous.number == self.forge.number {
+                self.queue().arming().is_some() || queue.settled(current, dequeued)
+            } else {
+                queue.settled(&self.patient(|_| previous.pull()).await?, false)
+            };
+            if !settled {
+                return Err(Halt::Out(format!(
+                    "Check the earlier queue entry for {url} before retrying."
+                )));
+            }
+        }
+        Ok(attempted)
+    }
+}
+
 async fn inspect(action: &Action<'_>, epoch: &Id, work: &CardView) -> Result<(), Error> {
     let card = &work.line.card;
     let gates = gates(epoch, work).await?;
     let revisions = submissions(work);
     let mut pulls = BTreeMap::new();
     let mut attempted = false;
-    for (submission, notes) in &gates {
-        let revision = revisions.get(submission);
-        let Some(RevisionBody::PullBody(pr)) = revision else {
-            return Err(Error::Input(format!(
-                "Check {card}'s submission {submission}. Its ship gate has no pull request to verify."
-            )));
-        };
-        let queue = Queue {
-            notes,
-            head: &pr.head,
-        };
-        let f = forge(&pr.pull)?;
+    for gate in &gates {
+        let (url, queue) = attempt(card, gate, &revisions)?;
+        let f = forge(url)?;
         attempted |= queue.arming().is_some();
-        for (commit, revert) in direct::attempts(notes, &pr.head) {
-            attempted = true;
-            if on_main(&f, &commit)? {
-                if let Some(revert) = revert
-                    && on_main(&f, &revert)?
-                {
-                    continue;
-                }
-                return Err(action.landed(card, commit.as_str()));
-            }
+        match direct::exposure(&queue, |commit| on_main(&f, commit))? {
+            direct::Exposure::NoPush => {}
+            direct::Exposure::OffMain => attempted = true,
+            direct::Exposure::Landed(commit) => return Err(action.landed(card, commit.as_str())),
         }
         // Keep the most recent attempt for a pull across resubmissions.
-        if queue.arming().is_some() || !pulls.contains_key(&pr.pull) {
-            pulls.insert(&pr.pull, queue);
+        if queue.arming().is_some() || !pulls.contains_key(url) {
+            pulls.insert(url, queue);
         }
     }
-    if let Some(RevisionBody::PullBody(pr)) = revisions.values().next_back() {
+    for revision in revisions.values() {
+        let RevisionBody::PullBody(pr) = revision else {
+            continue;
+        };
         pulls.entry(&pr.pull).or_insert(Queue {
             notes: &[],
             head: &pr.head,
         });
     }
     if pulls.is_empty() {
-        return Err(Error::Input(format!(
-            "Check {card}'s history. No ship gate and pull request could be verified."
-        )));
+        return Err(Error::Landing(Stop::Unverified {
+            card: card.clone(),
+            why: format!(
+                "Check {card}'s history. No ship gate and pull request could be verified."
+            ),
+        }));
     }
     for (url, queue) in pulls {
         let f = forge(url)?;
@@ -340,6 +464,10 @@ async fn inspect(action: &Action<'_>, epoch: &Id, work: &CardView) -> Result<(),
                 command: format!("dequeue {}#{} entry {}", f.repo, f.number, entry.id),
                 why: why.to_string(),
             })?;
+            eprintln!(
+                "cm: dequeued {url} entry {} for {card}. Checking the pull request again.",
+                entry.id
+            );
             pull = read(&f)?;
             unmerged(action, card, &pull)?;
             if pull.merge_queue_entry.is_some() {
@@ -349,14 +477,17 @@ async fn inspect(action: &Action<'_>, epoch: &Id, work: &CardView) -> Result<(),
         if !queue.settled(&pull, dequeued) {
             return Err(Error::Landing(Stop::Pending {
                 card: card.clone(),
-                pull: url.clone(),
+                pull: url.to_owned(),
             }));
         }
     }
     if !attempted {
-        return Err(Error::Input(format!(
-            "Check {card}'s ship notes. They show no enqueue or direct landing to verify."
-        )));
+        return Err(Error::Landing(Stop::Unverified {
+            card: card.clone(),
+            why: format!(
+                "Check {card}'s ship notes. They show no enqueue or direct landing to verify."
+            ),
+        }));
     }
     Ok(())
 }
@@ -386,17 +517,31 @@ pub(crate) async fn subject(epoch: &Id, name: &str) -> Result<CardView, Error> {
 async fn resolve(epoch: &Id, action: &Action<'_>, cards: &[CardView]) -> Result<(), Error> {
     let read = with(epoch, "read")?;
     let mut clears = Vec::new();
-    for original in cards {
-        let card = &original.line.card;
+    let names = match (action, cards) {
+        (Action::Cancel(types::DependentsWord::Cancel), [root, ..]) => {
+            let board = call!(read, get_board, epoch.as_str(), None)?;
+            let mut names = vec![root.line.card.clone()];
+            names.extend(crate::plan::waiting_on(&board.cards, &root.line.card));
+            names
+        }
+        _ => cards.iter().map(|c| c.line.card.clone()).collect(),
+    };
+    for card in &names {
         let seen = call!(read, get_card, epoch.as_str(), card)?;
         if marked(&seen) {
             let body = checked(
+                epoch,
                 &seen,
                 "Checked the queue and main before ending the work.".to_owned(),
-            )?;
+            )
+            .await?;
             inspect(action, epoch, &seen).await?;
             clears.push((card, body));
-        } else if marked(original) || original.detail.submissions != seen.detail.submissions {
+        } else if !cards.iter().any(|original| {
+            same(card, &original.line.card)
+                && !marked(original)
+                && original.detail.submissions == seen.detail.submissions
+        }) {
             unmarked(action, &seen)?;
         }
     }

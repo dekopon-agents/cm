@@ -761,18 +761,19 @@ enum CardCommand {
         #[arg(long, value_enum)]
         dependents: plan::Dependents,
     },
-    /// Clear a landing mark after verifying a manual revert on main (read, plan).
+    /// Clear a landing mark after verifying a revert or failed enqueue (read, plan).
     ///
     /// Reads the card and records your reason. This bypasses the forge check.
-    /// Verify that the pull request is out of the queue before running it.
+    /// Verify that nothing is queued or pending and no change remains on main.
+    /// An empty queue alone cannot settle an unanswered enqueue.
     #[command(
         after_help = "Example: cm card clear-landing --card topic --reason 'Reverted on main in 123abcd'"
     )]
     ClearLanding {
-        /// Work card whose change was reverted.
+        /// Work card whose landing you checked.
         #[arg(long)]
         card: Id,
-        /// How you verified the revert, in one line.
+        /// How you verified the revert or failed attempt, in one line.
         #[arg(long)]
         reason: String,
     },

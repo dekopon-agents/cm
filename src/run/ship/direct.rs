@@ -190,15 +190,31 @@ enum Runs {
     },
 }
 
-/// Every attempt for this reviewed head, including a push whose reply was lost.
-pub(super) fn attempts<'a>(
-    notes: &'a [String],
-    head: &'a str,
-) -> impl Iterator<Item = (Oid, Option<Oid>)> + 'a {
-    landings(notes, head).map(|landing| {
-        let revert = reverted(notes, &landing.landed).map(|(commit, _)| commit);
-        (landing.landed, revert)
-    })
+pub(super) enum Exposure {
+    NoPush,
+    OffMain,
+    Landed(Oid),
+}
+
+/// A later revert settles only its own landing. Use the same test for
+/// ship's fetched main and for comparisons made without a checkout.
+pub(super) fn exposure(
+    gate: &super::Queue<'_>,
+    mut on_main: impl FnMut(&Oid) -> Result<bool, Error>,
+) -> Result<Exposure, Error> {
+    let mut result = Exposure::NoPush;
+    for landing in landings(gate.notes, gate.head) {
+        result = Exposure::OffMain;
+        if on_main(&landing.landed)? {
+            if let Some((revert, _)) = reverted(gate.notes, &landing.landed)
+                && on_main(&revert)?
+            {
+                continue;
+            }
+            return Ok(Exposure::Landed(landing.landed));
+        }
+    }
+    Ok(result)
 }
 
 fn landings<'a>(notes: &'a [String], head: &'a str) -> impl Iterator<Item = Landing> + 'a {
@@ -235,16 +251,39 @@ impl Pass<'_> {
         Ok(None)
     }
 
-    pub(super) async fn check_direct(&self) -> Result<(), Halt> {
-        let tip = git::remote_tip(self.forge.dir, MAIN)?;
-        if let Some(found) = self.landed(&tip)? {
+    /// Reuse one freshly fetched main for every submission in a clear.
+    pub(super) fn check_direct(
+        &self,
+        gate: &super::Queue<'_>,
+        main: &mut Option<Oid>,
+    ) -> Result<bool, Halt> {
+        let dir = self.forge.dir;
+        let exposure = exposure(gate, |commit| {
+            let tip = match main {
+                Some(tip) => tip,
+                None => main.insert(git::main_tip(dir)?),
+            };
+            holds(dir, commit, tip)
+        })?;
+        match exposure {
+            Exposure::NoPush => Ok(false),
+            Exposure::OffMain => Ok(true),
+            Exposure::Landed(commit) => Err(Halt::Out(format!(
+                "The change landed as {commit}. Check its runs before retrying."
+            ))),
+        }
+    }
+
+    async fn after_revert(&self, why: &str, revert: &Oid) -> Result<End, Halt> {
+        let pull = self.patient(Forge::pull).await?;
+        if !self.queue().settled(&pull, false) {
             return Err(Halt::Out(format!(
-                "The change landed as {}. Check its runs before retrying.",
-                found.landed
+                "Reverted as {revert}. Check the pull request before retrying. {}",
+                pull.described()
             )));
         }
-        self.mark(Mark::Clear("Main holds no attempted landing."))
-            .await
+        self.clear_queue(&pull, false).await?;
+        Ok(broken(why, revert))
     }
 
     /// `R` in the clone, from the pull request's ref or by its id.
@@ -278,9 +317,7 @@ impl Pass<'_> {
         if let Some((revert, why)) = reverted(&self.notes, &landing.landed) {
             let tip = git::remote_tip(self.forge.dir, MAIN)?;
             if holds(self.forge.dir, &revert, &tip)? {
-                self.mark(Mark::Clear(&format!("Reverted on main as {revert}.")))
-                    .await?;
-                return Ok(broken(&why, &revert));
+                return self.after_revert(&why, &revert).await;
             }
             return self.revert(&landing, why).await;
         }
@@ -502,9 +539,7 @@ impl Pass<'_> {
                         "{why}. Main at {read} does not show revert {revert}. Check the push before retrying."
                     )));
                 }
-                self.mark(Mark::Clear(&format!("Reverted on main as {revert}.")))
-                    .await?;
-                return Ok(broken(&why, &revert));
+                return self.after_revert(&why, &revert).await;
             }
         }
         Ok(End::Release(format!(
@@ -527,7 +562,16 @@ impl Pass<'_> {
             )));
         }
         // Origin may be a mirror of the repository: the forge's own main must hold it.
-        if !self.patient(|f| f.holds(MAIN, landed)).await? {
+        let confirmed = self
+            .patient(|f| match f.holds(MAIN, landed) {
+                Err(super::Failed::Other(why)) if why.contains("HTTP 404") => {
+                    eprintln!("cm run: ship: {why}");
+                    Ok(false)
+                }
+                result => result,
+            })
+            .await?;
+        if !confirmed {
             return Err(Halt::Out(format!(
                 "landed as {landed} through origin, and {}'s {MAIN} does not hold it",
                 self.forge.repo

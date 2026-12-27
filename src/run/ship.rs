@@ -548,6 +548,7 @@ struct Pass<'a> {
     status: Option<&'a Path>,
     card: String,
     subject: Option<String>,
+    submission: u32,
     lineage: String,
     gate: Gate,
     epoch: &'a Id,
@@ -586,6 +587,10 @@ impl<'a> Pass<'a> {
             status,
             card: card.to_owned(),
             subject: view.line.subject,
+            submission: match view.detail.role {
+                types::RoleView::AfterView(after) => after.submission,
+                _ => 0,
+            },
             lineage: view.lineage,
             gate: named.gate,
             epoch,
@@ -726,12 +731,16 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
-    async fn mark(&self, change: Mark<'_>) -> Result<(), Halt> {
-        self.check_cancelled()?;
-        let subject = self.subject.as_deref().ok_or_else(|| Error::BadReply {
+    fn subject(&self) -> Result<&str, Error> {
+        self.subject.as_deref().ok_or_else(|| Error::BadReply {
             operation: "get_card",
             why: format!("ship gate {} has no subject", self.card),
-        })?;
+        })
+    }
+
+    async fn mark(&self, change: Mark<'_>) -> Result<(), Halt> {
+        self.check_cancelled()?;
+        let subject = self.subject()?;
         let lineage = self.lineage.clone();
         let body = match change {
             Mark::Set => types::LandingBodySetLanding {
@@ -746,14 +755,21 @@ impl<'a> Pass<'a> {
             }
             .into(),
         };
-        call!(
-            with(self.epoch, "ship")?,
-            edit_landing,
-            self.epoch.as_str(),
-            self.held.claim(),
-            subject,
-            &body
-        )?;
+        let body = &body;
+        api::patiently(|| {
+            let client = with(self.epoch, "ship")?;
+            Ok(async move {
+                call!(
+                    client,
+                    edit_landing,
+                    self.epoch.as_str(),
+                    self.held.claim(),
+                    subject,
+                    body
+                )
+            })
+        })
+        .await?;
         Ok(())
     }
 
@@ -762,11 +778,10 @@ impl<'a> Pass<'a> {
             return Ok(());
         }
         // The direct grant can change between attempts on the same gate.
-        if direct::attempts(&self.notes, self.head()).next().is_some() {
-            self.check_direct().await?;
-        } else if self.queue().arming().is_some() || dequeued {
+        if self.check_attempts(pull, dequeued).await? || self.queue().arming().is_some() || dequeued
+        {
             self.mark(Mark::Clear(
-                "The pull request is out of the queue and unmerged.",
+                "The pull request is out of the queue and unmerged. No unreverted landing remains on main.",
             ))
             .await?;
         }

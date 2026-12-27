@@ -59,6 +59,9 @@ struct Scene {
     refusals: usize,
     stale: bool,
     submitted_during_cancel: bool,
+    lost_reply: bool,
+    joins_after_refusal: Option<bool>,
+    gate: &'static str,
 }
 
 impl Scene {
@@ -74,6 +77,9 @@ impl Scene {
             refusals: 1,
             stale: false,
             submitted_during_cancel: false,
+            lost_reply: false,
+            joins_after_refusal: None,
+            gate: "ship",
         }
     }
 
@@ -101,6 +107,7 @@ impl Scene {
             bug["line"]["state"] = json!("working");
             bug["detail"]["standing"] = json!({"kind":"working","claim":"claim-1","launch":"one","generation":1,"cut":false});
         }
+        let patience = if self.lost_reply { "4" } else { "0" };
         let runs = RunStore::default();
         let base = w.r.clone();
         let api = StandIn::start(move |req, _| {
@@ -125,8 +132,17 @@ impl Scene {
             if board_read(req) {
                 let mut board: Value = serde_json::from_str(&empty_board()).unwrap();
                 let mut line = self.work["line"].clone();
-                line["waits_on"] = json!([{"card":"root","lane":"build"}]);
-                board["cards"] = json!([bug["line"], line]);
+                if self
+                    .joins_after_refusal
+                    .is_none_or(|joins| joins == (attempts.get() > 0))
+                {
+                    line["waits_on"] = json!([{"card":"root","lane":"build"}]);
+                }
+                board["cards"] = if self.lost_reply && attempts.get() > self.refusals {
+                    json!([line])
+                } else {
+                    json!([bug["line"], line])
+                };
                 return (200, board.to_string());
             }
             if events_read(req) {
@@ -157,7 +173,17 @@ impl Scene {
                         seen["history"][0]["opened"] = json!([CARD]);
                         seen
                     }
-                    CARD => view(CARD, "ship", ship_role(), &self.notes, 1),
+                    CARD => {
+                        let mut gate = view(CARD, "ship", ship_role(), &self.notes, 1);
+                        gate["detail"]["role"]["gate"] = json!(self.gate);
+                        if self.work["detail"]["role"]["landing"] == true
+                            && self.work["detail"]["role"]["ship_generation"].is_null()
+                        {
+                            gate["line"]["state"] = json!("working");
+                            gate["detail"]["standing"] = json!({"kind":"working","claim":"ship-1","launch":"two","generation":1,"cut":false});
+                        }
+                        gate
+                    }
                     SECOND => {
                         let mut seen = view(SECOND, "ship", ship_role(), &[], 1);
                         seen["detail"]["role"]["submission"] = json!(2);
@@ -219,6 +245,13 @@ impl Scene {
                         record("refused");
                         return (409, problem("landing", "card-1 may land"));
                     }
+                    if self.lost_reply && attempts.get() == self.refusals + 1 {
+                        record("lost");
+                        return (
+                            502,
+                            problem("store", "receipt lost after accepting the result"),
+                        );
+                    }
                     record("accepted");
                     written(json!({"kind":"submitted","card":BUG,"submission":1}))
                 }
@@ -230,7 +263,7 @@ impl Scene {
             .env("XDG_CONFIG_HOME", w.path("config"))
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", w.path("tokens"))
-            .env("CM_PATIENCE_SECONDS", "0")
+            .env("CM_PATIENCE_SECONDS", patience)
             .env("GH_STANDIN", w.path("gh"))
             .env(
                 "PATH",
@@ -295,14 +328,19 @@ fn cancel_and_replace_remove_read_clear_then_retry_the_same_write() {
     }
 }
 
-#[test]
-fn resend_checks_the_queue_under_the_saved_bug_claim() {
-    let w = world();
+fn saved_replace(w: &World) -> PathBuf {
     std::fs::create_dir(w.path(".cm")).unwrap();
     let unsent = w.path(".cm/unsent.json");
     std::fs::write(&unsent,json!({"signer":"lane","epoch":"demo","lane":"owner","claim":"claim-1","launch":"one","card":BUG,
         "report":{"route":"submit_result","files":[],"body":{"kind":"result","result":"replace","reason":"split","adopts":[],
             "revision":{"kind":"commit","commit":COMMIT}}}}).to_string()).unwrap();
+    unsent
+}
+
+#[test]
+fn resend_checks_the_queue_under_the_saved_bug_claim() {
+    let w = world();
+    let unsent = saved_replace(&w);
     let (out, api) = Scene::queued().run(
         &w,
         &[
@@ -639,7 +677,18 @@ fn plain_cancel_respects_busy_work_and_checks_a_landing_refusal() {
 #[test]
 fn work_replaces_under_its_bug_claim_after_a_verified_dequeue() {
     let w = world();
-    let args = [
+    let args = replace_worker(&w);
+    let (out, api) = Scene::queued().run(&w, &args, &live(ok(pr(HEAD))));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        w.log("log"),
+        ["refused", READ, DEQUEUE, READ, "clear", "accepted"]
+    );
+    assert!(api.writes().iter().any(|r| r.path == CHECKED));
+}
+
+fn replace_worker(w: &World) -> Vec<&str> {
+    vec![
         "work",
         "--lane",
         "owner",
@@ -653,14 +702,7 @@ fn work_replaces_under_its_bug_claim_after_a_verified_dequeue() {
         "sh",
         "-c",
         r#"printf '{"result":"replace","reason":"split"}' > .cm/result.json"#,
-    ];
-    let (out, api) = Scene::queued().run(&w, &args, &live(ok(pr(HEAD))));
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(
-        w.log("log"),
-        ["refused", READ, DEQUEUE, READ, "clear", "accepted"]
-    );
-    assert!(api.writes().iter().any(|r| r.path == CHECKED));
+    ]
 }
 
 #[test]
@@ -716,4 +758,394 @@ fn unmarked_current_submission_without_history_checks_the_pull() {
         text(&out)
     );
     assert!(api.writes().is_empty());
+}
+
+#[test]
+fn bare_replace_recovers_the_receipt_after_the_claim_closes() {
+    let w = world();
+    let mut scene = Scene::queued();
+    scene.lost_reply = true;
+    let (out, api) = scene.run(&w, RESULT, &live(ok(pr(HEAD))));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        w.log("log"),
+        ["refused", READ, DEQUEUE, READ, "clear", "lost", "accepted"]
+    );
+    assert_eq!(api.requests().iter().filter(|r| board_read(r)).count(), 1);
+    let writes = api.writes();
+    assert_eq!(writes[2].json(), writes[3].json());
+}
+
+#[test]
+fn work_keeps_a_replace_on_forge_failure_and_resends_it() {
+    for calls in [
+        vec![(READ, vec![refused(1, "HTTP 502")])],
+        vec![
+            (READ, vec![ok(queued(HEAD, "E1"))]),
+            (DEQUEUE, vec![refused(1, "HTTP 502")]),
+        ],
+        vec![(HOLDS, vec![refused(1, "HTTP 502")])],
+    ] {
+        let w = world();
+        let mut scene = Scene::queued();
+        if calls[0].0 == HOLDS {
+            scene.notes = vec![landing(HEAD, COMMIT, HEAD)];
+        }
+        let (out, api) = scene.run(&w, &replace_worker(&w), &calls);
+        let unsent = w.checkout.join(".cm/unsent.json");
+        assert!(!out.status.success() && unsent.exists(), "{:?}", text(&out));
+        assert!(text(&out).1.contains("HTTP 502"));
+        assert_eq!(w.count("clear"), 0);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&unsent).unwrap()).unwrap();
+        assert_eq!(saved["report"]["body"]["result"], "replace");
+        let (out, resent) = Scene::queued().run(
+            &w,
+            &[
+                "work",
+                "--resend",
+                "--worktree",
+                w.checkout.to_str().unwrap(),
+            ],
+            &[(READ, vec![ok(removed(HEAD, "M1", None, "shipper"))])],
+        );
+        assert!(out.status.success() && !unsent.exists(), "{:?}", text(&out));
+        let result = |api: &StandIn| {
+            api.writes()
+                .into_iter()
+                .find(|r| r.path.ends_with("/result"))
+                .unwrap()
+                .json()
+        };
+        assert_eq!(result(&api), result(&resent));
+        assert_eq!(w.count("accepted"), 1);
+    }
+}
+
+#[test]
+fn work_returns_a_blocked_replace_with_the_landing_reason() {
+    for (pull, reason) in [
+        (merged(HEAD, COMMIT), COMMIT),
+        (pr(HEAD), "clear-landing"),
+        (
+            set(pr(HEAD), "mergeQueueEntry", entry("other", "someone", HEAD)),
+            "someone",
+        ),
+    ] {
+        let w = world();
+        let (out, api) = Scene::queued().run(&w, &replace_worker(&w), &[(READ, vec![ok(pull)])]);
+        let release = api
+            .writes()
+            .into_iter()
+            .find(|r| r.path.ends_with("/release"))
+            .unwrap_or_else(|| panic!("{:?}", text(&out)));
+        assert!(
+            release.json()["reason"].as_str().unwrap().contains(reason),
+            "{:?}",
+            release.json()
+        );
+        assert!(!out.status.success() && text(&out).1.contains(reason));
+        assert!(!w.checkout.join(".cm/unsent.json").exists());
+        assert_eq!(w.count("clear") + w.count("accepted"), 0);
+    }
+}
+
+#[test]
+fn resend_stops_on_a_landed_replace() {
+    let w = world();
+    let unsent = saved_replace(&w);
+    let (out, api) = Scene::queued().run(
+        &w,
+        &[
+            "work",
+            "--resend",
+            "--worktree",
+            w.dir.path().to_str().unwrap(),
+        ],
+        &[(READ, vec![ok(merged(HEAD, COMMIT))])],
+    );
+    assert!(
+        !out.status.success() && text(&out).1.contains(COMMIT),
+        "{:?}",
+        text(&out)
+    );
+    let released = api
+        .writes()
+        .into_iter()
+        .find(|r| r.path.ends_with("/release"))
+        .unwrap();
+    assert!(released.json()["reason"].as_str().unwrap().contains(COMMIT));
+    assert!(!unsent.exists(), "{:?}", text(&out));
+}
+
+#[test]
+fn working_gate_and_uncertain_enqueue_show_a_way_to_finish() {
+    let w = world();
+    let mut scene = Scene::queued();
+    scene.work["detail"]["role"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ship_generation");
+    let (out, _) = scene.run(&w, CANCEL, &live(ok(pr(HEAD))));
+    let stderr = text(&out).1;
+    assert!(
+        !out.status.success()
+            && stderr.contains(&format!("cm force --card {CARD} release --reason")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("retry") && stderr.contains("cancel"),
+        "{stderr}"
+    );
+    assert_eq!(w.log("log"), ["refused"]);
+    for notes in [vec![arming(HEAD, "none")], vec![]] {
+        let mut scene = Scene::queued();
+        scene.notes = notes;
+        let (out, _) = scene.run(&w, CANCEL, &[(READ, vec![ok(pr(HEAD))])]);
+        assert!(
+            !out.status.success()
+                && text(&out)
+                    .1
+                    .contains("cm card clear-landing --card card-1 --reason"),
+            "{:?}",
+            text(&out)
+        );
+    }
+    assert_eq!(w.count("clear") + w.count("accepted"), 0);
+}
+
+#[test]
+fn a_custom_gate_name_on_the_ship_lane_owns_its_entry() {
+    let w = world();
+    let mut scene = Scene::queued();
+    scene.gate = "land";
+    let (out, _) = scene.run(&w, CANCEL, &live(ok(pr(HEAD))));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(w.count(DEQUEUE), 1);
+}
+
+#[test]
+fn a_new_pull_does_not_hide_an_earlier_hand_merge() {
+    let w = world();
+    let mut scene = Scene::unmarked();
+    let mut next = submit(2, REVERT, SECOND);
+    next["event"]["revision"]["pull"] = json!("https://forge.example.invalid/o/r/pull/8");
+    scene.work["history"].as_array_mut().unwrap().push(next);
+    scene.work["detail"]["submissions"] = json!(2);
+    let (out, api) = scene.run(
+        &w,
+        CANCEL,
+        &[
+            (READ, vec![ok(merged(HEAD, COMMIT))]),
+            (&READ.replace("number=7", "number=8"), vec![ok(pr(REVERT))]),
+        ],
+    );
+    assert!(
+        !out.status.success() && text(&out).1.contains(COMMIT),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.writes().is_empty());
+}
+
+fn earlier_gate(api: &mut Api, prior: &[String]) {
+    let mut work = view(WORK, "build", work_role(&[]), &[], 1);
+    work["detail"]["submissions"] = json!(2);
+    work["detail"]["role"]["landing"] = json!(true);
+    work["history"] = json!([
+        submit(1, HEAD, REVIEW),
+        submit(2, api.claim["judges"]["head"].as_str().unwrap(), CARD)
+    ]);
+    let mut gate = view(CARD, "ship", ship_role(), &api.notes, 1);
+    gate["detail"]["role"]["submission"] = json!(2);
+    let mut review = view(REVIEW, "review", ship_role(), &[], 1);
+    review["line"]["subject"] = json!(WORK);
+    review["history"][0]["opened"] = json!(["prior"]);
+    let mut old = view("prior", "ship", ship_role(), prior, 1);
+    old["line"]["subject"] = json!(WORK);
+    old["detail"]["role"]["gate"] = json!("land");
+    api.histories = vec![
+        (WORK.into(), work),
+        (CARD.into(), gate),
+        (REVIEW.into(), review),
+        ("prior".into(), old),
+    ];
+}
+
+#[test]
+fn a_later_revert_does_not_clear_an_earlier_landing() {
+    let (w, origin, before) = direct_world();
+    let first = on_main(&w, &before, "first", "still here");
+    sh(&origin, &["update-ref", "refs/heads/main", &first]);
+    let prior = [landing(HEAD, &first, &before)];
+    let s = direct(
+        &w,
+        &[],
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (RUNS, vec![listed(&[(5, "cm API", "completed", "failure")])]),
+        ],
+        |api| earlier_gate(api, &prior),
+    );
+    s.marks(&["set"]);
+    s.asked(&first);
+    let revert = main_of(&origin);
+    let landed = sh(&origin, &["rev-parse", &format!("{revert}^")]);
+    let notes = [
+        landing(&w.r, &landed, &first),
+        format!("reverting {landed} as {revert}: failed"),
+    ];
+    let resumed = direct(&w, &notes, &[(READ, vec![ok(pr(&w.r))])], |api| {
+        earlier_gate(api, &prior)
+    });
+    resumed.marks(&[]);
+    resumed.asked(&first);
+}
+
+#[test]
+fn a_queue_drop_checks_earlier_landings_and_their_reverts() {
+    for reverted in [false, true] {
+        let w = world();
+        let before = sh(&w.checkout, &["rev-parse", &format!("{}^", w.merge)]);
+        let mut prior = vec![landing(HEAD, &before, HEAD)];
+        if reverted {
+            prior.push(format!("reverting {before} as {}: red", w.merge));
+        }
+        let s = ship_with(
+            &w,
+            &[arming(&w.r, "none"), armed(&w.r, "E1")],
+            &[(
+                READ,
+                vec![ok(removed(&w.r, "M1", Some("merge_conflict"), QUEUE))],
+            )],
+            |api| earlier_gate(api, &prior),
+        );
+        if reverted {
+            s.marks(&["clear"]);
+            assert_eq!(s.verdict().0, "conflict");
+        } else {
+            s.marks(&[]);
+            s.asked(&before);
+        }
+    }
+}
+
+#[test]
+fn queue_after_a_reverted_direct_attempt_can_clear() {
+    let w = world();
+    let landed = sh(&w.checkout, &["rev-parse", &format!("{}^", w.merge)]);
+    let notes = [
+        landing(&w.r, &landed, HEAD),
+        format!("reverting {landed} as {}: red", w.merge),
+    ];
+    let s = ship(
+        &w,
+        &notes,
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (CHECKS, vec![status_failed("test")]),
+        ],
+    );
+    s.marks(&["clear"]);
+    s.fixed("failed");
+}
+
+#[test]
+fn cancel_refreshes_dependents_before_touching_the_queue() {
+    for joins in [true, false] {
+        let w = world();
+        let mut scene = Scene::queued();
+        scene.joins_after_refusal = Some(joins);
+        let (out, _) = scene.run(
+            &w,
+            &[
+                "force",
+                "--card",
+                "root",
+                "cancel",
+                "--dependents",
+                "cancel",
+                "--reason",
+                "stop",
+            ],
+            &live(ok(pr(HEAD))),
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(w.count(DEQUEUE), usize::from(joins));
+        assert_eq!(w.count("clear"), usize::from(joins));
+    }
+}
+
+#[test]
+fn an_inconclusive_main_comparison_keeps_the_mark() {
+    for answer in [refused(1, "HTTP 404"), json!({"out":"unexpected"})] {
+        let w = world();
+        let mut scene = Scene::queued();
+        scene.notes = vec![landing(HEAD, COMMIT, HEAD)];
+        let (out, _) = scene.run(
+            &w,
+            CANCEL,
+            &[(HOLDS, vec![answer]), (READ, vec![ok(pr(HEAD))])],
+        );
+        assert!(
+            !out.status.success() && text(&out).1.contains(COMMIT),
+            "{:?}",
+            text(&out)
+        );
+        assert_eq!(w.count("clear") + w.count("accepted"), 0);
+    }
+}
+
+#[test]
+fn force_release_after_enqueue_leaves_the_ship_mark() {
+    let w = world();
+    let tokens = w.path("tokens");
+    for scope in ["run", "read", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    token(&tokens, "demo", "work", Some("ship"));
+    let api = std::cell::RefCell::new(Api::ship(&w.r, &[]));
+    let released = Cell::new(false);
+    let server = StandIn::start(move |req, _| {
+        if req.path.ends_with("/force") {
+            assert_eq!(req.json()["form"], "release");
+            released.set(true);
+            return (
+                200,
+                json!({"repeated":false,"receipt":{"kind":"released","card":CARD},"opened":[]})
+                    .to_string(),
+            );
+        }
+        if released.get() && req.path.contains("/claims/") {
+            return (
+                409,
+                problem("not_holder", "the ship claim was force released"),
+            );
+        }
+        api.borrow_mut().answer(req)
+    });
+    let mut replies = arms(&w, 0);
+    let cm = env!("CARGO_BIN_EXE_cm");
+    replies[3].1 = vec![after(
+        format!("'{cm}' --epoch demo force --card {CARD} release --reason stop >/dev/null"),
+        entered("E1"),
+    )];
+    w.gh(&calls(&replies));
+    let out = run(
+        &w,
+        &server.url,
+        &["--worktree", w.checkout.to_str().unwrap()],
+    );
+    assert!(
+        !out.status.success() && text(&out).1.contains("force released"),
+        "{:?}",
+        text(&out)
+    );
+    let marks: Vec<_> = server
+        .writes()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/landing"))
+        .map(|r| r.json()["form"].clone())
+        .collect();
+    assert_eq!(marks, [json!("set")]);
+    assert_eq!(w.count(DEQUEUE), 0);
 }
