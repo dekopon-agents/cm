@@ -93,6 +93,25 @@ fn blocks_tables_and_files_on_a_second_page_pass_after_ten_quiet_seconds() {
 }
 
 #[test]
+fn changing_text_keeps_a_matching_answer_from_settling() {
+    let run = play("changing_text", &case(FIRST, "contains = ['done']", 16), 1);
+    assert!(
+        run.out
+            .contains("thread did not stay unchanged for ten seconds"),
+        "{}",
+        run.out
+    );
+}
+
+#[test]
+fn changing_attachment_action_id_keeps_an_answered_step_waiting() {
+    let steps = format!("{FIRST}, {{ who = 'second', text = 'more', when = 'answered' }}");
+    let run = play("changing_action", &case(&steps, "", 16), 1);
+    assert!(run.out.contains("did not finish an answer"), "{}", run.out);
+    assert_eq!(run.calls("chat.postMessage").len(), 1);
+}
+
+#[test]
 fn a_long_pause_does_not_end_the_case() {
     let run = play("pause", &case(FIRST, "contains = ['done']", 32), 0);
     let polls = run.calls("conversations.replies");
