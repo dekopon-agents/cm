@@ -251,6 +251,12 @@ impl Report {
         }
     }
 
+    fn replaces(&self) -> bool {
+        matches!(self, Self::SubmitResult {
+            body: types::ResultBody::BugResult(bug), ..
+        } if bug.result == Some(types::RemedyWord::Replace))
+    }
+
     fn route(&self) -> &'static str {
         match self {
             Self::SubmitResult { .. } => "submit_result",
@@ -263,12 +269,34 @@ impl Report {
         &'a self,
         held: &'a Held,
         signer: Signer,
+        card: Option<&'a str>,
     ) -> Result<impl Future<Output = Result<types::Written, Error>> + 'a, Error> {
         let client = held.client(signer)?;
         let (epoch, claim) = (held.epoch().as_str(), held.claim());
         Ok(async move {
             match self {
-                Self::SubmitResult { body, .. } => call!(client, submit_result, epoch, claim, body),
+                Self::SubmitResult { body, .. } => {
+                    let send = async || call!(client, submit_result, epoch, claim, body);
+                    if self.replaces() {
+                        let bug = card.ok_or_else(|| {
+                            Error::Input(
+                                "Check which bug card the claim holds before replacing it."
+                                    .to_owned(),
+                            )
+                        })?;
+                        let subject = crate::line::bug_subject(bug).ok_or_else(|| {
+                            Error::Input(format!("Use replace on a card's bug. Check {bug}."))
+                        })?;
+                        let work = crate::run::landing::subject(held.epoch(), &subject).await?;
+                        let action = crate::run::landing::Action::BugClaim {
+                            client: &client,
+                            claim,
+                        };
+                        crate::run::landing::guard(held.epoch(), action, &[work], send).await
+                    } else {
+                        send().await
+                    }
+                }
                 Self::Release { body } => call!(client, release, epoch, claim, body),
                 Self::Ask { body } => call!(client, ask, epoch, claim, body),
             }
@@ -306,7 +334,8 @@ impl Unsent {
     }
 
     /// Sends the report as it was kept, for up to `patience`. A receipt or an
-    /// [`Error::Refused`] is the API's final answer; on any other error it stays kept.
+    /// [`Error::Refused`] is the API's final answer. A landing stop also
+    /// ends a replacement, with the reason for giving back the claim.
     async fn send(&self, patience: Duration) -> Result<types::Written, Error> {
         let held = Held::Bare {
             epoch: self.epoch.clone(),
@@ -398,7 +427,7 @@ async fn answered(
     patience: Duration,
 ) -> Result<types::Written, Error> {
     let result = trace
-        .scope(send_report(held, signer, report, patience))
+        .scope(send_report(held, signer, report, patience, launch.card))
         .await;
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
@@ -463,8 +492,9 @@ async fn send_report(
     signer: Signer,
     report: &Report,
     patience: Duration,
+    card: Option<&str>,
 ) -> Result<types::Written, Error> {
-    let once = || api::within(patience, || report.send(held, signer));
+    let once = || api::within(patience, || report.send(held, signer, card));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],
@@ -526,6 +556,23 @@ pub(crate) async fn deliver_ship(
     answered(held, Signer::Lane, &report, launch, &trace, api::patience()).await
 }
 
+/// Keep the resolved bug across retries. A lost receipt may mean the
+/// claim has already closed and cannot be found on the board again.
+async fn bare(
+    held: &Held,
+    signer: Signer,
+    report: &Report,
+    card: Option<&str>,
+) -> Result<types::Written, Error> {
+    let account = telemetry::account();
+    let launch = telemetry::Launch {
+        card,
+        ..held.launch(account.as_deref())
+    };
+    let trace = Reserved::new();
+    answered(held, signer, report, launch, &trace, api::patience()).await
+}
+
 /// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
 /// did not land says what it leaves.
 async fn delivered(
@@ -535,10 +582,7 @@ async fn delivered(
     kept: fn(&Error) -> bool,
 ) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
-        let account = telemetry::account();
-        let launch = held.launch(account.as_deref());
-        let trace = Reserved::new();
-        return answered(held, signer, &report, launch, &trace, api::patience()).await;
+        return bare(held, signer, &report, None).await;
     };
     let site = ReportSite {
         dir: Some(dir),
@@ -576,7 +620,10 @@ async fn delivered_in(
         return Err(error);
     };
     left(site.card, &report);
-    if !kept(&error) {
+    // A forge call while checking a replacement can fail before the API
+    // has a final answer. Preserve the completed result for the next pass.
+    let check_failed = report.replaces() && matches!(error, Error::Tool { .. });
+    if !kept(&error) && !check_failed {
         return Err(error);
     }
     let route = report.route();
@@ -2323,7 +2370,7 @@ async fn remedied(
     decision: Option<Decision>,
     commit: Option<String>,
     usage: Option<types::Usage>,
-) -> Result<types::ResultBody, Error> {
+) -> Result<(types::ResultBody, Option<String>), Error> {
     if let Some(Decision {
         word: types::RemedyWord::Replace,
         reason,
@@ -2336,7 +2383,8 @@ async fn remedied(
                 held.claim()
             ))
         })?;
-        return replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await;
+        let body = replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await?;
+        return Ok((body, Some(bug)));
     }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
@@ -2349,7 +2397,7 @@ async fn remedied(
             ));
         }
     };
-    Ok(bug_report(decision, commit, usage))
+    Ok((bug_report(decision, commit, usage), None))
 }
 
 fn bug_report(
@@ -2380,8 +2428,13 @@ pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     };
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, decision, args.commit, usage).await?;
-    ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
+    let (body, bug) = remedied(&held, decision, args.commit, usage).await?;
+    let report = Report::result(body);
+    let written = match &held {
+        Held::Bare { .. } => bare(&held, Signer::Lane, &report, bug.as_deref()).await?,
+        Held::Worktree { .. } => deliver(&held, Signer::Lane, report).await?,
+    };
+    ctx.answer(&written)
 }
 
 #[derive(clap::Args)]
@@ -3254,14 +3307,17 @@ async fn report_worker(
             let word = decision.as_ref().map(|decision| decision.word);
             remedied(held, decision, None, usage.clone())
                 .await
-                .map(|body| (Report::result(body), Said::BugResult(word)))
+                .map(|(body, _)| (Report::result(body), Said::BugResult(word)))
         }
     };
     match report {
-        Ok((report, said)) => delivered(held, Signer::Lane, report, Error::unfinal)
-            .await
-            .map(|written| Some((written, said)))
-            .map_err(|error| (Failure::Report, error.into())),
+        Ok((report, said)) => match delivered(held, Signer::Lane, report, Error::unfinal).await {
+            Ok(written) => Ok(Some((written, said))),
+            Err(stop @ Error::Landing(_)) => stopped((held, card), stop, Stop::Work(usage))
+                .await
+                .map_err(|error| (Failure::Report, error)),
+            Err(error) => Err((Failure::Report, error.into())),
+        },
         Err(stop) => stopped((held, card), stop, Stop::Work(usage))
             .await
             .map_err(|error| (Failure::Preparation, error)),
@@ -3352,6 +3408,32 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
         Ok(written) => {
             Unsent::remove(dir)?;
             ctx.answer(&written)
+        }
+        Err(stop @ Error::Landing(_)) => {
+            let usage = match &kept.report {
+                Report::SubmitResult {
+                    body: types::ResultBody::BugResult(bug),
+                    ..
+                } => bug.usage.clone(),
+                _ => None,
+            };
+            let release = Report::release(types::Closing {
+                reason: stop.to_string(),
+                usage,
+            });
+            let closing = Unsent {
+                report: release,
+                ..kept
+            };
+            let answer = closing.send(api::patience()).await;
+            if matches!(answer, Ok(_) | Err(Error::Refused(_))) {
+                Unsent::remove(dir)?;
+            }
+            if let Err(error) = answer {
+                eprintln!("cm: {stop}");
+                return Err(error);
+            }
+            Err(stop)
         }
         Err(Error::Refused(problem)) => {
             Unsent::remove(dir)?;

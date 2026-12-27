@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::forge::{Forge, Pull, State};
-use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Pass};
+use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Mark, Pass};
 use crate::error::{DIRECT_GRANT, Error};
 use crate::git::{self, Oid, Pushed};
 use crate::work::direct_grant;
@@ -190,6 +190,49 @@ enum Runs {
     },
 }
 
+pub(super) enum Exposure {
+    NoPush,
+    OffMain,
+    Landed(Oid),
+}
+
+/// A later revert settles only its own landing. Use the same test for
+/// ship's fetched main and for comparisons made without a checkout.
+pub(super) fn exposure(
+    gate: &super::Queue<'_>,
+    mut on_main: impl FnMut(&Oid) -> Result<bool, Error>,
+) -> Result<Exposure, Error> {
+    let mut result = Exposure::NoPush;
+    for landing in landings(gate.notes, gate.head) {
+        result = Exposure::OffMain;
+        if on_main(&landing.landed)? {
+            if let Some((revert, _)) = reverted(gate.notes, &landing.landed)
+                && on_main(&revert)?
+            {
+                continue;
+            }
+            return Ok(Exposure::Landed(landing.landed));
+        }
+    }
+    Ok(result)
+}
+
+fn landings<'a>(notes: &'a [String], head: &'a str) -> impl Iterator<Item = Landing> + 'a {
+    notes
+        .iter()
+        .rev()
+        .filter_map(|text| landing(text))
+        .filter(move |l| l.head == head && l.branch == MAIN)
+}
+
+/// The newest revert noted for `landed`: the revert and why.
+fn reverted(notes: &[String], landed: &Oid) -> Option<(Oid, String)> {
+    notes.iter().rev().find_map(|note| {
+        let (of, revert, why) = reverting(note)?;
+        (of == landed.as_str()).then(|| (revert, why.to_owned()))
+    })
+}
+
 impl Pass<'_> {
     /// The direct landing's pass, ended as the queue's is.
     pub(super) async fn direct(mut self, workflows: Vec<String>, wait: u32) -> Result<End, Error> {
@@ -200,11 +243,7 @@ impl Pass<'_> {
     /// The landing on main a landing note names that main holds, if any. Every note counts:
     /// an ask closes none of them. A note naming another branch is not this script's.
     fn landed(&self, tip: &Oid) -> Result<Option<Landing>, Error> {
-        for note in self.notes.iter().rev() {
-            let Some(landing) = landing(note).filter(|l| l.head == self.head() && l.branch == MAIN)
-            else {
-                continue;
-            };
+        for landing in landings(&self.notes, self.head()) {
             if holds(self.forge.dir, &landing.landed, tip)? {
                 return Ok(Some(landing));
             }
@@ -212,12 +251,39 @@ impl Pass<'_> {
         Ok(None)
     }
 
-    /// The newest revert noted for `landed`: the revert and why.
-    fn reverted(&self, landed: &Oid) -> Option<(Oid, String)> {
-        self.notes.iter().rev().find_map(|note| {
-            let (of, revert, why) = reverting(note)?;
-            (of == landed.as_str()).then(|| (revert, why.to_owned()))
-        })
+    /// Reuse one freshly fetched main for every submission in a clear.
+    pub(super) fn check_direct(
+        &self,
+        gate: &super::Queue<'_>,
+        main: &mut Option<Oid>,
+    ) -> Result<bool, Halt> {
+        let dir = self.forge.dir;
+        let exposure = exposure(gate, |commit| {
+            let tip = match main {
+                Some(tip) => tip,
+                None => main.insert(git::main_tip(dir)?),
+            };
+            holds(dir, commit, tip)
+        })?;
+        match exposure {
+            Exposure::NoPush => Ok(false),
+            Exposure::OffMain => Ok(true),
+            Exposure::Landed(commit) => Err(Halt::Out(format!(
+                "The change landed as {commit}. Check its runs before retrying."
+            ))),
+        }
+    }
+
+    async fn after_revert(&self, why: &str, revert: &Oid) -> Result<End, Halt> {
+        let pull = self.patient(Forge::pull).await?;
+        if !self.queue().settled(&pull, false) {
+            return Err(Halt::Out(format!(
+                "Reverted as {revert}. Check the pull request before retrying. {}",
+                pull.described()
+            )));
+        }
+        self.clear_queue(&pull, false).await?;
+        Ok(broken(why, revert))
     }
 
     /// `R` in the clone, from the pull request's ref or by its id.
@@ -240,13 +306,18 @@ impl Pass<'_> {
             Some(landing) => (landing, workflows),
             None => match self.put(&pull).await? {
                 Ok(put) => put,
-                Err(end) => return Ok(end),
+                Err(end) => {
+                    if matches!(end, End::Fix(_) | End::Conflict(_)) {
+                        self.clear_queue(&pull, false).await?;
+                    }
+                    return Ok(end);
+                }
             },
         };
-        if let Some((revert, why)) = self.reverted(&landing.landed) {
+        if let Some((revert, why)) = reverted(&self.notes, &landing.landed) {
             let tip = git::remote_tip(self.forge.dir, MAIN)?;
             if holds(self.forge.dir, &revert, &tip)? {
-                return Ok(broken(&why, &revert));
+                return self.after_revert(&why, &revert).await;
             }
             return self.revert(&landing, why).await;
         }
@@ -328,6 +399,7 @@ impl Pass<'_> {
                 self.reviewed
             ))
             .await?;
+            self.mark(Mark::Set).await?;
             if self.push(&landed, &tip)? {
                 let landing = Landing {
                     head: self.head().to_owned(),
@@ -461,7 +533,13 @@ impl Pass<'_> {
             self.note(format!("{REVERTING}{landed} as {revert}: {why}"))
                 .await?;
             if self.push(&revert, &tip)? {
-                return Ok(broken(&why, &revert));
+                let read = git::remote_tip(dir, MAIN)?;
+                if !holds(dir, &revert, &read)? {
+                    return Err(Halt::Out(format!(
+                        "{why}. Main at {read} does not show revert {revert}. Check the push before retrying."
+                    )));
+                }
+                return self.after_revert(&why, &revert).await;
             }
         }
         Ok(End::Release(format!(
@@ -484,7 +562,16 @@ impl Pass<'_> {
             )));
         }
         // Origin may be a mirror of the repository: the forge's own main must hold it.
-        if !self.patient(|f| f.holds(MAIN, landed)).await? {
+        let confirmed = self
+            .patient(|f| match f.holds(MAIN, landed) {
+                Err(super::Failed::Other(why)) if why.contains("HTTP 404") => {
+                    eprintln!("cm run: ship: {why}");
+                    Ok(false)
+                }
+                result => result,
+            })
+            .await?;
+        if !confirmed {
             return Err(Halt::Out(format!(
                 "landed as {landed} through origin, and {}'s {MAIN} does not hold it",
                 self.forge.repo

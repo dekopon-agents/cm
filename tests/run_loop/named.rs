@@ -206,6 +206,9 @@ esac
         if path.ends_with("/cards/land") {
             return ship::gate(id);
         }
+        if path.ends_with("/landing") {
+            return ship::marked(req);
+        }
         let receipt = if path.ends_with("/notes") {
             json!({"kind":"noted","card":id})
         } else if path.ends_with("/result") || path.ends_with("/asks") {

@@ -68,6 +68,14 @@ fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandI
                 reported.set(route != "release");
                 json!({"repeated": false, "receipt": receipt, "opened": []})
             }
+            "subject" if card == "subject~bug~1" => {
+                let mut work = expired_view(&json!("none"), FAR);
+                work["line"]["card"] = json!("subject");
+                work["detail"]["standing"] = json!({"kind":"submitted","stage":1,
+                    "submission":{"adopts":[],"revision":{"kind":"pull","head":"1".repeat(40),
+                        "patch":"2".repeat(40),"pull":"https://forge.example.invalid/o/r/pull/7"}}});
+                work
+            }
             _ if path.ends_with(&format!("/cards/{card}")) => {
                 let mut view = view.clone();
                 view["line"]["card"] = json!(card);
@@ -531,4 +539,37 @@ fn the_loops_own_failed_trace_export_is_logged_by_a_later_pass() {
     calls(&api, "/health", passes + 4);
     exports::one_outage(&text(&runner.stop()).1);
     assert_eq!(requests(&api, "/claims").len(), 1);
+}
+
+#[test]
+fn a_saved_replace_that_finds_a_merge_gives_back_the_claim_with_the_commit() {
+    let rig = Rig::new();
+    let bug = "subject~bug~1";
+    let mut reply = work_reply(&rig);
+    reply["card"] = json!(bug);
+    reply["card_kind"] = json!("bug");
+    let api = desk(&rig, "build", reply, expired_view(&json!("none"), FAR));
+    dies_once(&rig, "");
+    let launch = first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    let kept = rig.path(&format!("trees.noindex/build/{launch}/.cm/unsent.json"));
+    let saved = json!({"signer":"lane","epoch":"demo","lane":"build","claim":"claim-1","launch":launch,"card":bug,
+        "report":{"route":"submit_result","files":[],"body":{"kind":"result","result":"replace","reason":"split","adopts":[],
+            "revision":{"kind":"commit","commit":"3".repeat(40)}}}});
+    fs::write(&kept, saved.to_string()).unwrap();
+    let commit = "4".repeat(40);
+    let pull = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":{
+        "id":"PR","state":"MERGED","mergeable":"MERGEABLE","baseRefName":"main",
+        "headRefOid":"1".repeat(40),"isMergeQueueEnabled":true,"mergeCommit":{"oid":commit},
+        "mergeQueueEntry":null,"timelineItems":{"nodes":[]}}}}});
+    tool(&rig.path("bin"), "gh", &format!("echo '{pull}'"));
+    let log = one_pass(&rig, &api);
+    let releases = requests(&api, "/claim-1/release");
+    assert_eq!(releases.len(), 1, "{log}");
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&commit)
+    );
+    assert!(!kept.exists());
 }

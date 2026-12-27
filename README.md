@@ -1987,6 +1987,39 @@ it, is working, submitted, or planned with an earlier submission; a bug, which c
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
 
+Before enqueueing a pull request or pushing a direct landing, ship marks the work card.
+If the API cannot confirm the mark, ship stops. The mark stays through a merge or direct
+landing until the card ships. Ship clears it after confirming a drop or a revert on main.
+
+A cancel (including each card under `--dependents cancel`) or a bug's `replace` checks the
+submitted pull request with `gh`. If the API refuses because of the mark, cm checks ship's
+notes and the forge, removes only ship's own queue entry and reads the pull request again.
+It leaves the pull request open. Once it can confirm the change is off the queue and main,
+or reverted on main, cm clears the mark and retries. The clear uses the plan token, or the
+bug claim for a submitted result. On unmarked work, cm checks each distinct submitted pull
+request once. A failed read prints a warning and the command proceeds.
+
+A busy ship gate or an inconclusive read leaves the mark in place. To stop a live shipment,
+use the admin token to release the gate named in the refusal. Retry the original command
+immediately, before ship claims the gate again. Releasing the gate alone leaves the entry
+in the queue.
+
+```sh
+cm force --card topic~ship~1 release --reason "Stop shipment of topic"
+cm force --card topic cancel --dependents keep --reason "No longer needed"
+```
+
+If the code has landed, cm names the commit and stops. A bug can still resume the work,
+or an administrator can force shipment. After reverting a change by hand, verify the revert
+on main and confirm the pull request is out of the queue. If an enqueue went unanswered,
+verify that it never took effect. An empty queue alone cannot tell you that. Once nothing
+is pending and no change remains on main, clear the mark with a reason (read and plan
+tokens). This command records your check without contacting the forge.
+
+```sh
+cm card clear-landing --card topic --reason "Reverted on main in 123abcd"
+```
+
 A stopped card goes on by force, with the admin token and a reason:
 
 - `cm force --card <card> resume --reason "…"` sends it back to its builder for another round.

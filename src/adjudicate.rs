@@ -177,7 +177,7 @@ async fn read(epoch: &Id, name: &str, asked: &mut Vec<String>) -> Result<types::
 /// each gate a verdict judged. A card's view holds only the writes whose receipts name it
 /// and the writes that opened it, so a work card's verdicts are read from its gates, and a
 /// gate another gate's verdict opened is named only in that gate's history.
-fn named(views: &[&types::CardView], asked: &[String]) -> Vec<String> {
+pub(crate) fn named(views: &[&types::CardView], asked: &[String]) -> Vec<String> {
     let mut cards: Vec<String> = Vec::new();
     for logged in views.iter().flat_map(|v| &v.history) {
         let judged = match &logged.receipt {

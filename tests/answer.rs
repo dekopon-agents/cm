@@ -18,6 +18,7 @@ const CARD: &str = "question";
 const BUG: &str = "subject~bug~1";
 const ANSWER: &[&str] = &["--summary", "Answer"];
 const GET: &str = "/v1/epochs/demo/cards/";
+const SUBJECT: &str = "/v1/epochs/demo/cards/subject";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const START: &str = "/v1/epochs/demo/lanes/owner/starts";
 const CLAIM: &str = "/v1/epochs/demo/lanes/owner/claims";
@@ -132,6 +133,7 @@ fn events(entries: Vec<Value>) -> (u16, String) {
 fn standard(req: &Request, view: &Value) -> (u16, String) {
     let card = view["line"]["card"].as_str().unwrap();
     match req.path.as_str() {
+        SUBJECT => ok(self::view("subject", "work")),
         path if path.starts_with(GET) => ok(view.clone()),
         EVENTS => events(vec![child(1, BUG, true, COMMIT)]),
         START => ok(json!({"lane": "owner", "launch": req.json()["launch"]})),
@@ -149,7 +151,7 @@ fn conversation(api: &StandIn, tokens: &Path, card: &str, steps: &[&str]) -> Vec
     let read = format!("{GET}{card}");
     let expected = std::iter::once(read.as_str()).chain(steps.iter().copied());
     for (req, path) in requests.iter().zip(expected) {
-        let (method, name) = if path == read || path == EVENTS {
+        let (method, name) = if path == read || path == EVENTS || path == SUBJECT {
             ("GET", "read")
         } else {
             ("POST", "owner")
@@ -164,7 +166,7 @@ fn conversation(api: &StandIn, tokens: &Path, card: &str, steps: &[&str]) -> Vec
     }
     requests
         .into_iter()
-        .filter(|req| req.path != EVENTS)
+        .filter(|req| req.path != EVENTS && req.path != SUBJECT)
         .collect()
 }
 
@@ -205,7 +207,7 @@ fn answers_a_bug_with_either_word() {
         assert_eq!(attribute(report, "cm.commit")["stringValue"], COMMIT);
         assert!(out.status.success(), "{:?}", text(&out));
         let steps = match word {
-            "replace" => &[EVENTS, START, CLAIM, NOTE, RESULT][..],
+            "replace" => &[EVENTS, START, CLAIM, NOTE, SUBJECT, RESULT][..],
             _ => &[START, CLAIM, NOTE, RESULT],
         };
         let sent = conversation(&api, tokens.path(), BUG, steps);
@@ -622,7 +624,7 @@ fn releases_with_the_refusal_and_reports_written_steps() {
         (
             RESULT,
             "replace requires a child in front",
-            &[EVENTS, START, CLAIM, NOTE, RESULT, RELEASE],
+            &[EVENTS, START, CLAIM, NOTE, SUBJECT, RESULT, RELEASE],
             true,
         ),
     ] {

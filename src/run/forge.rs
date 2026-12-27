@@ -808,13 +808,17 @@ impl Forge<'_> {
         read(&text, "gh run list")
     }
 
-    /// Whether the repository's `branch` holds `commit`: false for a commit it lacks.
+    /// Only a completed comparison can show that a branch lacks a commit.
+    /// A 404 can also mean the branch itself could not be read.
     pub fn holds(&self, branch: &str, commit: &Oid) -> Result<bool, Failed> {
         let compare = format!("repos/{}/compare/{commit}...{branch}", self.repo);
-        match self.gh(Class::Local, &["api", &compare, "--jq", ".status"]) {
-            Ok(status) => Ok(matches!(status.trim(), "identical" | "ahead")),
-            Err(Failed::Other(why)) if why.contains("HTTP 404") => Ok(false),
-            Err(failed) => Err(failed),
+        let status = self.gh(Class::Local, &["api", &compare, "--jq", ".status"])?;
+        match status.trim() {
+            "identical" | "ahead" => Ok(true),
+            "behind" | "diverged" => Ok(false),
+            other => Err(Failed::Other(format!(
+                "{compare} returned unexpected status {other:?}"
+            ))),
         }
     }
 

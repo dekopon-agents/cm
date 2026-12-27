@@ -8,6 +8,8 @@
 #[path = "run/check.rs"]
 mod check;
 mod common;
+#[path = "run/landing.rs"]
+mod landing_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -377,6 +379,7 @@ struct Api {
     claim_taken: bool,
     /// Every note is answered 503.
     notes_fail: bool,
+    landing_failure: Option<Reply<String>>,
     /// A stall on this card is refused: it is not claimable.
     unstallable: Option<String>,
     /// Every fault is refused with this code.
@@ -409,13 +412,17 @@ fn view(card: &str, lane: &str, role: Value, notes: &[String], at: u64) -> Value
         .iter()
         .map(|n| json!({"generation": 1, "note": n}))
         .collect();
-    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+    let mut result = json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
         "edits": 0, "generation": 1, "notes": notes, "role": role,
         "seat": {"band": "gate", "position": 1}, "standing": {"kind": "planned"},
         "submissions": 0},
         "history": [{"seq": 1, "at": at, "actor": "t", "verb": "create"}],
         "line": {"card": card, "lane": lane, "stale": [], "state": "planned", "waits_on": []},
-        "lineage": "l-1"})
+        "lineage": "l-1"});
+    if card == CARD {
+        result["line"]["subject"] = json!("card-1");
+    }
+    result
 }
 
 fn ship_role() -> Value {
@@ -448,6 +455,7 @@ impl Api {
                     "pull": "https://forge.example.invalid/o/r/pull/7"}}),
             claim_taken: false,
             notes_fail: false,
+            landing_failure: None,
             unstallable: None,
             unfaultable: None,
             renewal: None,
@@ -511,6 +519,9 @@ impl Api {
                 (409, problem("nothing_claimable", "already taken"))
             }
             ("POST", "/v1/epochs/demo/lanes/ship/claims") => (200, self.claim.to_string()),
+            ("POST", "/v1/epochs/demo/claims/claim-1/cards/card-1/landing") => {
+                (200, written(json!({"kind":"edited","card":"card-1"})))
+            }
             ("POST", p) if p.ends_with("/notes") && self.notes_fail => {
                 (503, problem("unavailable", "down"))
             }
@@ -572,7 +583,15 @@ fn serve(api: Api, tokens: &Path) -> (StandIn, Arc<Mutex<Api>>) {
     token(tokens, "demo", "work", Some("ship"));
     let state = Arc::new(Mutex::new(api));
     let held = state.clone();
-    let standin = StandIn::start(move |req, _| held.lock().unwrap().answer(req));
+    let standin = StandIn::start_with(move |req, _| {
+        let mut api = held.lock().unwrap();
+        if req.path.ends_with("/landing")
+            && let Some(failure) = api.landing_failure.take()
+        {
+            return failure;
+        }
+        api.answer(req).into()
+    });
     (standin, state)
 }
 
@@ -683,6 +702,28 @@ fn ship_args(
 }
 
 impl Shipped {
+    fn marks(&self, expected: &[&str]) {
+        let mut forms = Vec::new();
+        for r in &self.requests {
+            if r.path.ends_with("/landing") {
+                assert_eq!(
+                    r.path,
+                    "/v1/epochs/demo/claims/claim-1/cards/card-1/landing"
+                );
+                let body = r.json();
+                assert_eq!(body["lineage"], "l-1");
+                forms.push(body["form"].as_str().unwrap().to_owned());
+            }
+            if r.path.ends_with("/result")
+                || r.path.ends_with("/asks")
+                || r.path.ends_with("/release")
+            {
+                assert_eq!(forms, expected);
+            }
+        }
+        assert_eq!(forms, expected);
+    }
+
     fn verdict(&self) -> (&str, &str) {
         assert_eq!(self.report.0, "result", "{:?}", self.said());
         let body = &self.report.1;
@@ -764,6 +805,7 @@ fn writes(w: &World) -> Vec<String> {
 fn a_squash_merge_of_the_reviewed_head_is_accepted() {
     let w = world();
     let s = ship(&w, &[], &calls(&arms(&w, 2)));
+    s.marks(&["set"]);
     s.accepted(&w.merge);
     assert_eq!(s.notes, [arming(&w.r, "none"), armed(&w.r, "E1")]);
     assert_eq!(
@@ -1136,9 +1178,11 @@ fn a_head_moved_during_the_wait_takes_out_its_own_entry() {
         ok(pr(&w.r)),
         ok(queued(&w.r, "E1")),
         ok(queued(&w.merge, "E1")),
+        ok(pr(&w.merge)),
     ];
     c.push((DEQUEUE.to_owned(), vec![ok(json!({}))]));
     let s = ship(&w, &[], &calls(&c));
+    s.marks(&["set", "clear"]);
     s.fixed("the branch changed after review");
     assert_eq!(w.count(DEQUEUE), 1);
     assert_eq!(
@@ -1157,7 +1201,10 @@ fn a_moved_head_takes_out_the_entry_a_killed_pass_made_before_its_note() {
         "mergeQueueEntry",
         entry("E1", "shipper", &w.r),
     );
-    let c = [(READ, vec![ok(mine)]), (DEQUEUE, vec![ok(json!({}))])];
+    let c = [
+        (READ, vec![ok(mine), ok(pr(&w.merge))]),
+        (DEQUEUE, vec![ok(json!({}))]),
+    ];
     let s = ship(&w, &[arming(&w.r, "none")], &c);
     s.fixed("the branch changed after review");
     assert_eq!(w.count(DEQUEUE), 1);
@@ -2362,6 +2409,7 @@ fn an_enqueue_that_fails_with_nothing_decisive_after_it_asks() {
     c[0].1 = vec![ok(pr(&w.r))];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
     let s = ship(&w, &[], &calls(&c));
+    s.marks(&["set"]);
     s.asked("the enqueue failed");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
 }
@@ -2378,6 +2426,7 @@ fn a_401_on_the_read_after_a_failed_enqueue_gives_the_claim_back() {
     ];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
     let s = ship(&w, &[], &calls(&c));
+    s.marks(&["set"]);
     s.released("refused gh's login");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
 }
@@ -2462,6 +2511,7 @@ fn a_queue_failure_on_a_base_that_now_conflicts_is_a_conflict_at_once() {
     let mut c = arms(&w, 0);
     c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(drop)];
     let s = ship(&w, &[], &calls(&c));
+    s.marks(&["set", "clear"]);
     s.finding(
         "conflict",
         "the merge with the base fails checks: build, test",
@@ -3003,6 +3053,7 @@ fn the_scripts_own_dequeue_is_never_read_as_a_cancellation() {
     ];
     let read = ok(removed(&w.r, "M1", None, "shipper"));
     let s = ship(&w, &notes, &[(READ, vec![read])]);
+    s.marks(&["clear"]);
     s.asked("dropped the pull request (no reason given, by shipper)");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
@@ -3077,6 +3128,7 @@ fn time_running_out_takes_out_its_own_entry_and_asks() {
     c[0].1.pop();
     c.push((DEQUEUE.to_owned(), vec![ok(json!({}))]));
     let s = ship(&w, &[], &calls(&c));
+    s.marks(&["set"]);
     s.asked("two hours ran out");
     assert_eq!(w.count(DEQUEUE), 1);
     let reason = s.report.1["reason"].as_str().unwrap();
@@ -3381,7 +3433,10 @@ fn a_taking_note_left_by_a_killed_pass_names_the_scripts_entry() {
         "mergeQueueEntry",
         entry("E1", "shipper", &w.r),
     );
-    let c = [(READ, vec![ok(mine)]), (DEQUEUE, vec![ok(json!({}))])];
+    let c = [
+        (READ, vec![ok(mine), ok(pr(&w.merge))]),
+        (DEQUEUE, vec![ok(json!({}))]),
+    ];
     let s = ship(&w, &notes, &c);
     s.fixed("took its entry E1 out of the queue");
     assert_eq!(w.count(DEQUEUE), 1);
@@ -4703,6 +4758,7 @@ fn a_direct_landing_whose_runs_pass_ships_one_commit_on_main() {
         |_| {},
     );
     let landed = main_of(&origin);
+    s.marks(&["set"]);
     s.accepted(&landed);
     proves(&origin, &landed, &before, &w.r);
     let message = sh(&origin, &["log", "-1", "--format=%B", &landed]);
@@ -4827,6 +4883,7 @@ fn a_red_run_lands_a_revert_and_is_a_conflict_naming_both() {
     assert_eq!(tree(&revert), tree(&before));
     let why = format!("run 555 of cm API on {landed} ended failure");
     let broken = format!("the merge with the base fails checks: {why}; reverted as {revert}");
+    s.marks(&["set", "clear"]);
     s.finding("conflict", &broken);
     assert_eq!(
         s.notes,
@@ -4838,6 +4895,7 @@ fn a_red_run_lands_a_revert_and_is_a_conflict_naming_both() {
     assert!(!s.requests.iter().any(|r| r.path.ends_with("/faults")));
     // A pass after a crash once the revert landed reports the same and pushes nothing.
     let again = direct(&w, &s.notes, &[(READ, vec![ok(pr(&w.r))])], |_| {});
+    again.marks(&["clear"]);
     again.finding("conflict", &broken);
     assert!(again.notes.is_empty());
     assert_eq!(main_of(&origin), revert);
@@ -5048,6 +5106,7 @@ fn runs_that_never_finish_ask_once_the_wait_runs_out() {
     ]);
     calls[1] = (RUNS, vec![running]);
     let s = direct(&w, &[], &calls, |_| {});
+    s.marks(&["set"]);
     s.asked("the runs of cm API, cm API model on it did not finish in 10 minutes");
     assert!(!closes(&w), "{:?}", w.log("log"));
 }

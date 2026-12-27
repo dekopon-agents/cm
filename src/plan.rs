@@ -25,6 +25,7 @@ use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::reason::{Flag, Reason};
+use crate::run::landing::{self, Action};
 use crate::tokens::Token;
 use header::Unheaded;
 use types::StateWord;
@@ -414,6 +415,7 @@ pub async fn cancel(
         ending.extend(waiting_on(&board.cards, card.as_str()));
     }
     let mut cards = Vec::new();
+    let mut views = Vec::new();
     for name in &ending {
         let seen = call!(read, get_card, epoch.as_str(), name)?;
         let state = newest(&board, &seen);
@@ -425,6 +427,7 @@ pub async fn cancel(
         if built {
             cards.push(Busy::of(&seen, state));
         }
+        views.push(seen);
     }
     if !cards.is_empty() {
         let word = match dependents {
@@ -445,18 +448,21 @@ pub async fn cancel(
         dependents: dependents.into(),
         reason,
     };
-    ctx.answer(&call!(
-        with(epoch, "plan")?,
-        cancel_card,
-        epoch.as_str(),
-        card.as_str(),
-        &body
-    )?)
+    let send = async || {
+        call!(
+            with(epoch, "plan")?,
+            cancel_card,
+            epoch.as_str(),
+            card.as_str(),
+            &body
+        )
+    };
+    ctx.answer(&landing::guard(epoch, Action::Cancel(body.dependents), &views, send).await?)
 }
 
 /// Every live card that waits on `card`, directly or not, as the board shows them: work
 /// cards, not the gate and bug cards that are made on a subject.
-fn waiting_on(board: &[types::CardLine], card: &str) -> Vec<String> {
+pub(crate) fn waiting_on(board: &[types::CardLine], card: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut next = vec![card.to_owned()];
     while let Some(on) = next.pop() {
@@ -975,6 +981,8 @@ pub enum Force {
         reason: String,
     },
     /// Ship the card as it stands (reads the card's generation, submissions and lineage first).
+    /// With --result replace, check for landed work and remove ship's queued entry
+    /// with gh. Clearing a landing mark needs the plan token.
     Ship {
         #[arg(long)]
         reason: String,
@@ -983,7 +991,8 @@ pub enum Force {
         #[arg(long, value_enum)]
         result: Option<Remedy>,
     },
-    /// Cancel the card (reads the epoch's lineage first).
+    /// Cancel the card. Checks submitted pull requests and removes ship's queued
+    /// entries after a landing refusal (read, admin, plan for a clear, gh).
     Cancel {
         #[arg(long)]
         reason: String,
@@ -1073,7 +1082,7 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
     // stale and never applied.
     let seen = view(epoch, card).await?;
     let (lineage, generation, submissions) = (
-        seen.lineage,
+        seen.lineage.clone(),
         seen.detail.generation,
         seen.detail.submissions,
     );
@@ -1127,13 +1136,39 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
             submissions,
         }),
     };
-    ctx.answer(&call!(
-        with(epoch, "admin")?,
-        force_card,
-        epoch.as_str(),
-        card.as_str(),
-        &body
-    )?)
+    let send = async || {
+        call!(
+            with(epoch, "admin")?,
+            force_card,
+            epoch.as_str(),
+            card.as_str(),
+            &body
+        )
+    };
+    let written = match &body {
+        types::ForceBody::Cancel(cancel) => {
+            let mut views = vec![seen];
+            if cancel.dependents == types::DependentsWord::Cancel {
+                let read = with(epoch, "read")?;
+                let board = call!(read, get_board, epoch.as_str(), None)?;
+                for name in waiting_on(&board.cards, card.as_str()) {
+                    views.push(call!(read, get_card, epoch.as_str(), &name)?);
+                }
+            }
+            landing::guard(epoch, Action::Cancel(cancel.dependents), &views, send).await?
+        }
+        types::ForceBody::Ship(ship) if ship.result == Some(types::RemedyWord::Replace) => {
+            let subject = seen.line.subject.as_deref().ok_or_else(|| {
+                Error::Input(format!(
+                    "Use replace on a bug card with a subject. {card} has none."
+                ))
+            })?;
+            let work = landing::subject(epoch, subject).await?;
+            landing::guard(epoch, Action::Replace, &[work], send).await?
+        }
+        _ => send().await?,
+    };
+    ctx.answer(&written)
 }
 
 /// Sent once, never again by cm itself: a restore sent again after work resumed would roll

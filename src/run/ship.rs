@@ -13,6 +13,7 @@
 //! repository that can't have branch rules, it judges every check the head reported.
 
 mod direct;
+pub(crate) mod landing;
 mod machine;
 
 pub(crate) use direct::Landings;
@@ -447,10 +448,108 @@ pub(super) async fn run(
     }
 }
 
+fn gate_notes(view: &types::CardView) -> Vec<String> {
+    let asked: Vec<u64> = (view.history.iter())
+        .filter_map(|row| match &row.event {
+            Some(types::EventView::AskView(ask))
+                if ask.card.eq_ignore_ascii_case(&view.line.card) =>
+            {
+                Some(ask.generation)
+            }
+            _ => None,
+        })
+        .collect();
+    let notes = view.detail.notes.iter();
+    let notes =
+        notes.filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
+
+    notes.map(|n| n.note.clone()).collect()
+}
+
+struct Queue<'a> {
+    notes: &'a [String],
+    head: &'a str,
+}
+
+impl<'a> Queue<'a> {
+    /// The notes since the newest closing note: what is still open for this claim of the gate.
+    fn open(&self) -> &'a [String] {
+        let closed = self
+            .notes
+            .iter()
+            .rposition(|n| matches!(note(n), Note::Closed));
+        &self.notes[closed.map_or(0, |at| at + 1)..]
+    }
+
+    /// The newest open "arming" note for `R`: the removal it names, and whether a note since
+    /// answers its enqueue, naming the entry it made, armed or being taken out, or the removal
+    /// one more entry follows. With none, the enqueue's outcome is unknown until the forge
+    /// shows an entry, a removal or a merge.
+    fn arming(&self) -> Option<(&'a str, bool)> {
+        let open = self.open();
+        let named = |n: &String| {
+            matches!(
+                note(n),
+                Note::Armed { .. } | Note::Taking { .. } | Note::Again { .. }
+            )
+        };
+        open.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, n)| match note(n) {
+                Note::Arming { head, after } if head == self.head => {
+                    Some((after, open[at..].iter().any(named)))
+                }
+                _ => None,
+            })
+    }
+
+    fn whose(&self, entry: &Entry, viewer: &str) -> Whose {
+        let named = |n: &String| match note(n) {
+            Note::Armed { head, entry: e } => head == self.head && e == entry.id,
+            Note::Taking { entry: e } => e == entry.id,
+            _ => false,
+        };
+        if self.open().iter().any(named) {
+            return Whose::Noted;
+        }
+        match self.arming() {
+            Some((_, false)) if entry.enqueuer.login == viewer => Whose::Unnoted,
+            _ => Whose::Other,
+        }
+    }
+
+    /// A fresh removal for merge precedes the merged state. An unchanged, empty
+    /// queue cannot answer a lost enqueue or explain a missing known entry.
+    fn settled(&self, pull: &Pull, dequeued: bool) -> bool {
+        if pull.state == State::Merged || pull.merge_queue_entry.is_some() {
+            return false;
+        }
+        let arming = self.arming();
+        if let Some(removal) = pull.removal()
+            && arming.is_none_or(|(after, _)| removal.id != after)
+        {
+            return removal.reason.as_deref() != Some("merged");
+        }
+        arming.is_none()
+            || dequeued
+            || pull.state == State::Closed
+            || pull.head_ref_oid != self.head
+    }
+}
+
+enum Mark<'a> {
+    Set,
+    Clear(&'a str),
+}
+
 struct Pass<'a> {
     summary: Option<&'a str>,
     status: Option<&'a Path>,
     card: String,
+    subject: Option<String>,
+    submission: u32,
+    lineage: String,
     gate: Gate,
     epoch: &'a Id,
     held: &'a Held,
@@ -482,21 +581,17 @@ impl<'a> Pass<'a> {
         let start = Instant::now();
         let deadline = start + minute * MINUTES;
         let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
-        let asked: Vec<u64> = (view.history.iter())
-            .filter_map(|row| match &row.event {
-                Some(types::EventView::AskView(ask)) if ask.card.eq_ignore_ascii_case(card) => {
-                    Some(ask.generation)
-                }
-                _ => None,
-            })
-            .collect();
-        let notes = view.detail.notes.into_iter();
-        let notes = notes
-            .filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
+        let notes = gate_notes(&view);
         Ok(Self {
             summary,
             status,
             card: card.to_owned(),
+            subject: view.line.subject,
+            submission: match view.detail.role {
+                types::RoleView::AfterView(after) => after.submission,
+                _ => 0,
+            },
+            lineage: view.lineage,
             gate: named.gate,
             epoch,
             held,
@@ -506,7 +601,7 @@ impl<'a> Pass<'a> {
                 number: named.number,
             },
             reviewed: named.reviewed,
-            notes: notes.map(|n| n.note).collect(),
+            notes,
             refusals: BTreeMap::new(),
             deadline,
             minute,
@@ -578,41 +673,16 @@ impl<'a> Pass<'a> {
         self.reviewed.as_str()
     }
 
-    /// The notes since the newest closing note: what is still open for this claim of the gate.
-    fn open(&self) -> &[String] {
-        let closed = self
-            .notes
-            .iter()
-            .rposition(|n| matches!(note(n), Note::Closed));
-        &self.notes[closed.map_or(0, |at| at + 1)..]
-    }
-
-    /// The newest open "arming" note for `R`: the removal it names, and whether a note since
-    /// answers its enqueue, naming the entry it made, armed or being taken out, or the removal
-    /// one more entry follows. With none, the enqueue's outcome is unknown until the forge
-    /// shows an entry, a removal or a merge.
-    fn arming(&self) -> Option<(&str, bool)> {
-        let open = self.open();
-        let named = |n: &String| {
-            matches!(
-                note(n),
-                Note::Armed { .. } | Note::Taking { .. } | Note::Again { .. }
-            )
-        };
-        open.iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, n)| match note(n) {
-                Note::Arming { head, after } if head == self.head() => {
-                    Some((after, open[at..].iter().any(named)))
-                }
-                _ => None,
-            })
+    fn queue(&self) -> Queue<'_> {
+        Queue {
+            notes: &self.notes,
+            head: self.head(),
+        }
     }
 
     /// The removal `R`'s one more entry follows, and that drop in words, once it is bought.
     fn again(&self) -> Option<(&str, &str)> {
-        self.open().iter().find_map(|n| match note(n) {
+        self.queue().open().iter().find_map(|n| match note(n) {
             Note::Again {
                 head,
                 removal,
@@ -624,7 +694,7 @@ impl<'a> Pass<'a> {
 
     /// What step 4's open re-run for `R` re-ran, if one is open.
     fn retry(&self) -> Option<&str> {
-        self.open().iter().find_map(|n| match note(n) {
+        self.queue().open().iter().find_map(|n| match note(n) {
             Note::Retry { head, what } if head == self.head() => Some(what),
             _ => None,
         })
@@ -644,7 +714,7 @@ impl<'a> Pass<'a> {
             return Ok(());
         };
         let noted = |n: &String| matches!(note(n), Note::Over { head } if head == self.head());
-        if self.open().iter().any(noted) {
+        if self.queue().open().iter().any(noted) {
             return Ok(());
         }
         let ran = what.split_once("; ").map_or(what.as_str(), |(_, ran)| ran);
@@ -657,6 +727,63 @@ impl<'a> Pass<'a> {
     fn check_cancelled(&self) -> Result<(), Halt> {
         if cancelled(self.status)? {
             return Err(Halt::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn subject(&self) -> Result<&str, Error> {
+        self.subject.as_deref().ok_or_else(|| Error::BadReply {
+            operation: "get_card",
+            why: format!("ship gate {} has no subject", self.card),
+        })
+    }
+
+    async fn mark(&self, change: Mark<'_>) -> Result<(), Halt> {
+        self.check_cancelled()?;
+        let subject = self.subject()?;
+        let lineage = self.lineage.clone();
+        let body = match change {
+            Mark::Set => types::LandingBodySetLanding {
+                form: types::LandingBodySetLandingForm::Set,
+                lineage,
+            }
+            .into(),
+            Mark::Clear(reason) => types::LandingBodyClearLanding {
+                form: types::LandingBodyClearLandingForm::Clear,
+                lineage,
+                reason: reason.to_owned(),
+            }
+            .into(),
+        };
+        let body = &body;
+        api::patiently(|| {
+            let client = with(self.epoch, "ship")?;
+            Ok(async move {
+                call!(
+                    client,
+                    edit_landing,
+                    self.epoch.as_str(),
+                    self.held.claim(),
+                    subject,
+                    body
+                )
+            })
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn clear_queue(&self, pull: &Pull, dequeued: bool) -> Result<(), Halt> {
+        if self.gate != Gate::Ship || !self.queue().settled(pull, dequeued) {
+            return Ok(());
+        }
+        // The direct grant can change between attempts on the same gate.
+        if self.check_attempts(pull, dequeued).await? || self.queue().arming().is_some() || dequeued
+        {
+            self.mark(Mark::Clear(
+                "The pull request is out of the queue and unmerged. No unreverted landing remains on main.",
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -765,7 +892,10 @@ impl<'a> Pass<'a> {
             return Err(Halt::Out(why));
         }
         Ok(match next {
-            Next::End(end) => Flow::End(end),
+            Next::End(end) => {
+                self.clear_queue(&pull, false).await?;
+                Flow::End(end)
+            }
             Next::Accept => match self.accept(&pull) {
                 Ok(end) => Flow::End(end),
                 Err(why) => {
@@ -780,9 +910,17 @@ impl<'a> Pass<'a> {
                 Flow::Wait
             }
             Next::TakeOut(entry) => match self.take_out(&pull, &entry).await? {
-                Ok(()) => Flow::End(End::Fix(format!(
-                    "{MOVED}; took its entry {entry} out of the queue"
-                ))),
+                Ok(()) => {
+                    let back = self.patient(Forge::pull).await?;
+                    self.clear_queue(&back, true).await?;
+                    let took = format!("took its entry {entry} out of the queue");
+                    let end = match self.ending(&back, &took) {
+                        Some(End::Fix(why)) => End::Fix(format!("{why}; {took}")),
+                        Some(end) => end,
+                        None => return Err(Halt::Out(format!("{took}; {}", back.described()))),
+                    };
+                    Flow::End(end)
+                }
                 Err(why) => Flow::Failed(why),
             },
             // Noted, the same read now calls for the checks and the entry.
@@ -816,7 +954,7 @@ impl<'a> Pass<'a> {
             (Gate::Check, State::Open) => return Next::Checks,
         }
         if let Some(entry) = &pull.merge_queue_entry {
-            return match (self.whose(entry, &pull.viewer), moved) {
+            return match (self.queue().whose(entry, &pull.viewer), moved) {
                 (Whose::Other, true) => Next::End(End::Fix(MOVED.to_owned())),
                 (_, true) => Next::TakeOut(entry.id.clone()),
                 (Whose::Noted, false) => Next::Wait,
@@ -830,7 +968,7 @@ impl<'a> Pass<'a> {
         if moved {
             return Next::End(End::Fix(MOVED.to_owned()));
         }
-        if let Some((after, named)) = self.arming() {
+        if let Some((after, named)) = self.queue().arming() {
             match pull.removal().filter(|r| r.id != after) {
                 Some(removal) => return self.dropped(pull, removal),
                 // An entry a note since names, armed or being taken out, gone with no removal
@@ -844,21 +982,6 @@ impl<'a> Pass<'a> {
             return Next::End(End::Conflict(CONFLICT.to_owned()));
         }
         Next::Checks
-    }
-
-    fn whose(&self, entry: &Entry, viewer: &str) -> Whose {
-        let named = |n: &String| match note(n) {
-            Note::Armed { head, entry: e } => head == self.head() && e == entry.id,
-            Note::Taking { entry: e } => e == entry.id,
-            _ => false,
-        };
-        if self.open().iter().any(named) {
-            return Whose::Noted;
-        }
-        match self.arming() {
-            Some((_, false)) if entry.enqueuer.login == viewer => Whose::Unnoted,
-            _ => Whose::Other,
-        }
     }
 
     /// A removal after the open arming note: why the entry is gone, from the forge's words. A
@@ -1106,7 +1229,10 @@ impl<'a> Pass<'a> {
                 self.over("passed").await?;
                 match self.gate {
                     Gate::Ship if pull.is_merge_queue_enabled => self.arm(&pull).await,
-                    Gate::Ship => Ok(Flow::End(self.by_hand(&pull))),
+                    Gate::Ship => {
+                        self.clear_queue(&pull, false).await?;
+                        Ok(Flow::End(self.by_hand(&pull)))
+                    }
                     Gate::Check => Ok(Flow::End(End::Passed)),
                 }
             }
@@ -1173,10 +1299,11 @@ impl<'a> Pass<'a> {
                     self.reviewed
                 );
                 self.over(&format!("did not pass: {why}")).await?;
-                if self.arming().is_some() {
+                if self.queue().arming().is_some() {
                     // An interrupted enqueue may still show an entry on the final read.
                     Err(Halt::Out(why))
                 } else {
+                    self.clear_queue(&pull, false).await?;
                     Ok(Flow::End(End::Fix(why)))
                 }
             }
@@ -1200,6 +1327,7 @@ impl<'a> Pass<'a> {
             .await?;
         let reviewed = &self.reviewed;
         self.patient(|f| f.status(reviewed)).await?;
+        self.mark(Mark::Set).await?;
         match self.write(|f| f.enqueue(&pull.id, reviewed))? {
             Ok(entry) => {
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
@@ -1231,7 +1359,7 @@ impl<'a> Pass<'a> {
                 self.reviewed
             ))
         };
-        if pull.is_merge_queue_enabled && self.arming().is_none() {
+        if pull.is_merge_queue_enabled && self.queue().arming().is_none() {
             return Ok(ask("no arming note of this script names the reviewed head"));
         }
         let Some(merge) = merge.map(Oid::parse).and_then(Result::ok) else {
@@ -1287,18 +1415,19 @@ impl<'a> Pass<'a> {
             }
             Err(auth) => return Err(auth.into()),
         };
+        self.clear_queue(&pull, false).await?;
         if let Some(end) = self.ending(&pull, &why) {
             return self.close(end).await;
         }
         let mine = pull
             .merge_queue_entry
             .as_ref()
-            .map(|e| (e.id.clone(), self.whose(e, &pull.viewer)));
+            .map(|e| (e.id.clone(), self.queue().whose(e, &pull.viewer)));
         let Some((entry, Whose::Noted | Whose::Unnoted)) = mine else {
             let ask = End::Ask(format!("{why}; {}", pull.described()));
             // A wait here is on the script's own entry: gone with no removal read yet, or
             // removed for the merge. A read that merely shows no entry settles no enqueue.
-            if self.arming().is_some() || !matches!(self.decide(&pull), Next::Checks) {
+            if self.queue().arming().is_some() || !matches!(self.decide(&pull), Next::Checks) {
                 return Ok(ask);
             }
             if self.now() >= self.deadline
@@ -1315,7 +1444,9 @@ impl<'a> Pass<'a> {
             }
             return self.close(ask).await;
         };
-        let took = match self.take_out(&pull, &entry).await? {
+        let result = self.take_out(&pull, &entry).await?;
+        let dequeued = result.is_ok();
+        let took = match result {
             Ok(()) => format!("took its entry {entry} out of the queue"),
             Err(failed) => format!("could not take its entry {entry} out of the queue: {failed}"),
         };
@@ -1329,6 +1460,7 @@ impl<'a> Pass<'a> {
             }
             Err(auth) => return Err(auth.into()),
         };
+        self.clear_queue(&back, dequeued).await?;
         match self.ending(&back, &why) {
             Some(End::Fix(fix)) => Ok(End::Fix(format!("{fix}; {took}"))),
             Some(End::Ask(ask)) => self.close(End::Ask(format!("{why}; {took}; {ask}"))).await,

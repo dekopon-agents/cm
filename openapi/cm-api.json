@@ -391,6 +391,9 @@
       "ChangeView": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/ChangeView_LandingView"
+          },
+          {
             "$ref": "#/components/schemas/ChangeView_LaneTo"
           },
           {
@@ -402,12 +405,42 @@
         ],
         "discriminator": {
           "mapping": {
+            "landing": "#/components/schemas/ChangeView_LandingView",
             "lane": "#/components/schemas/ChangeView_LaneTo",
             "model": "#/components/schemas/ChangeView_ModelTo",
             "swap": "#/components/schemas/ChangeView_SwapOf"
           },
           "propertyName": "kind"
         },
+        "type": "object"
+      },
+      "ChangeView_LandingView": {
+        "additionalProperties": false,
+        "description": "A mark set or cleared, with the gate or bug card and generation for a claim.",
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "landing"
+            ],
+            "example": "landing",
+            "type": "string"
+          },
+          "landing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "landing"
+        ],
+        "title": "ChangeView_LandingView",
         "type": "object"
       },
       "ChangeView_LaneTo": {
@@ -755,6 +788,39 @@
         ],
         "type": "string"
       },
+      "CheckedLanding": {
+        "additionalProperties": false,
+        "description": "Before checking the forge, read the marked work card. Send its lineage,\ndetail.generation, detail.submissions and detail.role.ship_generation.\nWhile marked, an absent ship_generation means the gate is working.\nAfter stale_edit repeat both reads before retrying.",
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ship_generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lineage",
+          "generation",
+          "submissions",
+          "ship_generation",
+          "reason"
+        ],
+        "title": "CheckedLanding",
+        "type": "object"
+      },
       "ChildBody": {
         "additionalProperties": false,
         "description": "A child card under the claim's card. `front` puts it in front of a bug card's subject.",
@@ -783,7 +849,7 @@
       },
       "ClaimBody": {
         "additionalProperties": false,
-        "description": "`launch` is the id of a start recorded on the lane, and keys the claim: one launch\nholds at most one claim, and asked for again on the same lane naming the same card or\nnone it is answered with that claim. `card` narrows the claim to that card and the\ngate, bug and child cards under it. `base` is the commit of the target repository the\nworker's checkout is at. A merge and its gates use the accepted head, otherwise an\naccepted preflight takes precedence over the checkout. Work claims with packets\nneed a client base unless one of these commits supplies it. Both fields may be\nleft out: no `card` asks for any card the lane may hand out, which the token's lane\nbounds, and a missing `base` is refused where a packet needs one.",
+        "description": "`launch` is the id of a start recorded on the lane, and keys the claim: one launch\nholds at most one claim, and asked for again on the same lane naming the same card or\nnone it is answered with that claim. `card` narrows the claim to that card and the\ngate, bug and child cards under it. `base` is the commit of the target repository the\nworker's checkout is at. A merge uses the head that conflicted, and so do its gates\nafter a ship gate's conflict; after a check's they use what a first submission's do.\nOtherwise an accepted preflight takes precedence over the checkout. Work claims with packets\nneed a client base unless one of these commits supplies it. Both fields may be\nleft out: no `card` asks for any card the lane may hand out, which the token's lane\nbounds, and a missing `base` is refused where a packet needs one.",
         "properties": {
           "base": {
             "type": "string"
@@ -1625,7 +1691,7 @@
         "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage. A working card's open\nclaim is its `standing`. `replaces` is there for a card made in others' place.",
         "properties": {
           "card_notes": {
-            "description": "Always sent, optional in the document for older servers.",
+            "description": "Absent means false, preserving the unmarked response for older clients.",
             "items": {
               "$ref": "#/components/schemas/CardNoteView"
             },
@@ -3804,6 +3870,117 @@
         "title": "KitRow",
         "type": "object"
       },
+      "LandingBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/LandingBody_SetLanding"
+          },
+          {
+            "$ref": "#/components/schemas/LandingBody_ClearLanding"
+          },
+          {
+            "$ref": "#/components/schemas/LandingBody_CheckedLanding"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "checked": "#/components/schemas/LandingBody_CheckedLanding",
+            "clear": "#/components/schemas/LandingBody_ClearLanding",
+            "set": "#/components/schemas/LandingBody_SetLanding"
+          },
+          "propertyName": "form"
+        },
+        "type": "object"
+      },
+      "LandingBody_CheckedLanding": {
+        "additionalProperties": false,
+        "description": "Before checking the forge, read the marked work card. Send its lineage,\ndetail.generation, detail.submissions and detail.role.ship_generation.\nWhile marked, an absent ship_generation means the gate is working.\nAfter stale_edit repeat both reads before retrying.",
+        "properties": {
+          "form": {
+            "enum": [
+              "checked"
+            ],
+            "example": "checked",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ship_generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "form",
+          "lineage",
+          "generation",
+          "submissions",
+          "ship_generation",
+          "reason"
+        ],
+        "title": "LandingBody_CheckedLanding",
+        "type": "object"
+      },
+      "LandingBody_ClearLanding": {
+        "additionalProperties": false,
+        "description": "Clear under the ship claim after a deciding read.",
+        "properties": {
+          "form": {
+            "enum": [
+              "clear"
+            ],
+            "example": "clear",
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "form",
+          "lineage",
+          "reason"
+        ],
+        "title": "LandingBody_ClearLanding",
+        "type": "object"
+      },
+      "LandingBody_SetLanding": {
+        "additionalProperties": false,
+        "description": "Set before enqueue or direct push, using the work card's lineage.",
+        "properties": {
+          "form": {
+            "enum": [
+              "set"
+            ],
+            "example": "set",
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "form",
+          "lineage"
+        ],
+        "title": "LandingBody_SetLanding",
+        "type": "object"
+      },
       "LaneDemand": {
         "additionalProperties": false,
         "description": "One lane's demand. `capacity_left` is none on a lane a person works, and 0 while the\nlane's `waiting` holds every card it could otherwise claim.\n`starts_pending` are the starts of the last ten minutes no claim has come from.\n`starts_unclaimed` are the starts in a row, newest back, that passed ten minutes with\nno claim: three are a lane that will not start.",
@@ -5262,6 +5439,8 @@
             "idea_in_use": "#/components/schemas/Problem_Plain",
             "invalid_predecessor": "#/components/schemas/Problem_Plain",
             "key_reused": "#/components/schemas/Problem_Plain",
+            "landing": "#/components/schemas/Problem_Plain",
+            "landing_gate": "#/components/schemas/Problem_Plain",
             "lane_full": "#/components/schemas/Problem_Plain",
             "lane_holds_cards": "#/components/schemas/Problem_Plain",
             "lane_was_dropped": "#/components/schemas/Problem_Plain",
@@ -5442,6 +5621,8 @@
               "not_work",
               "not_live",
               "not_planned",
+              "landing",
+              "landing_gate",
               "ship_in_flight",
               "relied_on",
               "left_behind",
@@ -6931,7 +7112,7 @@
       },
       "ResultBody_VerdictBody": {
         "additionalProperties": false,
-        "description": "A gate card's verdict. Only a ship gate judging work may return `conflict`. A `fix` gives at least one finding. `target` is the commit of\nthe target repository a preflight read, and only a preflight gives one.\n`merge_commit` is the merge commit a ship gate observed, and only a ship gate's accept\ngives one. Each may be left out where it is not given; one missing where it is needed,\nor given where it is not, is refused. `usage` as a submission's.",
+        "description": "A gate card's verdict. Only a ship gate, or a check before the reviews, judging work may\nreturn `conflict`. A `fix` gives at least one finding. `target` is the commit of\nthe target repository a preflight read, and only a preflight gives one.\n`merge_commit` is the merge commit a ship gate observed, and only a ship gate's accept\ngives one. Each may be left out where it is not given; one missing where it is needed,\nor given where it is not, is refused. `usage` as a submission's.",
         "properties": {
           "findings": {
             "items": {
@@ -7216,6 +7397,10 @@
             "example": "work",
             "type": "string"
           },
+          "landing": {
+            "description": "True while the code may be queued to merge or already on main.\nAbsent means false, preserving the unmarked response for older clients.",
+            "type": "boolean"
+          },
           "model": {
             "description": "The one of its lane's models the card names, left out for none.",
             "type": "string"
@@ -7239,6 +7424,11 @@
               "$ref": "#/components/schemas/Pin"
             },
             "type": "array"
+          },
+          "ship_generation": {
+            "description": "For an outside clear, send this with lineage, generation and submissions\nfrom this same read. Sent only when marked and the ship gate is idle.",
+            "format": "uint64",
+            "type": "integer"
           }
         },
         "required": [
@@ -8400,7 +8590,7 @@
       },
       "TargetBase_AcceptedBase": {
         "additionalProperties": false,
-        "description": "The accepted head at the latest ship conflict.",
+        "description": "The head submitted at the latest conflict, a ship gate's or a check's.",
         "properties": {
           "commit": {
             "type": "string"
@@ -8422,7 +8612,7 @@
       },
       "TargetBase_ClientBase": {
         "additionalProperties": false,
-        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's; for a gate of a work card's own submission, the claim's that made that\nsubmission, across any continues; for any other gate or bug card, the newest claim's\nof its work card at its pin.",
+        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's; for a gate of a work card's own submission, the claim's that made that\nsubmission, across any continues, or the builder's where that was a merge after a\ncheck's conflict; for any other gate or bug card, the newest claim's of its work card\nat its pin.",
         "properties": {
           "commit": {
             "type": "string"
@@ -8793,7 +8983,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.4.9"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -9544,6 +9734,69 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/cards/{card}/landing/clear": {
+      "post": {
+        "operationId": "clear_landing",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckedLanding"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Clear a work card's landing mark with the plan token after verifying the code\nis neither queued nor on main, or its revert is on main. An empty queue does\nnot settle an unanswered enqueue. Give a reason and the read before that check.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/cards/{card}/line": {
       "get": {
         "operationId": "get_card_line",
@@ -10201,6 +10454,79 @@
           }
         },
         "summary": "The worker cannot go on: a bug card is filed and the card waits on it.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/cards/{card}/landing": {
+      "post": {
+        "operationId": "edit_landing",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/LandingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Under the work card's ship claim, set before enqueue or push and clear only\nafter confirming the code is off the queue and main or reverted on main.\nUnder a bug claim on this work, use checked with the same read as clear_landing.\nRepeating the current value writes nothing. Cancel and replace return landing\n(409) and name the marked cards they would end.",
         "tags": [
           "Work"
         ]

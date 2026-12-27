@@ -157,7 +157,8 @@ enum Command {
     Limbo(LimboCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
-    /// Answer a named card on owner (read and owner work tokens).
+    /// Answer a named card on owner (read and owner work tokens). Replace uses
+    /// gh to check for landed work and remove ship's queued entry.
     Answer(work::answer::Args),
     /// Leave a claim note for the card's next worker (work token).
     /// Use `cm card note` to write without a claim.
@@ -184,7 +185,8 @@ enum Command {
     Submit(work::SubmitArgs),
     /// A gate card's verdict (work token).
     Verdict(work::VerdictArgs),
-    /// A bug card's result (work token).
+    /// A bug card's result (work token). Replace also needs read and uses gh to
+    /// check for landed work and remove ship's queued entry.
     BugResult(work::BugResultArgs),
     /// The worker cannot go on: files a bug card the card waits on (work token).
     Ask(work::CloseArgs),
@@ -749,7 +751,8 @@ enum CardCommand {
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
     /// Refused when it would end a card being built: working, submitted, or planned with an
-    /// earlier submission. `cm force ... cancel` ends one.
+    /// earlier submission. `cm force ... cancel` ends one. Checks submitted pull
+    /// requests with gh and removes ship's queued entries on a landing refusal.
     Cancel {
         #[arg(long)]
         card: Id,
@@ -757,6 +760,22 @@ enum CardCommand {
         reason: String,
         #[arg(long, value_enum)]
         dependents: plan::Dependents,
+    },
+    /// Clear a landing mark after verifying a revert or failed enqueue (read, plan).
+    ///
+    /// Reads the card and records your reason. This bypasses the forge check.
+    /// Verify that nothing is queued or pending and no change remains on main.
+    /// An empty queue alone cannot settle an unanswered enqueue.
+    #[command(
+        after_help = "Example: cm card clear-landing --card topic --reason 'Reverted on main in 123abcd'"
+    )]
+    ClearLanding {
+        /// Work card whose landing you checked.
+        #[arg(long)]
+        card: Id,
+        /// How you verified the revert or failed attempt, in one line.
+        #[arg(long)]
+        reason: String,
     },
     /// File a bug card on a card by hand (plan, read).
     ///
@@ -1106,6 +1125,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             reason,
             dependents,
         }) => plan::cancel(&ctx, &card, reason, dependents).await,
+        Command::Card(CardCommand::ClearLanding { card, reason }) => {
+            run::landing::manual(&ctx, &card, reason).await
+        }
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Note {
             card,
