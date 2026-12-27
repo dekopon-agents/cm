@@ -1534,6 +1534,11 @@ its own pins name, and runs the same live check on the rollback's merge commit. 
 deploy carried config, both dispatches have `revert` set to its merge commit, and nobody is waited
 for, whatever files that changes. It opens nothing:
 
+- when a successful `open` found no open pull request and the loop discovered an earlier merge.
+  The newest pull request on the branch must have merged, and both its merge commit and current
+  `main` must hold the release's pins, including the image digest. The loop checks that merge live
+  and checks the pins on `main` again before reporting success. If a check fails, the loop reports
+  the failure and leaves the deployment in place.
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
 - when `store_schema` is set and the two releases declare different schemas in that file in the

@@ -188,7 +188,7 @@ pub(super) fn collect(
         .filter(|line| line.contains("{core}"))
         .cloned()
         .collect();
-    let Some([Some(was), ..]) = pinned(&cores, &text, "") else {
+    let Some([Some(was), ..]) = pinned(&cores, &text, None) else {
         return Ok(Err(format!(
             "{} on {} at {main} has no one line that names the release it pins, so the cards \
              since then are not known",
