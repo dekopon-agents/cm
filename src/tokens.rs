@@ -26,6 +26,7 @@ pub const RENEWED: i64 = 24 * 60 * 60;
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Read,
+    Operate,
     Plan,
     Work,
     Run,
@@ -35,10 +36,11 @@ pub enum Scope {
 }
 
 /// What a token speaks for: `work` is bound to an epoch and a lane, `run`, `label` and
-/// `adjudicate` to an epoch, the other three to neither.
+/// `adjudicate` to an epoch, the others to neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
     Read,
+    Operate,
     Plan,
     Work { epoch: Id, lane: Id },
     Run { epoch: Id },
@@ -58,6 +60,7 @@ impl Grant {
             (Scope::Work, None) => Err(Error::Input("a work token needs --lane".to_owned())),
             (
                 Scope::Read
+                | Scope::Operate
                 | Scope::Plan
                 | Scope::Run
                 | Scope::Admin
@@ -68,6 +71,7 @@ impl Grant {
                 "only a work token is bound to a lane".to_owned(),
             )),
             (Scope::Read, None) => Ok(Self::Read),
+            (Scope::Operate, None) => Ok(Self::Operate),
             (Scope::Plan, None) => Ok(Self::Plan),
             (Scope::Run, None) => Ok(Self::Run {
                 epoch: epoch.clone(),
@@ -86,6 +90,7 @@ impl Grant {
     pub fn name(&self) -> &str {
         match self {
             Self::Read => "read",
+            Self::Operate => "operate",
             Self::Plan => "plan",
             Self::Work { lane, .. } => lane.as_str(),
             Self::Run { .. } => "run",
@@ -113,6 +118,7 @@ impl Claims {
     fn new(grant: &Grant, sub: &str, exp: u64) -> Self {
         let (scope, epoch, lane) = match grant {
             Grant::Read => (Scope::Read, None, None),
+            Grant::Operate => (Scope::Operate, None, None),
             Grant::Plan => (Scope::Plan, None, None),
             Grant::Work { epoch, lane } => (Scope::Work, Some(epoch), Some(lane)),
             Grant::Run { epoch } => (Scope::Run, Some(epoch), None),
@@ -143,6 +149,7 @@ impl Claims {
                 epoch: id(&self.epoch, "epoch")?,
             }),
             (Scope::Read, None, None) => Ok(Grant::Read),
+            (Scope::Operate, None, None) => Ok(Grant::Operate),
             (Scope::Plan, None, None) => Ok(Grant::Plan),
             (Scope::Admin, None, None) => Ok(Grant::Admin),
             (Scope::Adjudicate, _, None) => Ok(Grant::Adjudicate {
@@ -153,6 +160,7 @@ impl Claims {
             }),
             (
                 Scope::Read
+                | Scope::Operate
                 | Scope::Plan
                 | Scope::Run
                 | Scope::Admin
@@ -543,6 +551,7 @@ mod tests {
         for (grant, keys) in [
             (Grant::Plan, &["exp", "scope", "sub"][..]),
             (Grant::Read, &["exp", "scope", "sub"][..]),
+            (Grant::Operate, &["exp", "scope", "sub"][..]),
             (Grant::Admin, &["exp", "scope", "sub"][..]),
             (run, &["epoch", "exp", "scope", "sub"][..]),
             (adjudicate, &["epoch", "exp", "scope", "sub"][..]),

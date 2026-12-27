@@ -31,6 +31,8 @@ mod merge;
 mod mergiraf;
 #[path = "run_loop/named.rs"]
 mod named;
+#[path = "run_loop/operator.rs"]
+mod operator;
 #[path = "run_loop/permissions.rs"]
 mod permissions;
 #[path = "run_loop/recovery.rs"]

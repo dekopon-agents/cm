@@ -82,7 +82,10 @@ async fn add(ctx: &Ctx, name: &Id, good_for: i64) -> Result<(), Error> {
         admin,
         make_connector,
         name.as_str(),
-        &types::ConnectorBody { ends }
+        &types::ConnectorBody {
+            ends,
+            operate: None
+        }
     );
     let types::ConnectorMade {
         connector,

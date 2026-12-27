@@ -1607,6 +1607,8 @@ struct Settings {
     #[serde(default)]
     run: RunSettings,
     #[serde(default)]
+    operator: BTreeMap<String, super::operator::Settings>,
+    #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     prices: BTreeMap<String, Price>,
@@ -1952,6 +1954,12 @@ impl Settings {
                     .map(|error| format!("adjudicate.epochs.{epoch}: {error}")),
             );
         }
+        accounts.extend(
+            self.operator
+                .values()
+                .flat_map(|op| op.accounts())
+                .map(|(_, account)| account.to_owned()),
+        );
         self.read_account_entries(|name| {
             if accounts.contains(name) {
                 Ok(())
@@ -2253,6 +2261,14 @@ pub(crate) fn prices(path: Option<&Path>) -> Result<BTreeMap<String, Price>, Err
     }
 }
 
+pub(super) fn operators(path: &Path) -> Result<BTreeMap<String, super::operator::Settings>, Error> {
+    Ok(read_settings(path)?.operator)
+}
+
+pub(super) fn operator_reserve(path: &Path, account: &str) -> Result<Reserve, Error> {
+    Ok(read_settings(path)?.overrides(path)?.reserve(account))
+}
+
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     let settings = parse_settings(text).map_err(|(text, error)| {
@@ -2297,6 +2313,20 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
     problems.extend(settings.clobber.problems());
+    let mut folders = BTreeMap::new();
+    for (name, operator) in &settings.operator {
+        operator.validate(name, &mut problems);
+        for (dir, account) in operator.accounts() {
+            if folders
+                .insert(dir, account)
+                .is_some_and(|earlier| earlier != account)
+            {
+                problems.push(
+                    "use the same account for every operator profile sharing a config_dir".into(),
+                );
+            }
+        }
+    }
     if !problems.is_empty() {
         // Callers cannot validate their account entries after this refusal.
         if let Err(entries) = settings.named_account_entries() {
