@@ -72,7 +72,8 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let git::Published { commit: head, tip } = git::published_at_tip(&root, "HEAD")?;
     let table = git::revision(&root, &path, &head)?;
     as_main_has_it(&root, &path, &table, &tip)?;
-    let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
+    let mut lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
+    lanes.body.reason = Some(table_reason(&root, &path, &head)?);
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
         let changed = git::last_change(&root, &head, &recipe.path)?;
@@ -117,6 +118,27 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
             started.lanes.len(),
             recipes.len()
         )
+    })
+}
+
+/// Follow the table's path from the same published commit we read, even if HEAD moves.
+fn table_reason(root: &Path, path: &str, head: &git::Oid) -> Result<String, Error> {
+    let changed = git::last_change(root, head, path)?;
+    let subject = git::git(
+        root,
+        &[
+            "rev-list",
+            "-1",
+            "--no-commit-header",
+            "--format=%s",
+            "--encoding=UTF-8",
+            changed.as_str(),
+            "--",
+        ],
+    )?;
+    Ok(match subject.trim() {
+        "" => changed.to_string(),
+        subject => format!("{subject} ({changed})"),
     })
 }
 
