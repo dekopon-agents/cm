@@ -15,7 +15,7 @@ use crate::api::{self, types::StateWord};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, view, with};
-use crate::run::{Status, Stuck};
+use crate::run::{Account, Status, Stuck};
 use crate::{setup, tokens};
 
 #[derive(clap::Args)]
@@ -55,6 +55,11 @@ enum Cause {
     SpendLimit {
         settings: PathBuf,
         reset: u64,
+    },
+    SignedOut {
+        settings: PathBuf,
+        account: String,
+        action: String,
     },
     SetupHold {
         settings: PathBuf,
@@ -155,7 +160,7 @@ impl Local {
         })
     }
 
-    fn active(&self, stale: u64) -> Vec<Cause> {
+    fn active(&self, stale: u64) -> Result<Vec<Cause>, Error> {
         let mut active = Vec::new();
         let settings = &self.settings;
         let status = &self.status;
@@ -171,6 +176,14 @@ impl Local {
             active.push(Cause::SpendLimit {
                 settings: settings.clone(),
                 reset,
+            });
+        }
+        for account in &status.signed_out {
+            let login = Account::parse(account).map_err(|why| Error::Input(why.to_string()))?;
+            active.push(Cause::SignedOut {
+                settings: settings.clone(),
+                action: login.signed_out(),
+                account: account.clone(),
             });
         }
         for (lane, reason) in &status.setup_holds {
@@ -192,7 +205,7 @@ impl Local {
                 stuck: stuck.clone(),
             });
         }
-        active
+        Ok(active)
     }
 }
 
@@ -345,7 +358,7 @@ impl Args {
         }
         for local in loops {
             let said = seen.loops.entry(local.settings.clone()).or_default();
-            if let Some(cause) = first_new(said, local.active(self.stale)) {
+            if let Some(cause) = first_new(said, local.active(self.stale)?) {
                 return Ok(Some(wake(cause)));
             }
         }

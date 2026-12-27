@@ -237,7 +237,9 @@ cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session
     /// Check the 5-hour and weekly limits for an account (no token or API).
     /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
     /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
-    /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
+    /// Exit non-zero if held, including a signed-out login. Only a gauge_override can
+    /// stand in for two failed reads. Login status makes no model call and can take 30s.
+    /// For example, cm usage claude:example prints how to sign back in if needed.
     Usage {
         /// codex or claude:<profile>.
         account: String,

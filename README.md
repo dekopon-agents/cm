@@ -880,13 +880,32 @@ lists. The same limits apply to adjudication, `cm work`, `cm review`,
 
 If neither window is present or any present window lacks a numeric `usedPercent`,
 the whole reading fails. cm retries a failed read once immediately. If both
-attempts fail, the account starts no new work even with `push_through`, unless a
-`gauge_override` described below stands in for the reading. Running
-workers and other accounts continue. The loop logs one owner note per affected
-account and logs the first successful read, even if usage is still at the ceiling.
+attempts fail, cm runs `codex login status` or the profile's `claude auth status`.
+Each command has the gauge's 30-second limit and makes no model call. An
+inconclusive status leaves the gauge unread. Only a `gauge_override` can stand
+in for that reading. The loop logs one owner note and the first successful read.
+
+A confirmed sign-out stops new starts on that login, even with `gauge_override`
+or `push_through`. The loop tries the next profile in the same pass. It remembers
+the sign-out across restarts and checks status each pass before reading that
+gauge again. It logs recovery and explains switches when work starts on a
+different profile. `cm work --until-dry` keeps the same checks and notices
+between cards for the life of the command. Running workers continue. A worker
+that reports an expired login before using any tokens and leaves no valid result
+gives the card back without spending an attempt or changing the lane's failure
+count.
+
+Sign in on the host named in the notice. For example, run
+`CLAUDE_CONFIG_DIR=~/.claude-example claude auth login` for `claude:example`,
+or `codex login --device-auth` for Codex. cm also checks Claude status with
+successful gauge reads and warns once within three days of a known login expiry.
+It uses `loginExpiresAt`, falling back to `claudeAiOauth.refreshTokenExpiresAt`
+in the profile's `.credentials.json`. After starts, the loop also checks idle
+and backup profiles, including the adjudicator's. It rechecks a known end when
+the warning is due and tries again daily if the end is unknown.
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
-with `cm usage claude:example`. The command prints one line and exits zero only when
+with `cm usage claude:example`. The command exits zero only when
 the account may start. It checks both windows and retries a failed read once.
 It needs no cm token, epoch, API or lane table. By default only the limits apply.
 Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
@@ -1850,8 +1869,10 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   A loop that waits for a motorcade reads no demand and says so each minute, which
   counts as a read.
   Each loop also reports its spend limit and each account held after two failed
-  gauge reads. A live override below the ceiling clears that hold. The watch
-  uses these reports without checking gauges itself.
+  gauge reads. A live override below the ceiling clears that hold. A confirmed
+  sign-out wakes separately with `kind=signed_out`, the account and the command
+  to run on this host. Only a positive login status clears it. The watch uses
+  these reports without checking gauges itself.
 - Three consecutive setup failures on a model lane wake the watch with `kind=setup_hold`,
   the lane and the latest reason. This includes reviews and preflights where no command ran.
   Check the harness error in the launch log. The loop retries automatically.

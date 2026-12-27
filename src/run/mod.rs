@@ -5,6 +5,7 @@ pub(crate) mod forge;
 mod gauge;
 mod history;
 pub(crate) mod logging;
+mod login;
 mod refusal;
 mod release;
 mod repeat;
@@ -16,6 +17,7 @@ mod traces;
 mod wait;
 
 pub(crate) use gauge::Account;
+pub(crate) use login::Logins;
 pub(crate) use refusal::Watch;
 pub(crate) use release::Version;
 pub(crate) use repeat::{

@@ -393,3 +393,103 @@ fn until_dry_traces_each_card_under_its_own_launch() {
     }
     assert_ne!(traces[0], traces[1]);
 }
+
+#[test]
+fn until_dry_rechecks_a_refused_codex_before_a_stale_gauge() {
+    let lane = Lane::new(&["card-1", "card-1"], EMPTY, false).harness(
+        r#"cat >/dev/null
+echo '{"type":"turn.failed","error":{"code":"refresh_token_reused"}}'
+exit 1"#,
+    );
+    tool(
+        &lane.op.path("bin"),
+        "codex",
+        r#"test "$*" = "login status" || exit 2
+echo checked >> "$HOME/status-calls"
+echo 'Not logged in' >&2
+exit 1"#,
+    );
+    let out = lane.run(&[]);
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    assert_eq!(lane.sent("/starts").len(), 1, "{err}");
+    assert_eq!(lane.sent("/claims").len(), 1);
+    assert_eq!(lane.sent("/release")[0].json()["setup"], true);
+    assert_eq!(err.matches("codex login --device-auth").count(), 1, "{err}");
+    for file in ["gauge-calls", "status-calls"] {
+        assert_eq!(
+            std::fs::read_to_string(lane.op.path(file))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn until_dry_skips_a_dead_profile_until_recovery_and_explains_switches() {
+    let lane = Lane::new(&["card-1", "card-1", "card-2", "card-3"], EMPTY, false).harness(
+        r#"cat >/dev/null
+echo "${CLAUDE_CONFIG_DIR##*/}" >> "$HOME/ran"
+if mkdir "$HOME/refused" 2>/dev/null; then
+    echo '{"type":"result","is_error":true,"total_cost_usd":0,"api_error_status":null,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+    exit 1
+fi
+echo '{"ask":"Which one?"}' > .cm/result.json
+if test "$(wc -l < "$HOME/ran")" -ge 3; then touch "$HOME/recovered"; fi"#,
+    );
+    let op = &lane.op;
+    op.claude();
+    std::fs::create_dir(op.path(".claude-second")).unwrap();
+    let path = op.path("config/cm/settings.toml");
+    let settings = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("['testing']", "['testing', 'second']");
+    std::fs::write(&path, settings).unwrap();
+    let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+    op.settings_prefix(&format!(
+        "gauge_override = [{{ account = 'claude:testing', used = 1, until = '{until}' }}]"
+    ));
+    tool(
+        &op.path("bin"),
+        "claude",
+        &format!(
+            r#"
+if test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-second"; then
+    echo '{{"loggedIn":true,"loginExpiresAt":"{until}"}}'
+elif test -d "$HOME/refused" && ! test -f "$HOME/recovered"; then
+    echo unknown
+else
+    echo '{{"loggedIn":true}}'
+fi"#
+        ),
+    );
+    tool(
+        &op.path("bin"),
+        "codexbar",
+        r#"
+echo "${CLAUDE_CONFIG_DIR##*/}" >> "$HOME/gauge-calls"
+if test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-testing" && test -d "$HOME/refused" && ! test -f "$HOME/recovered"; then exit 1; fi
+echo '[{"usage":{"secondary":{"usedPercent":1}}}]'"#,
+    );
+    let out = lane.run(&["--cards", "4"]);
+    let err = text(&out).1;
+    assert!(out.status.success(), "{err}");
+    for file in ["ran", "gauge-calls"] {
+        assert_eq!(
+            std::fs::read_to_string(op.path(file)).unwrap(),
+            ".claude-testing\n.claude-second\n.claude-second\n.claude-testing\n",
+            "{err}"
+        );
+    }
+    for message in [
+        "claude:testing signed out on",
+        "claude:testing signed in again",
+        "claude:second login expires at",
+        "switched from claude:testing to claude:second because claude:testing signed out",
+        "switched from claude:second to claude:testing",
+    ] {
+        assert_eq!(err.matches(message).count(), 1, "{err}");
+    }
+}
