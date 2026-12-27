@@ -1270,9 +1270,9 @@ fn one_owner_note_per_account_while_other_accounts_keep_starting() {
     let passes: Vec<_> = log.split(PASS_LINE).collect();
     assert!(passes[1].contains(notes[0]), "{log}");
     for pass in &passes[1..=3] {
-        assert_eq!(pass.matches("worker launched").count(), 1, "{log}");
+        assert_eq!(pass.matches("agent launched").count(), 1, "{log}");
     }
-    let (before_launch, _) = passes[4].split_once("worker launched").unwrap();
+    let (before_launch, _) = passes[4].split_once("agent launched").unwrap();
     assert!(before_launch.contains(recovered), "{log}");
 }
 
@@ -2009,7 +2009,7 @@ impl Rig {
 }
 
 fn launched_on<'a>(log: &'a str, account: &str) -> &'a str {
-    logging::has(log, &["worker launched", &format!("account=\"{account}\"")])
+    logging::has(log, &["agent launched", &format!("account=\"{account}\"")])
 }
 
 fn lane_holds<'a>(log: &'a str, lane: &str) -> Vec<&'a str> {
@@ -2328,7 +2328,7 @@ fn an_account_held_part_way_ends_the_pass_and_the_next_one_picks_again() {
     calls(&api, "/asks", 1);
     let log = text(&runner.stop()).1;
     let passes: Vec<_> = log.split(PASS_LINE).collect();
-    assert!(!passes[1].contains("worker launched"), "{log}");
+    assert!(!passes[1].contains("agent launched"), "{log}");
     launched_on(passes[2], "claude:two");
     assert_eq!(rig.ran_on(&api, "review"), [".claude-two"], "{log}");
     let (one, two) = (rig.claude_args("one"), rig.claude_args("two"));

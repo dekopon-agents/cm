@@ -172,7 +172,7 @@ fn a_change_that_cannot_be_built_leaves_the_review_its_packet() {
             .filter(|l| l.contains("the change's diff"))
             .collect();
         assert_eq!(said.len(), 1, "{stderr}");
-        assert!(said[0].starts_with("cm work: card-1~review~1: the reviewer gets the packet"));
+        assert!(said[0].starts_with("cm work: card-1~review~1: the reader gets the packet"));
         assert!(said[0].ends_with(why), "{stderr}");
     }
     assert!(pull.attempts().iter().all(|row| row["added_bytes"] == 0));

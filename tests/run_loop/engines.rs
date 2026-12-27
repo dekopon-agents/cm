@@ -145,7 +145,7 @@ fn a_card_runs_on_the_engine_it_names_and_its_records_say_so() {
         let launch = claim.json()["launch"].as_str().unwrap().to_owned();
         let launched = log
             .lines()
-            .find(|line| line.contains("worker launched") && line.contains(&launch))
+            .find(|line| line.contains("agent launched") && line.contains(&launch))
             .unwrap();
         for key in ["harness", "model", "effort"] {
             assert_eq!(row[key], engine[key], "{card} {key}");

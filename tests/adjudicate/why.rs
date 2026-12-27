@@ -583,7 +583,12 @@ fn lane_and_counter_holds() {
         (
             json!({"kind":"capped","counter":"rounds"}),
             "capped on rounds",
-            "wait for the owner on a",
+            "wait for disputes on a",
+        ),
+        (
+            json!({"kind":"capped","counter":"attempts"}),
+            "capped on attempts",
+            "wait for a decision on a",
         ),
     ] {
         let data = explain(

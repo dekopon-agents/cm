@@ -287,7 +287,7 @@ impl History {
                 let marker = setup::cancellation(&setup::path(dir, launch));
                 match fs::File::create_new(&marker) {
                     Ok(_) => {
-                        tracing::info!(lane, launch = key, "cm run: stopping cancelled worker")
+                        tracing::info!(lane, launch = key, "cm run: stopping cancelled agent")
                     }
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                     Err(error) => tracing::info!(

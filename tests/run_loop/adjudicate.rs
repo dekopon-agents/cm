@@ -353,6 +353,7 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     assert_eq!(why["yield"]["generation"].as_integer(), Some(3));
     assert_eq!(why["yield"]["revision"].as_integer(), Some(41));
     let says = why["evidence"][0]["says"].as_str().unwrap();
+    assert!(says.contains("reader sessions"), "{says}");
     for launch in &launches {
         assert!(says.contains(launch), "{says}");
     }

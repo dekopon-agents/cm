@@ -493,7 +493,7 @@ impl<'p> Pass<'p> {
                     limit => {
                         let frees = recent(&starts, now).min().map(|at| at + HOUR);
                         format!(
-                            "hourly ceiling {limit} for adjudicator starts, frees by {}",
+                            "hourly ceiling {limit} for reader starts, frees by {}",
                             frees.map_or_else(|| "-".to_owned(), stamp)
                         )
                     }
@@ -718,7 +718,7 @@ fn stalled_why(
             }
             pairs.push((
                 "why_not",
-                text("the runner takes no move but escalate: deciding is an adjudicator's, and none of its starts on this yield decided"),
+                text("only a reader can decide, and no reader decided this yield. The runner can only escalate"),
             ));
             table(pairs)
         })
@@ -728,7 +728,7 @@ fn stalled_why(
         (
             "rule",
             Text(format!(
-                "the runner escalates a yield once [run] adjudicate_tries = {tries} adjudicator starts on it have ended without a move"
+                "the runner escalates after [run] adjudicate_tries = {tries} reader sessions end without a move"
             )),
         ),
         ("confidence", text("high")),
@@ -755,7 +755,7 @@ fn stalled_why(
                 (
                     "says",
                     Text(format!(
-                        "the adjudicator starts {} each ended with this yield still listed, without a decide or escalate; their logs are {} in the runner's adjudicate logs",
+                        "reader sessions {} ended with this yield still listed. See {} in the runner's adjudicate logs",
                         launches.join(", "),
                         logs.join(", ")
                     )),

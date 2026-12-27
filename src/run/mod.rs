@@ -144,12 +144,12 @@ pub struct RunArgs {
     /// the user's cm config or settings.toml beside it.
     ///
     /// Every model lane in the lane table runs, and ship, with no table here. Beside this file cm
-    /// keeps each lane's clones in trees.noindex/<lane> and logs in logs/<lane>, and the
-    /// adjudicator's in adjudicate/sessions and adjudicate/logs.
+    /// keeps each lane's clones in trees.noindex/<lane> and logs in logs/<lane>, and each
+    /// adjudication reader's sessions and logs in adjudicate/sessions and adjudicate/logs.
     ///
     /// Set profiles = ["a", "b"] under [run] to name the logins every Claude lane and the
-    /// adjudicator may start on, first choice first: a later one starts work only while every
-    /// earlier one is held or needs push_through. A lane or an adjudicator's kit that differs
+    /// adjudication reader may start on, first choice first: a later one starts work only while every
+    /// earlier one is held or needs push_through. A lane or an adjudication kit that differs
     /// gives its own profiles.
     ///
     /// Set ceiling under [lanes.<name>] to limit that lane's wasted starts per hour, or under
@@ -161,8 +161,8 @@ pub struct RunArgs {
     /// Set `idle_minutes` under `[run]` (default: 60) for how long a lane may have nothing
     /// claimable and nothing working before the loop says `cm run: idle: <lane>` once.
     ///
-    /// Set [adjudicate] with skill and [adjudicate.epochs.<epoch>] to start an
-    /// adjudicator session for each yield; [run] adjudicate_tries (default: 2) stalls before
+    /// Set [adjudicate] with skill and [adjudicate.epochs.<epoch>] to start a
+    /// reader for each yield; [run] adjudicate_tries (default: 2) stalls before
     /// the loop escalates the yield itself.
     ///
     /// Each ship clones its gate's repository.

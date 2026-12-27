@@ -3278,7 +3278,7 @@ fn change(dir: &Path, file: &ClaimFile) -> Option<String> {
         Ok(text) => Some(format!("\n\n{text}")),
         Err(error) => {
             eprintln!(
-                "cm work: {}: the reviewer gets the packet without the change's diff and files: {}",
+                "cm work: {}: the reader gets the packet without the change's diff and files: {}",
                 file.card,
                 one_line(&error.to_string())
             );

@@ -350,7 +350,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     ShipWorker(run::ShipWorker),
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
-    /// Every live card, the lanes, the costs (read token).
+    /// Live cards with disputes first, the lanes and the costs (read token).
     Board {
         /// Append the newest 50 finished cards, including archived ones.
         #[arg(long)]
@@ -426,7 +426,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
-    /// Escalate a yield to the owner, with its why: `decide escalate` (adjudicate token).
+    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate token).
     Escalate {
         #[arg(long)]
         card: Id,
@@ -1412,7 +1412,9 @@ mod tests {
         fn check(command: &mut clap::Command) {
             for help in [command.render_help(), command.render_long_help()] {
                 let text = help.to_string().to_ascii_lowercase();
-                assert!(!text.contains("worker"), "{help}");
+                for word in ["worker", "reviewer", "adjudicator"] {
+                    assert!(!text.contains(word), "{help}");
+                }
                 assert!(
                     !text.contains("on owner") && !text.contains("on `owner`"),
                     "{help}"

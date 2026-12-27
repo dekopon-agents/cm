@@ -508,13 +508,13 @@ with those settings before cloning, but `[reserve]` applies only when you give
 cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
-The reviewer runs in a temporary detached clone with its harness line as a lane's reviewer
-has it, [permissions](#what-agents-may-do) included, so it can build and test there. cm sets
+The reader runs in a temporary detached clone with the same harness command as on its
+lane, [permissions](#what-agents-may-do) included, so it can build and test there. cm sets
 only where the result goes. `codex exec` gets `--output-last-message`, `--output-schema` and
 `--json`, in place of its own, also behind a program that passes them on, such as `env codex exec`.
 A script that writes the command itself gets no option: cm reads the answer from `.cm/result.json`
 or, if the script leaves none, from the last message in Codex's `--json` output. Claude's output format is `json` unless the
-line asks for `stream-json`. A reviewer that moves HEAD or changes a file Git tracks fails the
+line asks for `stream-json`. A reader that moves HEAD or changes a file Git tracks fails the
 review. The packet includes the brief, the diff and whole numbered
 files at the head under a 120,000-byte limit for the diff and files together.
 Files that do not fit are listed. An empty, oversized or non-text diff stops
@@ -529,7 +529,7 @@ can report either `ACCEPT` or `FIX REQUIRED`. For a merge, require `ACCEPT`,
 or failed run produces no receipt. `--json` prints the receipt.
 
 cm publishes each complete file only if its name is still available, with
-`receipt.json` last. If the reviewer answered but its program then failed or was
+`receipt.json` last. If the reader answered but its program then failed or was
 interrupted, or recording spend, checking Git or publishing the result failed, look
 for `recovered-<launch>.json` in the output directory. An answer that is not the
 expected JSON is saved as `recovered-<launch>.txt`, and the error names the file.
@@ -676,7 +676,7 @@ the version they started with.
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
-adjudicators, that could start nothing with these settings, but not a lane they pause. It also
+readers for adjudication, that could start nothing with these settings, but not a lane they pause. It also
 tries the [permissions](#what-agents-may-do) on the installed harnesses, without a model. It
 starts no work, calls no API and keeps nothing it writes, so you can run it on an edited settings
 file too:
@@ -715,7 +715,7 @@ installed.
 ```toml
 [run]
 ceiling = 6
-profiles = ["example"]   # the login of every Claude lane and the adjudicator
+profiles = ["example"]   # the login of every Claude lane and the readers for adjudication
 
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
@@ -749,7 +749,7 @@ its name in lower case:
 |---|---|
 | `trees.noindex/<lane>` | the lane's clones, one for each launch |
 | `logs/<lane>` | the lane's launch logs and setup records |
-| `adjudicate/sessions`, `adjudicate/logs` | the [adjudicator's](#adjudication) sessions and their logs |
+| `adjudicate/sessions`, `adjudicate/logs` | [adjudication](#adjudication) sessions and their logs |
 
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
@@ -876,7 +876,7 @@ copy only saves less time. If the path holds no repository Git can use, such as 
 shallow one, the clone is an ordinary one. Manual starts do not use these entries.
 
 A `claude-print` lane needs a login: `profiles` under `[run]` lists the ones every Claude lane and
-the adjudicator may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Agents on
+readers for adjudication may start on. Each name is an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Agents on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
 starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
 watcher, a `git fsmonitor--daemon` that can outlive its session.
@@ -922,7 +922,7 @@ codex = { weekly = 5 }
 
 The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
 and 10% for Claude. A reserve for an absent window has no effect. `[reserve]`, `push_through`
-and `gauge_override` accept any account that a lane in the lane table or an adjudicator's kit
+and `gauge_override` accept any account that a lane in the lane table or an adjudication kit
 lists. The same limits apply to adjudication, `cm work`, `cm review`,
 `cm card check` and `cm usage`.
 
@@ -949,7 +949,7 @@ or `codex login --device-auth` for Codex. cm also checks Claude status with
 successful gauge reads and warns once within three days of a known login expiry.
 It uses `loginExpiresAt`, falling back to `claudeAiOauth.refreshTokenExpiresAt`
 in the profile's `.credentials.json`. After starts, the loop also checks idle
-and backup profiles, including the adjudicator's. It rechecks a known end when
+and backup profiles, including those for adjudication. It rechecks a known end when
 the warning is due and tries again daily if the end is unknown.
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
@@ -991,7 +991,7 @@ To authorize starts past a weekly gauge ceiling, add a top-level `push_through` 
 settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
 authorization for the next pass.
 
-A vendor usage refusal stops all new agents on that account, including adjudicators, even with
+A vendor usage refusal stops all new agents on that account, including readers for adjudication, even with
 `push_through` or `gauge_override`, until the last full window resets or a reading shows
 all windows below 100%, or for 30 minutes if no window was full.
 The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
@@ -1140,7 +1140,7 @@ were any, the launch's log says so in one line, with the launch, the card, how m
 programs' names. Two programs that others share stay: the compiler cache's
 `kache-engine daemon run` and Git's `git fsmonitor--daemon`. If the
 agent itself was killed, the loop does this on its next pass, whatever became of the agent's
-claim, and says so in its own log. That goes for an adjudicator too. `cm` finds the processes by
+claim, and says so in its own log. That applies to adjudication too. `cm` finds the processes by
 `CM_HARNESS_RUN` in their environment, and while the harness runs by their parents and process groups.
 A service an agent is meant to leave behind has to be started by something else, such as `launchctl`.
 
@@ -1167,7 +1167,7 @@ tags and pull request heads, so a squash merge can leave proof of publication
 even after the branch is deleted. Remote-tracking refs alone prove nothing.
 A clone whose scratch it cannot clear, such as one Git cannot read, also stays on disk.
 The loop logs either kind once, then leaves that clone alone until it starts again.
-The same cleanup applies to individual clones in an adjudicator session. Session
+The same cleanup applies to individual clones in an adjudication session. Session
 notes and records stay. Ship clones and hand-launched agents are exempt.
 A pass cleans up after it has started its agents, and clears every clone's scratch before it
 removes the first clone. Cleanup stops between clones once it has taken 30 seconds of a pass, and
@@ -1229,7 +1229,7 @@ claude-print = ["claude", "-p", "--model", "{model}", "{permissions}"]
   `look_at` to `.codex/rules/cm.rules` in that folder. Git ignores that one file. If the repository
   has a file of that name, the start fails and the file stays.
 
-This holds for every start whose command comes from the settings: lanes, adjudicators, `cm work`,
+This holds for every start whose command comes from the settings: lanes, adjudication, `cm work`,
 `cm review` and `cm card check`. A line without `{permissions}` runs as it is written. A line with
 it and no usable file starts nothing, and the reason names the file. `cm card check` says so
 before it calls the API, so no check is used up:
@@ -2237,7 +2237,7 @@ standard input. Use the final collector URL because cm's HTTP exporter follows n
 
 ## Adjudication
 
-An adjudicator works a decision through six commands. `cm yields` lists the cards waiting on
+A reader uses six commands to adjudicate a yield. `cm yields` lists the cards waiting on
 one, oldest first; `cm moves --card <yield>` the moves that would go through now and those
 refused; `cm packet --card <yield>` the packet it decides on; `cm queue --lane <lane>` the
 lane's claim order and what holds each card. These read with the `read` token. Without
@@ -2285,7 +2285,7 @@ have: cm's version, `model` and `effort` from `CM_MODEL` and `CM_EFFORT`, `sessi
 commit each citation resolved to. A move is sent with the `adjudicate` token, minted with `cm
 --epoch <epoch> token mint --scope adjudicate` and bound to that epoch.
 
-The loop starts adjudicators for an epoch its settings name:
+The loop starts readers for adjudication in each configured epoch:
 
 ```toml
 [adjudicate]
@@ -2298,7 +2298,7 @@ effort = "high"
 ```
 
 A `claude-print` kit starts on [`[run]`'s `profiles`](#runner), or on its own if it has them. As in a lane table, it names its model by full ID, and every kit's model needs a
-`[prices]` row. Otherwise the loop says what is wrong and starts no adjudicator for the epoch,
+`[prices]` row. Otherwise the loop says what is wrong and starts no reader for adjudication in that epoch,
 while the lanes go on.
 
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one

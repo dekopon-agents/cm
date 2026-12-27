@@ -461,7 +461,13 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
             Some(Place::Held(HoldView::LastAttemptHold(_))) => {
                 format!("the next claim files a cap bug and skips {card}")
             }
-            Some(Place::Held(HoldView::CappedHold(_))) => format!("wait for the owner on {card}"),
+            Some(Place::Held(HoldView::CappedHold(hold))) => {
+                if hold.counter == api::types::CounterWord::Rounds {
+                    format!("wait for {DISPUTES} on {card}")
+                } else {
+                    format!("wait for a decision on {card}")
+                }
+            }
             _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
             other => {
                 report.demand = Some(DemandRead::read().await);
