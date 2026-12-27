@@ -1107,6 +1107,128 @@ fn an_open_run_already_made_for_the_head_is_followed_not_made_again() {
     has(&log, &format!("{REPO}: deployed v0.123.0"));
 }
 
+/// The first open succeeds with no open pull. Main has moved since the merge, and Argo
+/// and the probe still show the merge itself.
+fn earlier_merge(rig: &Rig) -> (Forge, String) {
+    let (forge, opened, merge) = ready(rig);
+    let main = sha(43);
+    forge.main_at(&main);
+    forge.parent_of(&main, &merge);
+    forge.pins_at(&main, &pins(false).replace("replicas: 1", "replicas: 2"));
+    forge.probe(&merge, "success");
+    opened.deploy_runs(&[deploy_run(501, "open", &main, Some("success"))]);
+    opened.pull_merged(&sha(41), Some(&merge), unix_now() - 6 * 3600);
+    (forge, merge)
+}
+
+#[test]
+fn an_earlier_merge_is_checked_live_once_after_a_successful_open() {
+    for dispatched in [true, false] {
+        let rig = Rig::new();
+        let (forge, merge) = earlier_merge(&rig);
+        let writes = if dispatched {
+            vec![dispatch("open", &sha(43))]
+        } else {
+            advance(&forge);
+            vec![]
+        };
+        let (api, _) = serve_deploy(&rig, live(&merge));
+        let log = passes(&rig, &api, 4);
+        let line = format!(
+            "{REPO}: deployed v0.123.0 (chart 1.4.1, {}) at {merge}",
+            new()
+        );
+        has(&log, &line);
+        passes(&rig, &api, 1);
+        let ended = &journal(&rig, "deploy")["dekopon"]["ended"];
+        assert_eq!(ended.as_array().unwrap().len(), 1);
+        assert_eq!(ended[0]["passed"]["digest"], new());
+        assert!(stuck::told_stuck(&rig).is_empty());
+        assert_eq!(told(&api).iter().filter(|t| **t == line).count(), 1);
+        assert_eq!(checks(&api), 1);
+        assert_eq!(deploy_writes(&rig), writes);
+    }
+}
+
+/// A restart must still show the failure, with no merge or rollback dispatch.
+fn still_failed(rig: &Rig, api: &StandIn, why: &str) {
+    passes(rig, api, 2);
+    let entries = stuck::told_stuck(rig);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["part"], "deploy");
+    assert_eq!(entries[0]["state"], "failed");
+    assert!(
+        entries[0]["what"].as_str().unwrap().contains(why),
+        "{entries:?}"
+    );
+    assert!(!told(api).iter().any(|t| t.contains("deployed v0.123.0")));
+    assert!(deploy_writes(rig).is_empty());
+}
+
+fn no_pull(change: impl FnOnce(&Rig, &Forge, &str)) {
+    let rig = Rig::new();
+    let (forge, merge) = earlier_merge(&rig);
+    advance(&forge);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    change(&rig, &forge, &merge);
+    has(&passes(&rig, &api, 3), "no pull request is open");
+    still_failed(&rig, &api, "no pull request is open");
+    assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn an_earlier_merge_needs_a_merge_time_even_with_a_commit_on_the_closed_pull() {
+    no_pull(|_, forge, merge| {
+        forge.answer(
+            &format!("repos/{DEPLOY}/pulls?head=example-org:{BRANCH}&state=all&per_page=10"),
+            json!([{"number": 7, "state": "closed", "merged_at": null,
+                "merge_commit_sha": merge, "head": {"ref": BRANCH, "sha": sha(41)}}]),
+        );
+    });
+}
+
+#[test]
+fn an_earlier_merge_needs_the_release_pins_at_both_commits() {
+    no_pull(|_, forge, merge| forge.pins_at(merge, &pins(true)));
+    no_pull(|_, forge, _| forge.pins_at(&sha(43), &pins(false).replace(&new(), &old())));
+    no_pull(|rig, _, _| {
+        let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        rig.settings(&text.replace(", \"image: {digest}\"", ""));
+    });
+}
+
+#[test]
+fn an_earlier_merge_that_fails_its_probe_after_a_restart_is_never_rolled_back() {
+    let rig = Rig::new();
+    let (forge, merge) = earlier_merge(&rig);
+    advance(&forge);
+    forge.answer(&probe_runs(&merge), json!({"workflow_runs": []}));
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    has(&passes(&rig, &api, 3), "waiting at step 4");
+    forge.probe(&merge, "failure");
+    let why = "the probe run 610 ended failure";
+    has(&passes(&rig, &api, 2), why);
+    still_failed(&rig, &api, why);
+    assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn an_earlier_merge_needs_the_pins_on_main_even_after_the_turn() {
+    let rig = Rig::new();
+    let (forge, merge) = earlier_merge(&rig);
+    advance(&forge);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let held = hold_the_turn(&rig, &api);
+    let runner = start(&rig, &api);
+    until(|| (!held.lock().unwrap().is_empty()).then_some(()));
+    forge.pins_at(&sha(44), &pins(false).replace(&new(), &old()));
+    forge.main_at(&sha(44));
+    answer_the_turn(&held);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    runner.stop();
+    still_failed(&rig, &api, "no pull request is open");
+}
+
 #[test]
 fn a_finished_open_and_a_running_merge_for_the_branch_follow_the_merge() {
     let rig = Rig::new();

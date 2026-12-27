@@ -26,8 +26,10 @@
 //! client. With `line` and `branch` in it, the loop then raises the oldest client the app accepts,
 //! in a deploy of its own that changes that one pin line ([`raise`]).
 //!
-//! A live check that fails puts the previous release back by itself, and tells the owner after
-//! in one line. The previous release is the one whose pin lines the failed deploy's merge
+//! When the first lookup after an open finds only an earlier merge, cm checks its pins and
+//! those on main and runs the live check, but never rolls that merge back.
+//! Otherwise a failed live check puts the previous release back and tells the owner after in
+//! one line. The previous release is the one whose pin lines the failed deploy's merge
 //! replaced. cm opens and merges a rollback of it through the same workflow, with `rollback`
 //! set, and runs the same live check on the rollback's merge. The rollback of a deploy that carried
 //! config reverts its merge commit, and waits for no one. It opens none when `main` no longer
@@ -568,6 +570,39 @@ impl Flight {
         Some((pull.merge_commit_sha.clone()?, pull.merged_at.clone()?))
     }
 
+    /// A branch can be reused. Only consider its newest pull, and require the release's
+    /// pins including the digest at both the merge and main, even if Argo shows the merge.
+    fn earlier(&self, pulls: &[Pull], gh: &Gh<'_>, s: &Settings) -> Result<Option<Live>, Unread> {
+        if self.pull.is_some() || self.back.is_some() || self.raise.is_some() {
+            return Ok(None);
+        }
+        let Some(pull) = pulls.iter().max_by_key(|p| p.number) else {
+            return Ok(None);
+        };
+        let ("closed", Some(merge), Some(at)) =
+            (pull.state.as_str(), &pull.merge_commit_sha, &pull.merged_at)
+        else {
+            return Ok(None);
+        };
+        if !self.lines.iter().any(|line| line.contains(&self.digest))
+            || !self.pinned_at(gh, s, merge)?
+            || !self.pinned_at(gh, s, &gh.main()?)?
+        {
+            return Ok(None);
+        }
+        let since = merged_since(&s.repository, at);
+        Ok(Some(Live {
+            origin: MergeOrigin::Earlier,
+            ..Live::new(merge.clone(), since, Duration::ZERO)
+        }))
+    }
+
+    fn pinned_at(&self, gh: &Gh<'_>, s: &Settings, commit: &str) -> Result<bool, Unread> {
+        Ok(gh
+            .file(&s.file, commit)?
+            .is_some_and(|text| holds(&text, &self.lines)))
+    }
+
     /// Goes on to the live check of `merge`, with `spent` of its time gone.
     fn live(&mut self, merge: String, since: u64, spent: Duration) {
         self.waits = None;
@@ -672,6 +707,9 @@ enum Stage {
     Pull {
         base: String,
         since: u64,
+        /// A followed update can also reach this stage without a known pull number.
+        #[serde(default)]
+        after: Option<Action>,
     },
     Live(Live),
     /// The live check after the merge failed: the next pass puts the previous release back.
@@ -682,10 +720,21 @@ enum Stage {
     },
 }
 
+/// Only a merge tracked by this deploy can start a rollback if its live check fails.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MergeOrigin {
+    #[default]
+    Tracked,
+    Earlier,
+}
+
 /// The live check after the merge.
 #[derive(Clone, Deserialize, Serialize)]
 struct Live {
     merge: String,
+    #[serde(default)]
+    origin: MergeOrigin,
     /// When the pull request merged.
     since: u64,
     /// The time from the merge the loop spent looking: it ends at [`DEADLINE`].
@@ -722,6 +771,7 @@ impl Live {
     fn new(merge: String, since: u64, spent: Duration) -> Self {
         Self {
             merge,
+            origin: MergeOrigin::Tracked,
             since,
             spent,
             refreshed: false,
@@ -1377,7 +1427,9 @@ impl Store<'_> {
         let raise = self.kept.flight.as_ref().and_then(|flight| flight.raise);
         if let Some(flight) = self.kept.flight.clone() {
             let merged = match &flight.stage {
-                Stage::Live(live) => Some(live.merge.clone()),
+                Stage::Live(live) if live.origin == MergeOrigin::Tracked => {
+                    Some(live.merge.clone())
+                }
                 _ => None,
             };
             if let Some(back) = &flight.back {
@@ -2279,7 +2331,11 @@ impl Deployer {
                     }
                     match action {
                         Action::Open | Action::Update => {
-                            flight.stage = Stage::Pull { base, since: now() };
+                            flight.stage = Stage::Pull {
+                                base,
+                                since: now(),
+                                after: Some(action),
+                            };
                         }
                         Action::Merge => {
                             // The pull request merged at the head the merge was made with.
@@ -2301,24 +2357,29 @@ impl Deployer {
                     }
                     store.keep(flight.clone())?;
                 }
-                Stage::Pull { base, since } => {
+                Stage::Pull { base, since, after } => {
                     let pulls = gh.pulls(&flight.branch)?;
                     let open = pulls
                         .iter()
                         .filter(|p| p.state == "open")
                         .max_by_key(|p| p.number);
                     let Some(pull) = open else {
-                        // A person merged it, or it is gone.
+                        // A person merged it, or open found the release already deployed.
                         if let Some((merge, merged_at)) = flight.merged(&pulls) {
                             let since = merged_since(&s.repository, &merged_at);
                             flight.live(merge, since, Duration::ZERO);
-                            store.keep(flight.clone())?;
-                            continue;
+                        } else if after == Some(Action::Open)
+                            && let Some(live) = flight.earlier(&pulls, &gh, s)?
+                        {
+                            flight.stage = Stage::Live(live);
+                        } else {
+                            let failure = Failure::NoPull {
+                                branch: flight.branch.clone(),
+                            };
+                            return store.fail(release, &tag, failure).map(Some);
                         }
-                        let failure = Failure::NoPull {
-                            branch: flight.branch.clone(),
-                        };
-                        return store.fail(release, &tag, failure).map(Some);
+                        store.keep(flight.clone())?;
+                        continue;
                     };
                     if flight.pull != Some(pull.number) {
                         flight.pull = Some(pull.number);
@@ -2586,6 +2647,7 @@ impl Deployer {
             && let Some((check, _)) = s.turn()
         {
             let turn = self.turn.as_ref().filter(|(turn, _)| *turn == tag);
+            let failed = |heard: &Heard| Failure::Live(Unmet::one(check, heard.to_string()));
             match turn.map(|(_, turn)| turn) {
                 Some(Turn::Open(_)) => {
                     return Ok(Step::Answering {
@@ -2602,8 +2664,10 @@ impl Deployer {
                         flight.stage = Stage::Live(live);
                         store.keep(flight)?;
                         Step::Waiting(Unmet::one(check, saw))
+                    } else if *heard == Heard::Answered {
+                        passed(release, s, gh, store, flight, &live)?
                     } else {
-                        ended(release, store, flight, &live.merge, check, heard)?
+                        store.fail(release, &tag, failed(heard))?
                     };
                     self.turn = None;
                     return Ok(step);
@@ -2612,7 +2676,7 @@ impl Deployer {
                     let heard = Heard::NoAnswer(
                         "the loop stopped again while the turn was open".to_owned(),
                     );
-                    return ended(release, store, flight, &live.merge, check, &heard);
+                    return store.fail(release, &tag, failed(&heard));
                 }
                 None => {
                     tracing::info!(
@@ -2718,7 +2782,7 @@ impl Deployer {
         }
         // The one turn, held no longer than the minutes left.
         let Some(((check, turn), key)) = s.turn().zip(key) else {
-            return passed(release, store, flight, &live.merge);
+            return passed(release, s, gh, store, flight, &live);
         };
         if store.interrupt.halted().await {
             // A drain can last longer than the minutes, so a wait for the next loop takes none.
@@ -2916,30 +2980,27 @@ fn document(gh: &Gh<'_>, path: &str, tag: &str) -> Result<serde_json::Value, Unu
     }
 }
 
-/// Ends a live check whose turn, at `check`, ended as `heard`.
-fn ended(
-    release: &super::Release,
-    store: &mut Store<'_>,
-    flight: Flight,
-    merge: &str,
-    check: Check,
-    heard: &Heard,
-) -> Result<Step, Problem> {
-    if *heard == Heard::Answered {
-        return passed(release, store, flight, merge);
-    }
-    let failure = Failure::Live(Unmet::one(check, heard.to_string()));
-    store.fail(release, &flight.core, failure)
-}
-
 /// Ends a live check whose every check held.
 fn passed(
     release: &super::Release,
+    s: &Settings,
+    gh: &Gh<'_>,
     store: &mut Store<'_>,
     flight: Flight,
-    merge: &str,
+    live: &Live,
 ) -> Result<Step, Problem> {
     let tag = &flight.core;
+    // Main can move while the live checks run, including while a turn is open.
+    if live.origin == MergeOrigin::Earlier && !flight.pinned_at(gh, s, &gh.main()?)? {
+        return store.fail(
+            release,
+            tag,
+            Failure::NoPull {
+                branch: flight.branch,
+            },
+        );
+    }
+    let merge = &live.merge;
     if let Some(back) = &flight.back {
         let put = back.put(&flight.restores(), merge);
         let outcome = format!("{put}: its live check passed.");
