@@ -194,7 +194,7 @@
       },
       "Board": {
         "additionalProperties": false,
-        "description": "`cards` holds the live cards on `owner` first, those holding up the most cards ahead,\nthen the other live cards by name.",
+        "description": "`cards` holds the live cards on `disputes` first, those holding up the most cards ahead,\nthen the other live cards by name.",
         "properties": {
           "cards": {
             "items": {
@@ -222,7 +222,7 @@
             },
             "type": "array"
           },
-          "oldest_owner": {
+          "oldest_disputes": {
             "$ref": "#/components/schemas/Oldest"
           },
           "preflight_rejections": {
@@ -1091,6 +1091,125 @@
         "title": "ClaimReply_Claimed",
         "type": "object"
       },
+      "ClaimWithParts": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ClaimWithParts_WithParts_Claimed"
+          },
+          {
+            "$ref": "#/components/schemas/ClaimWithParts_Capped"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "capped": "#/components/schemas/ClaimWithParts_Capped",
+            "claimed": "#/components/schemas/ClaimWithParts_WithParts_Claimed"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "ClaimWithParts_Capped": {
+        "additionalProperties": false,
+        "description": "The claim filed these cap bug cards and found no other claimable card in its scope.",
+        "properties": {
+          "bugs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "capped"
+            ],
+            "example": "capped",
+            "type": "string"
+          },
+          "repeated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "repeated",
+          "bugs"
+        ],
+        "title": "ClaimWithParts_Capped",
+        "type": "object"
+      },
+      "ClaimWithParts_WithParts_Claimed": {
+        "additionalProperties": false,
+        "description": "Clients with closed schemas keep using the whole-packet routes. Their\n`/parts` counterparts add one field to each packet-bearing answer.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "card_kind": {
+            "$ref": "#/components/schemas/CardKind"
+          },
+          "claim": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "judges": {
+            "$ref": "#/components/schemas/RevisionBody"
+          },
+          "kind": {
+            "enum": [
+              "claimed"
+            ],
+            "example": "claimed",
+            "type": "string"
+          },
+          "lease_until": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "parts": {
+            "description": "With a packet, one string (the whole job) or two (rules, job). A template's\noptional `{{split}}` emits no bytes. Joining without a separator gives `packet` exactly.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "repeated": {
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          }
+        },
+        "required": [
+          "kind",
+          "repeated",
+          "claim",
+          "card",
+          "card_kind",
+          "generation",
+          "pins"
+        ],
+        "title": "ClaimWithParts_WithParts_Claimed",
+        "type": "object"
+      },
       "ClobberCandidate": {
         "additionalProperties": false,
         "description": "Commits are 40 hex digits, pr is an HTTPS pull URL, scanned_at is Unix seconds.\nThe card is its shipped id within the epoch. The scanner resolves forced ships.",
@@ -1366,6 +1485,10 @@
           "ends": {
             "format": "uint64",
             "type": "integer"
+          },
+          "operate": {
+            "description": "Grant operator controls in addition to reads. Defaults to false.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1439,6 +1562,10 @@
           "made": {
             "format": "uint64",
             "type": "integer"
+          },
+          "operate": {
+            "description": "Present and true only for a connector granted operator controls.",
+            "type": "boolean"
           },
           "revoked": {
             "$ref": "#/components/schemas/ConnectorRevoked"
@@ -2937,7 +3064,7 @@
       },
       "FaultReported": {
         "additionalProperties": false,
-        "description": "A packet fault's report: whether it was this report again, which files nothing, the\nCMRNs of its fault cards on `owner`, one in each open epoch it filed in, and every\nclaim it touched. A fault that touched no claim files no card.",
+        "description": "A packet fault's report: whether it was this report again, which files nothing, the\nCMRNs of its fault cards on `disputes`, one in each open epoch it filed in, and every\nclaim it touched. A fault that touched no claim files no card.",
         "properties": {
           "bugs": {
             "items": {
@@ -5508,7 +5635,7 @@
       },
       "Oldest": {
         "additionalProperties": false,
-        "description": "The oldest live card on `owner`, and its age in seconds.",
+        "description": "The oldest live card on `disputes`, and its age in seconds.",
         "properties": {
           "age": {
             "format": "uint64",
@@ -5523,6 +5650,337 @@
           "age"
         ],
         "title": "Oldest",
+        "type": "object"
+      },
+      "OperatorAction": {
+        "enum": [
+          "start",
+          "stop",
+          "restart",
+          "fresh"
+        ],
+        "type": "string"
+      },
+      "OperatorActivity": {
+        "enum": [
+          "working",
+          "waiting",
+          "idle"
+        ],
+        "type": "string"
+      },
+      "OperatorChange": {
+        "additionalProperties": false,
+        "description": "Restart resumes the same chat. Fresh or a profile switch starts a new one.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/OperatorAction"
+          },
+          "profile": {
+            "description": "Omit for stop. Otherwise defaults to the last choice or the machine's first profile.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "OperatorChange",
+        "type": "object"
+      },
+      "OperatorEvent": {
+        "description": "Supervisor events only. Never copy a line of Claude's terminal or chat.",
+        "enum": [
+          "starting",
+          "running",
+          "stopping",
+          "stopped",
+          "restart_requested",
+          "fresh_requested",
+          "profile_changed",
+          "exited",
+          "killed",
+          "launch_failed",
+          "sign_in_required",
+          "approval_required",
+          "weekly_limit",
+          "retry_scheduled",
+          "retry_limit",
+          "api_unavailable",
+          "reconnected"
+        ],
+        "type": "string"
+      },
+      "OperatorLine": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "event": {
+            "$ref": "#/components/schemas/OperatorEvent"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "event"
+        ],
+        "title": "OperatorLine",
+        "type": "object"
+      },
+      "OperatorLogin": {
+        "enum": [
+          "ready",
+          "sign_in_required",
+          "approval_required"
+        ],
+        "type": "string"
+      },
+      "OperatorReport": {
+        "additionalProperties": false,
+        "description": "Times are Unix seconds. Omit readings the program cannot obtain.\nOnly short local profile labels cross the wire, never login data.",
+        "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/OperatorActivity"
+          },
+          "claude_version": {
+            "description": "major.minor.patch",
+            "type": "string"
+          },
+          "cm_version": {
+            "description": "major.minor.patch",
+            "type": "string"
+          },
+          "context_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "five_hour": {
+            "$ref": "#/components/schemas/OperatorWindow"
+          },
+          "last_activity": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "last_restart_reason": {
+            "$ref": "#/components/schemas/OperatorEvent"
+          },
+          "link": {
+            "description": "https://claude.ai/code/session_ followed by 1 to 32 ASCII letters or digits.",
+            "type": "string"
+          },
+          "log": {
+            "description": "At most the last 50 supervisor events, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/OperatorLine"
+            },
+            "type": "array"
+          },
+          "login": {
+            "$ref": "#/components/schemas/OperatorLogin"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "profiles": {
+            "description": "1 to 16 distinct labels, default first. Each starts with a lowercase\nletter and uses up to 24 lowercase letters, digits or hyphens. The\ncredential prefix sk- is reserved.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "restarts": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "restarts_since": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "since": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/OperatorState"
+          },
+          "uptime_seconds": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "weekly": {
+            "$ref": "#/components/schemas/OperatorWindow"
+          }
+        },
+        "required": [
+          "state",
+          "since",
+          "uptime_seconds",
+          "restarts",
+          "restarts_since",
+          "profile",
+          "profiles",
+          "cm_version",
+          "log"
+        ],
+        "title": "OperatorReport",
+        "type": "object"
+      },
+      "OperatorRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/OperatorAction"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "actor",
+          "action",
+          "profile"
+        ],
+        "title": "OperatorRequest",
+        "type": "object"
+      },
+      "OperatorResult": {
+        "additionalProperties": false,
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "operator": {
+            "$ref": "#/components/schemas/OperatorView"
+          }
+        },
+        "required": [
+          "changed",
+          "message",
+          "operator"
+        ],
+        "title": "OperatorResult",
+        "type": "object"
+      },
+      "OperatorState": {
+        "enum": [
+          "starting",
+          "running",
+          "stopped",
+          "failing"
+        ],
+        "type": "string"
+      },
+      "OperatorView": {
+        "additionalProperties": false,
+        "description": "After 120 seconds of silence, seen is omitted and notice gives the last contact time.",
+        "properties": {
+          "history": {
+            "description": "On show only, up to 50 most recent changes, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/OperatorRequest"
+            },
+            "type": "array"
+          },
+          "last_heard": {
+            "description": "API receipt time in Unix seconds. Absent until a report after API startup.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notice": {
+            "type": "string"
+          },
+          "seen": {
+            "$ref": "#/components/schemas/OperatorReport"
+          },
+          "wanted": {
+            "$ref": "#/components/schemas/OperatorWanted"
+          }
+        },
+        "required": [
+          "name",
+          "wanted"
+        ],
+        "title": "OperatorView",
+        "type": "object"
+      },
+      "OperatorWanted": {
+        "additionalProperties": false,
+        "properties": {
+          "fresh": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "restarts": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "running": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running",
+          "profile",
+          "restarts",
+          "fresh"
+        ],
+        "title": "OperatorWanted",
+        "type": "object"
+      },
+      "OperatorWindow": {
+        "additionalProperties": false,
+        "properties": {
+          "resets_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "used_percent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "used_percent"
+        ],
+        "title": "OperatorWindow",
+        "type": "object"
+      },
+      "Operators": {
+        "additionalProperties": false,
+        "properties": {
+          "operators": {
+            "items": {
+              "$ref": "#/components/schemas/OperatorView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "operators"
+        ],
+        "title": "Operators",
         "type": "object"
       },
       "Packet": {
@@ -5667,6 +6125,22 @@
           "file"
         ],
         "title": "PreviewBody",
+        "type": "object"
+      },
+      "PreviewWithParts": {
+        "additionalProperties": false,
+        "properties": {
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/WithParts_Previewed"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "claims"
+        ],
+        "title": "PreviewWithParts",
         "type": "object"
       },
       "Previewed": {
@@ -9731,6 +10205,84 @@
         ],
         "type": "string"
       },
+      "WithParts_Packet": {
+        "additionalProperties": false,
+        "description": "Clients with closed schemas keep using the whole-packet routes. Their\n`/parts` counterparts add one field to each packet-bearing answer.",
+        "properties": {
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "parts": {
+            "description": "With a packet, one string (the whole job) or two (rules, job). A template's\noptional `{{split}}` emits no bytes. Joining without a separator gives `packet` exactly.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pins"
+        ],
+        "title": "WithParts_Packet",
+        "type": "object"
+      },
+      "WithParts_Previewed": {
+        "additionalProperties": false,
+        "description": "Clients with closed schemas keep using the whole-packet routes. Their\n`/parts` counterparts add one field to each packet-bearing answer.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "card_kind": {
+            "$ref": "#/components/schemas/CardKind"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "parts": {
+            "description": "With a packet, one string (the whole job) or two (rules, job). A template's\noptional `{{split}}` emits no bytes. Joining without a separator gives `packet` exactly.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lane",
+          "card",
+          "card_kind",
+          "pins"
+        ],
+        "title": "WithParts_Previewed",
+        "type": "object"
+      },
       "WorkerWord": {
         "enum": [
           "model",
@@ -9801,11 +10353,11 @@
         "type": "object"
       },
       "YieldWord": {
-        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap, on the owner's lane; `triage_ask`, a triage worker's ask on the bug card it\nwas triaging; `owner`, any other bug card on the owner's lane; `lane_fault`, a lane's\nbug card. Any other bug card on the triage lane, a rounds cap's too, is triage's.",
+        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap, on `disputes`; `triage_ask`, a triage worker's ask on the bug card it\nwas triaging; `disputes`, any other bug card on `disputes`; `lane_fault`, a lane's\nbug card. Any other bug card on the triage lane, a rounds cap's too, is triage's.",
         "enum": [
           "round_cap",
           "triage_ask",
-          "owner",
+          "disputes",
           "lane_fault"
         ],
         "type": "string"
@@ -9944,7 +10496,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Make a connector: one read-only secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route of this\ndocument: it reads `/mcp`, and opens the owner's page at `/progress`.",
+        "summary": "Make a connector: one secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route of this\ndocument: it calls `/mcp`, and opens the owner's page at `/progress`.\nOnly an explicit operate grant at creation enables operator controls.",
         "tags": [
           "Admin"
         ]
@@ -10036,7 +10588,7 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
-        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nPUT the complete table with a top-level `reason`, for example\n`\"reason\": \"Run checks before review\"`. Give a nonblank reason to\nstart or change a table (`blank`). An identical retry may omit it.\nEach changed table costs one snapshot. Keep worker kind, `adopts`, `direct`\nand the presence of `triage` and `merge` (`epoch_exists`). An open submission\nkeeps its stages. Retained reviews use `again` when their gate opens.\nExisting preflights finish where assigned. A newly required preflight\nopens for planned work and waits for a current lease to end before\na replacement can take over. A lower cap stops a card on its next refusal\nagainst that cap. Limits are positive and apply on the home lane.\n\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\n\nTo replace a lane, add its successor under a new name, move planned cards\nwith `cm card edit --lane`, let work in flight finish, then omit the old lane.\n`lane_holds_cards` names the lanes and live cards still on them, including\ncards on merge whose home would be dropped and gates still to open.\nA route through a paused worker that would block its own fault card\nis refused (`ring`). Let that fault finish before applying the table.\nA dropped name cannot return in this epoch (`lane_was_dropped`).\n\nNo model is taken off a lane while a live card names it: `model_named`, with the\ncards. No lane's repositories leave out one a live work card on it names:\n`repo_named`, with the cards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
+        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nPUT the complete table with a top-level `reason`, for example\n`\"reason\": \"Run checks before review\"`. Give a nonblank reason to\nstart or change a table (`blank`). An identical retry may omit it.\nEach changed table costs one snapshot. Keep worker kind, `adopts`, `direct`\nand the presence of `triage` and `merge` (`epoch_exists`). An open submission\nkeeps its stages. Retained reviews use `again` when their gate opens.\nExisting preflights finish where assigned. A newly required preflight\nopens for planned work and waits for a current lease to end before\na replacement can take over. A lower cap stops a card on its next refusal\nagainst that cap. Limits are positive and apply on the home lane.\nKeep `disputes` and `mac` as person lanes.\n\nThe merge lane selects reviews by gate name as gates open. An empty list skips\nall merge reviews. Open reviews finish and their verdicts count. The original\nlane's check and ship gate still run on each merge submission.\n\nTo replace a lane, add its successor under a new name, move planned cards\nwith `cm card edit --lane`, let work in flight finish, then omit the old lane.\n`lane_holds_cards` names the lanes and live cards still on them, including\ncards on merge whose home would be dropped and gates still to open.\nA route through a paused worker that would block its own fault card\nis refused (`ring`). Let that fault finish before applying the table.\nA dropped name cannot return in this epoch (`lane_was_dropped`).\n\nNo model is taken off a lane while a live card names it: `model_named`, with the\ncards. No lane's repositories leave out one a live work card on it names:\n`repo_named`, with the cards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
@@ -10188,7 +10740,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Every live card, the lanes, the cost lines, the forces, the preflight rejections\nand the oldest card on `owner`.",
+        "summary": "Every live card, the lanes, the cost lines, the forces, the preflight rejections\nand the oldest card on `disputes`.",
         "tags": [
           "Read"
         ]
@@ -10503,6 +11055,80 @@
           }
         },
         "summary": "The packet of a card's claim of that generation. A `work` token names that claim in\n`claim`. After a restore a card and generation can name another claim than the one\na reader read: one holding the `hash` its claim's reply or a touched claim gave\nreads its own packet only when this `hash` is that one.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/parts": {
+      "get": {
+        "operationId": "get_packet_with_parts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "claim",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithParts_Packet"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Read the whole saved packet and its ordered parts. As on `packet`, a\n`work` token must name its own claim in `claim`.",
         "tags": [
           "Read"
         ]
@@ -10935,6 +11561,69 @@
           }
         },
         "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nfollowed by the merge's script gates and only the reviews named in `merge.after`.\nThe supplied table need not be applied. The card and epoch need not exist.\nEach draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and the named idea or study. A\nrefusal is the one the table, a draft, the card or a claim would have met.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/preview/parts": {
+      "post": {
+        "operationId": "preview_with_parts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewWithParts"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Preview as on `preview`, including each packet's ordered parts. Drafts apply\nto this preview alone.",
         "tags": [
           "Read"
         ]
@@ -12257,6 +12946,69 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/lanes/{lane}/claims/parts": {
+      "post": {
+        "operationId": "claim_with_parts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimWithParts"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Claim as on `claims`, including the ordered parts alongside the whole packet.\nRetrying the same launch on either route reads the same saved claim.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/lanes/{lane}/faults": {
       "post": {
         "operationId": "report_fault",
@@ -12314,7 +13066,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Pause the lane and file its bug card on `owner`.",
+        "summary": "Pause the lane and file its bug card on `disputes`.",
         "tags": [
           "Run"
         ]
@@ -12430,7 +13182,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "File a stall's bug card on `owner`: the card has sat claimable on the lane.",
+        "summary": "File a stall's bug card on `disputes`: the card has sat claimable on the lane.",
         "tags": [
           "Run"
         ]
@@ -12969,7 +13721,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card on the owner's lane, a triage worker's ask, another bug card on the owner's\nlane, or a lane's fault. One escalated, asked about, claimed, under review, shipped\nor cancelled is not waiting.",
+        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card on `disputes`, a triage worker's ask, another bug card on `disputes`,\nor a lane's fault. One escalated, asked about, claimed, under review, shipped\nor cancelled is not waiting.",
         "tags": [
           "Read"
         ]
@@ -13083,7 +13835,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on the owner's lane and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. Only `replace` takes `card`, a required\nchild with `front` true. In one transaction it starts and claims the yield on\nowner, registers the file, creates the child in front of the subject and ships\nthe yield by force with `replace`. It returns the ship receipt. A missing or\nmisplaced `card` or false `card.front` is `bad_why`. A non-yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
+        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on `disputes` and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. Only `replace` takes `card`, a required\nchild with `front` true. In one transaction it starts and claims the yield on\n`disputes`, registers the file, creates the child in front of the subject and ships\nthe yield by force with `replace`. It returns the ship receipt. A missing or\nmisplaced `card` or false `card.front` is `bad_why`. A non-yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
         "tags": [
           "Adjudicate"
         ]
@@ -13310,6 +14062,184 @@
         ]
       }
     },
+    "/v1/operators": {
+      "get": {
+        "operationId": "list_operators",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operators"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "List operator names, instructions and recent reports. Read, operate or run.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/operators/{operator}": {
+      "get": {
+        "operationId": "get_operator",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "operator",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorView"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Show one operator and its recent requests. Read, operate or run.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "post": {
+        "operationId": "change_operator",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "operator",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorResult"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Ask for a change. Start cancels a pending stop. Otherwise it leaves\na running chat alone. Use restart to retry on the same profile.",
+        "tags": [
+          "Operate"
+        ]
+      }
+    },
+    "/v1/operators/{operator}/report": {
+      "put": {
+        "operationId": "report_operator",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "operator",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorView"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Replace the machine's report in memory and return current instructions.\nUse a local label like a profile name. The API holds up to 64 operator names.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
     "/v1/packet-faults": {
       "post": {
         "operationId": "report_packet_fault",
@@ -13345,7 +14275,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `owner` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
+        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `disputes` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
         "tags": [
           "Admin"
         ]
@@ -13954,6 +14884,10 @@
     {
       "description": "No token.",
       "name": "Open"
+    },
+    {
+      "description": "Operator controls.",
+      "name": "Operate"
     },
     {
       "description": "Ideas, studies, cards and recipe revisions.",

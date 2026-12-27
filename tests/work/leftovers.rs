@@ -140,7 +140,7 @@ fn ends_what_it_left(last: &str) {
     let [line] = said[..] else { panic!("{stderr}") };
     let names = line
         .strip_prefix(
-            "cm work: launch launch-1, card card-1: ended 2 processes the worker left running: ",
+            "cm work: launch launch-1, card card-1: ended 2 processes the agent left running: ",
         )
         .unwrap_or_else(|| panic!("{line}"));
     assert!(names.split(", ").any(|name| name == "sleep"), "{line}");
@@ -182,7 +182,7 @@ echo '{"ask":"decision"}' > .cm/result.json"#;
     let stderr = text(&out).1;
     assert!(!left, "{stderr}");
     assert!(
-        stderr.contains(": ended 1 process the worker left running: sleep\n"),
+        stderr.contains(": ended 1 process the agent left running: sleep\n"),
         "{stderr}"
     );
 }
@@ -196,5 +196,5 @@ fn a_worker_that_left_nothing_is_not_mentioned() {
     let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
     let stderr = text(&out).1;
     assert!(out.status.success(), "{stderr}");
-    assert!(!stderr.contains("the worker left"), "{stderr}");
+    assert!(!stderr.contains("the agent left"), "{stderr}");
 }

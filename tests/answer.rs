@@ -20,8 +20,8 @@ const ANSWER: &[&str] = &["--summary", "Answer"];
 const GET: &str = "/v1/epochs/demo/cards/";
 const SUBJECT: &str = "/v1/epochs/demo/cards/subject";
 const EVENTS: &str = "/v1/epochs/demo/events";
-const START: &str = "/v1/epochs/demo/lanes/owner/starts";
-const CLAIM: &str = "/v1/epochs/demo/lanes/owner/claims";
+const START: &str = "/v1/epochs/demo/lanes/disputes/starts";
+const CLAIM: &str = "/v1/epochs/demo/lanes/disputes/claims";
 const NOTE: &str = "/v1/epochs/demo/claims/claim-1/notes";
 const RESULT: &str = "/v1/epochs/demo/claims/claim-1/result";
 const RELEASE: &str = "/v1/epochs/demo/claims/claim-1/release";
@@ -29,7 +29,7 @@ const RELEASE: &str = "/v1/epochs/demo/claims/claim-1/release";
 fn tokens() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "read", None);
-    token(dir.path(), "demo", "work", Some("owner"));
+    token(dir.path(), "demo", "work", Some("disputes"));
     dir
 }
 
@@ -61,7 +61,7 @@ fn view(card: &str, kind: &str) -> Value {
         _ => panic!("{kind}"),
     };
     let mut line =
-        json!({"card": card, "lane": "owner", "state": "planned", "stale": [], "waits_on": []});
+        json!({"card": card, "lane": "disputes", "state": "planned", "stale": [], "waits_on": []});
     if kind != "work" {
         line["subject"] = json!("subject");
     }
@@ -136,7 +136,7 @@ fn standard(req: &Request, view: &Value) -> (u16, String) {
         SUBJECT => ok(self::view("subject", "work")),
         path if path.starts_with(GET) => ok(view.clone()),
         EVENTS => events(vec![child(1, BUG, true, COMMIT)]),
-        START => ok(json!({"lane": "owner", "launch": req.json()["launch"]})),
+        START => ok(json!({"lane": "disputes", "launch": req.json()["launch"]})),
         CLAIM => claimed(card, view["detail"]["role"]["kind"].as_str().unwrap()),
         path @ (NOTE | RESULT | RELEASE) => written(path, card),
         path => panic!("unexpected request: {path}"),
@@ -154,7 +154,7 @@ fn conversation(api: &StandIn, tokens: &Path, card: &str, steps: &[&str]) -> Vec
         let (method, name) = if path == read || path == EVENTS || path == SUBJECT {
             ("GET", "read")
         } else {
-            ("POST", "owner")
+            ("POST", "disputes")
         };
         let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
         assert_eq!((req.method.as_str(), req.path.as_str()), (method, path));
@@ -291,10 +291,10 @@ fn bug_result_uses_the_newest_front_child_across_generations() {
             &[&["--epoch", "demo"][..], args, holder].concat(),
         )
     };
-    let out = run(&["claim", "--lane", "owner", "--card", BUG], &tree);
+    let out = run(&["claim", "--lane", "disputes", "--card", BUG], &tree);
     assert!(out.status.success(), "{:?}", text(&out));
     common::sh(&work, &["remote", "remove", "origin"]);
-    for holder in [tree, ["--lane", "owner", "--claim", "claim-1"]] {
+    for holder in [tree, ["--lane", "disputes", "--claim", "claim-1"]] {
         let before = api.writes().len();
         let out = run(
             &[
@@ -342,7 +342,7 @@ fn replace_requires_a_front_child_with_a_commit_before_any_write() {
                 "--reason",
                 "It split.",
                 "--lane",
-                "owner",
+                "disputes",
                 "--claim",
                 "claim-1",
             ],
@@ -418,6 +418,8 @@ fn preflight_refusals_only_read_the_card() {
     let question = view(CARD, "work");
     let mut other_lane = question.clone();
     other_lane["line"]["lane"] = json!("build");
+    let mut old_lane = question.clone();
+    old_lane["line"]["lane"] = json!("owner");
     let mut shipped = question.clone();
     shipped["line"]["state"] = json!("shipped");
     shipped["detail"]["standing"] = json!({"kind": "done", "submission": {"adopts": []}});
@@ -436,13 +438,13 @@ fn preflight_refusals_only_read_the_card() {
             &lane_bug,
             "resume",
             &[],
-            "cm --epoch demo claim --lane owner --card subject~bug~1",
+            "cm --epoch demo claim --lane disputes --card subject~bug~1",
         ),
         (
             &lane_bug,
             "replace",
             &[],
-            "cm --epoch demo bug-result --lane owner --claim <claim-id> --commit 0123456789abcdef0123456789abcdef01234567",
+            "cm --epoch demo bug-result --lane disputes --claim <claim-id> --commit 0123456789abcdef0123456789abcdef01234567",
         ),
         (&gate, "resume", &[], "verdict"),
         (
@@ -455,9 +457,20 @@ fn preflight_refusals_only_read_the_card() {
             &other_lane,
             "ship",
             &["--summary", "Answer"],
-            "build: planned",
+            "build: planned. cm answer requires the disputes lane",
         ),
-        (&shipped, "ship", &["--summary", "Answer"], "owner: shipped"),
+        (
+            &old_lane,
+            "ship",
+            &["--summary", "Answer"],
+            "cm answer requires the disputes lane",
+        ),
+        (
+            &shipped,
+            "ship",
+            &["--summary", "Answer"],
+            "disputes: shipped",
+        ),
         (&question, "ship", &[], "requires --summary"),
         (
             &question,
@@ -469,13 +482,13 @@ fn preflight_refusals_only_read_the_card() {
             &working(question.clone(), "launch-1", None),
             "ship",
             &["--summary", "Answer"],
-            "owner: working",
+            "disputes: working",
         ),
         (
             &working(question.clone(), "launch-1", None),
             "ship",
             &["--summary", "Answer", "--launch", "launch-2"],
-            "owner: working",
+            "disputes: working",
         ),
     ] {
         let card = view["line"]["card"].as_str().unwrap().to_owned();
@@ -509,7 +522,7 @@ fn held_lane_bug_gives_a_claim_command_that_recovers_its_id() {
         conversation(&api, tokens.path(), BUG, &[]);
         let stderr = text(&out).1;
         let claim = stderr.lines().find(|line| line.starts_with("cm ")).unwrap();
-        let mut expected = "cm --epoch demo claim --lane owner --launch launch-1".to_owned();
+        let mut expected = "cm --epoch demo claim --lane disputes --launch launch-1".to_owned();
         if let Some(card) = named {
             expected.push_str(&format!(" --card {card}"));
         }
@@ -525,7 +538,7 @@ fn held_lane_bug_gives_a_claim_command_that_recovers_its_id() {
         }
         assert_eq!(sent[1].json(), body);
         assert!(stderr.contains(&format!(
-            "cm --epoch demo bug-result --lane owner --claim <claim-id> --commit {COMMIT}"
+            "cm --epoch demo bug-result --lane disputes --claim <claim-id> --commit {COMMIT}"
         )));
     }
 }
@@ -607,7 +620,7 @@ fn releases_a_claim_for_the_wrong_card_without_writing_an_answer() {
             sent[1].json()["launch"]
         );
         assert_eq!(attribute(span, "cm.card")["stringValue"], "other");
-        assert_eq!(attribute(span, "cm.lane")["stringValue"], "owner");
+        assert_eq!(attribute(span, "cm.lane")["stringValue"], "disputes");
     }
 }
 
@@ -834,7 +847,7 @@ fn lost_release_stays_uncertain_after_a_token_refusal() {
     assert_eq!(
         stderr.lines().last().unwrap(),
         format!(
-            "cm --epoch demo release --lane owner --claim claim-1 --launch {} --reason '{}'",
+            "cm --epoch demo release --lane disputes --claim claim-1 --launch {} --reason '{}'",
             sent[1].json()["launch"].as_str().unwrap(),
             release["reason"].as_str().unwrap()
         )
@@ -906,7 +919,7 @@ fn unconfirmed_release_ends_with_the_exact_retry_command() {
     let stderr = text(&out).1;
     let last = stderr.lines().last().unwrap();
     assert!(
-        last.starts_with("cm --epoch demo release --lane owner --claim claim-1 --launch "),
+        last.starts_with("cm --epoch demo release --lane disputes --claim claim-1 --launch "),
         "{stderr}"
     );
     // Parse the printed line as shell would, with a function that displays its arguments.
@@ -1057,7 +1070,7 @@ fn a_bug_result_word_needs_a_one_line_reason_before_any_request() {
     let tokens = tokens();
     let api = held_bug(vec![child(1, BUG, true, COMMIT)]);
     let run = |extra: &[&str]| {
-        let args = ["--epoch", "demo", "bug-result", "--lane", "owner"];
+        let args = ["--epoch", "demo", "bug-result", "--lane", "disputes"];
         let holder = ["--claim", "claim-1", "--commit", COMMIT];
         let out = common::cm(
             &api.url,

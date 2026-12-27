@@ -23,7 +23,7 @@ use crate::reason::{Flag, Reason};
 pub struct Replaces {
     /// A waiting card the new one takes the place of. Give it once for each card.
     ///
-    /// One write, so no worker can claim an old card in between. The new card starts again at
+    /// One write, so no agent can claim an old card in between. The new card starts again at
     /// preflight and takes the place in line of the earliest card it replaces. The old cards
     /// keep their files and history.
     ///

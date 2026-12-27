@@ -445,7 +445,7 @@ impl Collector {
         match self.send(batch).await {
             Ok(()) => StatusCode::OK,
             Err(error) => {
-                eprintln!("cm: worker trace export: {error}");
+                eprintln!("cm: agent trace export: {error}");
                 StatusCode::BAD_GATEWAY
             }
         }

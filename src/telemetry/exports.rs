@@ -71,7 +71,7 @@ pub(super) fn hand_over(reader: &Reader, command: &mut Spec, launch: &Id, log: &
             command.env(RESULTS, path);
         }
         Err(error) => crate::run::logging::diagnostic!(
-            "cm run: cannot make the file for how a worker's trace exports end: {error}"
+            "cm run: cannot make the file for how an agent's trace exports end: {error}"
         ),
     }
 }

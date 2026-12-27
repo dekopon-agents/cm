@@ -164,11 +164,13 @@ fn the_board_shows_the_lanes_setup_release_count() {
         (
             200,
             json!({
-                "cards": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0,
+                "cards": [{"card":"question", "lane":"disputes", "state":"planned", "stale":[], "waits_on":[]}],
+                "oldest_disputes": {"card":"question", "age":120},
+                "costs": cost_lines(), "forces": 0, "preflight_rejections": 0,
                 "lanes": [
                     {"lane": "build", "paused": false, "setup_releases": 10},
                     {"lane": "review", "paused": false, "setup_releases": 0},
-                    {"lane": "owner", "paused": false}
+                    {"lane": "disputes", "paused": false}
                 ]
             })
             .to_string(),
@@ -184,8 +186,23 @@ fn the_board_shows_the_lanes_setup_release_count() {
             .lines()
             .any(|line| line == "build: 10 setup releases")
     );
-    assert!(!stdout.contains("review:") && !stdout.contains("owner:"));
+    assert!(
+        stdout.starts_with("question disputes planned\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("review:") && !stdout.contains("disputes:"));
     assert!(stdout.contains("0 paused"), "{stdout}");
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "board", "--json"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let board: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        board["oldest_disputes"],
+        json!({"card":"question", "age":120})
+    );
 }
 
 #[test]
@@ -6430,7 +6447,7 @@ fn claim_note_help_points_to_card_note() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert!(
-        stdout.contains("claim note for the card's next worker"),
+        stdout.contains("claim note for the card's next agent"),
         "{stdout}"
     );
     assert!(stdout.contains("cm card note"), "{stdout}");

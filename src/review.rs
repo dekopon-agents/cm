@@ -29,7 +29,7 @@ pub(crate) struct Args {
     #[arg(long, value_name = "FILE")]
     brief: PathBuf,
     /// New or empty directory for result.json and receipt.json. A run that fails after the
-    /// reviewer answered leaves recovered-<launch>.json there, or .txt if cm cannot read it.
+    /// reader answered leaves recovered-<launch>.json there, or .txt if cm cannot read it.
     #[arg(long, value_name = "DIR")]
     out: PathBuf,
     #[arg(long, default_value = "review-gpt")]
@@ -62,7 +62,7 @@ pub enum Failure {
     Interrupted,
     Modified,
     Invalid(serde_json::Error),
-    /// An answer cm could not read, saved as the reviewer wrote it.
+    /// An answer cm could not read, saved as the reader wrote it.
     Unread {
         /// How the run ended, when that was not a success.
         ended: Option<Box<Failure>>,
@@ -89,7 +89,7 @@ impl fmt::Display for Failure {
             Self::Trunk(why) => why.fmt(f),
             Self::Failed(status) => write!(f, "harness ended with {status}"),
             Self::Interrupted => f.write_str("harness interrupted"),
-            Self::Modified => f.write_str("the reviewer changed HEAD or a file Git tracks"),
+            Self::Modified => f.write_str("the reader changed HEAD or a file Git tracks"),
             Self::Invalid(e) => write!(f, "invalid review result: {e}"),
             Self::Unread { ended, why, saved } => {
                 if let Some(ended) = ended {
@@ -97,7 +97,7 @@ impl fmt::Display for Failure {
                 }
                 write!(
                     f,
-                    "invalid review result: {why}. The reviewer's text is in {}",
+                    "invalid review result: {why}. The reader's text is in {}",
                     saved.display()
                 )
             }
@@ -248,7 +248,7 @@ fn codex_exec(line: &[String]) -> Option<usize> {
 }
 
 /// Sets where the review's result goes, in place of what the harness line says. The rest of the
-/// line stays, so a review may do what a lane's reviewer may.
+/// line stays, so a review may do what a lane's reader may.
 fn result_to_cm(line: &mut Vec<String>, claude: bool) {
     let start = match claude {
         true => 0,
@@ -336,7 +336,7 @@ struct Receipt<'a> {
     spend: spend::Record,
 }
 
-/// What the reviewer left, however its run ended.
+/// What the reader left, however its run ended.
 enum Answer {
     Judged(Judged),
     /// Not the JSON the review asked for.
@@ -346,7 +346,7 @@ enum Answer {
     },
 }
 
-/// The reviewer's answer, or why there is none.
+/// The reader's answer, or why there is none.
 fn answer(dir: &Path, claude: bool, run: &harness::Run) -> Result<Answer, Error> {
     let last = &run.last_line;
     let path = dir.join(worktree::RESULT);
@@ -406,7 +406,7 @@ fn verdict(judged: &Judged) -> Result<Verdict, Failure> {
     }
 }
 
-// The directory may have been empty for two reviewers. Install only complete
+// The directory may have been empty for two readers. Install only complete
 // files, and let only the owner of result.json proceed to the receipt.
 fn publish(out: &Path, name: &str, value: &impl Serialize) -> Result<(), Error> {
     let path = out.join(name);
@@ -452,7 +452,7 @@ fn keep(
             saved,
         },
         Err(error) => {
-            eprintln!("cm review: could not save the reviewer's text: {error}");
+            eprintln!("cm review: could not save the reader's text: {error}");
             eprintln!("{}", String::from_utf8_lossy(text));
             ended.unwrap_or(Failure::Invalid(why))
         }
@@ -463,7 +463,7 @@ pub(crate) async fn run(ctx: Ctx, args: Args) -> Result<(), Error> {
     let mut stops = Stops::listen()?;
     let temp = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
     let dir = temp.path().join("checkout");
-    // The checkout is kept until the supervisor has reaped the reviewer and accounted for the
+    // The checkout is kept until the supervisor has reaped the reader and accounted for the
     // usage emitted before a signal.
     let work = move |cancel: PathBuf| review(&ctx, args, &dir, &cancel);
     let (reviewed, _) = (stops.during("cm review", &temp.path().join("cancel"), work)).await?;

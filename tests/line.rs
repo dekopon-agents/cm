@@ -1,6 +1,6 @@
 //! A card line refused twice stops. `cm card create` and `cm child` say which card a new one
 //! follows, or that it starts a line. For one that follows another they read the line from the
-//! API, and at two refusals register nothing and file one stop card on `owner`. The owner's
+//! API, and at two refusals register nothing and file one stop card on `disputes`. The owner's
 //! answer, by that card or by `cm card note --answer`, starts the count again, and `cm card
 //! show --line` prints it all. Runs against a stand-in that keeps an epoch's events, cards and
 //! lines, with real card files in a scratch repository.
@@ -195,7 +195,7 @@ impl World {
     /// The owner ships a stop card with a summary, as `cm answer ship` keeps it: a note.
     fn answer(&mut self, card: &str, note: &str) {
         let event = json!({"verb": "note", "card": card, "generation": 1, "note": note});
-        self.history(card, "owner", event);
+        self.history(card, "disputes", event);
         self.get(card).state = "shipped";
     }
 
@@ -354,10 +354,10 @@ impl World {
                 written(json!({"kind": "card_noted", "card": card, "actor": "admin", "at": 1}))
             }
             // What `cm answer <card> ship` sends: a start, the claim, its note and its result.
-            ("POST", ["lanes", "owner", "starts"]) => {
-                ok(json!({"lane": "owner", "launch": req.json()["launch"]}))
+            ("POST", ["lanes", "disputes", "starts"]) => {
+                ok(json!({"lane": "disputes", "launch": req.json()["launch"]}))
             }
-            ("POST", ["lanes", "owner", "claims"]) => {
+            ("POST", ["lanes", "disputes", "claims"]) => {
                 let card = req.json()["card"].as_str().unwrap().to_owned();
                 ok(
                     json!({"kind": "claimed", "repeated": false, "claim": card, "card": card,
@@ -367,7 +367,7 @@ impl World {
             ("POST", ["claims", card, "notes"]) => {
                 let note = json!({"verb": "note", "card": card, "generation": 1,
                     "note": req.json()["note"]});
-                self.history(card, "owner", note);
+                self.history(card, "disputes", note);
                 written(json!({"kind": "noted", "card": card}))
             }
             ("POST", ["claims", card, "result"]) => {
@@ -528,7 +528,7 @@ impl Rig {
 
     /// `cm answer <card> ship`, as the operator records the owner's answer to a stop card.
     fn ship(&self, card: &str, words: &str) {
-        token(&self.tokens, "demo", "work", Some("owner"));
+        token(&self.tokens, "demo", "work", Some("disputes"));
         let args = [
             "answer",
             "--card",
@@ -642,7 +642,7 @@ fn a_card_on_a_work_lane_says_which_card_it_follows_or_that_it_starts_a_line() {
             assert_eq!(stderr.contains("not both"), !said.is_empty(), "{stderr}");
         }
     }
-    for lane in ["owner", "mac"] {
+    for lane in ["disputes", "mac"] {
         for said in [&["--follows", "x"][..], &["--new-line"], &both] {
             let create = rig.create_file("cards/demo/new.md", lane, said);
             for out in [create, rig.child("z", lane, said)] {
@@ -666,7 +666,7 @@ fn follows_is_sent_and_a_new_line_or_a_persons_card_reads_no_line() {
     twice_refused(&rig);
     // A name that ends in a number says nothing of the line, whatever the count of x's.
     registers(&rig.create_file("cards/demo/x-3.md", "lane-a", &["--new-line"]));
-    registers(&rig.create_file("cards/demo/x-4.md", "owner", &[]));
+    registers(&rig.create_file("cards/demo/x-4.md", "disputes", &[]));
     registers(&rig.child("y-2", "lane-a", &["--new-line"]));
     registers(&rig.child("z-2", "mac", &[]));
     assert!(rig.api.requests().iter().all(|r| r.method == "PUT"));
@@ -678,7 +678,7 @@ fn follows_is_sent_and_a_new_line_or_a_persons_card_reads_no_line() {
         rig.created(),
         [
             "x-3 on lane-a",
-            "x-4 on owner",
+            "x-4 on disputes",
             "y-2 on lane-a",
             "z-2 on mac",
             "x-2 on lane-a after x-3",
@@ -695,12 +695,12 @@ fn a_line_refused_twice_registers_nothing_and_files_one_stop_card_named_after_it
     let stderr = refused(&rig.create("z", "y"));
     assert!(stderr.contains(TWICE), "{stderr}");
     assert!(
-        stderr.contains("filed x-stopped on owner in epoch demo"),
+        stderr.contains("filed x-stopped on disputes in epoch demo"),
         "{stderr}"
     );
     says_how_to_answer(&stderr, "x-stopped");
-    // No create for z; one stop card on owner, which follows nothing.
-    assert_eq!(rig.created(), ["x-stopped on owner"]);
+    // No create for z; one stop card on disputes, which follows nothing.
+    assert_eq!(rig.created(), ["x-stopped on disputes"]);
     let stop = rig.stop_text();
     assert_eq!(
         stop,
@@ -728,7 +728,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_stop_card_named_after_it
         );
         says_how_to_answer(&stderr, "x-stopped");
     }
-    assert_eq!(rig.created(), ["x-stopped on owner"]);
+    assert_eq!(rig.created(), ["x-stopped on disputes"]);
 }
 
 #[test]
@@ -736,7 +736,9 @@ fn a_shipped_stop_card_answers_the_refusals_it_was_filed_for() {
     let rig = Rig::new();
     twice_refused(&rig);
     refused(&rig.create("z", "y"));
+    assert_eq!(rig.created(), ["x-stopped on disputes"]);
     rig.ship("x-stopped", "drop the second half");
+    rig.with(|w| assert_eq!(w.get("x-stopped").state, "shipped"));
     let stderr = registers(&rig.create("z", "y"));
     assert!(
         stderr.contains(
@@ -754,14 +756,14 @@ fn a_shipped_stop_card_answers_the_refusals_it_was_filed_for() {
     registers(&rig.create("x-4", "z"));
     rig.with(|w| w.refuse("x-4"));
     let stderr = refused(&rig.create("z-2", "x-4"));
-    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
     assert_eq!(
         rig.created(),
         [
-            "x-stopped on owner",
+            "x-stopped on disputes",
             "z on lane-a after y",
             "x-4 on lane-a after z",
-            "x-stopped-2 on owner",
+            "x-stopped-2 on disputes",
         ]
     );
 }
@@ -785,7 +787,7 @@ fn a_refusal_between_a_stop_cards_filing_and_its_shipping_still_counts() {
     registers(&rig.create("x-4", "z"));
     rig.with(|w| w.refuse("x-4"));
     let stderr = refused(&rig.create("z-2", "x-4"));
-    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
 }
 
 #[test]
@@ -826,7 +828,7 @@ fn an_answer_is_not_taken_on_a_card_on_a_persons_lane() {
     refused(&rig.create("z", "y"));
     rig.with(|w| w.create_on("x-3", "mac", None));
     let before = rig.api.writes().len();
-    for (card, lane) in [("x-stopped", "owner"), ("x-3", "mac")] {
+    for (card, lane) in [("x-stopped", "disputes"), ("x-3", "mac")] {
         let stderr = fails(&rig.answer(card, "go on"), &format!("{card} is on {lane}"));
         for way in [
             "on the version that failed",
@@ -850,7 +852,7 @@ fn answered_beside_the_stop_card() -> Rig {
         rig.with(|w| w.refuse(card));
     }
     let stderr = refused(&rig.create("z-2", "x-4"));
-    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
     rig
 }
 
@@ -1011,7 +1013,7 @@ fn replace_counts_its_subjects_line_and_files_nothing() {
     assert_eq!(rig.origin_main(), at);
     // On a person's lane it is no version, so nothing is counted and the why is read next.
     let next = "but the command takes replace";
-    fails(&replace("y~bug~1", "owner"), next);
+    fails(&replace("y~bug~1", "disputes"), next);
 
     refused(&rig.create("z", "y"));
     rig.ship("x-stopped", "try again");
@@ -1058,12 +1060,12 @@ fn a_stop_header_at_another_path_than_the_registered_file_answers_nothing() {
     ]);
     twice_refused(&rig);
     rig.with(|w| {
-        w.create_from("x-stopped", "owner", None, "cards/x-stopped.md");
+        w.create_from("x-stopped", "disputes", None, "cards/x-stopped.md");
         w.answer("x-stopped", "unrelated");
     });
     let stderr = refused(&rig.create("z", "y"));
     assert!(!stderr.contains("unrelated"), "{stderr}");
-    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
 }
 
 #[test]
@@ -1078,7 +1080,7 @@ fn a_stop_card_whose_file_matches_no_registered_hash_cannot_be_told_and_stops_th
         rig.with(|w| {
             // Registered from bytes the commit does not hold.
             let file = World::pin("x-stopped", &w.pin, b"elsewhere");
-            w.create_pinned("x-stopped", "owner", None, file);
+            w.create_pinned("x-stopped", "disputes", None, file);
         });
         let stderr = fails(
             &rig.create("z", "y"),
@@ -1150,7 +1152,7 @@ fn a_child_file_that_is_not_the_cards_own_files_no_stop_card_for_a_line_refused_
     }
     // The card's own file reaches the line check: the stop card is pushed and the child is not.
     refused(&child("cards/demo/x-9.md", &own));
-    assert_eq!(rig.created(), ["x-stopped on owner"]);
+    assert_eq!(rig.created(), ["x-stopped on disputes"]);
     assert!(rig.origin_holds("cards/demo/x-stopped.md").is_some());
     assert_eq!(rig.origin_holds("cards/demo/x-9.md"), None);
 }
@@ -1183,9 +1185,9 @@ fn an_owner_card_named_like_the_stop_card_that_is_not_one_neither_stops_nor_answ
     let other = card_file("demo", "x-stopped");
     let rig = Rig::with_files(&[("cards/demo/x-stopped.md", &other)]);
     twice_refused(&rig);
-    rig.with(|w| w.create_on("x-stopped", "owner", None));
+    rig.with(|w| w.create_on("x-stopped", "disputes", None));
     let stderr = refused(&rig.create("z", "y"));
-    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
     // Shipping the other card answers nothing: x-stopped-2 still waits.
     rig.with(|w| w.answer("x-stopped", "unrelated"));
     let stderr = refused(&rig.create("z", "y"));
@@ -1209,7 +1211,7 @@ fn a_stop_card_filed_by_hand_with_a_title_of_its_own_waits_and_answers() {
         let path = format!("cards/demo/{id}.md");
         let rig = Rig::with_files(&[(&path, &own_title(id))]);
         twice_refused(&rig);
-        rig.with(|w| w.create_on(id, "owner", None));
+        rig.with(|w| w.create_on(id, "disputes", None));
         let before = rig.origin_main();
         let stderr = refused(&rig.create("z", "y"));
         assert!(
@@ -1239,13 +1241,13 @@ fn cards_registered_from_files_of_another_name_are_found_by_the_name_in_their_he
         w.create_from("next", "lane-a", Some("y"), "drafts/third.md");
     });
     let stderr = refused(&rig.create("z", "next"));
-    assert!(stderr.contains("filed x-stopped on owner"), "{stderr}");
+    assert!(stderr.contains("filed x-stopped on disputes"), "{stderr}");
     assert!(rig.origin_holds("drafts/x-stopped.md").is_some());
 
     // A stop card filed by hand waits.
     let rig = Rig::with_files(&[("drafts/question.md", &own_title("x-stopped"))]);
     twice_refused(&rig);
-    rig.with(|w| w.create_from("x-stopped", "owner", None, "drafts/question.md"));
+    rig.with(|w| w.create_from("x-stopped", "disputes", None, "drafts/question.md"));
     let stderr = refused(&rig.create("z", "y"));
     assert!(
         stderr.contains("x-stopped is already waiting: nothing filed"),
@@ -1255,12 +1257,12 @@ fn cards_registered_from_files_of_another_name_are_found_by_the_name_in_their_he
 
 #[test]
 fn a_card_named_like_the_stop_card_on_another_lane_is_not_one() {
-    for lane in ["lane-a", "mac"] {
+    for lane in ["lane-a", "mac", "owner"] {
         let rig = Rig::with_files(&[("cards/demo/x-stopped.md", &own_title("x-stopped"))]);
         twice_refused(&rig);
         rig.with(|w| w.create_on("x-stopped", lane, None));
         let stderr = refused(&rig.create("z", "y"));
-        assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+        assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
     }
 }
 
@@ -1282,7 +1284,7 @@ fn finishes_the_filing_of(rig: &Rig, id: &str) {
     rig.with(|w| w.down = false);
     let stderr = refused(&rig.create("z", "y"));
     assert!(
-        stderr.contains(&format!("filed {id} on owner in epoch demo")),
+        stderr.contains(&format!("filed {id} on disputes in epoch demo")),
         "{stderr}"
     );
     assert_eq!(rig.origin_main(), pushed);
@@ -1326,7 +1328,7 @@ fn a_card_or_child_whose_file_does_not_name_it_is_refused() {
     ] {
         commit(&rig.work, &[("cards/demo/y.md", &file)], "y again");
         for (out, why) in [
-            (rig.child("y", "owner", &[]), child),
+            (rig.child("y", "disputes", &[]), child),
             (
                 rig.create_file("cards/demo/y.md", "lane-a", &["--new-line"]),
                 create,

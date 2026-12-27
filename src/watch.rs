@@ -14,6 +14,7 @@ use crate::Ctx;
 use crate::api::{self, types::StateWord};
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::lanes::DISPUTES;
 use crate::plan::{call, view, with};
 use crate::run::{Account, Status, Stuck};
 use crate::{setup, tokens};
@@ -23,7 +24,7 @@ pub(crate) struct Args {
     /// A local runner's settings file. Repeat for each loop.
     #[arg(long = "loop", value_name = "SETTINGS")]
     loops: Vec<PathBuf>,
-    /// Append ships, routine owner work and heartbeats here.
+    /// Append ships, routine work on disputes and heartbeats here.
     #[arg(long, value_name = "FILE")]
     log: Option<PathBuf>,
     /// How long to give an unattended yield, in seconds.
@@ -403,14 +404,14 @@ impl Args {
                 continue;
             }
             if line.state != StateWord::Planned
-                || !same(&line.lane, "owner")
+                || !same(&line.lane, DISPUTES)
                 || listed.yields.iter().any(|y| same(&line.card, &y.card))
             {
                 continue;
             }
             let card = line.card.parse().map_err(Error::Input)?;
             let shown = view(epoch, &card).await?;
-            if shown.line.state != StateWord::Planned || !same(&shown.line.lane, "owner") {
+            if shown.line.state != StateWord::Planned || !same(&shown.line.lane, DISPUTES) {
                 continue;
             }
             if matches!(shown.detail.role, api::types::RoleView::WorkView(_))
@@ -419,7 +420,8 @@ impl Args {
             {
                 if self.log.is_some() {
                     read.noted.insert(line.card.clone());
-                    read.log.push(format!("owner work {card} filed by {by}"));
+                    read.log
+                        .push(format!("work on {DISPUTES}: {card} filed by {by}"));
                 }
             } else {
                 read.cards.push(Cause::Owner {

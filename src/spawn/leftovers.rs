@@ -282,7 +282,7 @@ impl fmt::Display for Ended {
             let names: Vec<_> = self.names.iter().map(String::as_str).collect();
             write!(
                 f,
-                "ended {} {processes} the worker left running: {}",
+                "ended {} {processes} the agent left running: {}",
                 self.count,
                 names.join(", ").escape_debug()
             )?;

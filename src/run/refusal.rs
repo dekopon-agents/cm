@@ -92,7 +92,7 @@ fn log_commands(path: &Path) {
         fs::remove_file(path).map_err(|error| Error::io(path, error))
     });
     if let Err(error) = taken {
-        super::logging::diagnostic!("cm run: cannot take what a worker was refused: {error}");
+        super::logging::diagnostic!("cm run: cannot take what an agent was refused: {error}");
     }
 }
 

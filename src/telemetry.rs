@@ -1235,7 +1235,7 @@ impl Span {
             };
             match relay::Relay::start(tracing, &attributes, input, service) {
                 Ok(listener) => relay = Some(listener),
-                Err(error) => eprintln!("cm: worker traces disabled: {error}"),
+                Err(error) => eprintln!("cm: agent traces disabled: {error}"),
             }
         }
         if claude {

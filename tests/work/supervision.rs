@@ -407,7 +407,7 @@ wait
         serde_json::from_str::<Value>(usage).unwrap()
     );
     let reason = body["reason"].as_str().unwrap();
-    assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
+    assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the builder's command, and the builder left no result"), "{reason}");
     assert!(
         reason.ends_with(&format!(
             "Command {command:?} (cutoff at Unix timestamp {})",

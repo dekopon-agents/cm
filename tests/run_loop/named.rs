@@ -698,15 +698,15 @@ fn replacement_under_a_shipped_bug_survives_a_cold_start() {
 #[test]
 fn a_person_only_epoch_still_reads_the_board() {
     let rig = Rig::new();
-    let state = rig.basic(vec![json!({"lane":"owner","claimable":["A"],
+    let state = rig.basic(vec![json!({"lane":"disputes","claimable":["A"],
         "starts_pending":0,"starts_unclaimed":0})]);
     let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),
-        BOARD => live(json!([card("A", "owner")])),
+        BOARD => live(json!([card("A", "disputes")])),
         _ => state.answer(req),
     });
     let log = text(&named(&rig, &api).finish()).1;
-    assert!(log.contains("A needs a person on owner"), "{log}");
+    assert!(log.contains("A needs a person on disputes"), "{log}");
     assert!(requests(&api, "/starts").is_empty());
 }
 
@@ -898,7 +898,7 @@ fn lanes_paused_by_the_api_and_by_the_settings_end_the_hold() {
     );
     rig.settings(&(default_harnesses() + "[lanes.quiet]\nceiling = 0\n"));
     let state = rig.basic(vec![lane("build", &[], 1, 0), lane("quiet", &["B"], 1, 0)]);
-    let mut fault = card("repair", "owner");
+    let mut fault = card("repair", "disputes");
     fault["subject_lane"] = json!("BUILD");
     let mut paused = board(json!([{"lane":"build","paused":true}]));
     paused["cards"] = json!([card("A", "build"), card("B", "quiet"), fault]);

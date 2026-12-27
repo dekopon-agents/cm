@@ -233,7 +233,7 @@ fn a_killed_worker_leaves(between: impl FnOnce(&StandIn)) {
     let stderr = text(&runner.stop()).1;
     let gone = !left.signal("-KILL");
     assert!(lived && gone, "lived {lived}, gone {gone}: {stderr}");
-    let line = format!("launch {launch}, card card-1: ended 1 process the worker left running: ");
+    let line = format!("launch {launch}, card card-1: ended 1 process the agent left running: ");
     assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
 }
 
