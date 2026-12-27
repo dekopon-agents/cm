@@ -5,9 +5,9 @@
 //! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
-//! seconds, is answered that much later. While `silent` exists no read is answered, as when
-//! `gh` cannot connect. Main's history down to the tag at `<sha>` is the page `-at-<sha>` when
-//! there is one.
+//! seconds, is answered that much later. A REST read with a `.error` file fails with its text.
+//! While `silent` exists no read is answered, as when `gh` cannot connect. Main's history down
+//! to the tag at `<sha>` is the page `-at-<sha>` when there is one.
 
 use super::*;
 
@@ -96,6 +96,10 @@ case "$1 $2" in
     hold "${f%.json}"
     if [ -f "${f%.json}.slow" ]; then
         sleep "$(cat "${f%.json}.slow")"
+    fi
+    if [ -f "${f%.json}.error" ]; then
+        cat "${f%.json}.error" >&2
+        exit 1
     fi
     if [ -f "$f" ]; then
         cat "$f"

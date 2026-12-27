@@ -1543,7 +1543,7 @@ impl Gh<'_> {
     /// The commit the tag `tag` comes to.
     fn tagged(&self, tag: &str) -> Result<Commit, Unread> {
         let tag = utf8_percent_encode(tag, PART);
-        self.api(&format!("repos/{}/commits/tags/{tag}", self.repo))
+        self.api(&format!("repos/{}/commits/refs/tags/{tag}", self.repo))
     }
 
     /// The first parent of `sha`: `main` before a pull request's merge.
