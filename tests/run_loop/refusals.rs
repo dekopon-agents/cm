@@ -281,9 +281,21 @@ fn lookalikes_spend_attempts_and_do_not_hold() {
         let runner = rig.run(&api, "1");
         let body = calls(&api, "/release", 1)[0].json();
         assert_ne!(body["setup"], true, "{output}");
+        // Interrupt as soon as the second start arrives, even if its worker
+        // has not left the loop's process group yet.
         calls(&api, "/build/starts", 2);
         assert!(!text(&runner.stop()).1.contains(LIMIT));
-        calls(&api, "/claim-two/asks", 1);
+        assert_eq!(calls(&api, "/claim-two/asks", 1).len(), 1);
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 2);
+        let launch = &starts[1].json()["launch"];
+        let claims: Vec<_> = requests(&api, "/claims")
+            .iter()
+            .map(Request::json)
+            .filter(|claim| claim["launch"] == *launch)
+            .collect();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0]["card"], "two");
     }
 }
 
