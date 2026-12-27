@@ -2,19 +2,14 @@
 
 use super::*;
 
-/// `[run]`'s login is every Claude lane's, and a lane's own is that lane's alone.
 #[test]
-fn a_lanes_own_profiles_win_for_that_lane_alone() {
+fn claude_lanes_share_the_api_order() {
     let rig = Rig::new();
     let kit = |lane| (lane, "claude-print", "claude-model-a", "high");
     rig.configure(&["build", "other"].map(kit));
     for name in ["shared", "own"] {
         create(&rig.path(&format!("home/.claude-{name}")));
     }
-    rig.settings(&format!(
-        "[run]\nprofiles = ['shared']\n{}[lanes.other]\nprofiles = ['own']\n",
-        default_harnesses()
-    ));
     let lanes = [
         lane("build", &["card-1"], 1, 0),
         lane("other", &["card-2"], 1, 0),
@@ -23,7 +18,7 @@ fn a_lanes_own_profiles_win_for_that_lane_alone() {
     let runner = rig.run(&api, "60");
     calls(&api, "/asks", 2);
     runner.stop();
-    for (lane, card, profile) in [("build", "card-1", "shared"), ("other", "card-2", "own")] {
+    for (lane, card, profile) in [("build", "card-1", "shared"), ("other", "card-2", "shared")] {
         let claim = &requests(&api, &format!("/{lane}/claims"))[0];
         let profile = rig.path(&format!("home/.claude-{profile}"));
         rig.assert_worker(
@@ -94,8 +89,7 @@ fn a_claude_lane_with_no_login_says_where_to_name_one() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
-    let said =
-        "build held (fault: no Claude profile in settings: list one in profiles under [run])";
+    let said = "no registered Claude login here";
     assert!(log.contains(said), "{log}");
     assert!(requests(&api, "/starts").is_empty(), "{log}");
 }

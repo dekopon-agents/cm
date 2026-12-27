@@ -19,15 +19,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
-
-use super::super::gauge::{Account, Permission};
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{
-    Config, Folders, Gates, Login, Pass, Pick, Refusals, RunSettings, Watch, all_held, detach,
-    logins, note, worker_command,
+    Config, Decision, Folders, Pass, Permission, Provider, Refusals, Watch, detach, note,
+    worker_command,
 };
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
@@ -42,6 +38,7 @@ use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
 use crate::tokens::{self, Grant};
 use crate::worktree::PACKET;
+use serde::{Deserialize, Serialize};
 
 /// The name the duty's logs, holds, telemetry and spend records go under.
 const ADJUDICATE: &str = "adjudicate";
@@ -68,7 +65,7 @@ pub(super) struct Table {
     logs: Option<toml::Value>,
     sessions: Option<toml::Value>,
     #[serde(default)]
-    epochs: BTreeMap<String, EpochKit>,
+    pub(super) epochs: BTreeMap<String, EpochKit>,
 }
 
 impl Table {
@@ -84,32 +81,15 @@ impl Table {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EpochKit {
-    harness: String,
+    pub(super) harness: String,
     model: String,
     effort: String,
     /// Retired, and refused by [`Table::retired`].
     profile: Option<toml::Value>,
-    /// The profiles its sessions may start on, in place of `[run]`'s.
-    profiles: Option<Vec<String>>,
-}
-
-impl EpochKit {
-    fn profiles<'a>(&'a self, run: &'a RunSettings) -> Option<&'a [String]> {
-        self.profiles.as_deref().or(run.profiles.as_deref())
-    }
+    pub(super) profiles: Option<toml::Value>,
 }
 
 impl Table {
-    /// Each epoch's kit: its harness and the profiles it may start on.
-    pub(super) fn kits<'a>(
-        &'a self,
-        run: &'a RunSettings,
-    ) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a [String]>)> {
-        self.epochs
-            .iter()
-            .map(|(epoch, kit)| (epoch.as_str(), kit.harness.as_str(), kit.profiles(run)))
-    }
-
     /// Adds each key an earlier cm read here to the lines to change.
     pub(super) fn retired(&self, folders: &mut Vec<String>, profiles: &mut Vec<String>) {
         note(folders, "[adjudicate]", "logs", &self.logs);
@@ -132,7 +112,7 @@ struct Duty<'a> {
     command: Line,
     /// The lane table, which the command's `{permissions}` go by.
     lanes: &'a Path,
-    logins: Vec<Login<&'a str>>,
+    provider: Provider,
     tries: usize,
     ceiling: usize,
 }
@@ -153,15 +133,15 @@ impl<'a> Duty<'a> {
             .runner
             .command(&kit.harness, &kit.model, &kit.effort, &config.permissions)
             .map_err(|why| why.to_string());
-        let logins = logins(&kit.harness, kit.profiles(&config.runner.run));
+        let provider = Provider::of(&kit.harness);
         // An alias is to be replaced, so its missing price is not worth a word.
         let model = lanes::alias(&kit.harness, &kit.model)
             .or_else(|| config.runner.unpriced(&kit.model))
             .map_or(Ok(()), |why| {
                 Err(format!("[adjudicate.epochs.{name}]: {why}"))
             });
-        match (skill, command, logins, model) {
-            (Ok(skill), Ok(command), Ok(logins), Ok(())) => Some(Ok(Self {
+        match (skill, command, provider, model) {
+            (Ok(skill), Ok(command), Ok(provider), Ok(())) => Some(Ok(Self {
                 skill,
                 logs: config.folders.adjudicator_logs(),
                 sessions: config.folders.adjudicator_sessions(),
@@ -169,21 +149,19 @@ impl<'a> Duty<'a> {
                 priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
                 command,
                 lanes: &config.lanes,
-                logins,
+                provider,
                 tries: config.runner.run.adjudicate_tries,
                 ceiling: config.runner.run.ceiling,
             })),
-            (skill, command, logins, model) => Some(Err([skill.err(), command.err(), model.err()]
-                .into_iter()
-                .flatten()
-                .chain(logins.err().into_iter().flatten())
-                .collect::<Vec<_>>()
-                .join(", "))),
+            (skill, command, provider, model) => {
+                Some(Err([skill.err(), command.err(), model.err()]
+                    .into_iter()
+                    .flatten()
+                    .chain(provider.err())
+                    .collect::<Vec<_>>()
+                    .join(", ")))
+            }
         }
-    }
-
-    fn accounts(&self) -> Vec<Account<'a>> {
-        self.logins.iter().map(|login| login.account()).collect()
     }
 }
 
@@ -322,16 +300,12 @@ struct Due {
     stalled: Vec<String>,
 }
 
-/// What the duty has to do this pass, read before the pass's first start of any kind so
-/// that its gauges are too.
+/// Yields still due. Admission waits until each session is about to start.
 pub(in crate::run) struct Sessions<'a> {
-    config: &'a Config,
     duty: Duty<'a>,
     /// When each start the logs hold was made.
     starts: Vec<u64>,
     due: Vec<Due>,
-    /// The account this pass's sessions start on.
-    picked: Option<Login<&'a str>>,
     /// Held until every record the pass writes is there.
     _pass: fs::File,
 }
@@ -343,13 +317,9 @@ fn recent(starts: &[u64], now: u64) -> impl Iterator<Item = u64> {
 }
 
 impl<'p> Pass<'p> {
-    /// Reads the duty's yields, and the gauges its sessions need. It reads its own settings:
+    /// Reads the duty's yields, using its own settings:
     /// none for this epoch, and there is nothing to do.
-    pub(in crate::run) async fn sessions(
-        &mut self,
-        epoch: &Id,
-        gates: &mut Gates<'p, 'p>,
-    ) -> Option<Sessions<'p>> {
+    pub(in crate::run) async fn sessions(&mut self, epoch: &Id) -> Option<Sessions<'p>> {
         let Ok(config) = self.config else {
             return None;
         };
@@ -366,7 +336,7 @@ impl<'p> Pass<'p> {
             }
             Some(Ok(duty)) => duty,
         };
-        self.sessions_with(epoch, config, duty, gates)
+        self.sessions_with(epoch, duty)
             .await
             .unwrap_or_else(|error| {
                 tracing::info!("cm run: {ADJUDICATE}: {error}");
@@ -377,9 +347,7 @@ impl<'p> Pass<'p> {
     async fn sessions_with(
         &mut self,
         epoch: &Id,
-        config: &'p Config,
         duty: Duty<'p>,
-        gates: &mut Gates<'p, 'p>,
     ) -> Result<Option<Sessions<'p>>, Error> {
         let Some(lock) = super::named::hold_pass(&duty.logs, PASS_LOCK)? else {
             tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
@@ -413,25 +381,10 @@ impl<'p> Pass<'p> {
             due.push(Due { line, stalled });
         }
         let starts: Vec<u64> = started.iter().map(|start| start.record.at).collect();
-        let wanted = due.iter().any(|due| due.stalled.len() < duty.tries)
-            && recent(&starts, tokens::now()).count() < duty.ceiling
-            && !self.interrupt.draining()
-            && !self.spend_held().await;
-        let picked = if wanted {
-            match self.pick(&duty.logins, &config.accounts, gates).await {
-                Pick::Start(login) => Some(login),
-                Pick::Held => None,
-                Pick::Interrupted => return Ok(None),
-            }
-        } else {
-            None
-        };
         Ok(Some(Sessions {
-            config,
             duty,
             starts,
             due,
-            picked,
             _pass: lock,
         }))
     }
@@ -442,14 +395,11 @@ impl<'p> Pass<'p> {
         ctx: &Ctx,
         epoch: &Id,
         sessions: Sessions<'p>,
-        gates: &mut Gates<'p, 'p>,
     ) {
         let Sessions {
-            config,
             duty,
             mut starts,
             due,
-            picked,
             _pass,
         } = sessions;
         let mut hold = None;
@@ -500,43 +450,29 @@ impl<'p> Pass<'p> {
                 });
                 break;
             }
-            let login = picked.as_ref().filter(|login| {
-                let account = login.account();
-                let key = account.to_string();
-                let Some(gauge) = gates
-                    .get_mut(&account)
-                    .filter(|_| !self.refused(Some(&key)))
-                else {
-                    return false;
-                };
-                let until = config.accounts.push_through.get(&key);
-                match gauge.permission(account, until, OffsetDateTime::now_utc()) {
-                    Permission::Start | Permission::Override(_) => true,
-                    Permission::PushThrough(until) => {
-                        gauge.announce(account, until);
-                        true
-                    }
-                    Permission::Hold => false,
+            let permission = match self.pick(epoch, duty.provider).await {
+                Some(Decision::Start(grant)) => grant,
+                Some(Decision::Hold { detail, .. }) => {
+                    hold = Some(detail);
+                    break;
                 }
-            });
-            let Some(login) = login else {
-                if let Some(held) = all_held(self.refusals, gates, &duty.accounts()) {
-                    self.notices.adjudication_accounts(&held);
-                    return;
-                }
-                break;
+                None => break,
             };
+            if self.spend_held().await || self.halted().await {
+                return;
+            }
+            let now = tokens::now();
             match start(
                 (epoch, self.cm),
                 self.key,
-                (&duty, login),
+                (&duty, &permission),
                 line,
                 now,
                 self.refusals,
             ) {
                 Ok(launch) => {
-                    self.started_on(login, &duty.logins, gates);
-                    let account = login.account().to_string();
+                    self.started_on(&permission);
+                    let account = permission.login.account().to_string();
                     tracing::info!(
                         card = line.card,
                         %launch,
@@ -567,11 +503,12 @@ impl<'p> Pass<'p> {
 fn start(
     (epoch, cm): (&Id, &Path),
     key: &Path,
-    (duty, login): (&Duty<'_>, &Login<&str>),
+    (duty, permission): (&Duty<'_>, &Permission),
     line: &types::YieldLine,
     now: u64,
-    refusals: &Refusals,
+    refusals: &mut Refusals,
 ) -> Result<Id, Error> {
+    let login = &permission.login;
     let launch = Id::random().map_err(|e| Error::Input(format!("no launch randomness: {e}")))?;
     let absolute = |path: PathBuf| std::path::absolute(&path).map_err(|e| Error::io(&path, e));
     let folder = absolute(duty.sessions.join(launch.as_str()))?;
@@ -588,12 +525,6 @@ fn start(
     ] {
         tokens::mint_in(&tokens, &key, epoch, &grant, grant.name(), good_for)?;
     }
-    let record = Record::new(epoch, line, now);
-    let path = duty.logs.join(format!("{launch}{RECORD}"));
-    let text = serde_json::to_vec(&record).map_err(|e| Error::Input(e.to_string()))?;
-    let part = path.with_extension("part");
-    fs::write(&part, text).map_err(|e| Error::io(&part, e))?;
-    fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
     let mut command = worker_command(epoch, cm)?;
     // The session's `cm` is this one, reading the session's tokens alone.
     let mut path =
@@ -641,6 +572,22 @@ fn start(
     command.arg("--").args(&duty.command.args);
     login.give(&mut command);
     let account = login.account().to_string();
+    if let Err(error) = permission.current(refusals) {
+        // No worker will take ownership of the session or remove its grants.
+        if let Err(why) = fs::remove_dir_all(&tokens) {
+            tracing::warn!(%launch, %why, "could not remove unused adjudication tokens");
+        }
+        if let Err(why) = fs::remove_dir(&folder) {
+            tracing::warn!(%launch, %why, "could not remove unused adjudication folder");
+        }
+        return Err(error);
+    }
+    let record = Record::new(epoch, line, now);
+    let path = duty.logs.join(format!("{launch}{RECORD}"));
+    let text = serde_json::to_vec(&record).map_err(|e| Error::Input(e.to_string()))?;
+    let part = path.with_extension("part");
+    fs::write(&part, text).map_err(|e| Error::io(&part, e))?;
+    fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
     detach(
         command,
         "cm adjudicate-worker",

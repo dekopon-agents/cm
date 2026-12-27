@@ -72,9 +72,7 @@ impl Rig {
         );
         create(&self.path("home/.claude-green"));
         fs::write(self.path(FILE), PERMISSIONS).unwrap();
-        self.settings(&format!(
-            "[run]\nprofiles = ['green']\n{LINES}{PRICES}{settings}"
-        ));
+        self.settings(&format!("[run]\n{LINES}{PRICES}{settings}"));
     }
 
     fn seen(&self, name: &str) -> String {

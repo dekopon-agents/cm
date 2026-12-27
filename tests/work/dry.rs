@@ -29,6 +29,7 @@ impl Lane {
         let after = (after.0, problem(after.1, after.2));
         let (store, runs) = (std::sync::Mutex::new(Store::default()), RunStore::default());
         let given = std::cell::Cell::new(0);
+        let board_available = op.path("board-available");
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/starts") {
                 return started(req);
@@ -44,6 +45,9 @@ impl Lane {
                 });
             }
             if board_read(req) {
+                if !board_available.exists() {
+                    return (503, problem("unavailable", "board offline"));
+                }
                 let mut board: Value = serde_json::from_str(&empty_board()).unwrap();
                 board["lanes"] = json!([{"lane": "other", "paused": !paused},
                     {"lane": "Lane-A", "paused": paused}]);
@@ -68,9 +72,9 @@ impl Lane {
         self
     }
 
-    /// With the epoch's read token, which tells a paused lane from an empty one.
+    /// With a readable board to tell a paused lane from an empty one.
     fn reads(self) -> Self {
-        token(&self.op.tokens, "demo", "read", None);
+        std::fs::write(self.op.path("board-available"), "").unwrap();
         self
     }
 
@@ -309,9 +313,13 @@ fn until_dry_ends_with_the_error_that_ends_cm_work() {
     lane.op.gauge("codex", None, &weekly(95, None));
     let out = lane.run(&[]);
     assert!(!out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).1.contains("codex held"), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("codex weekly gauge"),
+        "{:?}",
+        text(&out)
+    );
     assert!(lines(&out).is_empty());
-    assert!(lane.api.requests().is_empty());
+    assert!(lane.api.other_requests().is_empty());
 
     let op = Operator::new(false, FILES);
     let claim = op.claim();
@@ -398,6 +406,7 @@ fn until_dry_traces_each_card_under_its_own_launch() {
 fn until_dry_rechecks_a_refused_codex_before_a_stale_gauge() {
     let lane = Lane::new(&["card-1", "card-1"], EMPTY, false).harness(
         r#"cat >/dev/null
+touch "$HOME/refused"
 echo '{"type":"turn.failed","error":{"code":"refresh_token_reused"}}'
 exit 1"#,
     );
@@ -405,6 +414,7 @@ exit 1"#,
         &lane.op.path("bin"),
         "codex",
         r#"test "$*" = "login status" || exit 2
+if test ! -f "$HOME/refused"; then echo 'Logged in'; exit 0; fi
 echo checked >> "$HOME/status-calls"
 echo 'Not logged in' >&2
 exit 1"#,
@@ -442,15 +452,7 @@ if test "$(wc -l < "$HOME/ran")" -ge 3; then touch "$HOME/recovered"; fi"#,
     let op = &lane.op;
     op.claude();
     std::fs::create_dir(op.path(".claude-second")).unwrap();
-    let path = op.path("config/cm/settings.toml");
-    let settings = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("['testing']", "['testing', 'second']");
-    std::fs::write(&path, settings).unwrap();
     let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
-    op.settings_prefix(&format!(
-        "gauge_override = [{{ account = 'claude:testing', used = 1, until = '{until}' }}]"
-    ));
     tool(
         &op.path("bin"),
         "claude",
@@ -476,7 +478,15 @@ echo '[{"usage":{"secondary":{"usedPercent":1}}}]'"#,
     let out = lane.run(&["--cards", "4"]);
     let err = text(&out).1;
     assert!(out.status.success(), "{err}");
-    for file in ["ran", "gauge-calls"] {
+    assert_eq!(
+        std::fs::read_to_string(op.path("gauge-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    {
+        let file = "ran";
         assert_eq!(
             std::fs::read_to_string(op.path(file)).unwrap(),
             ".claude-testing\n.claude-second\n.claude-second\n.claude-testing\n",

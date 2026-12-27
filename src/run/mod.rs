@@ -93,7 +93,7 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted.
-    /// Read each account's 5-hour and weekly usage gauge before starts.
+    /// Use read to send local gauges and ask the API which login may start each job.
     ///
     /// SIGTERM: starts nothing new, sees running work through, then exits; that can take an
     /// hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work running with
@@ -147,10 +147,8 @@ pub struct RunArgs {
     /// keeps each lane's clones in trees.noindex/<lane> and logs in logs/<lane>, and the
     /// adjudicator's in adjudicate/sessions and adjudicate/logs.
     ///
-    /// Set profiles = ["a", "b"] under [run] to name the logins every Claude lane and the
-    /// adjudicator may start on, first choice first: a later one starts work only while every
-    /// earlier one is held or needs push_through. A lane or an adjudicator's kit that differs
-    /// gives its own profiles.
+    /// The API chooses each login in provider-wide order, including for adjudication.
+    /// Use cm quota account list (read) and cm quota set (admin) for order and reserves.
     ///
     /// Set ceiling under [lanes.<name>] to limit that lane's wasted starts per hour, or under
     /// [run] for every lane (default: 6). ceiling = 0 under [lanes.<name>] pauses that lane: it
@@ -194,21 +192,6 @@ pub struct RunArgs {
     /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
     /// a leading ! excludes one. Set also_counts, such as ["dependabot/cargo/"], to count pull
     /// requests merged from branches that start with those too, as the cards' are.
-    ///
-    /// Under [reserve], set percentages per account, for example
-    /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at
-    /// 100 minus its reserve (0 to 100). The 5-hour default is 0. Weekly defaults are
-    /// 10 for Claude and 5 for Codex. A missing window holds nothing.
-    ///
-    /// push_through affects only the weekly window. To allow Codex starts until reset, set
-    /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
-    /// For claude:<profile>, set until to your RFC 3339 cutoff. Starts are allowed
-    /// only before that time, even if the week resets earlier.
-    ///
-    /// To start while codexbar cannot read an account's weekly gauge, give your own reading:
-    /// gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }].
-    /// Set until no later than the account's next weekly reset, at most seven days away. A
-    /// real reading always wins, and an override at or over the ceiling allows no start.
     ///
     /// If no OTLP trace or common endpoint is set in the environment, [telemetry] can
     /// supply traces_endpoint and an optional headers_file (mode 0600, one Name=value per line).
@@ -499,10 +482,8 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     if let Mode::Loop(pass) = &mode {
         pass.end_leftovers();
     }
-    // One reading of each account serves the whole pass, taken before its first start.
-    let mut gates = repeat::Gates::new();
     let sessions = match &mut mode {
-        Mode::Loop(pass) if pass.standing() => pass.sessions(epoch, &mut gates).await,
+        Mode::Loop(pass) if pass.standing() => pass.sessions(epoch).await,
         _ => None,
     };
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
@@ -542,10 +523,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err((span, error)) = pass
-                .work(ctx, epoch, lanes, events, demand_time, &mut gates)
-                .await
-            {
+            if let Err((span, error)) = pass.work(ctx, epoch, lanes, events, demand_time).await {
                 span.in_scope(|| fail("stalls", error));
             }
         }
@@ -559,7 +537,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             return Ok(());
         }
         if let Some(sessions) = sessions {
-            pass.adjudicate(ctx, epoch, sessions, &mut gates).await;
+            pass.adjudicate(ctx, epoch, sessions).await;
         }
         // After every start of the pass, which old clones must not hold up, and here because
         // `work` can return early.

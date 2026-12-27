@@ -163,8 +163,10 @@ pub enum Error {
         /// The caller did not name this card, so it chose the engine without reading it.
         unnamed: bool,
     },
-    /// Every account the start could use, and why each is held.
-    UsageHeld(Vec<(String, String)>),
+    UsageHeld {
+        account: String,
+        reason: String,
+    },
     DirectPull {
         repository: String,
         pull: u64,
@@ -313,7 +315,7 @@ impl Error {
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
             | Self::OtherEngine { .. }
-            | Self::UsageHeld(_)
+            | Self::UsageHeld { .. }
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -508,10 +510,7 @@ impl fmt::Display for Error {
                     false => Ok(()),
                 }
             }
-            Self::UsageHeld(accounts) => {
-                let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
-                f.write_str(&accounts.iter().map(held).collect::<Vec<_>>().join(", "))
-            }
+            Self::UsageHeld { account, reason } => write!(f, "{account} held ({reason})"),
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,

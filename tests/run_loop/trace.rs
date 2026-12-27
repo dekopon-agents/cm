@@ -16,6 +16,8 @@ pub(super) const WORKER: &str = r#"#!/usr/bin/env python3
 import http.client, json, os, signal, socket, subprocess, sys, tomllib, urllib.parse
 from pathlib import Path
 
+if sys.argv[1:] in (["login", "status"], ["auth", "status"]):
+    sys.exit(2)
 packet = sys.stdin.read()
 Path("packet-seen").write_text(packet)
 assert not any("runner-only-" in value for value in [*sys.argv, *os.environ.values()])
@@ -206,7 +208,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
         &[
             default_harnesses(),
             rig.lane_settings("build", ""),
-            rig.lane_settings("review", r#"profiles = ["blue%team"]"#),
+            rig.lane_settings("review", ""),
         ]
         .concat(),
     );
@@ -1741,7 +1743,7 @@ fn check_resend(case: &'static str, span: &str) {
         rig.settings(&format!(
             "{}{}\n[repositories]\n\"a/x\" = {origin:?}",
             default_harnesses(),
-            rig.lane_settings("review", "profiles = [\"demo\"]")
+            rig.lane_settings("review", "")
         ));
     }
     tool(
@@ -2067,7 +2069,7 @@ fn settings_rig(extra: &str) -> (Rig, StandIn) {
     rig.settings(
         &[
             default_harnesses(),
-            rig.lane_settings("review", r#"profiles = ["blue"]"#),
+            rig.lane_settings("review", ""),
             extra.to_owned(),
         ]
         .concat(),

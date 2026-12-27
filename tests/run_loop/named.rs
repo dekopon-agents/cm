@@ -69,7 +69,6 @@ fn every_kind_of_card(standing: bool) {
     rig.settings(&format!(
         r#"{}
 [run]
-profiles = ["account"]
 [adjudicate]
 skill = "skill.md"
 [adjudicate.epochs.demo]
@@ -499,10 +498,7 @@ fn limits_need_two_matching_passes_without_unknown_pending_starts() {
         assert_eq!(rig.path("home/gauge-calls").exists(), weekly);
         assert_eq!(log.matches("B waits on A").count(), 1, "{log}");
         if weekly {
-            logging::has(
-                &log,
-                &["cm run: A ", "codex weekly gauge", "96%", "ceiling 95%"],
-            );
+            logging::has(&log, &["cm run: A ", "codex weekly gauge", "96%"]);
         } else {
             logging::has(&log, &["cm run: A ", "spent $0.00", "limit $0.00"]);
         }
@@ -567,10 +563,7 @@ fn weekly_ceiling_ends_named_work_only_after_other_lanes_finish() {
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
     assert_eq!(requests(&api, "/review/claims")[0].json()["card"], "B");
     assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
-    logging::has(
-        &log,
-        &["cm run: A ", "codex weekly gauge", "96%", "ceiling 95%"],
-    );
+    logging::has(&log, &["cm run: A ", "codex weekly gauge", "96%"]);
 }
 
 #[test]
@@ -1287,15 +1280,7 @@ fn a_five_hour_ceiling_ends_a_named_wait() {
     });
     let log = text(&named(&rig, &api).finish()).1;
     assert!(requests(&api, "/starts").is_empty(), "{log}");
-    logging::has(
-        &log,
-        &[
-            "cm run: A ",
-            "codex 5-hour gauge",
-            "100%",
-            "invalid resetsAt",
-        ],
-    );
+    logging::has(&log, &["cm run: A ", "codex 5-hour gauge", "100%"]);
 }
 
 #[test]
@@ -1360,9 +1345,20 @@ fn a_named_wait_ends_at_the_ceilings_even_for_an_account_its_vendor_refused() {
             state.answer(req)
         }
     });
+    api.on_quota(|req, _| {
+        if req.method == "GET" {
+            return (200, quota::accounts(&["claude:one", "claude:two"]));
+        }
+        let mut answer = quota::answer(req);
+        if req.json()["logins"][1]["refused_at"].is_number() {
+            answer["candidates"][1]["held_by"] = json!("weekly");
+            answer["candidates"][1]["reason"] = json!("weekly gauge: 100% weekly");
+        }
+        (200, answer.to_string())
+    });
     let log = text(&named(&rig, &api).finish()).1;
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
-    logging::has(&log, &["claude:two held until", "the vendor refused"]);
+    assert!(api.admissions().last().unwrap().json()["logins"][1]["refused_at"].is_number());
     logging::has(
         &log,
         &[

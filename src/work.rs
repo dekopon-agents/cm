@@ -800,7 +800,12 @@ impl Launch {
                 plan,
                 retry,
                 history,
-            } => (plan.start_gate(&mut history.borrow_mut()), Some(retry)),
+            } => {
+                let mut logins = history.take();
+                let gate = plan.start_gate(epoch, lane, &mut logins).await;
+                history.replace(logins);
+                (gate?, Some(retry))
+            }
             _ => (None, None),
         };
         let mut first = true;
@@ -821,15 +826,10 @@ impl Launch {
                 }
                 // Client setup and terminal output can block. Authorize only once, just
                 // before dispatch, so a lost reply can retry the same start after expiry.
-                let announce = match gate {
-                    Some(gate) => gate.authorize(lane)?,
-                    None => None,
-                };
-                let started = call!(work, record_start, epoch.as_str(), lane.as_str(), body);
-                if let Some(announce) = announce {
-                    announce();
+                if let Some(gate) = gate {
+                    gate.check(lane)?;
                 }
-                started
+                call!(work, record_start, epoch.as_str(), lane.as_str(), body)
             })
         })
         .await?;
@@ -998,11 +998,14 @@ impl ClaimRequest<'_> {
         };
         // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
-        let mut gate = self
-            .resume
-            .take()
-            .and_then(|plan| plan.start_gate(&mut run::Logins::default()));
         let (epoch, lane) = (self.epoch, self.lane);
+        let mut gate = match self.resume.take() {
+            Some(plan) => Some(
+                plan.start_gate(epoch, lane, &mut run::Logins::default())
+                    .await,
+            ),
+            None => None,
+        };
         let reply = self
             .trace
             .scope(api::patiently(|| {
@@ -1010,15 +1013,12 @@ impl ClaimRequest<'_> {
                 let body = &body;
                 let gate = gate.take();
                 Ok(async move {
-                    let announce = match gate {
-                        Some(gate) => gate.authorize(lane)?,
-                        None => None,
-                    };
-                    let reply = call!(work, claim, epoch.as_str(), lane.as_str(), body);
-                    if let Some(announce) = announce {
-                        announce();
+                    if let Some(gate) = gate
+                        && let Some(permission) = gate?
+                    {
+                        permission.check(lane)?;
                     }
-                    reply
+                    call!(work, claim, epoch.as_str(), lane.as_str(), body)
                 })
             }))
             .await;
@@ -2666,10 +2666,8 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
-    /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
-    /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
-    /// profiles = ["a", "b"] under [run], or under a Claude lane that differs, names its
-    /// logins: cm starts on the first with room and names each if all are held.
+    /// Model starts need read for API admission in provider-wide order, plus the lane's work token.
+    /// A supplied Claude command keeps the login named by CLAUDE_CONFIG_DIR.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
@@ -2780,7 +2778,7 @@ async fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), Line::given(worker.command.clone()));
         plan.meter_supplied_command(worker.settings.as_deref())?;
-        // Only a model command can use --settings for account limits without a table.
+        // A supplied model command can name its own login without a lane table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
             return Ok((plan, None));
         }
@@ -2812,7 +2810,6 @@ async fn plan(
         launch,
         (&lanes, &table),
         settings.as_deref(),
-        worker.settings.is_some(),
         checkout,
         worker.command.clone(),
     )?;
