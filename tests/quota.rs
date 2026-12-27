@@ -1,4 +1,4 @@
-//! `cm quota` against the stand-in: what registering an account sends, how the accounts are
+//! `cm quota` against the stand-in: what registering or changing an account sends, how the accounts are
 //! listed, and what a reload of a login prints.
 
 #![allow(clippy::disallowed_methods)]
@@ -25,8 +25,9 @@ fn quota(api: &StandIn, scope: &str, args: &[&str]) -> Output {
     cm(&api.url, tokens.path(), &args)
 }
 
-fn account(name: &str, credential: Value, reading: Option<Value>) -> Value {
+fn account(name: &str, place: u64, credential: Value, reading: Option<Value>) -> Value {
     let mut account = json!({"account": name, "provider": "anthropic-subscription",
+        "place": place, "logins": [],
         "reserves": {"five_hour": 0.0, "weekly": 12.5}, "credential": credential,
         "made": 1_000, "made_by": "admin", "changed": 2_000, "changed_by": "admin",
         "reason": "a new subscription"});
@@ -59,7 +60,10 @@ fn add_sends_only_the_reserves_it_was_given() {
     ] {
         let state = json!({"state": "vault_unreachable", "cause": "pending"});
         let api = StandIn::start(move |_, _| {
-            (200, account("claude:demo", state.clone(), None).to_string())
+            (
+                200,
+                account("claude:demo", 1, state.clone(), None).to_string(),
+            )
         });
         let mut args = ADD.to_vec();
         for reserve in reserves {
@@ -71,7 +75,7 @@ fn add_sends_only_the_reserves_it_was_given() {
         assert_eq!(
             stdout,
             "claude:demo (anthropic-subscription): login vault_unreachable (pending); \
-             reserve five-hour 0%, weekly 12.5%\n  no usage reading\n"
+             place 1; reserve five-hour 0%, weekly 12.5%\n  no temporary setting\n  no usage reading\n"
         );
 
         let requests = api.requests();
@@ -132,20 +136,197 @@ fn add_refuses_a_reserve_it_cannot_send_before_any_request() {
     assert!(api.requests().is_empty());
 }
 
+const SET: &[&str] = &["set", "claude:demo", "--reason", "rotation"];
+
+#[test]
+fn set_posts_only_the_requested_changes_as_admin() {
+    for (flags, mut body) in [
+        (
+            &["--first", "--until", "reset"][..],
+            json!({"place": "first", "until": "reset"}),
+        ),
+        (
+            &["--reserve", "five-hour=100", "--reserve", "weekly=100"],
+            json!({"reserves": {"five_hour": 100.0, "weekly": 100.0}}),
+        ),
+        (
+            &["--reserve", "weekly=50"],
+            json!({"reserves": {"weekly": 50.0}}),
+        ),
+        (
+            &["--first", "--reserve", "weekly=3", "--until", "reset"],
+            json!({"place": "first", "reserves": {"weekly": 3.0}, "until": "reset"}),
+        ),
+        (&["--past-full"], json!({"past_full": true})),
+        (
+            &["--past-full", "--last", "--reserve", "five-hour=0"],
+            json!({"past_full": true, "place": "last", "reserves": {"five_hour": 0.0}}),
+        ),
+        (
+            &["--last", "--until", "2030-01-02T03:04:05+02:00"],
+            json!({"place": "last", "until": "2030-01-02T03:04:05+02:00"}),
+        ),
+        (&["--until", "now"], json!({"until": "now"})),
+    ] {
+        let answer = account("claude:demo", 1, json!({"state": "live"}), None);
+        let response = answer.to_string();
+        let api = StandIn::start(move |_, _| (200, response.clone()));
+        let out = quota(&api, "admin", &[SET, flags, &["--json"]].concat());
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{flags:?}: {stdout}{stderr}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), answer);
+
+        let requests = api.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/quota/set");
+        // The only token in this test's folder is the admin token.
+        assert!(request.header("authorization").is_some());
+        body["account"] = json!("claude:demo");
+        body["reason"] = json!("rotation");
+        assert_eq!(request.json(), body, "{flags:?}");
+    }
+}
+
+#[test]
+fn set_refuses_empty_or_conflicting_changes_before_any_request() {
+    let api = StandIn::start(|_, _| (500, String::new()));
+    let empty = "nothing to change: give --first, --last, --reserve, --past-full or --until now";
+    let places = "choose only one of --first and --last";
+    let twice = "--reserve names weekly twice: give it once";
+    let clear = "use --until now alone to end the temporary setting";
+    for (flags, wanted) in [
+        (&[][..], empty),
+        (&["--until", "reset"], empty),
+        (&["--first", "--last"], places),
+        (&["--reserve", "weekly=10", "--reserve", "weekly=20"], twice),
+        (&["--past-full", "--until", "now"], clear),
+    ] {
+        let out = quota(&api, "admin", &[SET, flags].concat());
+        assert!(!out.status.success(), "{flags:?}");
+        assert!(text(&out).1.contains(wanted), "{:?}", text(&out));
+    }
+    let conflicts = [
+        "--first",
+        "--last",
+        "--until",
+        "now",
+        "--reserve",
+        "weekly=10",
+        "--reserve",
+        "weekly=20",
+    ];
+    let out = quota(&api, "admin", &[SET, &conflicts].concat());
+    assert!(!out.status.success());
+    assert_eq!(text(&out).1, format!("cm: {places}; {clear}; {twice}\n"));
+    let missing = quota(&api, "admin", &["set", "claude:demo", "--last"]);
+    assert!(!missing.status.success());
+    assert!(text(&missing).1.contains("--reason"));
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn quota_help_explains_idle_and_paid_use_and_the_set_example_runs() {
+    let mut answer = account("claude:demo", 1, json!({"state": "live"}), None);
+    answer["temporary"] = json!({"place": "first", "reserves": {}, "past_full": false,
+        "until": "2030-01-02T03:04:00Z", "reason": "rotation"});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/quota/set" => (200, answer.to_string()),
+        "/v1/quota/accounts" => (200, json!({"accounts": [answer]}).to_string()),
+        _ => (404, String::new()),
+    });
+    let help = |args: &[&str]| {
+        let out = quota(&api, "admin", args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        text(&out).0
+    };
+    let top = help(&["--help"]);
+    let set = help(&["set", "--help"]);
+    assert!(help(&["account", "add", "--help"]).contains("cm quota set"));
+    for line in [
+        "stand until changed unless you give --until or --past-full",
+        "--until now ends the temporary setting",
+        "--reserve five-hour=100 --reserve weekly=100 with no active --past-full",
+        "only when its window is reported",
+        "Check both reserves are in force with cm quota account list",
+        "A temporary setting can override standing reserves",
+        "--past-full can spend money beyond the subscription",
+        "requires the owner's word for that login",
+        "place or reserves given with --past-full expire with it, by default at the weekly reset",
+        "never lifts the five-hour limit",
+    ] {
+        assert!(set.contains(line), "missing {line:?} in {set}");
+    }
+    let example = set
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("cm quota set "))
+        .unwrap();
+    assert!(top.contains(example));
+    assert!(
+        top.lines()
+            .any(|line| line.trim_start().starts_with("set "))
+    );
+    let args: Vec<_> = example.split_whitespace().skip(2).collect();
+    let out = quota(&api, "admin", &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.requests()[0].json(),
+        json!({
+            "account": "claude:demo", "place": "first", "until": "reset", "reason": "rotation"
+        })
+    );
+    let listed = quota(&api, "read", &["account", "list"]);
+    assert!(listed.status.success());
+    assert_eq!(out.stdout, listed.stdout);
+    assert!(
+        text(&out)
+            .0
+            .contains("temporary until 2030-01-02T03:04:00Z; first")
+    );
+}
+
 /// Both windows, a weekly window alone, windows without a reset, and never read.
 fn accounts(read_at: u64) -> Value {
     let live = json!({"state": "live"});
     let window =
         |name: &str, used: f64| json!({"window": name, "used_percent": used, "resets_at": RESET});
+    let reading = |windows: Value| {
+        Some(json!({
+            "read_at": read_at, "age_minutes": (now() - read_at) / 60, "windows": windows
+        }))
+    };
+    let mut both = account(
+        "claude:both",
+        1,
+        live.clone(),
+        reading(json!([window("five_hour", 12.5), window("weekly", 40.0)])),
+    );
+    both["reserves"]["weekly"] = json!(3.0);
+    both["temporary"] = json!({"place": "first", "reserves": {"weekly": 3.0},
+        "past_full": true, "until": "2026-01-02T03:04:00Z", "reason": "finish a batch"});
+    let mut never = account(
+        "claude:never",
+        4,
+        json!({"state": "vault_unreachable", "cause": "timeout"}),
+        None,
+    );
+    never["logins"] = json!([
+        {"machine": "spruce", "state": "signed_out", "reported_at": 1000},
+        {"machine": "pine", "state": "works", "reported_at": 1001},
+        {"machine": "fir", "state": "signed_out", "reported_at": 1002}
+    ]);
+    never["temporary"] = json!({"reserves": {"five_hour": 0.0}, "past_full": false,
+        "until": "2026-01-03T03:04:00Z", "reason": "use the morning"});
     json!({"accounts": [
-        account("claude:both", live.clone(), Some(json!({"read_at": read_at,
-            "windows": [window("five_hour", 12.5), window("weekly", 40.0)]}))),
-        account("claude:week", live, Some(json!({"read_at": read_at,
-            "windows": [window("weekly", 7.0)]}))),
-        account("claude:no-reset", json!({"state": "refused"}), Some(json!({"read_at": read_at,
-            "windows": [{"window": "five_hour", "used_percent": 0.0},
-                {"window": "weekly:large", "used_percent": 3.0}]}))),
-        account("claude:never", json!({"state": "vault_unreachable", "cause": "timeout"}), None),
+        both,
+        account("claude:week", 2, live, reading(json!([window("weekly", 7.0)]))),
+        account("claude:no-reset", 3, json!({"state": "refused"}), reading(json!([
+            {"window": "five_hour", "used_percent": 0.0},
+            {"window": "weekly:large", "used_percent": 3.0}
+        ]))),
+        never,
     ]})
 }
 
@@ -166,20 +347,26 @@ fn list_prints_each_accounts_state_reserves_and_reading() {
     );
     let reserve = "reserve five-hour 0%, weekly 12.5%";
     let wanted = [
-        format!("claude:both (anthropic-subscription): login live; {reserve}"),
+        "claude:both (anthropic-subscription): login live; place 1; reserve five-hour 0%, weekly 3%".to_owned(),
+        "  temporary until 2026-01-02T03:04:00Z; first; reserve weekly 3%; past-full on; finish a batch".to_owned(),
         read.clone(),
         "  five-hour 12.5% used, resets 2026-01-02 03:04 UTC".to_owned(),
         "  weekly 40% used, resets 2026-01-02 03:04 UTC".to_owned(),
-        format!("claude:week (anthropic-subscription): login live; {reserve}"),
+        format!("claude:week (anthropic-subscription): login live; place 2; {reserve}"),
+        "  no temporary setting".to_owned(),
         read.clone(),
         "  weekly 7% used, resets 2026-01-02 03:04 UTC".to_owned(),
-        format!("claude:no-reset (anthropic-subscription): login refused; {reserve}"),
+        format!("claude:no-reset (anthropic-subscription): login refused; place 3; {reserve}"),
+        "  no temporary setting".to_owned(),
         read,
         "  five-hour 0% used, no reset given".to_owned(),
         "  weekly:large 3% used, no reset given".to_owned(),
         format!(
-            "claude:never (anthropic-subscription): login vault_unreachable (timeout); {reserve}"
+            "claude:never (anthropic-subscription): login vault_unreachable (timeout); place 4; {reserve}"
         ),
+        "  temporary until 2026-01-03T03:04:00Z; reserve five-hour 0%; past-full off; use the morning".to_owned(),
+        "  signed out on spruce".to_owned(),
+        "  signed out on fir".to_owned(),
         "  no usage reading".to_owned(),
     ];
     assert_eq!(stdout.lines().collect::<Vec<_>>(), wanted);
@@ -194,7 +381,9 @@ fn list_prints_each_accounts_state_reserves_and_reading() {
 #[test]
 fn list_as_json_is_the_apis_answer_with_each_readings_age() {
     let read_at = now() - 90;
-    let api = StandIn::start(move |_, _| (200, accounts(read_at).to_string()));
+    let expected = accounts(read_at);
+    let response = expected.to_string();
+    let api = StandIn::start(move |_, _| (200, response.clone()));
     let before = now();
     let out = quota(&api, "read", &["account", "list", "--json"]);
     let (stdout, stderr) = text(&out);
@@ -212,7 +401,7 @@ fn list_as_json_is_the_apis_answer_with_each_readings_age() {
             ),
         }
     }
-    assert_eq!(answer, accounts(read_at));
+    assert_eq!(answer, expected);
 }
 
 #[test]
@@ -312,6 +501,13 @@ fn the_apis_refusals_are_shown_in_its_words() {
             403,
             "wrong_scope",
             "this needs a read token",
+        ),
+        (
+            "admin",
+            &["set", "claude:demo", "--first", "--reason", "rotation"],
+            404,
+            "unknown_account",
+            "claude:demo is not registered",
         ),
         (
             "admin",

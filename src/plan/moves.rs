@@ -39,7 +39,7 @@ pub(super) fn name(pin: &types::Pin) -> &str {
 }
 
 pub async fn limbo(ctx: &Ctx) -> Result<(), Error> {
-    let list = call!(with(ctx.epoch()?, "read")?, get_limbo)?;
+    let list = call!(with(ctx.epoch()?, "read")?, get_limbo, None)?;
     if !ctx.json && list.entries.is_empty() {
         return Ok(());
     }
@@ -175,7 +175,7 @@ impl Selection {
     }
 
     async fn limbo(read: &Client, names: &[String]) -> Result<Self, Error> {
-        let list = call!(read, get_limbo)?;
+        let list = call!(read, get_limbo, None)?;
         let mut live: Vec<_> = list
             .entries
             .into_iter()
