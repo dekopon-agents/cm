@@ -414,6 +414,7 @@ impl Drop for Runner {
     }
 }
 
+#[track_caller]
 fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
@@ -425,6 +426,7 @@ fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+#[track_caller]
 fn calls(api: &StandIn, suffix: &str, count: usize) -> Vec<Request> {
     until(|| {
         let calls = requests(api, suffix);
@@ -2542,6 +2544,24 @@ fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
         "{stderr}"
     );
     assert!(!rig.path(&format!("trees.noindex/build/{launch}")).exists());
+}
+
+#[test]
+fn interrupt_at_start_still_lets_the_worker_claim_and_ask_once() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    // Interrupt as soon as the start arrives, even if the worker has
+    // not left the loop's process group yet.
+    calls(&api, "/build/starts", 1);
+    runner.stop();
+    assert_eq!(calls(&api, "/claim-one/asks", 1).len(), 1);
+    let starts = requests(&api, "/starts");
+    let claims = requests(&api, "/claims");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].json()["launch"], starts[0].json()["launch"]);
+    assert_eq!(claims[0].json()["card"], "one");
 }
 
 #[test]

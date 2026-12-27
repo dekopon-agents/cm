@@ -274,20 +274,23 @@ fn lookalikes_spend_attempts_and_do_not_hold() {
         ("codex", format!("{CODEX}\nplain exit")),
         ("codex", String::new()),
     ] {
+        eprintln!("checking {account} output {output:?}");
         let rig = Rig::new();
         configure(&rig, account, &stamp(rig.now + 3600));
         event(&rig, &output);
-        let api = serial(&rig);
+        // The ask frees the slot before we can stop the loop. Offer only these two cards.
+        let state = rig.basic(vec![lane("build", &["one", "two"], 1, 0)]);
+        let api = one_at_a_time(state, Api::answer);
         let runner = rig.run(&api, "1");
-        let body = calls(&api, "/release", 1)[0].json();
+        let body = calls(&api, "/claim-one/release", 1)[0].json();
         assert_ne!(body["setup"], true, "{output}");
-        // Interrupt as soon as the second start arrives, even if its worker
-        // has not left the loop's process group yet.
-        calls(&api, "/build/starts", 2);
+        calls(&api, "/claim-two/asks", 1);
         assert!(!text(&runner.stop()).1.contains(LIMIT));
-        assert_eq!(calls(&api, "/claim-two/asks", 1).len(), 1);
+        assert!(!saved(&rig));
+        assert_eq!(requests(&api, "/claim-two/asks").len(), 1);
         let starts = requests(&api, "/starts");
         assert_eq!(starts.len(), 2);
+        assert!(starts.iter().all(|req| req.path.ends_with("/build/starts")));
         let launch = &starts[1].json()["launch"];
         let claims: Vec<_> = requests(&api, "/claims")
             .iter()
