@@ -268,7 +268,7 @@ Example settings.toml prices in USD per million tokens
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
     /// refusals count; or --new-line if it isn't. A child on disputes or mac takes neither. A line
-    /// refused twice registers nothing, as `card create`.
+    /// refused twice registers nothing, as `card create`. The header can supply `follows`.
     ///
     /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
     /// commit on main's tip holding that file alone, whatever else the checkout changed. The
@@ -683,19 +683,20 @@ enum CardCommand {
     /// draft unregistered for batch review. The judge does not run.
     Check(run::CheckDraft),
     /// Create a card from its file at a commit on origin/main, on a lane (plan; with
-    /// --follows or --replaces, read too).
+    /// follows or --replaces, read too).
     ///
-    /// On a work lane, add --follows <card> if this is another try at that card's work, so its
-    /// refusals count; or --new-line if it isn't. A card on disputes or mac takes neither.
+    /// On a work lane, omitting follows starts a new line. For another try, put
+    /// follows = "topic" in the header or give --follows topic. The header and flags must
+    /// agree on lane and follows. A card on disputes or mac takes neither line option.
     ///
-    /// With --follows, before anything is pushed or registered, it counts the refusals of that
+    /// With a predecessor, before anything is pushed or registered, cm counts the refusals of that
     /// card's line. Once the line was refused twice (a preflight's fix, or a review's round
     /// cap) since it last shipped or the owner last answered for it, nothing is registered: the
     /// line is printed as `cm card show --line` prints it, and its stop card `<line>-stopped`
     /// is filed on disputes unless one is waiting.
     ///
-    /// Then it reads the file's header. One that doesn't close, doesn't parse or names another
-    /// card is refused, changing nothing. So is a body line starting `Importance:` that gives
+    /// A header that doesn't close, doesn't parse or names another card is refused, changing
+    /// nothing. So is a body line starting `Importance:` that gives
     /// none of `must hold` (only the owner gives it), `should work`, `cheap guard` and
     /// `curiosity`. No line means `should work`.
     ///
@@ -709,7 +710,7 @@ enum CardCommand {
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
     #[command(
-        after_help = "For example:\n  cm card create --lane build --new-line --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --new-line --file cards/both.md --replaces topic --replaces other --reason \"one change does both\""
+        after_help = "For example:\n  cm card create --lane build --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --file cards/both.md --replaces topic --replaces other --reason \"one change does both\""
     )]
     Create {
         /// The card's id; the file's name without its extension by default.

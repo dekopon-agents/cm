@@ -692,12 +692,13 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
 /// clone made whole. A clone still shallow after it is refused: its origin's history is
 /// cut too, and every history answer must come from a complete clone.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
-    fetch_with(dir, what, &|args, class| run_class(dir, args, class))
+    fetch_with(dir, what, &[], &|args, class| run_class(dir, args, class))
 }
 
 fn fetch_with(
     dir: &Path,
     what: &str,
+    options: &[&str],
     run: &impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<(), Error> {
     let shallow = || -> Result<bool, Error> {
@@ -705,6 +706,7 @@ fn fetch_with(
         Ok(checked_text(dir, &args, run(&args, Class::Local)?)? == "true")
     };
     let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
+    args.extend_from_slice(options);
     if shallow()? {
         args.push("--unshallow");
     }
@@ -755,17 +757,33 @@ pub(crate) fn fetch_pinned(root: &Path, pin: &crate::api::types::Pin) -> Result<
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
 /// even if Git failed after writing it. Keep the earliest failure.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
-    remote_tip_with(dir, branch, |args, class| run_class(dir, args, class))
+    remote_tip_with(dir, branch, &[], |args, class| run_class(dir, args, class))
+}
+
+/// As `main_tip` in the shared card checkout. Leave tracking refs and FETCH_HEAD
+/// to the people and workers using it.
+pub(crate) fn card_tip(dir: &Path) -> Result<Oid, Error> {
+    let options = [
+        "--no-auto-maintenance",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "--no-prune",
+    ];
+    remote_tip_with(dir, "main", &options, |args, class| {
+        run_class(dir, args, class)
+    })
 }
 
 fn remote_tip_with(
     dir: &Path,
     branch: &str,
+    options: &[&str],
     run: impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<Oid, Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let own = format!("refs/cm/tip/{name}");
-    let read = fetch_with(dir, &format!("+refs/heads/{branch}:{own}"), &run).and_then(|()| {
+    let spec = format!("+refs/heads/{branch}:{own}");
+    let read = fetch_with(dir, &spec, options, &run).and_then(|()| {
         let args = ["show-ref", "--verify", "--hash", &own];
         let out = run(&args, Class::Local)?;
         let none = || {
@@ -1214,20 +1232,9 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// A draft in a checkout on `main`.
+    /// A draft in any checkout. Only publishing a root card needs main checked out.
     pub fn read(file: &Path) -> Result<Self, Error> {
         let (root, path) = locate(file)?;
-        on_main(&root)?;
-        Self::at(root, path, file)
-    }
-
-    /// A draft in any checkout, detached or on any branch.
-    pub fn anywhere(file: &Path) -> Result<Self, Error> {
-        let (root, path) = locate(file)?;
-        Self::at(root, path, file)
-    }
-
-    fn at(root: PathBuf, path: String, file: &Path) -> Result<Self, Error> {
         let (mode, text) = read_draft(file)?;
         Ok(Self {
             root,
@@ -1260,13 +1267,23 @@ fn holds_folder(root: &Path, commit: &Oid, path: &str) -> Result<bool, Error> {
     Ok(literal(root, &args)?.starts_with(b"040000 tree "))
 }
 
+/// The command pushing a card owns its registration, even after an interrupted push.
+/// A trailer keeps that choice with the bytes without changing the file or its hash.
+const EXPLICIT: &str = "Cm-Registration: explicit";
+
+pub(crate) fn explicitly_filed(root: &Path, tip: &Oid, path: &str) -> Result<bool, Error> {
+    let changed = last_change(root, tip, path)?;
+    let message = git(root, &["show", "-s", "--format=%B", changed.as_str()])?;
+    Ok(message.lines().last() == Some(EXPLICIT))
+}
+
 /// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
 /// read once, committed alone on main's fetched tip, pushed without force, and pushed once
 /// more on main's new tip if Git refuses the push because main moved. A file main already
 /// holds as written is read at the commit that last changed it, so a registration run again
 /// sends the commit it sent before; one main holds with other bytes is refused. The checkout
 /// must hold nothing origin's main lacks. Its `main` moves only by fast-forward: to the new
-/// tip before the retry, and to the pushed commit once that lands. The commit's message is
+/// tip before the retry, and to the pushed commit once that lands. The commit's subject is
 /// `Add <path>`.
 pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
     let Draft {
@@ -1275,6 +1292,7 @@ pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
         mode,
         text,
     } = draft;
+    on_main(root)?;
     land(root, path, text.as_bytes(), mode, Checkout::Follows)
 }
 
@@ -1530,6 +1548,7 @@ fn commit_files(
     if let Some(body) = body {
         args.extend(["-m", body]);
     }
+    args.extend(["-m", EXPLICIT]);
     let made = git(root, &args)?;
     Oid::parse(&made).map_err(|why| failed(root, &["commit-tree"], why))
 }

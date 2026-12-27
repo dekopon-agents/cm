@@ -358,6 +358,10 @@ fn made() -> String {
 fn two_planned_cards_are_replaced_in_one_request() {
     let rig = Rig::new(Then::Nothing);
     assert_eq!(printed(&rig.both()), made());
+    assert!(
+        sh(&rig.work, &["log", "-1", "--format=%B", &rig.main()])
+            .ends_with("Cm-Registration: explicit")
+    );
     assert_eq!(rig.writes(), [SENT]);
     let at = "1".repeat(40);
     assert_eq!(
@@ -424,22 +428,31 @@ fn without_a_reason_nothing_is_read_or_sent() {
     assert_eq!(rig.main(), before);
 }
 
-/// Replacing cards doesn't say whose refusals count, so the create still does.
+/// Replacing cards doesn't itself join their line.
 #[test]
-fn a_replacing_card_still_says_the_line_it_is_in() {
-    let rig = Rig::new(Then::Nothing);
-    let file = rig.work.join("cards/card-c.md");
-    let create = |more: &[&str]| {
-        let args = ["card", "create", "--lane", "build", "--file"];
-        let old = ["--replaces", "card-a", "--reason", REASON];
-        rig.cm(&[&args[..], &[file.to_str().unwrap()], &old, more].concat())
-    };
-    let stderr = refused(&create(&[]));
-    assert!(stderr.contains("Add --follows <card>"), "{stderr}");
-    assert!(rig.api.requests().is_empty());
-    printed(&create(&["--follows", "card-a"]));
-    assert_eq!(rig.writes(), [SENT]);
-    assert_eq!(rig.api.writes()[0].json()["follows"], "card-a");
+fn a_replacement_starts_a_line_unless_it_follows_a_card() {
+    for follows in [None, Some("card-a")] {
+        let rig = Rig::new(Then::Nothing);
+        let file = rig.work.join("cards/card-c.md");
+        let mut args = vec![
+            "card",
+            "create",
+            "--lane",
+            "build",
+            "--file",
+            file.to_str().unwrap(),
+            "--replaces",
+            "card-a",
+            "--reason",
+            REASON,
+        ];
+        if let Some(id) = follows {
+            args.extend(["--follows", id]);
+        }
+        printed(&rig.cm(&args));
+        assert_eq!(rig.writes(), [SENT]);
+        assert_eq!(rig.api.writes()[0].json()["follows"].as_str(), follows);
+    }
 }
 
 /// Every named card that can't be replaced is said at once, and nothing is pushed.

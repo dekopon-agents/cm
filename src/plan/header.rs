@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use crate::id::same;
+use crate::id::{Id, same};
 
 /// Why a file's header could not be read.
 #[derive(Debug)]
@@ -32,6 +32,9 @@ impl fmt::Display for Unheaded {
 pub(crate) struct Header {
     pub(crate) name: Option<String>,
     pub(crate) repo: Option<String>,
+    pub(crate) lane: Option<Id>,
+    pub(crate) follows: Option<Id>,
+    pub(crate) replaces: Option<Vec<Id>>,
     #[serde(default)]
     pub(crate) classes: Vec<String>,
 }

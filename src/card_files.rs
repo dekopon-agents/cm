@@ -11,7 +11,7 @@ use crate::plan::Header;
 use crate::run;
 
 pub(crate) struct CardFiles {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     /// What a clone of the repository is made from.
     pub(crate) origin: String,
 }

@@ -12,6 +12,7 @@ mod image;
 mod interrupt;
 mod migration;
 mod named;
+mod register;
 mod step_over;
 mod word;
 

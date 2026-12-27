@@ -193,6 +193,46 @@ after the live board. Add `--all` for every page. With `--json`, `board` holds
 the live board, `ended` the finished rows and `left_out` the number still unread.
 `cm card show --card one` says who archived the card and why.
 
+## Queue cards from main
+
+Land a card as `store/factory/cards/<epoch>/<card>.md` on the planning repository's
+main branch. The writer needs no cm token. Each standing loop pass fetches main through
+the lane table's checkout and looks for new files in that directory. This header puts
+`demo/topic.md` on the build lane.
+
+```toml
++++
+name = "cmrn:demo:card/topic"
+title = "Document the retry limit"
+classes = ["change"]
+repo = "example/tools"
+relies_on = []
+lane = "build"
++++
+```
+
+Omit `lane` when exactly one model lane lists the repository in `repos`. Use
+`lane = "mac"` for a person to take. For another try at earlier work, add
+`follows = "previous"` with the earlier card's local id. The loop reports a line
+refused twice on the board and waits for the owner's answer.
+
+The loop checks the epoch's history with read access and sends only the card id and lane
+with run access. The API reads main and the file itself, two GitHub reads per registration
+plus an App login when needed. It admits a name once, even across restarts and concurrent
+loops. Cancellation leaves the name taken. Use `cm card repin --behind` for later edits.
+`cm board` lists each file that could not be registered and why (`unregistered` in JSON).
+A complete pass replaces that list and retries files still on main.
+
+Let `cm child`, `cm card move` and explicit creates publish their own files. Their commits
+end with `Cm-Registration: explicit` so the loop leaves those files to the command even
+if it stops between push and registration. Retry that command to finish. If publishing a
+replacement separately, put `replaces = ["topic", "other"]` in the header before pushing.
+The loop leaves it for `cm card create --replaces`.
+
+Before the first run, give the API read access to planning main. Review **all** unregistered
+files for the epoch, move drafts out of the directory and record what was removed. There is
+no age cutoff.
+
 ## Moving planned cards
 
 `cm health` lists the open epochs. Run `cm card move` on `main` in the card files'
@@ -228,7 +268,7 @@ cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain
 To join or redo planned cards, write the whole new card and register it in their place:
 
 ```sh
-cm card create --lane build --new-line --file cards/both.md \
+cm card create --lane build --file cards/both.md \
   --replaces topic --replaces other --reason "one change does both"
 ```
 
@@ -243,8 +283,8 @@ It is one write or none, so no agent can claim an old card in between. The new c
 at preflight, even if `cm card check` accepted its draft, and takes the place in line of the
 earliest card it replaces. The old cards keep their files and history, and `cm card show` names
 the other side from either card. Each named card must be waiting, never claimed, with no bug card
-on it, and in the new card's repository. The command needs the plan and read tokens, and one of
-`--follows` and `--new-line` as any create does.
+on it, and in the new card's repository. The command needs the plan and read tokens.
+Use `--follows` or the header's `follows` to join an existing line.
 
 cm reads the named cards before it pushes anything, and stops there if an agent has one. If the
 API refuses, no card changed, but the new file is on origin's main, and cm prints the commit. Run
@@ -1944,24 +1984,23 @@ only the owner gives `must hold`.
 If the push lands and the registration doesn't, cm prints the commit. Run the command again with
 `--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
 a file on main is never edited. `--at` registers any file a commit on origin's main holds,
-its `Importance:` line alone checked.
+checking its line options and `Importance:` too.
 
 ### A card line refused twice
 
 A card line is every version of one piece of work. The API keeps it from what each registration
-says, never from a card's name. On a work lane, `cm card create` and `cm child` take exactly one
-of two options:
-
-- `--follows <card>` if this is another try at that card's work, so its refusals count;
-- `--new-line` if it isn't.
+says, never from a card's name. On a work lane, `cm card create` starts a new line by
+default. For another try, give `--follows <card>` or write `follows = "topic"` in the header
+so that card's refusals count. If both are given they must agree. For `cm child`, give a
+predecessor or say `--new-line` explicitly.
 
 ```sh
-cm card create --lane build --new-line --file cards/topic.md
+cm card create --lane build --file cards/topic.md
 cm card create --lane build --follows topic --file cards/topic-2.md
 ```
 
-With neither, or both, the card is refused before anything is pushed. A card on `disputes` or `mac`
-is no version of a line and takes neither. The card of `cm decide replace` follows the card its
+cm refuses a predecessor together with `--new-line` before pushing. A card on `disputes`
+or `mac` is no version of a line and takes neither. The card of `cm decide replace` follows the card its
 yield is filed on.
 
 `cm card show --card <card> --line` prints the line of any of its cards:
@@ -1978,8 +2017,8 @@ A refusal is a preflight's `fix` or a review that spent the round cap, with its 
 reason. With `--json` it is the API's read. The line of an epoch whose events were pruned is
 unavailable.
 
-Before cm registers a card that follows another, it counts the line's refusals since the newest of
-three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
+Before `cm card create` or `cm child` registers a card that follows another, it counts the
+line's refusals since the newest of three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
 the owner has since answered. Below two it goes on, and prints the owner's answer if the count
 restarts from one. At two it registers and pushes nothing. It prints the line and files a stop
 card, `<line>-stopped`, on `disputes`, its file beside the newest version's, alone on origin's main

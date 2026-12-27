@@ -1101,7 +1101,7 @@ fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
     let pushed = rig.origin_main();
     assert_eq!(
         sh(&rig.work, &["log", "-1", "--format=%B", &pushed]),
-        "Add cards/new.md"
+        "Add cards/new.md\n\nCm-Registration: explicit"
     );
     let at = commit(
         &rig.work,

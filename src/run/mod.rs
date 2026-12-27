@@ -94,6 +94,8 @@ pub struct RunArgs {
     once: bool,
     /// Repeat passes until interrupted.
     /// Use read to send local gauges and ask the API which login may start each job.
+    /// Each pass fetches planning main and uses run to register new card files.
+    /// The API reads the head and file from GitHub. See cm board for files needing attention.
     ///
     /// SIGTERM: starts nothing new, sees running work through, then exits; that can take an
     /// hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work running with
@@ -543,6 +545,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         // `work` can return early.
         if let Ok(events) = &events {
             pass.clear_clones(epoch, events).await;
+            if let Err(error) = pass.register(epoch, events).await {
+                fail("register cards", error);
+            }
         }
         if pass.interrupted().await {
             return Ok(());

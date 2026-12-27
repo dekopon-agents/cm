@@ -228,6 +228,13 @@
           "preflight_rejections": {
             "format": "uint32",
             "type": "integer"
+          },
+          "unregistered": {
+            "description": "The latest registration failures reported by the loop. Omitted when empty.",
+            "items": {
+              "$ref": "#/components/schemas/UnregisteredFile"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -6202,6 +6209,7 @@
             "always_ask": "#/components/schemas/Problem_Plain",
             "archive_live": "#/components/schemas/Problem_Plain",
             "archive_subject": "#/components/schemas/Problem_Plain",
+            "awaiting_planner": "#/components/schemas/Problem_Plain",
             "bad_candidate": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_idea": "#/components/schemas/Problem_Plain",
@@ -6216,6 +6224,7 @@
             "blank": "#/components/schemas/Problem_Plain",
             "cap_would_change": "#/components/schemas/Problem_Plain",
             "card_exists": "#/components/schemas/Problem_Plain",
+            "card_too_large": "#/components/schemas/Problem_Plain",
             "check_judged": "#/components/schemas/Problem_Plain",
             "check_limit": "#/components/schemas/Problem_Plain",
             "child_of_taken": "#/components/schemas/Problem_Plain",
@@ -6229,6 +6238,11 @@
             "epoch_open": "#/components/schemas/Problem_Plain",
             "front_needs_subject": "#/components/schemas/Problem_Plain",
             "gate_submits": "#/components/schemas/Problem_Plain",
+            "github_refused": "#/components/schemas/Problem_Plain",
+            "github_response": "#/components/schemas/Problem_Plain",
+            "github_timeout": "#/components/schemas/Problem_Plain",
+            "github_unavailable": "#/components/schemas/Problem_Plain",
+            "github_unreachable": "#/components/schemas/Problem_Plain",
             "hash_mismatch": "#/components/schemas/Problem_Plain",
             "header_fields": "#/components/schemas/Problem_Plain",
             "header_pinned": "#/components/schemas/Problem_Plain",
@@ -6286,6 +6300,7 @@
             "not_listed": "#/components/schemas/Problem_Plain",
             "not_live": "#/components/schemas/Problem_Plain",
             "not_newer": "#/components/schemas/Problem_Plain",
+            "not_on_main": "#/components/schemas/Problem_Plain",
             "not_planned": "#/components/schemas/Problem_Plain",
             "not_ready": "#/components/schemas/Problem_Plain",
             "not_stopped": "#/components/schemas/Problem_Plain",
@@ -6303,6 +6318,8 @@
             "pauses_lane": "#/components/schemas/Problem_Plain",
             "person_lane": "#/components/schemas/Problem_Plain",
             "pin_changed": "#/components/schemas/Problem_Plain",
+            "planning_key_invalid": "#/components/schemas/Problem_Plain",
+            "planning_login_missing": "#/components/schemas/Problem_Plain",
             "preview_long": "#/components/schemas/Problem_Plain",
             "provider_mismatch": "#/components/schemas/Problem_Plain",
             "relied_on": "#/components/schemas/Problem_Plain",
@@ -6504,6 +6521,16 @@
               "unknown_row",
               "history_unavailable",
               "not_closed",
+              "planning_login_missing",
+              "planning_key_invalid",
+              "github_refused",
+              "github_unavailable",
+              "github_timeout",
+              "github_unreachable",
+              "github_response",
+              "not_on_main",
+              "card_too_large",
+              "awaiting_planner",
               "source_owned",
               "source_unavailable",
               "source_full",
@@ -7834,6 +7861,20 @@
           "code"
         ],
         "title": "RefusedMove",
+        "type": "object"
+      },
+      "RegisterCard": {
+        "additionalProperties": false,
+        "description": "The only input besides the local card name. The API reads the file from main.",
+        "properties": {
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane"
+        ],
+        "title": "RegisterCard",
         "type": "object"
       },
       "Registered": {
@@ -10090,6 +10131,41 @@
         "title": "UnarchiveBody",
         "type": "object"
       },
+      "Unregistered": {
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/UnregisteredFile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "Unregistered",
+        "type": "object"
+      },
+      "UnregisteredFile": {
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "description": "File name within the epoch's card directory, including .md.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "One line explaining why the file could not be registered.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "reason"
+        ],
+        "title": "UnregisteredFile",
+        "type": "object"
+      },
       "Usage": {
         "additionalProperties": false,
         "description": "The tokens the harness reported for the claim.",
@@ -10854,7 +10930,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe file is registered first. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
+        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
         "tags": [
           "Plan"
         ]
@@ -11629,6 +11705,70 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/cards/{card}/register": {
+      "post": {
+        "description": "Send only `{\"lane\":\"build\"}`. The API reads the head and the card at that\ncommit (two GitHub reads and, when needed, one App login). The header's\nlane must agree. Its follows names an earlier local card on the same line.\nLeave awaiting_planner files for supersede_cards and skip card_exists even\nafter a lost reply. Retry GitHub failures on the next pass.",
+        "operationId": "register_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Register a fresh card from the planning repository's main.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/cards/{card}/repin": {
       "post": {
         "operationId": "repin_card",
@@ -11694,7 +11834,7 @@
     },
     "/v1/epochs/{epoch}/cards/{card}/supersede": {
       "post": {
-        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
+        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
         "operationId": "supersede_cards",
         "parameters": [
           {
@@ -13681,6 +13821,60 @@
         "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nA card already visible stays as it was.",
         "tags": [
           "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/unregistered": {
+      "put": {
+        "description": "Send `{\"files\":[{\"file\":\"task.md\",\"reason\":\"no matching lane\"}]}`\nor `{\"files\":[]}` to clear it. Like put_loop, this lasts until restart.",
+        "operationId": "put_unregistered",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Unregistered"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoopKept"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Replace the board's list of files the loop couldn't register.",
+        "tags": [
+          "Run"
         ]
       }
     },

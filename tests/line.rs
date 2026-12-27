@@ -630,17 +630,17 @@ fn says_how_to_answer(stderr: &str, card: &str) {
 }
 
 #[test]
-fn a_card_on_a_work_lane_says_which_card_it_follows_or_that_it_starts_a_line() {
+fn only_a_child_must_choose_a_line_on_a_work_lane() {
     let rig = Rig::new();
     let before = rig.origin_main();
     std::fs::write(rig.work.join("cards/demo/new.md"), card_file("demo", "new")).unwrap();
     let both = ["--follows", "x", "--new-line"];
-    for said in [&[][..], &both] {
-        let create = rig.create_file("cards/demo/new.md", "lane-a", said);
-        for out in [create, rig.child("z", "lane-a", said)] {
-            let stderr = fails(&out, CHOOSE);
-            assert_eq!(stderr.contains("not both"), !said.is_empty(), "{stderr}");
-        }
+    fails(&rig.child("z", "lane-a", &[]), CHOOSE);
+    for out in [
+        rig.create_file("cards/demo/new.md", "lane-a", &both),
+        rig.child("z", "lane-a", &both),
+    ] {
+        fails(&out, "not both");
     }
     for lane in ["disputes", "mac"] {
         for said in [&["--follows", "x"][..], &["--new-line"], &both] {
@@ -650,14 +650,43 @@ fn a_card_on_a_work_lane_says_which_card_it_follows_or_that_it_starts_a_line() {
             }
         }
     }
-    // Refused before anything was read, pushed or sent.
+    // Refused before anything was pushed or sent.
     assert!(rig.api.requests().is_empty());
     assert_eq!(rig.origin_main(), before);
-    for command in [&["card", "create", "--help"][..], &["child", "--help"]] {
-        let help = text(&rig.run(command)).0;
-        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("add --follows <card> if this is another try at that card's work, so its refusals count; or --new-line if it isn't"), "{help}");
-    }
+    let help = text(&rig.run(&["card", "create", "--help"])).0;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("omitting follows starts a new line"),
+        "{help}"
+    );
+    registers(&rig.create_file("cards/demo/new.md", "lane-a", &[]));
+    assert_eq!(rig.created(), ["new on lane-a"]);
+}
+
+#[test]
+fn header_follows_counts_before_a_push_and_must_agree_with_the_flags() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    let path = "cards/demo/next.md";
+    let file =
+        card_file("demo", "next").replacen("+++\n", "+++\nlane = 'lane-a'\nfollows = 'y'\n", 1);
+    std::fs::write(rig.work.join(path), &file).unwrap();
+    let before = rig.origin_main();
+    let stderr = fails(
+        &rig.create_file(path, "lane-b", &["--follows", "x"]),
+        "header lane lane-a",
+    );
+    assert!(stderr.contains("header follows y"), "{stderr}");
+    fails(
+        &rig.create_file(path, "lane-a", &["--new-line"]),
+        "not both",
+    );
+    assert_eq!(rig.origin_main(), before);
+    refused(&rig.create_file(path, "lane-a", &[]));
+    assert!(rig.origin_holds(path).is_none());
+    rig.ship("x-stopped", "go ahead");
+    registers(&rig.create_file(path, "lane-a", &[]));
+    assert!(rig.created().contains(&"next on lane-a after y".to_owned()));
 }
 
 #[test]

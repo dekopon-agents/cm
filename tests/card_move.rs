@@ -202,6 +202,9 @@ fn one_commit_and_request_use_both_pins_and_only_live_edges() {
     let out = rig.run(&api, &["--lane", "green=red", "--to", "sun", "one", "two"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let tip = rig.origin();
+    assert!(
+        sh(&rig.work, &["log", "-1", "--format=%B", &tip]).ends_with("Cm-Registration: explicit")
+    );
     assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), tip);
     assert_eq!(sh(&rig.work, &["rev-parse", "HEAD^"]), rig.second);
     assert_eq!(
