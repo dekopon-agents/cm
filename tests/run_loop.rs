@@ -3145,6 +3145,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
         }
         api.answer(req)
     });
+    // The second pass can outlast the first worker's 503 retries. Keep its claim
+    // pending through selection, then let it finish so the next worker can claim.
+    let pending = api.hold(1, |req| req.path.ends_with("/claims"));
     let runner = if matches!(
         next,
         NextPass::Restarted | NextPass::RestartedWithoutTarget | NextPass::RestartedAfterRelease
@@ -3162,6 +3165,11 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     } else {
         rig.run(&api, "1")
     };
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let starts = calls(&api, "/starts", 2);
+    assert_eq!(claim["launch"], starts[0].json()["launch"]);
+    assert_eq!(claim["card"], first_card);
+    pending.send(()).unwrap();
     let reported = calls(&api, "/asks", 1);
     runner.stop();
     assert_eq!(requests(&api, "/starts").len(), 2);
