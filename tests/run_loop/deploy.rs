@@ -632,7 +632,7 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
         ("v0.123.0", sha(30), sha(20)),
     ] {
         forge.answer(
-            &format!("repos/{REPO}/commits/tags/{tag}"),
+            &format!("repos/{REPO}/commits/refs/tags/{tag}"),
             json!({"sha": at, "parents": [{"sha": parent}]}),
         );
     }

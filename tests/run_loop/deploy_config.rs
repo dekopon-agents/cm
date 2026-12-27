@@ -95,6 +95,42 @@ fn listed(rig: &Rig) -> Value {
 }
 
 #[test]
+fn a_release_with_annotated_tags_is_opened_merged_checked_live_and_deployed() {
+    let rig = Rig::new();
+    let (forge, _, merge, api, _) = carrying(&rig, &[(PINS, None), (POLICY, None)]);
+    let tags = ["v0.122.0", "v0.123.0"];
+    for tag in tags {
+        fs::write(
+            forge.file(&format!("repos/{REPO}/commits/tags/{tag}"), "error"),
+            format!("gh: No commit found for SHA: tags/{tag} (HTTP 422)\n"),
+        )
+        .unwrap();
+    }
+
+    let log = passes(&rig, &api, 5);
+    has(
+        &log,
+        &format!(
+            "{REPO}: deployed v0.123.0 (chart 1.4.1, {}) at {merge}",
+            new()
+        ),
+    );
+    assert_eq!(
+        deploy_writes(&rig),
+        [
+            with_config("open", &sha(40), &["config/z"]),
+            with_config("merge", &sha(41), &["config/z"]),
+        ]
+    );
+    assert_eq!(checks(&api), 1);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    for tag in tags {
+        assert!(calls.contains(&format!("repos/{REPO}/commits/refs/tags/{tag}")));
+    }
+    assert!(!calls.contains("/commits/tags/"));
+}
+
+#[test]
 fn config_in_the_free_files_merges_by_itself_and_a_rollback_reverts_the_merge() {
     let rig = Rig::new();
     let files = [(PINS, None), (POLICY, None)];
