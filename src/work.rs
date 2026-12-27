@@ -8,6 +8,7 @@ pub(crate) mod dry;
 pub(crate) mod ended;
 mod merge;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -795,7 +796,11 @@ impl Launch {
             launch: launch.to_string(),
         };
         let (mut gate, retry) = match mode {
-            Take::ConfiguredWorker { plan, retry } => (plan.start_gate(), Some(retry)),
+            Take::ConfiguredWorker {
+                plan,
+                retry,
+                history,
+            } => (plan.start_gate(&mut history.borrow_mut()), Some(retry)),
             _ => (None, None),
         };
         let mut first = true;
@@ -849,6 +854,7 @@ enum Take<'a> {
     ConfiguredWorker {
         plan: &'a WorkerPlan,
         retry: &'a str,
+        history: &'a RefCell<run::Logins>,
     },
 }
 
@@ -992,7 +998,10 @@ impl ClaimRequest<'_> {
         };
         // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
-        let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
+        let mut gate = self
+            .resume
+            .take()
+            .and_then(|plan| plan.start_gate(&mut run::Logins::default()));
         let (epoch, lane) = (self.epoch, self.lane);
         let reply = self
             .trace
@@ -2018,7 +2027,7 @@ fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> S
     words.join(" ")
 }
 
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -2867,7 +2876,16 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         return dry::run(ctx, &worker, limits).await;
     }
     let launch = Launch::resolve(worker.launch.take())?;
-    match one(ctx, Out::Stdout, &worker, &launch, args.worktree).await? {
+    match one(
+        ctx,
+        Out::Stdout,
+        &worker,
+        &launch,
+        args.worktree,
+        &mut RefCell::default(),
+    )
+    .await?
+    {
         Turn::Unclaimed(taken) => taken.show(ctx, Out::Stdout, &worker.lane, worker.card.as_ref()),
         Turn::Worked { .. } => Ok(()),
     }
@@ -2881,6 +2899,7 @@ async fn one(
     worker: &Worker,
     launch: &Launch,
     worktree: Option<PathBuf>,
+    history: &mut RefCell<run::Logins>,
 ) -> Result<Turn, Halt> {
     // A manual retry can inherit the launch variable. Only the loop passes its
     // resolved kit and setup record alongside the named card and checkout.
@@ -2918,6 +2937,7 @@ async fn one(
         (Some(_), _) => Take::ConfiguredWorker {
             plan: &plan,
             retry: &retry,
+            history,
         },
         (None, true) => Take::LoopWorker(&plan),
         (None, false) => Take::ExplicitWorker(&plan),
@@ -3021,6 +3041,7 @@ async fn one(
         Ask(Option<Id>),
     }
     let mut on_refusal = OnRefusal::Retry;
+    let mut switch = plan.switch();
     loop {
         let trace = Span::new("cm.worker", launch);
         if let Some(kit) = &plan.kit {
@@ -3049,6 +3070,7 @@ async fn one(
             &trace,
             launch,
             harness::Ends::WithResult {
+                switch: switch.take(),
                 cancel: cancellation.as_deref(),
                 lease_until,
                 generation,
@@ -3065,6 +3087,7 @@ async fn one(
         );
         let ran = match ran {
             Ok(mut run) => {
+                plan.started(history.get_mut());
                 if loop_worker && let Some(watch) = &worker.refusal {
                     watch.commands(run.refused, launch, run.attempt_id.as_ref());
                 }
@@ -3073,12 +3096,14 @@ async fn one(
                 // Save that before the run is sent: the loop must not start another worker on
                 // the account while the API is slow to answer.
                 let refusal = if let Some(account) = account.as_deref()
-                    && let Some(message) = run.usage_refusal(account)
+                    && let Some(refusal) = run.account_refusal(account)
                 {
                     if loop_worker && let Some(watch) = &worker.refusal {
-                        watch.refused(run.used_tokens);
+                        watch.refused(&refusal, run.used_tokens);
+                    } else if matches!(refusal, harness::Refusal::SignedOut) {
+                        history.get_mut().worker_signed_out(account);
                     }
-                    (!run.used_tokens).then(|| format!("{account}: {message}"))
+                    (!run.used_tokens).then_some(refusal)
                 } else {
                     None
                 };
@@ -3166,7 +3191,11 @@ async fn one(
                 Outcome::Result(_) => Ok("bug_result"),
             }
         };
-        if matches!(
+        if matches!(refusal, Some(harness::Refusal::SignedOut))
+            && matches!(outcome, Outcome::Missing(_) | Outcome::Invalid(_))
+        {
+            setup::publish(worker.setup_status.as_deref(), &Setup::SignedOut);
+        } else if matches!(
             kind,
             CardKind::Preflight | CardKind::Review | CardKind::Ship
         ) {
@@ -3178,6 +3207,12 @@ async fn one(
             };
             setup::publish(worker.setup_status.as_deref(), &setup);
         }
+        let refusal = refusal
+            .zip(account.as_deref())
+            .map(|(refusal, account)| match refusal {
+                harness::Refusal::Usage(message) => format!("{account}: {message}"),
+                harness::Refusal::SignedOut => format!("{account}: signed out"),
+            });
         let result = trace
             .in_scope(report_worker(
                 (&held, &card),

@@ -329,9 +329,10 @@ impl History {
 
     pub(super) fn refresh(&mut self) {
         self.pending.clear();
-        // A reader has claimed, but only its result can break a blocked streak.
+        // Recompute streaks from the original observations. Even a successful
+        // checkout can be withdrawn by a worker that finds its login dead.
         self.outcomes
-            .retain(|_, (_, outcome)| !matches!(outcome, Outcome::Reading));
+            .retain(|_, (_, outcome)| !matches!(outcome, Outcome::Reading | Outcome::Working));
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
         self.running_ships
@@ -362,6 +363,12 @@ impl History {
                 read_outcome(&setup::path(dir, launch), lane, launch).map(|record| (dir, record))
             });
             if let Some((dir, mut record)) = record {
+                if matches!(record.1, Outcome::Ready)
+                    && !running.is_empty()
+                    && !same(lane, super::SHIP)
+                {
+                    record.1 = Outcome::Working;
+                }
                 if matches!(record.1, Outcome::Reading) {
                     if running.is_empty() {
                         // It exited without reporting a blocked read.
@@ -462,7 +469,14 @@ impl History {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
             (at, Outcome::NotInOrigin { .. }) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
-            (_, Outcome::Reading | Outcome::Ready | Outcome::Blocked { .. }) => None,
+            (
+                _,
+                Outcome::Reading
+                | Outcome::Working
+                | Outcome::SignedOut
+                | Outcome::Ready
+                | Outcome::Blocked { .. },
+            ) => None,
         }
     }
 
@@ -483,10 +497,13 @@ impl History {
             let key = lane.to_ascii_lowercase();
             match outcome {
                 // A commit origin lacks pauses the lane with a fault instead.
-                Outcome::Unclaimed | Outcome::Reading | Outcome::NotInOrigin { .. } => {
+                Outcome::Unclaimed
+                | Outcome::Reading
+                | Outcome::SignedOut
+                | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
-                Outcome::Ready => {
+                Outcome::Working | Outcome::Ready => {
                     streaks.failing.remove(&key);
                 }
                 Outcome::Failed { reason, .. } | Outcome::Blocked { reason } => {
@@ -877,6 +894,35 @@ mod tests {
             lanes.starts(&history, "build", began),
             Starts::Open
         ));
+    }
+
+    #[test]
+    fn signed_out_neither_clears_nor_extends_a_setup_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = history(dir.path());
+        let logs = dir.path();
+        let launch = "first".parse().unwrap();
+        history.confirm("build", &launch, logs, "one");
+        setup::write(
+            &setup::path(logs, &launch),
+            &Outcome::Blocked {
+                reason: "missing subject".into(),
+            },
+        )
+        .unwrap();
+        for seq in 1..=3 {
+            let launch = format!("next-{seq}").parse().unwrap();
+            history.confirm("build", &launch, logs, "two");
+            let log = fs::File::create(log_path(logs, &launch)).unwrap();
+            log.try_lock().unwrap();
+            let path = setup::path(logs, &launch);
+            setup::write(&path, &Outcome::Ready).unwrap();
+            history.refresh();
+            assert!(history.streaks().failing.is_empty());
+            setup::write(&path, &Outcome::SignedOut).unwrap();
+            history.refresh();
+            assert_eq!(history.streaks().failing["build"].count, 1);
+        }
     }
 
     #[test]
