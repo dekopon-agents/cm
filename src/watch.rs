@@ -61,6 +61,11 @@ enum Cause {
         account: String,
         action: String,
     },
+    SetupHold {
+        settings: PathBuf,
+        lane: String,
+        reason: String,
+    },
     GaugeUnread {
         settings: PathBuf,
         account: String,
@@ -179,6 +184,13 @@ impl Local {
                 settings: settings.clone(),
                 action: login.signed_out(),
                 account: account.clone(),
+            });
+        }
+        for (lane, reason) in &status.setup_holds {
+            active.push(Cause::SetupHold {
+                settings: settings.clone(),
+                lane: lane.clone(),
+                reason: reason.clone(),
             });
         }
         for account in &status.unread {

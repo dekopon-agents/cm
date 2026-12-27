@@ -38,6 +38,7 @@ pub(super) fn clone_path(trees: &Path, request: &Value) -> PathBuf {
 pub(super) const ACCEPT: &str = r#"
 set -e
 cat > packet-seen
+echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}'
 printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 "#;
 
@@ -158,6 +159,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
         r#"
 set -e
 cat > packet-seen
+echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}'
 case "$(cat packet-seen)" in
     review|preflight) printf '{"verdict":"accept","findings":[],"blocked":null}' ;;
     bug) printf '{"result":"none"}' ;;
@@ -342,6 +344,7 @@ case "$(cat)" in
             --file "$CHILD_FILE" --at "$CHILD_COMMIT"
         printf '{"result":"replace","reason":"split in two"}' > .cm/result.json ;;
     review)
+        echo '{"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0}}'
         printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json ;;
 esac
 "#,
@@ -460,15 +463,7 @@ fn a_replace_is_reviewed_from_the_lane_tables_checkout_and_a_resume_from_the_car
         default_harnesses(),
         rig.lane_settings("build", "")
     ));
-    tool(
-        &rig.path("bin"),
-        "harness",
-        r#"
-set -e
-cat > packet-seen
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
-"#,
-    );
+    tool(&rig.path("bin"), "harness", ACCEPT);
     // Both review a bug card on a card whose repository is a/x.
     let cases = [
         ("x~bug~1~review~1", "replace", cards_origin, replaced),

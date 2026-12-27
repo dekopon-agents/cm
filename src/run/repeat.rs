@@ -324,6 +324,7 @@ pub(super) async fn run(
         }
         refusals.refresh()?;
         notices.sign_outs(refusals.logins.missing());
+        notices.status.setup_holds = setups.model_holds();
         notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;

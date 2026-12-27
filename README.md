@@ -418,6 +418,14 @@ Preflight, review and ship harnesses must include `blocked` alongside `verdict` 
 set it to a string explaining why. cm then ignores the verdict and findings and
 releases the claim with its usage. This spends neither an attempt nor a round.
 
+For review and preflight, cm also gives the claim back this way if the harness's events
+show no command ran. A nonzero exit counts, including a failed test or a missing file.
+A request to run a command, a refusal or a failure to start it does not count. cm requests
+`--json` for `codex exec` and `--output-format stream-json --verbose` for Claude.
+Wrappers must pass the events through on standard output. The release reason names the
+harness and the kind of error. Check the launch log for the full diagnostic, which can
+include the command and its arguments.
+
 ### One card after another
 
 A machine that wakes by the clock takes what the lane has and goes away again:
@@ -1889,6 +1897,9 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   sign-out wakes separately with `kind=signed_out`, the account and the command
   to run on this host. Only a positive login status clears it. The watch uses
   these reports without checking gauges itself.
+- Three consecutive setup failures on a model lane wake the watch with `kind=setup_hold`,
+  the lane and the latest reason. This includes reviews and preflights where no command ran.
+  Check the harness error in the launch log. The loop retries automatically.
 - A loop's release or deploy that failed, has stood still for two hours, or waits for
   a person to merge its pull request wakes once with `kind=release`, the row, the
   version and the step, error or files.

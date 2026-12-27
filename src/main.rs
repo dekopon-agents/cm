@@ -199,7 +199,9 @@ enum Command {
     /// One worker, start to finish (work token): claim the card into the worktree as `claim
     /// --worktree` does, run the command there with the packet on its standard input, and report
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
-    /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
+    /// would. For review and preflight, the harness must show that a command ran, even if it
+    /// exited with an error. Otherwise cm gives the claim back without spending an attempt.
+    /// A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
     /// before the report, with what stopped it. Only `cm run --loop` starts merge work
     /// in a fresh clone and submits its resolution to the existing pull request.
