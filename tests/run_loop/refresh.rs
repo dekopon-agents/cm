@@ -6,6 +6,9 @@ const OLD: &str = "0.30.0";
 const NEW: &str = "0.31.0";
 const COMMIT: &str = "1111111111111111111111111111111111111111";
 
+/// For loops that wait for another refresh, without testing the pass interval.
+const QUICK: &[(&str, &str)] = &[("CM_TEST_EVERY_MS", "100")];
+
 /// The prefix is `$HOME/brew`. `released` is what the tap's origin has, `formula` what the
 /// last `brew update` brought. Upgrades take one lock and refuse to wait, as Homebrew does.
 const BREW: &str = r#"
@@ -221,6 +224,13 @@ impl Brew {
             .count()
     }
 
+    /// A single loop logs update on entry. Wait for the next pass so stopping it
+    /// doesn't interrupt the refresh and wait out Homebrew's shutdown grace.
+    fn refreshed(&self, api: &StandIn, updates: usize) {
+        until(|| (self.called("update") >= updates).then_some(()));
+        calls(api, "/health", requests(api, "/health").len() + 1);
+    }
+
     /// Starts a worker on `card-2`, once, and says which cm it ran.
     fn next_worker(&self, api: &StandIn) -> String {
         let before = self.lines("workers").len();
@@ -284,7 +294,7 @@ fn two_loops_take_one_upgrade_and_then_stay() {
     }
     fs::copy(brew.rig.path("settings.toml"), brew.rig.path("other.toml")).unwrap();
     let epochs = [("demo", "settings.toml"), ("other", "other.toml")];
-    let runners = epochs.map(|of| brew.start_for(of, &api, &[], &["--refresh-from-brew"]));
+    let runners = epochs.map(|of| brew.start_for(of, &api, QUICK, &["--refresh-from-brew"]));
     let pids = runners.each_ref().map(|r| r.0.as_ref().unwrap().id());
     for pid in pids {
         brew.checked(pid, 0, 2);
@@ -390,6 +400,7 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
         &'static str,
     );
     const UNRECORDED: &str = "unable to record what runs";
+    const MISSING: &str = "missing brew";
     let cases: &[Case] = &[
         (
             "pinned",
@@ -489,9 +500,9 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
             "it could not be recorded as working",
         ),
         (
-            "missing brew",
+            MISSING,
             |brew| fs::remove_file(brew.rig.path("bin/brew")).unwrap(),
-            &[],
+            &[("CM_REFRESH_MS", "0")],
             "brew update --quiet: could not start",
         ),
         (
@@ -526,7 +537,7 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
             },
             // Each refresh waits out both, and the real grace is five seconds.
             &[("CM_BREW_MS", "300"), ("CM_TEST_GRACE_MS", "200")],
-            "brew update --quiet",
+            "brew update --quiet: timed out",
         ),
     ];
     each(
@@ -544,19 +555,29 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
                 }
                 answer(req)
             });
-            let runner = brew.start(&api, env, &["--refresh-from-brew"]);
-            calls(&api, "/health", 4);
+            let runner = brew.start(&api, &[QUICK, env].concat(), &["--refresh-from-brew"]);
+            let refusals = |n: usize| {
+                if matches!(name, UNRECORDED | MISSING) {
+                    // Neither can log a call. Recording is tried every pass, and with
+                    // brew missing we make every pass due so each one tries to start it.
+                    calls(&api, "/health", requests(&api, "/health").len() + n + 1);
+                } else {
+                    brew.refreshed(&api, brew.called("update") + n);
+                }
+            };
+            refusals(3);
             let worker = brew.next_worker(&api);
             assert!(
-                worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
+                worker.starts_with(&format!("{OLD} ")) && worker.contains("/loops/refresh/a/cm"),
                 "{name}: {worker}"
             );
-            calls(&api, "/health", requests(&api, "/health").len() + 2);
+            refusals(2);
             let log = text(&runner.stop()).1;
             assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
             assert!(count(&log, "handing over") <= 1, "{name}: {log}");
             logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
             assert!(brew.lines("loops").is_empty(), "{name}: {log}");
+            assert_eq!(brew.lines("workers"), [worker], "{name}");
             assert_eq!(requests(&api, "/starts").len(), 1, "{name}");
             assert_eq!(requests(&api, "/claims").len(), 1, "{name}");
         },
@@ -574,8 +595,8 @@ if [ -f "$P/free" ]; then rm "$P/free"; else
 fi"#;
     brew.flag("on-update", lock);
     let api = brew.serve(&[]);
-    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-    until(|| (brew.called("update") >= 6).then_some(()));
+    let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
+    brew.refreshed(&api, 6);
     let log = text(&runner.stop()).1;
     assert_eq!(count(&log, "holds its lock"), 1, "{log}");
     assert_eq!(count(&log, "has 0.30.0, which is not newer"), 1, "{log}");
@@ -596,7 +617,7 @@ fn a_client_the_live_api_refuses_is_taken_once_the_api_moves() {
         "/openapi.json" if !flag.exists() => (200, deployed.to_string()),
         _ => stand_in(req),
     });
-    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
     calls(&api, "/openapi.json", 3);
     assert!(brew.lines("loops").is_empty());
     fs::write(&moved, "").unwrap();
@@ -689,15 +710,14 @@ fn a_restart_checks_a_version_the_loop_has_not_run() {
             let fixed = r#"[ -f "$HOME/fixed" ] || {"#;
             brew.release(NEW, &format!("{fixed}\n{first}\n}}"));
             let api = brew.serve(&[]);
-            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-            // The second refresh starts once the first has refused the release.
-            until(|| (brew.called("update") >= 2).then_some(()));
+            let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
+            brew.refreshed(&api, 2);
             let log = text(&runner.stop()).1;
             assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
 
             let updates = brew.called("update");
-            let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-            until(|| (brew.called("update") >= updates + 2).then_some(()));
+            let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
+            brew.refreshed(&api, updates + 2);
             let worker = brew.next_worker(&api);
             assert!(
                 worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
@@ -746,17 +766,18 @@ fn stays_refused(release: &str, why: &str, between: impl FnOnce(&Brew, &StandIn)
         "/health" => named::health("0.2.11"),
         _ => state(req),
     });
-    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
-    // The second refresh starts once the first has refused the release.
-    until(|| (brew.called("update") >= 2).then_some(()));
+    let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
+    brew.refreshed(&api, 2);
     let log = text(&runner.stop()).1;
     logging::has(&log, &["keeping cm 0.30.0 (", why]);
 
     between(&brew, &api);
 
     let before = brew.lines("loops").len();
-    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    let updates = brew.called("update");
+    let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
     let worker = brew.next_worker(&api);
+    brew.refreshed(&api, updates + 1);
     let log = text(&runner.stop()).1;
     assert!(worker.starts_with(OLD), "{worker}: {log}");
     logging::has(&log, &["running cm 0.30.0 ("]);
