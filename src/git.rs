@@ -1001,26 +1001,40 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
 
 /// A regular file's mode and contents, from a tree or commit.
 pub(crate) fn regular(root: &Path, path: &str, tree: &str) -> Result<(String, Vec<u8>), Error> {
-    let missing = || Error::Input(format!("{tree} holds no file {path}"));
+    regular_if_present(root, path, tree)?
+        .ok_or_else(|| Error::Input(format!("{tree} holds no file {path}")))
+}
+
+/// Only an absent entry is optional. Refuse a link even when its target exists.
+pub(crate) fn regular_if_present(
+    root: &Path,
+    path: &str,
+    tree: &str,
+) -> Result<Option<(String, Vec<u8>)>, Error> {
+    let invalid = || Error::Input(format!("{path} at {tree} is not a regular file"));
     let listed = literal(root, &["ls-tree", "-z", "--full-tree", tree, "--", path])?;
     let entries: Vec<&[u8]> = listed
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
         .collect();
     let (mode, id) = match entries.as_slice() {
+        [] => return Ok(None),
         [entry] => match std::str::from_utf8(entry)
             .ok()
             .and_then(|e| e.split_once('\t'))
         {
             Some((meta, name)) if name == path => match meta.split(' ').collect::<Vec<_>>()[..] {
                 [mode @ ("100644" | "100755"), "blob", id] => (mode, id),
-                _ => return Err(missing()),
+                _ => return Err(invalid()),
             },
-            Some(_) | None => return Err(missing()),
+            Some(_) | None => return Err(invalid()),
         },
-        _ => return Err(missing()),
+        _ => return Err(invalid()),
     };
-    Ok((mode.to_owned(), bytes(root, &["cat-file", "blob", id])?))
+    Ok(Some((
+        mode.to_owned(),
+        bytes(root, &["cat-file", "blob", id])?,
+    )))
 }
 
 /// The path of every regular file `commit` holds under `prefix`, a folder's path as
@@ -1612,6 +1626,7 @@ pub(crate) fn edited_tree(
     indexed(&["write-tree"])
 }
 
+/// A commit on `tip` with just the edits above. Neither the checkout's index nor its `main` moves.
 fn commit_files(
     root: &Path,
     tip: &Oid,

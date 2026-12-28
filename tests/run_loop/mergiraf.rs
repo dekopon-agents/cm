@@ -216,27 +216,29 @@ fn rustfmt_formats_only_the_conflicted_rust_in_the_merge() {
     let mut scene = scene(OURS, "fn first() {}\nasync fn added(){work();}\n");
     let work = scene.rig.path("work");
     sh(&work, &["checkout", "-q", BRANCH]);
-    for (name, text) in [
-        (
-            "Cargo.toml",
-            "[package]\nedition.workspace = true\n[workspace.package]\nedition = \"2024\"\n",
-        ),
-        ("rustfmt.toml", "hard_tabs = true\n"),
-        (
-            "rust-toolchain.toml",
-            include_str!("../../rust-toolchain.toml"),
-        ),
-        ("untouched.rs", "fn untouched(){}\n"),
-        ("other.txt", "ours\n"),
-    ] {
-        fs::write(work.join(name), text).unwrap();
-    }
+    fs::write(work.join("other.txt"), "ours\n").unwrap();
     sh(&work, &["add", "--all"]);
-    sh(&work, &["commit", "-qm", "configure formatting"]);
+    sh(&work, &["commit", "-qm", "another conflict"]);
     sh(&work, &["push", "-q", "origin", BRANCH]);
     scene.accepted = sh(&work, &["rev-parse", "HEAD"]);
     sh(&work, &["checkout", "-q", "main"]);
-    scene.main = commit(&work, &[("other.txt", "theirs\n")], "another conflict");
+    scene.main = commit(
+        &work,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nedition.workspace = true\n[workspace.package]\nedition = \"2024\"\n",
+            ),
+            ("rustfmt.toml", "hard_tabs = true\n"),
+            (
+                "rust-toolchain.toml",
+                include_str!("../../rust-toolchain.toml"),
+            ),
+            ("untouched.rs", "fn untouched(){}\n"),
+            ("other.txt", "theirs\n"),
+        ],
+        "configure formatting on main",
+    );
     let bin = scene.rig.path("bin");
     tool(&bin, "mergiraf", &MERGIRAF.replace("*.rs", "*"));
     fs::remove_file(bin.join("rustfmt")).unwrap();
@@ -264,13 +266,65 @@ fn rustfmt_formats_only_the_conflicted_rust_in_the_merge() {
     assert_eq!(sh(&attempt.tree, &["status", "--porcelain"]), "");
 }
 
-/// Keep the test's Git without picking up neighboring tools.
+#[test]
+fn rustfmt_never_follows_configuration_links_or_quotes_manifest_source() {
+    for name in [
+        "Cargo.toml",
+        "rustfmt.toml",
+        "rust-toolchain.toml",
+        "invalid",
+    ] {
+        let mut scene = scene(OURS, THEIRS);
+        let work = scene.rig.path("work");
+        sh(&work, &["checkout", "-q", BRANCH]);
+        let marker = "harmless-marker";
+        let reason = if name == "invalid" {
+            fs::write(work.join("Cargo.toml"), marker).unwrap();
+            "invalid TOML"
+        } else {
+            let outside = scene.rig.path("outside");
+            fs::write(&outside, marker).unwrap();
+            std::os::unix::fs::symlink(outside, work.join(name)).unwrap();
+            name
+        };
+        sh(&work, &["add", "--all"]);
+        sh(&work, &["commit", "-qm", "unusable configuration"]);
+        sh(&work, &["push", "-q", "origin", BRANCH]);
+        scene.accepted = sh(&work, &["rev-parse", "HEAD"]);
+        sh(&work, &["checkout", "-q", "main"]);
+        tool(&scene.rig.path("bin"), "rustfmt", "echo unexpected");
+        let attempt = merge(&scene, 1, "exit 1", &[]);
+        assert_eq!(attempt.revision()["head"], scene.tip());
+        let note = &attempt.notes[0];
+        assert!(!note.contains(marker), "{note}");
+        assert!(
+            note.contains("kept Mergiraf's lib.rs") && note.contains(reason),
+            "{note}"
+        );
+        assert_eq!(
+            sh(
+                &scene.rig.path("origin.git"),
+                &["show", &format!("{BRANCH}:lib.rs")]
+            ),
+            format!("{OURS}fn theirs() {{}}")
+        );
+    }
+}
+
+/// Give the scripts just their tools, even where /usr/bin supplies rustfmt or Mergiraf.
 fn system_path(scene: &Scene) -> String {
     let bin = scene.rig.path("bin");
-    let real = Command::new("which").arg("git").output().unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    tool(&bin, "git", &format!("exec '{}' \"$@\"", real.trim()));
-    format!("{}:/usr/bin:/bin", bin.display())
+    let tools = Command::new("which")
+        .args([
+            "git", "cat", "cp", "cut", "diff", "grep", "touch", "tr", "wc", "sh",
+        ])
+        .output()
+        .unwrap();
+    assert!(tools.status.success());
+    for path in String::from_utf8(tools.stdout).unwrap().lines() {
+        std::os::unix::fs::symlink(path, bin.join(Path::new(path).file_name().unwrap())).unwrap();
+    }
+    bin.display().to_string()
 }
 
 #[test]
@@ -278,7 +332,9 @@ fn rustfmt_leaves_a_formatted_tree_alone_and_falls_back_on_failure() {
     for (formatter, outcome) in [
         (Some("cat"), "rustfmt left lib.rs unchanged"),
         (
-            Some("echo partial; echo 'parse error' >&2; exit 1"),
+            Some(
+                "echo partial; printf 'info: syncing\\nerror: parse error\\n1 | excerpt\\n' >&2; exit 1",
+            ),
             "parse error",
         ),
         (None, "could not start"),
@@ -303,6 +359,7 @@ fn rustfmt_leaves_a_formatted_tree_alone_and_falls_back_on_failure() {
         assert_eq!(tree, sh(&work, &["write-tree"]));
         let note = &attempt.notes[0];
         assert!(note.contains(outcome), "{note}");
+        assert!(!note.contains("excerpt"), "{note}");
         if formatter != Some("cat") {
             assert!(note.contains("kept Mergiraf's lib.rs"), "{note}");
         }

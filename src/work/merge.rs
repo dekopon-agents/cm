@@ -418,13 +418,14 @@ fn formatted(dir: &Path, mut tree: String, alone: &[String]) -> (String, String)
 
 fn rustfmt(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> {
     let (mode, source) = git::regular(dir, path, tree)?;
-    // Let rustup and rustfmt find the checkout's toolchain and rustfmt.toml.
+    let edition = edition(dir, tree, path)?;
+    let settings = settings(dir, tree, path)?;
     let mut command = Spec::new("rustfmt");
     command
-        .current_dir(dir)
+        .current_dir(settings.path())
         .env_remove("RUSTUP_TOOLCHAIN")
         .args(["--emit", "stdout"]);
-    if let Some(edition) = edition(dir, path)? {
+    if let Some(edition) = edition {
         command.arg("--edition").arg(edition);
     }
     let out = command.start(
@@ -436,13 +437,15 @@ fn rustfmt(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> 
         },
     )?;
     if !out.status.success() {
+        // Skip rustup progress and source excerpts. Keep just the diagnostic heading.
+        let stderr = git::stderr(&out);
+        let heading = stderr.lines().find(|line| line.starts_with("error"));
         return Err(Error::Tool {
             command: "rustfmt".to_owned(),
-            why: format!(
-                "{}: {}",
-                out.status,
-                git::stderr(&out).lines().next().unwrap_or_default()
-            ),
+            why: match heading {
+                Some(line) => format!("{}: {line}", out.status),
+                None => out.status.to_string(),
+            },
         });
     }
     if out.stdout == source {
@@ -453,18 +456,51 @@ fn rustfmt(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> 
     git::edited_tree(dir, tree, &[&entry], &[]).map(Some)
 }
 
+/// Let rustup and rustfmt discover the nearest merged settings without following checkout links.
+fn settings(dir: &Path, tree: &str, path: &str) -> Result<tempfile::TempDir, Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let settings = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    for names in [
+        ["rust-toolchain", "rust-toolchain.toml"],
+        [".rustfmt.toml", "rustfmt.toml"],
+    ] {
+        'nearest: for parent in Path::new(path).ancestors().skip(1) {
+            for name in names {
+                let file = parent.join(name);
+                if let Some((_, bytes)) =
+                    git::regular_if_present(dir, &file.to_string_lossy(), tree)?
+                {
+                    std::fs::write(settings.path().join(name), bytes)
+                        .map_err(|e| Error::io(&file, e))?;
+                    break 'nearest;
+                }
+            }
+        }
+    }
+    Ok(settings)
+}
+
 /// stdin has no Cargo edition. Follow an inherited edition up to the workspace.
-fn edition(dir: &Path, path: &str) -> Result<Option<String>, Error> {
+fn edition(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> {
     let mut inherited = false;
     for parent in Path::new(path).ancestors().skip(1) {
-        let manifest = dir.join(parent).join("Cargo.toml");
-        let bytes = match std::fs::read(&manifest) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::io(&manifest, e)),
+        let manifest = parent.join("Cargo.toml");
+        let Some((_, bytes)) = git::regular_if_present(dir, &manifest.to_string_lossy(), tree)?
+        else {
+            continue;
         };
-        let cargo: toml::Table = toml::from_slice(&bytes)
-            .map_err(|e| Error::Input(format!("{}: {e}", manifest.display())))?;
+        // Display includes the offending source line, which does not belong in a claim note.
+        let cargo: toml::Table = toml::from_slice(&bytes).map_err(|e| {
+            Error::Input(format!(
+                "{}: invalid TOML: {}",
+                manifest.display(),
+                e.message()
+            ))
+        })?;
         if !inherited && let Some(package) = cargo.get("package") {
             match package.get("edition") {
                 Some(toml::Value::String(value)) => return Ok(Some(value.clone())),
