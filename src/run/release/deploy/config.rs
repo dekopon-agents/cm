@@ -198,7 +198,7 @@ pub(super) fn collect(
     let was = format!("{}{was}", release.tag_prefix);
     let (from, to) = (source.tagged(&was)?, source.tagged(core)?);
     let mut nodes = BTreeMap::new();
-    let line = match source.line(&from.sha, release, &mut nodes) {
+    let line = match source.line(&from.sha, release, &mut nodes, None) {
         Ok(line) => line,
         Err(Unwalked::Forge(failed)) => return Err(failed.into()),
         Err(why) => {

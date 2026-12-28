@@ -84,6 +84,7 @@ case "$1 $2" in
         esac
     done
     [ -f "$d/graphql-$owner-$name$at$page.json" ] || at=""
+    hold "$d/graphql-$owner-$name$at$page"
     cat "$d/graphql-$owner-$name$at$page.json"
     exit 0 ;;
 "api "*)
@@ -312,12 +313,7 @@ impl Forge {
             "main": {"target": {"history": {
                 "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
                 "nodes": nodes}}}}}});
-        let repo = repo.replace('/', "-");
-        fs::write(
-            self.0.join(format!("graphql-{repo}{page}.json")),
-            body.to_string(),
-        )
-        .unwrap();
+        self.answer(&format!("{}{page}", history_path(repo)), body);
     }
 
     /// The newest release, v0.122.0 and chart-1.4.0, tagged on `main` at `commit`.
@@ -692,6 +688,10 @@ fn runs_path(repo: &str) -> String {
     format!("repos/{repo}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=50")
 }
 
+fn history_path(repo: &str) -> String {
+    format!("graphql-{}", repo.replace('/', "-"))
+}
+
 fn idle_rows(rig: &Rig, count: usize) -> (Forge, Vec<String>) {
     let forge = Forge::new(rig);
     let mut settings = default_harnesses() + &rig.lane_settings("build", "");
@@ -812,6 +812,159 @@ fn independent_reads_overlap_within_four_slots_and_report_in_order() {
 }
 
 #[test]
+fn idle_histories_overlap_and_report_a_failure_in_order() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 5);
+    let first = forge.hold(&history_path(&repos[0]));
+    let runs = forge.hold(&runs_path(&repos[1]));
+    let second = forge.hold(&history_path(&repos[1]));
+    forge.answer(
+        &history_path(&repos[1]),
+        json!({"data":{"repository":{"main":null}}}),
+    );
+
+    // The revert and the merge it cancels straddle the page boundary.
+    let mut revert = line(&[(sha(12), "undo")], &sha(11));
+    revert[0]["message"] = json!(format!("Undo\n\nThis reverts commit {}.", sha(11)));
+    forge.history_for(&repos[2], "", &sha(9), revert, Some("older"));
+    forge.history_for(
+        &repos[2],
+        "-older",
+        &sha(9),
+        line(&merges(10, &["card/one"]), &sha(10)),
+        None,
+    );
+
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    first.entered();
+    runs.release();
+    second.entered();
+    second.release();
+    let file = rig.path("home/gh-calls");
+    let started = until(|| {
+        let calls = fs::read_to_string(&file).unwrap();
+        (calls.lines().count() >= 12).then_some(calls)
+    });
+    assert_eq!(started.lines().count(), 12, "{started}");
+    assert!(!started.contains(&repos[4]), "{started}");
+    assert!(!started.contains("cursor=older"), "{started}");
+    first.release();
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    let lines = release_lines(&log);
+    assert_eq!(lines.len(), repos.len(), "{log}");
+    for (i, repo) in repos.iter().enumerate() {
+        assert!(lines[i].contains(repo), "{log}");
+        if i == 1 {
+            assert!(lines[i].contains("the repository has no main"), "{log}");
+        } else {
+            assert!(
+                lines[i].contains(&format!("0 of 1 card merges since v1.0.{i}")),
+                "{log}"
+            );
+        }
+    }
+    let calls = fs::read_to_string(file).unwrap();
+    assert_eq!(calls.lines().count(), 3 * repos.len() + 1, "{calls}");
+    assert!(calls.contains("cursor=older"), "{calls}");
+}
+
+#[test]
+fn a_new_tag_while_queued_leaves_too_few_merges_to_dispatch() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 2);
+    let repo = &repos[1];
+    let head = sha(11);
+    forge.history_for(
+        repo,
+        "",
+        &sha(9),
+        line(&merges(10, &["card/one"]), &sha(10)),
+        None,
+    );
+    let first = forge.hold(&history_path(&repos[0]));
+    let queued = forge.hold(&history_path(repo));
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    first.entered();
+    queued.entered();
+    // The queued query names the old tag. The new one includes the merge.
+    let tags = format!("repos/{repo}/git/matching-refs/tags/v");
+    forge.answer(
+        &tags,
+        json!([[{"ref":"refs/tags/v1.0.2","object":{"sha":head,"type":"commit"}}]]),
+    );
+    queued.release();
+    first.release();
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    has_line(
+        &log,
+        &format!("{repo}: 0 of 1 card merges since v1.0.2 (source {head})"),
+    );
+    assert!(writes(&rig).is_empty(), "{log}");
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    let reads: Vec<_> = calls
+        .lines()
+        .filter(|call| call.contains("tool-01"))
+        .collect();
+    assert_eq!(reads.len(), 6, "{calls}");
+    for (round, tag) in reads.as_chunks::<3>().0.iter().zip([sha(10), head]) {
+        assert_eq!(round[0], format!("api {}", runs_path(repo)));
+        assert_eq!(round[1], format!("api {tags} --paginate --slurp"));
+        assert!(round[2].contains(&format!("tag={tag}")), "{calls}");
+    }
+}
+
+#[test]
+fn a_hold_and_a_manual_preview_stop_before_history() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 4);
+    let preview = run(801, &format!("1.0.3 preview {}", sha(12)), None, 1);
+    forge.answer(&runs_path(&repos[2]), json!({"workflow_runs":[preview]}));
+
+    // The last release's preview is still listed, but its attempt ended.
+    let preview = run(
+        802,
+        &format!("1.0.3 preview {}", sha(10)),
+        Some("success"),
+        1,
+    );
+    forge.answer(&runs_path(&repos[3]), json!({"workflow_runs":[preview]}));
+    let dir = rig.path("state/cm/demo");
+    create(&dir);
+    let held = json!({"repository":repos[1],"ended":[],"held":{
+        "after":"1.0.1","source":sha(11),"run":800,"card":"review-bump"
+    }});
+    let released = json!({"repository":repos[3],"ended":[
+        {"version":"1.0.3","source":sha(10),"ending":"released"}
+    ]});
+    fs::write(
+        dir.join("release.json"),
+        json!({"releases":{"tool-01":held, "tool-03":released}}).to_string(),
+    )
+    .unwrap();
+    let first = forge.hold(&history_path(&repos[0]));
+    let last = forge.hold(&history_path(&repos[3]));
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    first.entered();
+    last.entered();
+    last.release();
+    first.release();
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    has_line(&log, "no release after 1.0.1");
+    has_line(&log, "waiting for the preview run 801 of 1.0.3");
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    has_line(&log, "0 of 1 card merges since v1.0.3");
+    assert_eq!(calls.matches("api graphql").count(), 2, "{calls}");
+    assert!(!calls.contains("name=tool-01"), "{calls}");
+    assert!(!calls.contains("name=tool-02"), "{calls}");
+}
+
+#[test]
 fn a_preview_started_while_queued_is_not_dispatched_again() {
     manual_dispatch(false);
 }
@@ -876,14 +1029,21 @@ jobs = ["build"]
 
 #[test]
 fn a_signal_during_overlapping_reads_starts_no_release() {
-    for signal in ["TERM", "INT"] {
+    let tags = format!("repos/{OTHER}/git/matching-refs/tags/cm-ci-");
+    let history = history_path(OTHER);
+    for (signal, path) in [
+        ("TERM", &tags),
+        ("INT", &tags),
+        ("TERM", &history),
+        ("INT", &history),
+    ] {
         let (rig, forge, _) = counted(6, &SIX);
         pair(&rig, OTHER, None);
         pair_tags(&forge, OTHER, "0.1.2", "0.4.2", &sha(10));
         forge.history_for(OTHER, "", &sha(9), line(&merges(100, &SIX), &sha(10)), None);
         ci_floor(&forge, OTHER, &sha(106), "minor");
         let first = forge.hold(&runs_path(REPO));
-        let second = forge.hold(&format!("repos/{OTHER}/git/matching-refs/tags/cm-ci-"));
+        let second = forge.hold(path);
         let api = serve(&rig, vec![]);
         let runner = start(&rig, &api);
         first.entered();

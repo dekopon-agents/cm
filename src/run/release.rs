@@ -1247,6 +1247,9 @@ struct Data<T> {
     data: T,
 }
 
+/// One page of main and the first parent of the tag's commit.
+type HistoryRead = Result<(Option<String>, History), Problem>;
+
 #[derive(Deserialize, Serialize)]
 struct MergesData {
     repository: MergesRepository,
@@ -1633,6 +1636,37 @@ impl Gh<'_> {
         })
     }
 
+    fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
+        let (owner, name) = self
+            .repo
+            .split_once('/')
+            .ok_or_else(|| Problem::Repository(self.repo.to_owned()))?;
+        let query = format!("query={MERGES}");
+        let vars = [
+            format!("owner={owner}"),
+            format!("name={name}"),
+            format!("tag={tag}"),
+        ];
+        let mut args = vec!["api", "graphql", "-f", &query];
+        for var in &vars {
+            args.extend(["-f", var.as_str()]);
+        }
+        let after = cursor.map(|c| format!("cursor={c}"));
+        if let Some(after) = &after {
+            args.extend(["-f", after.as_str()]);
+        }
+        let text = forge::call(self.dir, Class::Local, &args)?;
+        let data: Data<MergesData> = forge::read(&text, "the merges into main")?;
+        let repository = data.data.repository;
+        let parent = repository
+            .tag
+            .as_ref()
+            .and_then(Parented::first)
+            .map(str::to_owned);
+        let main = repository.main.ok_or(Problem::NoMain)?;
+        Ok((parent, main.target.history))
+    }
+
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
     /// the line has it and otherwise its parent. A commit counts as a card when it merged a pull
     /// request whose head branch counts for `s`, or ship landed it directly, and no later commit
@@ -1642,39 +1676,10 @@ impl Gh<'_> {
         tag: &str,
         s: &Release,
         known: &mut BTreeMap<String, Node>,
+        first: Option<HistoryRead>,
     ) -> Result<Line, Problem> {
-        let (owner, name) = self
-            .repo
-            .split_once('/')
-            .ok_or_else(|| Problem::Repository(self.repo.to_owned()))?;
         let unreached = || Problem::Unreached(tag.to_owned());
-        let page = |cursor: Option<&str>| -> Result<(Option<String>, History), Problem> {
-            let query = format!("query={MERGES}");
-            let vars = [
-                format!("owner={owner}"),
-                format!("name={name}"),
-                format!("tag={tag}"),
-            ];
-            let mut args = vec!["api", "graphql", "-f", &query];
-            for var in &vars {
-                args.extend(["-f", var.as_str()]);
-            }
-            let after = cursor.map(|c| format!("cursor={c}"));
-            if let Some(after) = &after {
-                args.extend(["-f", after.as_str()]);
-            }
-            let text = forge::call(self.dir, Class::Local, &args)?;
-            let data: Data<MergesData> = forge::read(&text, "the merges into main")?;
-            let repository = data.data.repository;
-            let parent = repository
-                .tag
-                .as_ref()
-                .and_then(Parented::first)
-                .map(str::to_owned);
-            let main = repository.main.ok_or(Problem::NoMain)?;
-            Ok((parent, main.target.history))
-        };
-        let (parent, mut history) = page(None)?;
+        let (parent, mut history) = first.unwrap_or_else(|| self.history(tag, None))?;
         let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
         let mut pages = 1;
         let mut commits = Vec::new();
@@ -1709,7 +1714,7 @@ impl Gh<'_> {
                 } if pages < PAGES => cursor.clone(),
                 _ => return Err(unreached()),
             };
-            (_, history) = page(Some(&cursor))?;
+            (_, history) = self.history(tag, Some(&cursor))?;
             pages += 1;
         }
     }
@@ -2022,13 +2027,34 @@ pub(super) struct Tick {
 struct Initial {
     runs: Vec<Run>,
     core: BTreeMap<Version, Tag>,
+    /// Consumed at the count, so even a failed read leaves the newest tag known.
+    first: Option<HistoryRead>,
+}
+
+impl Initial {
+    /// Only lightweight tags. A preview the loop could adopt can stop the row
+    /// before history, so allow only older previews and the last ended attempt.
+    fn idle_tag(&self, prefix: &str, ended: Option<(Version, String)>) -> Option<&str> {
+        let (&newest, tag) = self.core.last_key_value()?;
+        let mut named = self.runs.iter().filter_map(|run| Named::read(run, prefix));
+        let idle = named.all(|n| {
+            n.kind != Kind::Preview
+                || n.version < newest
+                || ended.as_ref().is_some_and(|(v, source)| n.of(*v, source))
+        });
+        (idle && tag.object.kind == "commit").then_some(&tag.object.sha)
+    }
 }
 
 impl Gh<'_> {
     fn initial(&self, workflow: &str, prefix: &str) -> Result<Initial, Problem> {
         let runs = self.runs(workflow)?;
         let core = self.tags(prefix)?;
-        Ok(Initial { runs, core })
+        Ok(Initial {
+            runs,
+            core,
+            first: None,
+        })
     }
 }
 
@@ -2081,9 +2107,10 @@ impl<'a> Reads<'a> {
                     .any(|(earlier, _)| earlier.uses(&row.repository, self.rows));
                 // Read in-flight attempts at their turn. In particular a queued
                 // list cannot prove a dispatch was missing after its deadline.
-                let in_flight = files.releases.get(&row.name).is_some_and(Kept::in_flight);
-                let task = (!self.queued.is_empty() && !dependent && !in_flight)
-                    .then(|| row.read_ahead(dir));
+                let kept = files.releases.get(&row.name);
+                let task =
+                    (!self.queued.is_empty() && !dependent && !kept.is_some_and(Kept::in_flight))
+                        .then(|| row.read_ahead(dir, kept));
                 self.queued.push_back((row, task));
             }
         }
@@ -2128,7 +2155,16 @@ impl Release {
             })
     }
 
-    fn read_ahead(&self, dir: &Path) -> ReadTask {
+    fn read_ahead(&self, dir: &Path, kept: Option<&Kept>) -> ReadTask {
+        // In-flight rows already wait for their turn. Leave holds, failed
+        // releases and rows with additional reads before counting there too.
+        let last = kept.and_then(|k| k.ended.last());
+        let plain = self.chart_tag_prefix.is_none()
+            && self.deploy.is_none()
+            && self.paths.is_none()
+            && !kept.is_some_and(|k| k.held.is_some())
+            && !last.is_some_and(|e| e.ending == Ending::Failed);
+        let ended = last.map(|e| (e.version, e.source.clone()));
         let dir = dir.to_owned();
         let repo = self.repository.clone();
         let workflow = self.workflow.clone();
@@ -2138,7 +2174,11 @@ impl Release {
                 dir: &dir,
                 repo: &repo,
             };
-            gh.initial(&workflow, &prefix)
+            let mut initial = gh.initial(&workflow, &prefix)?;
+            if plain && let Some(tag) = initial.idle_tag(&prefix, ended) {
+                initial.first = Some(gh.history(tag, None));
+            }
+            Ok(initial)
         })
     }
 }
@@ -2289,7 +2329,7 @@ impl Releaser {
                 return Ok(Step::Stopping);
             }
             let ahead = matches!(evidence, Evidence::Ahead(_));
-            let Initial { runs, core } = match evidence {
+            let Initial { runs, core, first } = match evidence {
                 Evidence::Ahead(result) | Evidence::AtTurn(result) => result?,
                 Evidence::Deferred => gh.initial(&s.workflow, &s.tag_prefix)?,
             };
@@ -2387,7 +2427,7 @@ impl Releaser {
                 store.save()?;
             }
             let tag = gh.peel(&newest_tag.object)?;
-            let line = gh.line(&tag, s, &mut self.known)?;
+            let line = gh.line(&tag, s, &mut self.known, first)?;
             // The commit to release, then with `paths` those above it, where its floor may be.
             let (cards, from) = match &s.paths {
                 Some(paths) => {
