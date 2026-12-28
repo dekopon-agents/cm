@@ -988,6 +988,7 @@ fi"#;
     until(|| (brew.called("update") >= 2).then_some(()));
     runner.stop();
 
+    let before = brew.lines("loops").len();
     let runner = start();
     let last = |version: &str, slot: &str| {
         let loops = brew.lines("loops");
@@ -997,11 +998,24 @@ fi"#;
             && last.args.starts_with(&["--epoch", "demo", "run", "--loop"]))
         .then_some(())
     };
-    until(|| last(OLD, "a"));
+    // The first loop also ended in a. Wait for this launcher and its fallback.
+    until(|| (brew.lines("loops").len() == before + 2).then_some(()));
+    last(OLD, "a").unwrap_or_else(|| panic!("{:?}", brew.lines("loops")));
     fs::remove_file(&refuse).unwrap();
     until(|| last(NEW, "b"));
     let worker = brew.next_worker(&api);
     assert!(worker.starts_with(NEW), "{worker}");
+    // The worker can ask before the loop records its first completed pass.
+    let refresh = brew.rig.path("state/cm/demo/loops/refresh");
+    let working = until(|| {
+        let bytes = fs::read(refresh.join("working.json")).unwrap();
+        let working: Value = serde_json::from_slice(&bytes).unwrap();
+        (working["version"] == NEW).then_some(working)
+    });
+    assert_eq!(
+        working["cm"],
+        json!(refresh.join("b/cm").canonicalize().unwrap())
+    );
     let log = text(&runner.stop()).1;
     logging::has(&log, &["running cm 0.31.0 (", "/demo/loops/refresh/b/cm"]);
     let checks = brew.lines("start-checks");
