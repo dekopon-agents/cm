@@ -163,7 +163,7 @@ pub(crate) fn commit_tree(
 /// How a completed run ended, as far as the landing goes.
 enum Ended {
     Passed,
-    /// The run's checks failed: the landing is reverted.
+    /// The run's checks failed. Only a landing of our own is reverted.
     Red,
     /// Neither passed nor failed, such as a run cancelled by a later push: a person decides.
     Unsettled,
@@ -181,13 +181,8 @@ fn ended(conclusion: &str) -> Ended {
 enum Runs {
     /// Each workflow's line for the receipt.
     Passed(Vec<String>),
-    Pending(Vec<String>),
-    /// The first red run: its workflow, its id and how it ended.
-    Red {
-        workflow: String,
-        run: u64,
-        conclusion: String,
-    },
+    /// The first red run, naming the workflow and commit.
+    Red(String),
 }
 
 pub(super) enum Exposure {
@@ -304,7 +299,7 @@ impl Pass<'_> {
         let tip = git::remote_tip(self.forge.dir, MAIN)?;
         let (landing, workflows) = match self.landed(&tip)? {
             Some(landing) => (landing, workflows),
-            None => match self.put(&pull).await? {
+            None => match self.put(&pull, &workflows, wait).await? {
                 Ok(put) => put,
                 Err(end) => {
                     if matches!(end, End::Fix(_) | End::Conflict(_)) {
@@ -322,34 +317,33 @@ impl Pass<'_> {
             return self.revert(&landing, why).await;
         }
         match self.runs(&landing.landed, &workflows, wait).await? {
-            Runs::Red {
-                workflow,
-                run,
-                conclusion,
-            } => {
-                let why = format!(
-                    "run {run} of {workflow} on {} ended {conclusion}",
-                    landing.landed
-                );
-                self.revert(&landing, why).await
-            }
+            Runs::Red(why) => self.revert(&landing, why).await,
             Runs::Passed(runs) => self.shipped(&landing, &runs).await,
-            Runs::Pending(pending) => Err(Halt::Out(format!(
-                "landed as {}, and the runs of {} on it did not finish in {wait} minutes",
-                landing.landed,
-                pending.join(", ")
-            ))),
         }
     }
 
     /// The reviewed head's changes on main's tip as one commit, noted, then pushed without
     /// force; once more if main moved. With it, the workflows its parent names.
-    async fn put(&mut self, pull: &Pull) -> Result<Result<(Landing, Vec<String>), End>, Halt> {
+    async fn put(
+        &mut self,
+        pull: &Pull,
+        workflows: &[String],
+        wait: u32,
+    ) -> Result<Result<(Landing, Vec<String>), End>, Halt> {
         match pull.state {
             State::Merged => {
-                return Ok(Err(End::Ask(format!(
-                    "the pull request was merged, and this script lands {MAIN} only by a commit of its own",
-                ))));
+                // A maintainer's merge has no landing note and is never ours to revert.
+                let end = self
+                    .patient(|_| self.verified_merge(pull).map_err(super::Failed::Other))
+                    .await?;
+                if let End::Accept(merge) = &end
+                    && let Runs::Red(why) = self.runs(merge, workflows, wait).await?
+                {
+                    return Ok(Err(End::Ask(format!(
+                        "{why}. The maintainer merged this pull request and decides whether to revert it."
+                    ))));
+                }
+                return Ok(Err(end));
             }
             State::Closed => return Ok(Err(End::Fix(CLOSED.to_owned()))),
             State::Open => {}
@@ -481,11 +475,9 @@ impl Pass<'_> {
                 match ended(conclusion) {
                     Ended::Passed => passed.push(format!("{name}: run {id} {conclusion}")),
                     Ended::Red => {
-                        return Ok(Runs::Red {
-                            workflow: name.clone(),
-                            run: id,
-                            conclusion: conclusion.clone(),
-                        });
+                        return Ok(Runs::Red(format!(
+                            "run {id} of {name} on {landed} ended {conclusion}"
+                        )));
                     }
                     Ended::Unsettled => {
                         return Err(Halt::Out(format!(
@@ -498,7 +490,10 @@ impl Pass<'_> {
                 return Ok(Runs::Passed(passed));
             }
             if last {
-                return Ok(Runs::Pending(pending));
+                return Err(Halt::Out(format!(
+                    "landed as {landed}, and the runs of {} on it did not finish in {wait} minutes",
+                    pending.join(", ")
+                )));
             }
             self.wait().await;
         }

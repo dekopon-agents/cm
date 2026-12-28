@@ -1214,3 +1214,362 @@ esac
     runner.stop();
     (rig, result, head, before)
 }
+
+const LAND: &str = "change~land~1";
+const BUG: &str = "change~land~1~bug~1";
+
+/// Let ship write the question, then restart with its bug still on the board.
+fn hand_merge_ask() -> (Rig, Api, String) {
+    let rig = Rig::new();
+    rig.configure(&[("triage", "codex-exec", "model-a", "high")]);
+    configure(&rig, 6);
+    let work = rig.path("work");
+    fs::write(work.join("reviewed"), "yes").unwrap();
+    sh(&work, &["add", "reviewed"]);
+    sh(&work, &["commit", "-qm", "reviewed"]);
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    no_queue(&rig, &head);
+    let mut state = rig.basic(vec![lane("ship", &[LAND], 1, 0)]);
+    state.base = head.clone();
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        p if p.ends_with(CLAIM) => ship_claim(LAND, "gate", "o/r", &state.base),
+        p if p.contains("/cards/") => gate(LAND),
+        p if p.ends_with("/notes") => noted(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "60");
+    let reason = calls(&api, "/asks", 1)[0].json()["reason"].clone();
+    runner.stop();
+    let merge = sh(
+        &work,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "squash"],
+    );
+    sh(&work, &["push", "-q", "origin", &format!("{merge}:main")]);
+    let mut state = rig.basic(vec![lane("triage", &[BUG], 1, 0)]);
+    state.base = head;
+    state.events = vec![
+        json!({"seq":1,"at":rig.now - 2*86400,"actor":"ship","verb":"ask",
+        "event":{"verb":"ask","card":LAND,"generation":1,"reason":reason},
+        "receipt":{"kind":"asked","card":LAND,"bug":BUG},"opened":[BUG]}),
+    ];
+    let mut merged: Value =
+        serde_json::from_slice(&fs::read(rig.path("home/open")).unwrap()).unwrap();
+    let pull = &mut merged["data"]["repository"]["pullRequest"];
+    pull["state"] = json!("MERGED");
+    pull["mergeCommit"] = json!({"oid":merge});
+    fs::write(rig.path("home/merged"), merged.to_string()).unwrap();
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$*" in
+  *"query Pull"*"owner=o "*"name=r "*"number=7"*)
+    echo read >> "$HOME/reads"
+    cat "$HOME/$(cat "$HOME/state")" ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    (rig, state, merge)
+}
+
+fn held_gate(state: &str, bug: &str) -> (u16, String) {
+    let mut b = board(json!([]));
+    b["cards"] = json!([
+        {"lane":"ship","card":LAND,"state":"planned","subject":"change","stale":[],
+            "waits_on":[{"lane":"triage","card":bug}]},
+        {"lane":"triage","card":bug,"subject":LAND,"state":state,"stale":[],"waits_on":[]}
+    ]);
+    (200, b.to_string())
+}
+
+#[test]
+fn the_loop_waits_for_a_hand_merge_then_resumes_once_and_ships() {
+    let (rig, state, merge) = hand_merge_ask();
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let resumed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.split('?').next().unwrap();
+        match path {
+            DEMAND if resumed.get() => {
+                return (
+                    200,
+                    json!({"lanes":[lane("ship", &[LAND], 1, 0)]}).to_string(),
+                );
+            }
+            DEMAND => {
+                pass.set(pass.get() + 1);
+                fs::write(&file, if pass.get() < 3 { "open" } else { "merged" }).unwrap();
+            }
+            BOARD if !resumed.get() => return held_gate("planned", BUG),
+            p if p.ends_with("/triage/claims") => {
+                assert_eq!(pass.get(), 3);
+                let mut reply = claimed(req, req.json()["base"].as_str().unwrap());
+                reply["card_kind"] = json!("bug");
+                return (200, reply.to_string());
+            }
+            p if p.ends_with(&format!("claim-{BUG}/result")) => resumed.set(true),
+            p if p.ends_with(CLAIM) => return ship_claim(LAND, "gate", "o/r", &state.base),
+            p if p.contains("/cards/") => return gate(LAND),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let result = calls(&api, "claim-gate/result", 1)[0].json();
+    let log = text(&runner.stop()).1;
+    assert_eq!(result["verdict"], "accept", "{log}");
+    assert_eq!(result["merge_commit"], merge);
+    assert_eq!(log.matches("o/r#7").count(), 1, "{log}");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/reads"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    assert!(!rig.path("home/gauge-calls").exists(), "{log}");
+    assert_eq!(requests(&api, "/triage/starts").len(), 1);
+    let claims = requests(&api, "/triage/claims");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].json()["card"], BUG);
+    assert_eq!(claims[0].json()["base"], merge);
+    let answers = requests(&api, &format!("claim-{BUG}/result"));
+    assert_eq!(answers.len(), 1);
+    let answer = answers[0].json();
+    assert_eq!(answer["result"], "resume");
+    assert_eq!(answer["revision"]["commit"], merge);
+    assert!(answer["reason"].as_str().unwrap().contains(&merge));
+}
+
+#[test]
+fn a_motorcade_names_the_open_hand_merge_and_releases_the_loop() {
+    let (rig, state, _) = hand_merge_ask();
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => {
+            pass.set(pass.get() + 1);
+            // Bound a broken run and distinguish a failed read from a blocker.
+            if pass.get() > 4 {
+                return named::live(json!([]));
+            }
+            fs::write(
+                &file,
+                if pass.get() == 1 {
+                    "unreadable"
+                } else {
+                    "open"
+                },
+            )
+            .unwrap();
+            held_gate("planned", BUG)
+        }
+        p if p.contains("/cards/") => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", LAND]);
+    let log = text(&runner.finish()).1;
+    assert!(log.contains("cannot check the hand merge"), "{log}");
+    assert!(
+        log.contains(&format!("{BUG} needs the maintainer to merge o/r#7")),
+        "{log}"
+    );
+    assert!(log.contains(&format!("{LAND} waits on {BUG}")), "{log}");
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(requests(&api, "/claims").is_empty(), "{log}");
+}
+
+fn working_bug(until: u64, cut: bool) -> (u16, String) {
+    let mut view = expired_view(&json!("old-2"), until);
+    view["line"] = json!({"lane":"triage","card":BUG,"subject":LAND,"state":"working",
+        "stale":[],"waits_on":[]});
+    view["detail"]["role"] = json!({"kind":"bug","why":"ask"});
+    view["detail"]["standing"]["cut"] = json!(cut);
+    (200, view.to_string())
+}
+
+#[test]
+fn a_restarted_loop_resumes_a_hand_merge_once_after_the_claim_ends() {
+    for cut in [false, true] {
+        let (rig, mut state, merge) = hand_merge_ask();
+        prior_start(&mut state.events, "triage", rig.now - 7200, BUG, 3);
+        fs::write(rig.path("home/state"), "merged").unwrap();
+        let resumed = Cell::new(false);
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            BOARD if !resumed.get() => held_gate("working", BUG),
+            p if p.ends_with(LAND) => gate(LAND),
+            p if p.ends_with(BUG) => working_bug(if cut { 4_000_000_000 } else { 1 }, cut),
+            p if p.ends_with("/triage/claims") => {
+                let mut reply = claimed(req, &state.base);
+                reply["card_kind"] = json!("bug");
+                reply["generation"] = json!(4);
+                (200, reply.to_string())
+            }
+            p if p.ends_with("/result") => {
+                resumed.set(true);
+                state.answer(req)
+            }
+            _ => state.answer(req),
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 3);
+        let log = text(&runner.stop()).1;
+        let results = requests(&api, "/result");
+        assert_eq!(results.len(), 1, "cut={cut}: {log}");
+        assert_eq!(results[0].json()["result"], "resume");
+        assert_eq!(results[0].json()["revision"]["commit"], merge);
+        assert_eq!(requests(&api, "/triage/claims").len(), 1);
+        assert!(!rig.path("home/gauge-calls").exists(), "{log}");
+    }
+}
+
+#[test]
+fn a_hand_merge_claim_lost_to_triage_is_left_to_its_worker() {
+    let (rig, state, _) = hand_merge_ask();
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let taken = Cell::new(false);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        // Even stale demand cannot put a working bug up for a second claim.
+        DEMAND => {
+            pass.set(pass.get() + 1);
+            let name = if pass.get() < 3 {
+                "unreadable"
+            } else {
+                "merged"
+            };
+            fs::write(&file, name).unwrap();
+            (200, state.demand.to_string())
+        }
+        BOARD => held_gate(if taken.get() { "working" } else { "planned" }, BUG),
+        p if p.ends_with(LAND) => gate(LAND),
+        p if p.ends_with(BUG) => working_bug(4_000_000_000, false),
+        p if p.ends_with("/triage/claims") => {
+            taken.set(true);
+            (
+                409,
+                problem("nothing_claimable", "another worker claimed it"),
+            )
+        }
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 4);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        log.matches("cannot check the hand merge").count(),
+        1,
+        "{log}"
+    );
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    assert_eq!(requests(&api, "/triage/claims").len(), 1, "{log}");
+    assert!(
+        !requests(&api, &format!("/cards/{BUG}")).is_empty(),
+        "{log}"
+    );
+    assert!(requests(&api, "/result").is_empty());
+    assert_eq!(
+        fs::read_to_string(rig.path("home/reads")).unwrap(),
+        "read\nread\nread\n"
+    );
+    assert!(!rig.path("home/gauge-calls").exists(), "{log}");
+}
+
+#[test]
+fn a_second_ask_about_the_hand_merges_tree_goes_to_triage() {
+    let (rig, mut state, merge) = hand_merge_ask();
+    let other = "change~land~1~bug~2";
+    state.demand = json!({"lanes":[lane("triage", &[other], 1, 0)]});
+    state.events.push(json!({"seq":2,"at":rig.now,"actor":"ship","verb":"ask",
+        "event":{"verb":"ask","card":LAND,"generation":2,
+            "reason":format!("merged as {merge}, reviewed at {}: its tree is not the reviewed head put on its first parent", state.base)},
+        "receipt":{"kind":"asked","card":LAND,"bug":other},"opened":[other]}));
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        BOARD => held_gate("planned", other),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        p if p.contains("/cards/") => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/triage/claims", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        requests(&api, "/triage/claims")[0].json()["card"],
+        other,
+        "{log}"
+    );
+    assert!(requests(&api, "/result").is_empty());
+    assert!(!rig.path("home/reads").exists());
+}
+
+#[test]
+fn an_open_hand_merge_leaves_the_only_slot_to_the_next_bug() {
+    let (rig, mut state, _) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "open").unwrap();
+    state.demand = json!({"lanes":[lane("triage", &[BUG, "other"], 1, 0)]});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        p if p.ends_with(LAND) => gate(LAND),
+        _ => state.answer(req),
+    });
+    let once = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(
+        once.status.success() && text(&once).0.contains("triage: start 1 for other"),
+        "{:?}",
+        text(&once)
+    );
+    assert!(!rig.path("home/reads").exists());
+    let runner = rig.run(&api, "60");
+    let claims = calls(&api, "/triage/claims", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(claims[0].json()["card"], "other", "{log}");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/reads")).unwrap(),
+        "read\n"
+    );
+    assert!(
+        requests(&api, "/stalls")
+            .iter()
+            .all(|r| r.json()["card"] != BUG)
+    );
+}
+
+#[test]
+fn only_a_closed_hand_merge_can_stall_behind_other_work() {
+    let (rig, mut state, _) = hand_merge_ask();
+    state.demand = json!({"lanes":[lane("triage", &["other", BUG], 1, 0)]});
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        DEMAND => {
+            pass.set(pass.get() + 1);
+            if pass.get() > 2 {
+                return (200, json!({"lanes":[]}).to_string());
+            }
+            let name = if pass.get() == 1 { "open" } else { "closed" };
+            fs::write(&file, name).unwrap();
+            (200, state.demand.to_string())
+        }
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        p if p.ends_with(LAND) => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{log}");
+    assert_eq!(stalls[0].json()["card"], BUG, "{log}");
+    assert!(requests(&api, "/result").is_empty());
+}

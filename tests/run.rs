@@ -2482,6 +2482,15 @@ fn a_fetch_that_fails_once_is_read_again() {
 
 fn a_failed_fetch_is_made_again(what: &str) {
     let w = world();
+    fail_one_fetch(&w, what);
+    let mut c = arms(&w, 0);
+    c[0].1.push(ok(merged(&w.r, &w.merge)));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert!(w.path("fetched-once").exists(), "no fetch failed");
+}
+
+fn fail_one_fetch(w: &World, what: &str) {
     let git = sh(&w.checkout, &["--exec-path"]);
     let flaky = format!(
         "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *{what}*) f=1 ;; esac; done\nif [ -n \"$f\" ] && [ ! -e \"{0}\" ]; then : > \"{0}\"; echo 'fatal: unable to access origin' >&2; exit 128; fi\nexec \"{1}/git\" \"$@\"\n",
@@ -2490,11 +2499,6 @@ fn a_failed_fetch_is_made_again(what: &str) {
     );
     std::fs::create_dir_all(w.path("bin")).unwrap();
     executable(&w.path("bin/git"), &flaky);
-    let mut c = arms(&w, 0);
-    c[0].1.push(ok(merged(&w.r, &w.merge)));
-    let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    assert!(w.path("fetched-once").exists(), "no fetch failed");
 }
 
 #[test]
@@ -4833,6 +4837,77 @@ fn on_main(w: &World, parent: &str, file: &str, text: &str) -> String {
         &["push", "-q", "origin", &format!("{made}:refs/keep/{file}")],
     );
     made
+}
+
+fn hand_merge(text: &str) -> (World, PathBuf, String) {
+    let (w, origin, before) = direct_world();
+    let merge = on_main(&w, &before, "a.txt", text);
+    sh(&origin, &["update-ref", "refs/heads/main", &merge]);
+    (w, origin, merge)
+}
+
+#[test]
+fn a_direct_grant_waits_for_the_runs_on_a_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    let pending = listed(&[(1, "cm API", "in_progress", "")]);
+    let calls = [
+        (READ, vec![ok(merged(&w.r, &merge))]),
+        (RUNS, vec![pending, green()]),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    s.accepted(&merge);
+    s.marks(&[]);
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(
+        w.log("log"),
+        [READ.to_owned(), runs_on(&merge), runs_on(&merge)]
+    );
+}
+
+#[test]
+fn a_direct_grant_retries_a_failed_fetch_on_a_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    fail_one_fetch(&w, "refs/pull/7/head");
+    let calls = [
+        (READ, vec![ok(merged(&w.r, &merge))]),
+        (RUNS, vec![green()]),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    assert!(w.path("fetched-once").exists(), "no fetch failed");
+    s.accepted(&merge);
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ.to_owned(), runs_on(&merge)]);
+}
+
+#[test]
+fn a_direct_grant_asks_about_a_hand_merge_with_a_different_tree() {
+    let (w, origin, merge) = hand_merge("otherwise\n");
+    let read = ok(no_queue(merged(&w.r, &merge)));
+    let s = direct(&w, &[], &[(READ, vec![read])], |_| {});
+    s.asked(&format!(
+        "merged as {merge}, reviewed at {}: its tree is not the reviewed head",
+        w.r
+    ));
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ]);
+}
+
+#[test]
+fn a_direct_grant_never_reverts_a_red_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    let calls = [
+        (READ, vec![ok(no_queue(merged(&w.r, &merge)))]),
+        (
+            RUNS,
+            vec![listed(&[(555, "cm API", "completed", "failure")])],
+        ),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked(&format!("run 555 of cm API on {merge} ended failure"));
+    s.marks(&[]);
+    assert!(s.notes.is_empty());
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ.to_owned(), runs_on(&merge)]);
 }
 
 /// The file on main is all it takes: no settings, and the wait is its default.

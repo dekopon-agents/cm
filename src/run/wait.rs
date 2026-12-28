@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::forge::{Failed, Forge, Pull, State};
 use super::gauge::{Account, Window};
 use super::repeat::lock_file;
 use super::stamp;
@@ -81,6 +82,7 @@ pub(super) struct Notices {
     /// The epoch's state directory, for the lock on the status file.
     dir: PathBuf,
     lanes: BTreeMap<String, Reason>,
+    merges: BTreeMap<String, Result<State, String>>,
     failed: BTreeMap<Read, String>,
     unread: BTreeMap<String, Window>,
     // Only a successful read at or above the limit can end a named run.
@@ -122,6 +124,7 @@ impl Notices {
             unread: BTreeMap::new(),
             spend_limit: None,
             lanes: BTreeMap::new(),
+            merges: BTreeMap::new(),
             failed: BTreeMap::new(),
             adjudication: None,
         })
@@ -263,7 +266,45 @@ impl Notices {
         }
     }
 
+    pub(super) fn hand_merge(
+        &mut self,
+        bug: &str,
+        forge: &Forge<'_>,
+        read: &Result<Pull, Failed>,
+        standing: bool,
+    ) {
+        let state = read.as_ref().map(|pull| pull.state).map_err(one_line);
+        let previous = self.merges.insert(bug.to_ascii_lowercase(), state.clone());
+        if standing && previous.is_none() {
+            tracing::info!(
+                card = bug,
+                "cm run: checking {}#{} for a merge by the maintainer",
+                forge.repo,
+                forge.number
+            );
+        }
+        if previous.as_ref() != Some(&state)
+            && let Err(error) = state
+        {
+            tracing::info!(
+                card = bug,
+                "cm run: cannot check the hand merge, trying again next pass: {error}"
+            );
+        }
+    }
+
+    pub(super) fn closed(&self, bug: &str) -> bool {
+        matches!(
+            self.merges.get(&bug.to_ascii_lowercase()),
+            Some(Ok(State::Closed))
+        )
+    }
+
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
+        self.merges.retain(|bug, _| {
+            rows.iter()
+                .any(|row| row.claimable.iter().any(|card| same(card, bug)))
+        });
         self.lanes.retain(|lane, _| {
             rows.iter()
                 .any(|row| same(&row.lane, lane) && !row.claimable.is_empty())

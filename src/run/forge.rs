@@ -293,6 +293,14 @@ pub struct Pull {
 }
 
 impl Pull {
+    pub(super) fn merge_oid(&self) -> Result<Oid, String> {
+        let commit = self
+            .merge_commit
+            .as_ref()
+            .ok_or_else(|| "the forge names no merge commit".to_owned())?;
+        Oid::parse(&commit.oid)
+    }
+
     /// The viewer's update rule can be empty even when branch protection names checks
     /// the merge queue requires.
     fn protection_checks(&self) -> BTreeSet<String> {
@@ -635,7 +643,7 @@ impl Forge<'_> {
         self.gh(class, &args)
     }
 
-    fn read_pull(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
+    pub(super) fn read_pull(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
         let (owner, name) = self.owner_name();
         let number = self.number.to_string();
         let mut vars = vec![

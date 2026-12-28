@@ -729,6 +729,12 @@ struct PlannedLane<'a, 'c> {
     budget: Budget,
 }
 
+enum Triage {
+    Agent,
+    Blocked(String),
+    Skip,
+}
+
 impl<'p> Pass<'p> {
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
@@ -920,7 +926,11 @@ impl<'p> Pass<'p> {
             &events.entries,
             &faulted,
             demand.received,
-            &in_flight,
+            |lane, card| {
+                in_flight.contains(card)
+                    || (super::waits_for_merge(lane, card, &events.entries)
+                        && !self.notices.closed(card))
+            },
         )
         .await
     }
@@ -990,6 +1000,89 @@ impl<'p> Pass<'p> {
                 .entry(card.to_ascii_lowercase())
                 .or_insert_with(|| reason.clone());
         }
+    }
+
+    async fn hand_merge(
+        &mut self,
+        ctx: &Ctx,
+        epoch: &Id,
+        lane: &str,
+        bug: &str,
+        (events, board): (&types::Events, &[types::CardLine]),
+        budget: &mut Budget,
+    ) -> Triage {
+        let Some((gate, forge)) = super::ship::hand_merge(&events.entries, bug) else {
+            return Triage::Agent;
+        };
+        // The board is newer than demand. A worker can already have taken
+        // the bug, or asked a question of its own.
+        let Some(row) = board
+            .iter()
+            .find(|row| same(&row.card, bug) && same(&row.lane, lane) && row.waits_on.is_empty())
+        else {
+            return Triage::Skip;
+        };
+        if row.state != types::StateWord::Planned
+            && !(row.state == types::StateWord::Working
+                && history::claim_lapsed(epoch, &events.lineage, bug).await)
+        {
+            return Triage::Skip;
+        }
+        // A ship gate can have a custom name. Use the actual dependency.
+        if !board.iter().any(|row| {
+            same(&row.card, gate)
+                && same(&row.lane, SHIP)
+                && row.waits_on.iter().any(|w| same(&w.card, bug))
+        }) {
+            return Triage::Agent;
+        }
+        // Only the first page matters here. Ship reads the tree after resume.
+        let read = forge.read_pull(None);
+        self.notices.hand_merge(bug, &forge, &read, self.standing());
+        let Ok(pull) = read else {
+            return Triage::Skip;
+        };
+        match pull.state {
+            super::forge::State::Closed => return Triage::Agent,
+            super::forge::State::Open => {
+                return Triage::Blocked(format!(
+                    "needs the maintainer to merge {}#{}",
+                    forge.repo, forge.number
+                ));
+            }
+            super::forge::State::Merged => {}
+        }
+        let merge = match pull.merge_oid() {
+            Ok(merge) => merge,
+            Err(why) => {
+                tracing::info!(card = bug, "cm run: waiting for the merge commit: {why}");
+                return Triage::Skip;
+            }
+        };
+        // Finish a confirmed start even if a stop arrives during the claim.
+        let resume = async {
+            let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+            let start = tracing::info_span!("start", lane, card = bug, %launch);
+            let authorize = async || (!self.halted().await).then(tokens::now);
+            if budget.slots() > 0
+                && confirm_start(
+                    epoch,
+                    lane,
+                    &launch,
+                    |at| budget.reserve(at),
+                    authorize,
+                    &start,
+                )
+                .await?
+            {
+                crate::work::resume_merge(ctx, lane, bug, merge, launch).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = resume.await {
+            tracing::info!(card = bug, "cm run: cannot resume ship: {error}");
+        }
+        Triage::Skip
     }
 
     async fn starts<'a>(
@@ -1087,7 +1180,7 @@ impl<'p> Pass<'p> {
                     .resolve_leases(epoch, lane, events, demand.received)
                     .await;
             }
-            let budget = history.budget(&events.entries, lane, demand, limit, self.history);
+            let mut budget = history.budget(&events.entries, lane, demand, limit, self.history);
             if budget.slots() == 0 {
                 if let Some((limit, release)) = budget.hold() {
                     self.notices.ceiling(lane, limit, release);
@@ -1102,6 +1195,27 @@ impl<'p> Pass<'p> {
                     );
                 }
                 continue;
+            }
+            if same(lane, super::TRIAGE) {
+                let mut agents = Vec::new();
+                for bug in cards {
+                    if self.halted().await {
+                        return in_flight;
+                    }
+                    match self
+                        .hand_merge(ctx, epoch, lane, bug, (events, board), &mut budget)
+                        .await
+                    {
+                        Triage::Agent => agents.push(bug),
+                        Triage::Blocked(reason) => {
+                            self.block_cards(lane, std::iter::once(bug), reason)
+                        }
+                        Triage::Skip => {
+                            in_flight.insert(bug);
+                        }
+                    }
+                }
+                cards = agents;
             }
             let ready = if let Some(ship) = ship {
                 Ready::Ship(ship)
