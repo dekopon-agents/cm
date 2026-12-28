@@ -85,6 +85,10 @@ fn on_check(then: &str) -> String {
     format!(r#"case " $* " in *" --check "*) {then} ;; esac"#)
 }
 
+fn record_checks() -> String {
+    on_check(r#"record "$@" >> "$HOME/start-checks""#)
+}
+
 /// The real check of this loop's own command line, with `from` replaced by `to`.
 fn checking(from: &str, to: &str) -> String {
     on_check(&format!(
@@ -288,15 +292,33 @@ impl Brew {
 /// This build under `version`, after `first`.
 fn script(version: &str, first: &str) -> String {
     format!(
-        r#"{first}
+        r#"record() {{ printf '%s\n' "$(printf '%s\t' "{version}" "$$" "$0" "$@")"; }}
+{first}
 if [ "$1" = --version ]; then echo "cm {version} (commit {COMMIT})"; exit; fi
 export CM_RUN_VERSION={version} CM_RUN_FILE="$0"
 case " $* " in
 *" --check "*) ;;
-*" run --loop "*) echo "{version} $$ $0 $*" >> "$HOME/loops" ;;
+*" run --loop "*) record "$@" >> "$HOME/loops" ;;
 esac
 exec "$TEST_CM" "$@""#
     )
+}
+
+struct Launch<'a> {
+    version: &'a str,
+    pid: u32,
+    file: &'a Path,
+    args: Vec<&'a str>,
+}
+
+fn launch(line: &str) -> Launch<'_> {
+    let mut fields = line.split_terminator('\t');
+    Launch {
+        version: fields.next().unwrap(),
+        pid: fields.next().unwrap().parse().unwrap(),
+        file: Path::new(fields.next().unwrap()),
+        args: fields.collect(),
+    }
 }
 
 /// How many cases of a test run at once. Each loop writes its own copy of cm, a debug build of
@@ -355,22 +377,33 @@ fn two_loops_take_one_upgrade_and_then_stay() {
     assert_eq!(loops.len(), 2, "{loops:?}");
     assert_eq!(brew.lines("brew/upgrades"), [NEW]);
     for ((pid, log), (epoch, settings)) in pids.iter().zip(&logs).zip(epochs) {
-        let line = loops
+        let run = loops
             .iter()
-            .find(|line| line.starts_with(&format!("{NEW} {pid} ")))
+            .map(|line| launch(line))
+            .find(|run| run.pid == *pid)
             .unwrap_or_else(|| panic!("{pid} in {loops:?}"));
-        let slot = line.split(' ').nth(2).unwrap();
-        assert!(
-            slot.ends_with(&format!("/{epoch}/loops/refresh/b/cm")),
-            "{slot}"
-        );
-        let key = brew.rig.key.display();
-        assert!(
-            line.ends_with(&format!(
-                "--epoch {epoch} run --loop --every 1 --key {key} --lanes {LANES} \
-                 --settings {settings} --refresh-from-brew"
-            )),
-            "{line}"
+        assert_eq!(run.version, NEW);
+        let slot = brew
+            .rig
+            .path(&format!("state/cm/{epoch}/loops/refresh/b/cm"));
+        assert_eq!(run.file, slot.canonicalize().unwrap());
+        assert_eq!(
+            run.args,
+            [
+                "--epoch",
+                epoch,
+                "run",
+                "--loop",
+                "--every",
+                "1",
+                "--key",
+                brew.rig.key.to_str().unwrap(),
+                "--lanes",
+                LANES,
+                "--settings",
+                settings,
+                "--refresh-from-brew",
+            ]
         );
         // What runs, at the start and at the handoff.
         logging::has(
@@ -769,8 +802,8 @@ fn a_restart_checks_a_version_the_loop_has_not_run() {
             fs::write(brew.rig.path("home/fixed"), "").unwrap();
             until(|| {
                 let loops = brew.lines("loops");
-                let last = loops.last().unwrap();
-                (last.starts_with(NEW) && last.contains("/b/cm ")).then_some(())
+                let last = launch(loops.last().unwrap());
+                (last.version == NEW && last.file.ends_with("b/cm")).then_some(())
             });
             calls(&api, "/health", requests(&api, "/health").len() + 1);
             let log = text(&runner.stop()).1;
@@ -831,7 +864,7 @@ fn stays_refused(release: &str, why: &str, between: impl FnOnce(&Brew, &StandIn)
     // The launcher's process, then the version it went back to.
     let loops = &brew.lines("loops")[before..];
     assert_eq!(loops.len(), 2, "{loops:?}");
-    assert!(loops[1].starts_with(OLD), "{loops:?}");
+    assert_eq!(launch(&loops[1]).version, OLD, "{loops:?}");
 }
 
 #[test]
@@ -949,7 +982,7 @@ if [ "$1" = api ]; then
     echo "epoch = 'other'" > "$XDG_CONFIG_HOME/cm/config.toml"
     if [ -f "$HOME/refuse" ]; then echo "cm: it moved" >&2; exit 1; fi
 fi"#;
-    let checks = on_check(r#"echo "$*" >> "$HOME/start-checks""#);
+    let checks = record_checks();
     brew.release(NEW, &format!("{KNOWS_GONE}\n{edit}\n{checks}"));
     let runner = start();
     until(|| (brew.called("update") >= 2).then_some(()));
@@ -958,9 +991,11 @@ fi"#;
     let runner = start();
     let last = |version: &str, slot: &str| {
         let loops = brew.lines("loops");
-        let of = format!("/demo/loops/refresh/{slot}/cm --epoch demo run --loop ");
-        let last = loops.last().unwrap();
-        (last.starts_with(version) && last.contains(&of)).then_some(())
+        let last = launch(loops.last().unwrap());
+        (last.version == version
+            && last.file.ends_with(format!("demo/loops/refresh/{slot}/cm"))
+            && last.args.starts_with(&["--epoch", "demo", "run", "--loop"]))
+        .then_some(())
     };
     until(|| last(OLD, "a"));
     fs::remove_file(&refuse).unwrap();
@@ -972,7 +1007,12 @@ fi"#;
     let checks = brew.lines("start-checks");
     assert!(!checks.is_empty());
     for check in checks {
-        assert!(check.starts_with("--epoch demo run --loop "), "{check}");
+        assert!(
+            launch(&check)
+                .args
+                .starts_with(&["--epoch", "demo", "run", "--loop"]),
+            "{check}"
+        );
     }
 
     // A release that refuses an argument goes back with the epoch too.
@@ -1006,7 +1046,7 @@ fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
     };
     fs::write(config.join("other"), defaults("other", "other.toml")).unwrap();
     let edit = r#"if [ "$1" = api ]; then cp "$XDG_CONFIG_HOME/cm/other" "$XDG_CONFIG_HOME/cm/config.toml"; fi"#;
-    let checks = on_check(r#"echo "$*" >> "$HOME/start-checks""#);
+    let checks = record_checks();
     brew.release(NEW, &format!("{edit}\n{checks}"));
     let api = brew.serve(&["card-1"]);
     let start = || {
@@ -1027,20 +1067,33 @@ fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
             .process_group(0);
         Runner(Some(command.spawn().unwrap()))
     };
-    let kept = format!(
-        "--epoch demo run --loop --refresh-from-brew --key {} --every 60 --lanes {} --settings {}",
-        rig.key.display(),
-        rig.path(LANES).display(),
-        rig.path("settings.toml").display()
-    );
+    let lanes = rig.path(LANES);
+    let settings = rig.path("settings.toml");
+    let kept = [
+        "--epoch",
+        "demo",
+        "run",
+        "--loop",
+        "--refresh-from-brew",
+        "--key",
+        rig.key.to_str().unwrap(),
+        "--every",
+        "60",
+        "--lanes",
+        lanes.to_str().unwrap(),
+        "--settings",
+        settings.to_str().unwrap(),
+    ];
 
     // One pass of the old version, the handoff at once after it, and one pass of the new.
     let runner = start();
     calls(&api, "/health", 2);
     let log = text(&runner.stop()).1;
     let loops = brew.lines("loops");
-    assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
-    assert_eq!(brew.lines("start-checks"), [format!("{kept} --check")]);
+    assert_eq!(launch(loops.last().unwrap()).args, kept);
+    let checks = brew.lines("start-checks");
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(launch(&checks[0]).args, [&kept[..], &["--check"]].concat());
     assert!(requests(&api, "/starts").is_empty(), "{log}");
 
     // A restart continues as the copy that worked, with the files it was started on.
@@ -1048,7 +1101,7 @@ fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
     calls(&api, "/health", 3);
     runner.stop();
     let loops = brew.lines("loops");
-    assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
+    assert_eq!(launch(loops.last().unwrap()).args, kept);
     assert!(requests(&api, "/starts").is_empty());
 }
 

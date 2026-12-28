@@ -17,7 +17,7 @@ esac
 test -t 0 && test -t 1 && test -t 2 || exit 32
 test -f instructions
 test "$1 $2" = "--remote-control desk"
-printf '%s %s %s\n' "$$" "$CLAUDE_CONFIG_DIR" "$*" >> launches
+printf '%s\n' "$(printf '%s\t' "$$" "$CLAUDE_CONFIG_DIR" "$@")" >> launches
 printf 'private-chat https://claude.ai/code/session_Old\n'
 project=$(pwd -P | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')
 dir="$CLAUDE_CONFIG_DIR/projects/$project"
@@ -219,12 +219,22 @@ fn launches(rig: &Rig) -> Vec<Vec<String>> {
     fs::read_to_string(rig.path("launches"))
         .unwrap()
         .lines()
-        .map(|line| line.split_whitespace().map(str::to_owned).collect())
+        .map(|line| line.split_terminator('\t').map(str::to_owned).collect())
         .collect()
 }
 
 fn arg<'a>(line: &'a [String], key: &str) -> &'a str {
     &line[line.iter().position(|s| s == key).unwrap() + 1]
+}
+
+fn assert_repair(rig: &Rig, log: &str, command: &str) {
+    let blue = rig.path("blue").display().to_string();
+    assert!(
+        log.contains(&format!("CLAUDE_CONFIG_DIR='{blue}' {command}"))
+            || (!blue.contains(' ')
+                && log.contains(&format!("CLAUDE_CONFIG_DIR={blue} {command}"))),
+        "{log}"
+    );
 }
 
 fn kill(pid: &str) {
@@ -358,7 +368,10 @@ fn controls_resume_fresh_switch_and_keep_the_loop_separate() {
     assert_eq!(arg(original, "--model"), "sonnet");
     assert_eq!(arg(original, "--effort"), "high");
     assert_eq!(arg(original, "--permission-mode"), "plan");
-    assert!(arg(original, "--append-system-prompt-file").ends_with("/instructions"));
+    assert_eq!(
+        Path::new(arg(original, "--append-system-prompt-file")),
+        rig.path("instructions")
+    );
     let id = arg(original, "--session-id");
     let noop = control(&rig, &api, &["start", "desk", "--profile", "gold"]);
     assert!(noop.contains("unchanged") && noop.contains(link));
@@ -399,7 +412,7 @@ fn controls_resume_fresh_switch_and_keep_the_loop_separate() {
     let switched = seen(&api, |r| r["state"] == "running" && r["profile"] == "gold");
     assert!(switched["link"].is_null());
     let last = &launches(&rig)[4];
-    assert!(last[1].ends_with("/gold"));
+    assert_eq!(Path::new(&last[1]), rig.path("gold"));
     assert_ne!(
         arg(last, "--session-id"),
         arg(&launches(&rig)[3], "--session-id")
@@ -554,13 +567,14 @@ fn login_and_first_approval_give_local_repairs() {
     let attempts = launches(&rig);
     let id = arg(&attempts[0], "--session-id");
     assert_eq!(arg(&attempts[1], "--session-id"), id);
-    assert!(arg(&attempts[1], "--append-system-prompt-file").ends_with("/instructions"));
+    assert_eq!(
+        Path::new(arg(&attempts[1], "--append-system-prompt-file")),
+        rig.path("instructions")
+    );
     linked(&api, 1);
     let log = text(&runner.stop()).1;
-    assert!(
-        log.contains("/blue claude auth login") && log.contains("/blue claude --remote-control"),
-        "{log}"
-    );
+    assert_repair(&rig, &log, "claude auth login");
+    assert_repair(&rig, &log, "claude --remote-control");
     for req in requests(&api, REPORT) {
         let body = String::from_utf8(req.body).unwrap();
         assert!(!body.contains("CLAUDE_CONFIG_DIR") && !body.contains("private-"));
@@ -812,11 +826,7 @@ fn idle_terminal_prompts_and_disconnects_survive_split_reads() {
     seen(&api, |r| r["state"] == "running" && r["link"].is_null());
     fs::remove_file(rig.path("disconnect")).unwrap();
     linked(&api, 1);
-    assert!(
-        text(&runner.stop())
-            .1
-            .contains("/blue claude --remote-control")
-    );
+    assert_repair(&rig, &text(&runner.stop()).1, "claude --remote-control");
 }
 
 #[test]
@@ -841,7 +851,8 @@ fn chat_prose_cannot_change_status_but_a_confirmed_sign_out_can() {
     let failed = seen(&api, |r| r["login"] == "sign_in_required");
     assert!(failed["link"].is_null());
     let log = text(&runner.stop()).1;
-    assert!(log.contains("/blue claude auth login") && !log.contains("approval_required"));
+    assert_repair(&rig, &log, "claude auth login");
+    assert!(!log.contains("approval_required"), "{log}");
 }
 
 #[test]
