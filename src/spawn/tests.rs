@@ -217,6 +217,11 @@ fn an_exit_just_inside_the_bound_completes() {
 }
 
 #[test]
+fn gauge_deadline_defaults_to_thirty_seconds() {
+    assert_eq!(Class::Gauge.bound(), Duration::from_secs(30));
+}
+
+#[test]
 fn shorter_equal_and_longer_bounds_are_capped() {
     std::thread::scope(|scope| {
         for (given, effective) in [(9, 9), (10, 10), (11, 10)] {
