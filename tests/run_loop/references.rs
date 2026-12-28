@@ -125,6 +125,8 @@ fn a_failed_clone_after_the_claim_is_tried_once_more_without_the_local_copy() {
             First::Absent,
             First::Damaged,
             First::Exits,
+            // cm reads CM_TEST_CLONE_LIMIT_MS only with debug assertions.
+            #[cfg(debug_assertions)]
             First::HitsLimit,
             First::BothExit,
         ] {
