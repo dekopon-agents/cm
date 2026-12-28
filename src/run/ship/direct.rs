@@ -333,7 +333,9 @@ impl Pass<'_> {
         match pull.state {
             State::Merged => {
                 // A maintainer's merge has no landing note and is never ours to revert.
-                let end = self.verified_merge(pull).map_err(Halt::Out)?;
+                let end = self
+                    .patient(|_| self.verified_merge(pull).map_err(super::Failed::Other))
+                    .await?;
                 if let End::Accept(merge) = &end
                     && let Runs::Red(why) = self.runs(merge, workflows, wait).await?
                 {

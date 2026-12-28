@@ -525,9 +525,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
                 setups.as_ref(),
                 &history::Targets::default(),
             );
-            if let Err((_, error)) =
-                stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await
-            {
+            let skip = |lane: &str, card: &str| {
+                in_flight.contains(card) || waits_for_merge(lane, card, events)
+            };
+            if let Err((_, error)) = stalls(ctx, epoch, lanes, events, &faulted, now, skip).await {
                 fail("stalls", error);
             }
         }
@@ -667,6 +668,12 @@ fn pending_cards<'a>(
     in_flight
 }
 
+// Without a forge read (a one-off count, a full lane or a board outage),
+// ship's ask still explains the wait.
+fn waits_for_merge(lane: &str, card: &str, events: &[types::Logged]) -> bool {
+    same(lane, TRIAGE) && ship::hand_merge(events, card).is_some()
+}
+
 /// The one-off count charges every recent start, without reading gauges or leases.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
@@ -687,14 +694,14 @@ fn wanted<'a>(
     let recent = events.iter().position(|row| {
         row.verb == types::VerbWord::Start && demand.received.saturating_sub(row.at) < CLAIM
     });
-    let events = &events[recent.unwrap_or(events.len())..];
-    let pending = demand_pending(lane, events, demand, &stopped);
-    let mut found = history::History::read(events).candidates(
+    let recent = &events[recent.unwrap_or(events.len())..];
+    let pending = demand_pending(lane, recent, demand, &stopped);
+    let mut found = history::History::read(recent).candidates(
         lane,
-        (events, demand),
+        (recent, demand),
         pending,
         &history::Targets::default(),
-        |_| true,
+        |card| !waits_for_merge(&lane.lane, card, events),
         |id| demand.stopped_before_claim(stopped(id)),
     );
     let slots = found.room.min(ceiling.saturating_sub(hour));
@@ -916,7 +923,7 @@ async fn stalls<'a>(
     events: &[types::Logged],
     faulted: &[LaneFault],
     now: u64,
-    in_flight: &BTreeSet<&str>,
+    skip: impl Fn(&str, &str) -> bool,
 ) -> FilingResult {
     let newest = newest_work(events);
     if now.saturating_sub(newest) <= AGE {
@@ -937,10 +944,7 @@ async fn stalls<'a>(
     });
     for lane in worked {
         for card in &lane.claimable {
-            // The board can be down or the lane full. The ask still explains the wait.
-            if in_flight.contains(card.as_str())
-                || (same(&lane.lane, TRIAGE) && ship::hand_merge(events, card).is_some())
-            {
+            if skip(&lane.lane, card) {
                 continue;
             }
             let stall = tracing::info_span!("stall", lane = lane.lane, card);

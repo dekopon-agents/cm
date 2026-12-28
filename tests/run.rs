@@ -2478,6 +2478,15 @@ fn a_fetch_that_fails_once_is_read_again() {
 
 fn a_failed_fetch_is_made_again(what: &str) {
     let w = world();
+    fail_one_fetch(&w, what);
+    let mut c = arms(&w, 0);
+    c[0].1.push(ok(merged(&w.r, &w.merge)));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert!(w.path("fetched-once").exists(), "no fetch failed");
+}
+
+fn fail_one_fetch(w: &World, what: &str) {
     let git = sh(&w.checkout, &["--exec-path"]);
     let flaky = format!(
         "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *{what}*) f=1 ;; esac; done\nif [ -n \"$f\" ] && [ ! -e \"{0}\" ]; then : > \"{0}\"; echo 'fatal: unable to access origin' >&2; exit 128; fi\nexec \"{1}/git\" \"$@\"\n",
@@ -2486,11 +2495,6 @@ fn a_failed_fetch_is_made_again(what: &str) {
     );
     std::fs::create_dir_all(w.path("bin")).unwrap();
     executable(&w.path("bin/git"), &flaky);
-    let mut c = arms(&w, 0);
-    c[0].1.push(ok(merged(&w.r, &w.merge)));
-    let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    assert!(w.path("fetched-once").exists(), "no fetch failed");
 }
 
 #[test]
@@ -4762,6 +4766,21 @@ fn a_direct_grant_waits_for_the_runs_on_a_hand_merge() {
         w.log("log"),
         [READ.to_owned(), runs_on(&merge), runs_on(&merge)]
     );
+}
+
+#[test]
+fn a_direct_grant_retries_a_failed_fetch_on_a_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    fail_one_fetch(&w, "refs/pull/7/head");
+    let calls = [
+        (READ, vec![ok(merged(&w.r, &merge))]),
+        (RUNS, vec![green()]),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    assert!(w.path("fetched-once").exists(), "no fetch failed");
+    s.accepted(&merge);
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ.to_owned(), runs_on(&merge)]);
 }
 
 #[test]

@@ -833,8 +833,9 @@ or weekly ceiling. It waits for running agents, pending starts, lane capacity, h
 temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases, daily copies and archiving. If a ship gate's
 repository has no merge queue and takes no direct commits, the named run asks for a merge by
-hand once the checks pass, as the loop does. SIGTERM drains it as it does a loop, and it logs
-the cards it left unfinished.
+hand once the checks pass. An open pull request waiting for that merge counts as blocked.
+The named run identifies it on exit, and the standing loop watches for the merge. SIGTERM
+drains a named run as it does a loop, and it logs the cards it left unfinished.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
@@ -1008,9 +1009,11 @@ takes direct commits (below). Anywhere else it judges the checks the same way, a
 pass it asks about that card alone, naming the pull request and the reviewed head to merge by
 hand. Other cards go on shipping. The question stays in `cm queue --lane triage`. While it
 is unclaimed, the loop checks the pull request each pass without starting an agent or filing
-a stall. Once the maintainer merges it as a squash or a merge commit, the loop resumes ship
-automatically. Ship checks that the merge's tree is the reviewed head put on its first
-parent. If it differs, ship asks a new question naming the merge commit.
+a stall. `cm run --once` leaves these questions out of its start counts without checking
+the pull request. Closing it without merging sends the question back to triage. Once the
+maintainer merges it as a squash or a merge commit, the loop resumes ship automatically.
+Ship checks that the merge's tree is the reviewed head put on its first parent. If it differs,
+ship asks a new question naming the merge commit.
 
 If the repository takes direct commits and the maintainer has already merged the pull
 request, ship checks the same tree and waits for the named workflows on the merge commit.

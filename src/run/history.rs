@@ -143,7 +143,7 @@ impl History {
                     } else if matches!(&view.detail.standing, StateView::ClaimView(claim)
                         if claim.generation == key.1
                             && start.launch.as_deref().is_some_and(|id| same(id, &claim.launch))
-                            && (claim.cut || claim.lease_until.is_some_and(|end| end <= now)))
+                            && lapsed(claim, now))
                     {
                         self.outcomes.insert(key, Outcome::Wasted);
                     }
@@ -346,6 +346,27 @@ pub(super) struct Candidates<'a> {
     pub(super) in_flight: Vec<&'a str>,
     /// A pending start could be any of the lane's cards.
     pub(super) unknown_target: bool,
+}
+
+fn lapsed(claim: &types::StateViewClaimView, now: u64) -> bool {
+    claim.cut || claim.lease_until.is_some_and(|end| end <= now)
+}
+
+/// A restart between claim and report can leave a claimable bug working.
+/// Check the lease again because demand can predate another worker's claim.
+pub(super) async fn claim_lapsed(epoch: &Id, lineage: &str, card: &str) -> bool {
+    match standing(epoch, card).await {
+        Ok(view) => {
+            view.lineage == lineage
+                && view.line.waits_on.is_empty()
+                && matches!(&view.detail.standing, StateView::ClaimView(claim)
+                    if lapsed(claim, crate::tokens::now()))
+        }
+        Err(error) => {
+            tracing::info!("cm run: cannot check the lease of {card}: {error}");
+            false
+        }
+    }
 }
 
 pub(super) async fn standing(epoch: &Id, card: &str) -> Result<types::CardView, Error> {

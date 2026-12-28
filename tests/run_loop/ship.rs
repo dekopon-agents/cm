@@ -1346,27 +1346,109 @@ fn the_loop_waits_for_a_hand_merge_then_resumes_once_and_ships() {
 }
 
 #[test]
+fn a_motorcade_names_the_open_hand_merge_and_releases_the_loop() {
+    let (rig, state, _) = hand_merge_ask();
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => {
+            pass.set(pass.get() + 1);
+            // Bound a broken run and distinguish a failed read from a blocker.
+            if pass.get() > 4 {
+                return named::live(json!([]));
+            }
+            fs::write(
+                &file,
+                if pass.get() == 1 {
+                    "unreadable"
+                } else {
+                    "open"
+                },
+            )
+            .unwrap();
+            held_gate("planned", BUG)
+        }
+        p if p.contains("/cards/") => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", LAND]);
+    let log = text(&runner.finish()).1;
+    assert!(log.contains("cannot check the hand merge"), "{log}");
+    assert!(
+        log.contains(&format!("{BUG} needs the maintainer to merge o/r#7")),
+        "{log}"
+    );
+    assert!(log.contains(&format!("{LAND} waits on {BUG}")), "{log}");
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(requests(&api, "/claims").is_empty(), "{log}");
+}
+
+fn working_bug(until: u64, cut: bool) -> (u16, String) {
+    let mut view = expired_view(&json!("old-2"), until);
+    view["line"] = json!({"lane":"triage","card":BUG,"subject":LAND,"state":"working",
+        "stale":[],"waits_on":[]});
+    view["detail"]["role"] = json!({"kind":"bug","why":"ask"});
+    view["detail"]["standing"]["cut"] = json!(cut);
+    (200, view.to_string())
+}
+
+#[test]
+fn a_restarted_loop_resumes_a_hand_merge_once_after_the_claim_ends() {
+    for cut in [false, true] {
+        let (rig, mut state, merge) = hand_merge_ask();
+        prior_start(&mut state.events, "triage", rig.now - 7200, BUG, 3);
+        fs::write(rig.path("home/state"), "merged").unwrap();
+        let resumed = Cell::new(false);
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            BOARD if !resumed.get() => held_gate("working", BUG),
+            p if p.ends_with(LAND) => gate(LAND),
+            p if p.ends_with(BUG) => working_bug(if cut { 4_000_000_000 } else { 1 }, cut),
+            p if p.ends_with("/triage/claims") => {
+                let mut reply = claimed(req, &state.base);
+                reply["card_kind"] = json!("bug");
+                reply["generation"] = json!(4);
+                (200, reply.to_string())
+            }
+            p if p.ends_with("/result") => {
+                resumed.set(true);
+                state.answer(req)
+            }
+            _ => state.answer(req),
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 3);
+        let log = text(&runner.stop()).1;
+        let results = requests(&api, "/result");
+        assert_eq!(results.len(), 1, "cut={cut}: {log}");
+        assert_eq!(results[0].json()["result"], "resume");
+        assert_eq!(results[0].json()["revision"]["commit"], merge);
+        assert_eq!(requests(&api, "/triage/claims").len(), 1);
+        assert!(!rig.path("home/gauge-calls").exists(), "{log}");
+    }
+}
+
+#[test]
 fn a_hand_merge_claim_lost_to_triage_is_left_to_its_worker() {
     let (rig, state, _) = hand_merge_ask();
     let file = rig.path("home/state");
-    let retry = Cell::new(false);
+    let pass = Cell::new(0);
     let taken = Cell::new(false);
     let api = StandIn::start(move |req, _| match req.path.as_str() {
         // Even stale demand cannot put a working bug up for a second claim.
         DEMAND => {
-            fs::write(
-                &file,
-                if retry.replace(true) {
-                    "merged"
-                } else {
-                    "unreadable"
-                },
-            )
-            .unwrap();
+            pass.set(pass.get() + 1);
+            let name = if pass.get() < 3 {
+                "unreadable"
+            } else {
+                "merged"
+            };
+            fs::write(&file, name).unwrap();
             (200, state.demand.to_string())
         }
         BOARD => held_gate(if taken.get() { "working" } else { "planned" }, BUG),
-        p if p.contains("/cards/") => gate(LAND),
+        p if p.ends_with(LAND) => gate(LAND),
+        p if p.ends_with(BUG) => working_bug(4_000_000_000, false),
         p if p.ends_with("/triage/claims") => {
             taken.set(true);
             (
@@ -1377,15 +1459,23 @@ fn a_hand_merge_claim_lost_to_triage_is_left_to_its_worker() {
         _ => state.answer(req),
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/health", 3);
+    calls(&api, "/health", 4);
     let log = text(&runner.stop()).1;
-    assert!(log.contains("cannot check the hand merge"), "{log}");
+    assert_eq!(
+        log.matches("cannot check the hand merge").count(),
+        1,
+        "{log}"
+    );
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
     assert_eq!(requests(&api, "/triage/claims").len(), 1, "{log}");
+    assert!(
+        !requests(&api, &format!("/cards/{BUG}")).is_empty(),
+        "{log}"
+    );
     assert!(requests(&api, "/result").is_empty());
     assert_eq!(
         fs::read_to_string(rig.path("home/reads")).unwrap(),
-        "read\nread\n"
+        "read\nread\nread\n"
     );
     assert!(!rig.path("home/gauge-calls").exists(), "{log}");
 }
@@ -1415,4 +1505,71 @@ fn a_second_ask_about_the_hand_merges_tree_goes_to_triage() {
     );
     assert!(requests(&api, "/result").is_empty());
     assert!(!rig.path("home/reads").exists());
+}
+
+#[test]
+fn an_open_hand_merge_leaves_the_only_slot_to_the_next_bug() {
+    let (rig, mut state, _) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "open").unwrap();
+    state.demand = json!({"lanes":[lane("triage", &[BUG, "other"], 1, 0)]});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        p if p.ends_with(LAND) => gate(LAND),
+        _ => state.answer(req),
+    });
+    let once = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(
+        once.status.success() && text(&once).0.contains("triage: start 1 for other"),
+        "{:?}",
+        text(&once)
+    );
+    assert!(!rig.path("home/reads").exists());
+    let runner = rig.run(&api, "60");
+    let claims = calls(&api, "/triage/claims", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(claims[0].json()["card"], "other", "{log}");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/reads")).unwrap(),
+        "read\n"
+    );
+    assert!(
+        requests(&api, "/stalls")
+            .iter()
+            .all(|r| r.json()["card"] != BUG)
+    );
+}
+
+#[test]
+fn only_a_closed_hand_merge_can_stall_behind_other_work() {
+    let (rig, mut state, _) = hand_merge_ask();
+    state.demand = json!({"lanes":[lane("triage", &["other", BUG], 1, 0)]});
+    let file = rig.path("home/state");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        DEMAND => {
+            pass.set(pass.get() + 1);
+            if pass.get() > 2 {
+                return (200, json!({"lanes":[]}).to_string());
+            }
+            let name = if pass.get() == 1 { "open" } else { "closed" };
+            fs::write(&file, name).unwrap();
+            (200, state.demand.to_string())
+        }
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        p if p.ends_with(LAND) => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{log}");
+    assert_eq!(stalls[0].json()["card"], BUG, "{log}");
+    assert!(requests(&api, "/result").is_empty());
 }
