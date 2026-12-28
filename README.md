@@ -1012,9 +1012,10 @@ its first parent. It asks about any other merge, and asks again if nothing is me
 
 When a lane's first stage is a check, the ship lane judges that too, before any review reads
 the change. It reads the required checks at the submitted head and gives `accept` once all
-have passed, or `fix` naming the ones that failed again after the one re-run. A pull request
-that conflicts with its base before its checks have passed is a `fix` as well, since its checks
-can't run. Checks that haven't all reported after two hours are a question. GitHub allows no
+have passed, or `fix` naming the ones that failed again after the one re-run. If the pull request
+conflicts with its base before the checks pass, the check reports `conflict`. The merge costs
+no review round and the reviewers read the merged head.
+Checks that haven't all reported after two hours are a question. GitHub allows no
 branch rules in a private repository on its free plan, so nothing is required there: the check
 judges every check the head has reported, and accepts a head that reported none. A check puts
 nothing in the merge queue and merges nothing. It holds one of the ship lane's slots while CI
@@ -1026,10 +1027,15 @@ other jobs. When it fails, or finds no runner itself, ship inspects the jobs beh
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job. A `fix` for a failed summary names the jobs behind it that failed, five at
 most: `CI result (docs, test)`.
-When the queue drops a pull request because a required check failed, timed out or was
-cancelled, and it doesn't conflict with its base, ship puts the same reviewed head in once
-more, and the card's note names the checks and where they ran. If a check fails after that,
-ship ends in a conflict that names it. Any other second drop asks, naming both.
+
+When the queue drops a pull request for a failed required check, ship reads the failed
+steps of the whole Actions run, including jobs behind a summary. If Cargo says
+`could not compile`, ship reports `conflict` at once, naming the check and the first error.
+For other failures, unreadable logs, timeouts and cancellations, ship puts the reviewed
+head in once more if it still merges cleanly. The card's note names the checks and where
+they ran. If a check fails after that, ship ends in a conflict that names it. Any other
+second drop asks, naming both.
+
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -1247,21 +1253,21 @@ refuses the commit as an object it does not hold (Git's `not our ref`), the read
 claim back once and the next pass pauses the lane with a fault naming the commit and the
 origin. Any other failed fetch is an ordinary setup failure, retried with backoff.
 
-Only `cm run --loop` starts merge work. When a ship gate reports
-`conflict`, the builder on `merge` checks out the accepted head from origin in a fresh clone.
-It can resume at a later branch tip if the first commit after the accepted head on the
+Only `cm run --loop` starts merge work. When a check or ship gate reports `conflict`,
+the builder on `merge` checks out the head that gate judged from origin in a fresh clone.
+It can resume at a later branch tip if the first commit after that head on the
 first-parent line merges main into it. The builder submits to the existing pull request
 only if the branch still points to its starting tip. Merge clones never supply or
 inherit work from other attempts.
 
-When ship's reason is `conflicts with the base`, `cm` first tries the merge itself, with
+When the finding is `conflicts with the base`, `cm` first tries the merge itself, with
 [Mergiraf](https://mergiraf.org) as Git's merge driver for that one command. No Git settings
 change. If no conflict is left, it pushes the merge, waits for the pull request's required
 checks for up to two hours, and submits it once they pass. No agent starts. If a conflict is
 left, or a check fails or doesn't finish, the lane's agent starts in the same claim, from the
-accepted head, and reads what was tried and why it wasn't enough. `cm` never forces a push: when
-its own merge is already on the branch, it submits the agent's with one commit on top that ties
-the two together, with the agent's files.
+head the gate judged, and reads what was tried and why it wasn't enough. `cm` never forces a
+push. If its own merge is already on the branch, it submits the agent's with one commit on
+top that ties the two together, with the agent's files.
 
 The loop's log and `cm card show` say which it was, with the Mergiraf version and the files Git
 alone leaves in conflict:

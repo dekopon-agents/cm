@@ -200,8 +200,8 @@ fn a_repository_with_no_required_checks_is_accepted_at_once() {
 
 /// GitHub starts no run for a pull request that conflicts, so there is nothing to wait for.
 #[test]
-fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
-    let why = "conflicts with the base, so its checks can't run";
+fn a_conflict_goes_to_merge_unless_the_checks_have_passed() {
+    let why = "conflicts with the base";
     for checks in [
         refused(1, "no checks reported on the 'card' branch"),
         check("FAILURE", "fail", 9),
@@ -211,7 +211,7 @@ fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
             (READ, vec![ok(conflicting(protected(&w.r)))]),
             (CHECKS, vec![checks]),
         ];
-        check_card(&w, &[], &c).finding("fix", why);
+        check_card(&w, &[], &c).finding("conflict", why);
         assert_eq!(w.count(CHECKS), 1);
     }
 
@@ -230,7 +230,7 @@ fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
         (READ, reads),
         (CHECKS, vec![check("IN_PROGRESS", "pending", 9)]),
     ];
-    check_card(&w, &[], &c).finding("fix", why);
+    check_card(&w, &[], &c).finding("conflict", why);
 }
 
 #[test]
