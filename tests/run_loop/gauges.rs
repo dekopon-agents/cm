@@ -189,6 +189,31 @@ fi
     assert!(hold_lines(&log, "codex").is_empty(), "{log}");
 }
 
+// Leave time to observe the live process group. Release builds ignore both overrides.
+const GAUGE_SECONDS: u64 = if cfg!(debug_assertions) { 2 } else { 30 };
+const PROVIDER_SECONDS: u64 = GAUGE_SECONDS + 8;
+
+fn short_gauge_command(rig: &Rig, api: &StandIn) -> Command {
+    let mut cmd = rig.cmd(api);
+    cmd.env("CM_TEST_SHORT_GAUGE", "1")
+        .env("CM_TEST_GRACE_MS", "200");
+    cmd
+}
+
+fn assert_stopped_before_natural_exit(began: Instant, pids: &[u32]) {
+    for pid in pids {
+        until(|| {
+            let status = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = text(&status).0;
+            (!status.status.success() || state.trim().starts_with('Z')).then_some(())
+        });
+    }
+    assert!(began.elapsed() < Duration::from_secs(PROVIDER_SECONDS));
+}
+
 #[test]
 fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
     let rig = Rig::new();
@@ -203,7 +228,7 @@ fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
         exit 7
     fi
     echo 'waiting on provider' >&2
-    sleep 38 &
+    sleep {PROVIDER_SECONDS} &
     child=$!
     printf '%s %s\n' "$$" "$child" > "$HOME/gauge-pids"
     wait "$child"
@@ -217,13 +242,16 @@ fi
     let (done, waited) = mpsc::channel();
     let first_pass = Cell::new(true);
     let api = two_passes_with_demand(api, move |req| {
+        if req.path.ends_with("/starts") {
+            assert!(!first_pass.get(), "started before gauge recovery");
+        }
         if req.path == "/health" && first_pass.replace(false) {
             fs::write(&recovered, b"").unwrap();
             done.send(Instant::now()).unwrap();
         }
     });
     let began = Instant::now();
-    let runner = rig.run(&api, "1");
+    let runner = rig.run_with(short_gauge_command(&rig, &api), "1");
     let pids = until(|| {
         let text = fs::read_to_string(rig.path("home/gauge-pids")).ok()?;
         let (group, child) = text.trim_end().split_once(' ')?;
@@ -236,28 +264,20 @@ fi
     assert!(pgid.status.success());
     assert_eq!(text(&pgid).0.trim(), pids.0.to_string());
     let time = waited.recv_timeout(Duration::from_secs(40)).unwrap();
-    assert!(time.duration_since(began) >= Duration::from_secs(30));
-    for pid in [pids.0, pids.1] {
-        until(|| {
-            let status = Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            let state = text(&status).0;
-            (!status.status.success() || state.trim().starts_with('Z')).then_some(())
-        });
-    }
-    // The provider would have finished after 38s if left alone.
-    assert!(began.elapsed() < Duration::from_secs(38));
+    assert!(time.duration_since(began) >= Duration::from_secs(GAUGE_SECONDS));
+    assert_stopped_before_natural_exit(began, &[pids.0, pids.1]);
     calls(&api, "/asks", 1);
     let stderr = text(&runner.stop()).1;
     assert_eq!(owner_notes(&stderr).len(), 1, "{stderr}");
-    assert!(
-        stderr.contains("30-second deadline")
-            && stderr.contains("waiting on provider")
-            && stderr.contains("gauge reads again"),
-        "{stderr}"
+    logging::has(
+        &stderr,
+        &[
+            "owner note:",
+            &format!("codexbar passed its {GAUGE_SECONDS}-second deadline"),
+            "waiting on provider",
+        ],
     );
+    assert!(stderr.contains("gauge reads again"), "{stderr}");
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS; 3]);
     assert_eq!(start_lanes(&api), ["build"]);
 }
@@ -594,30 +614,39 @@ fn inconclusive_and_timed_out_status_keep_the_unread_note_without_login_output()
     tool(
         &rig.path("bin"),
         "claude",
-        r#"
+        &format!(
+            r#"
 echo 'private-status-output' >&2
-if mkdir "$HOME/first-status" 2>/dev/null; then
-    echo '{"loggedIn":false}'
-    exec sleep 60
+if [ ! -f "$HOME/status-calls" ]; then
+    echo "$$" > "$HOME/status-calls"
+    echo '{{"loggedIn":false}}'
+    exec sleep {PROVIDER_SECONDS}
 fi
-echo '{"loggedIn":"false"}'
-"#,
+echo "$*" >> "$HOME/status-calls"
+echo '{{"loggedIn":"false"}}'
+"#
+        ),
     );
     let (done, waited) = mpsc::channel();
     let state = rig.basic(vec![lane_demand("review", 1)]);
+    let probes = rig.path("home/status-calls");
     let api = two_passes_with_demand(state, move |req| {
         if req.path == "/health" {
-            done.send(()).unwrap();
+            done.send(fs::read_to_string(&probes).unwrap()).unwrap();
         }
     });
     let began = Instant::now();
-    let mut cmd = rig.cmd(&api);
+    let mut cmd = short_gauge_command(&rig, &api);
     cmd.env("RUST_LOG", "cm=debug");
     let runner = rig.run_with(cmd, "1");
-    waited.recv_timeout(Duration::from_secs(45)).unwrap();
-    assert!(began.elapsed() >= Duration::from_secs(30));
-    waited.recv_timeout(WAIT).unwrap();
-    let log = text(&runner.stop()).1;
+    let first = waited.recv_timeout(Duration::from_secs(45)).unwrap();
+    assert!(began.elapsed() >= Duration::from_secs(GAUGE_SECONDS));
+    assert_stopped_before_natural_exit(began, &[first.trim().parse().unwrap()]);
+    assert_eq!(
+        waited.recv_timeout(WAIT).unwrap(),
+        format!("{first}auth status\n")
+    );
+    let (stdout, log) = text(&runner.stop());
     assert_eq!(owner_notes(&log).len(), 1, "{log}");
     assert!(
         owner_notes(&log)[0].contains("failed to read the claude:one weekly gauge twice"),
@@ -625,8 +654,16 @@ echo '{"loggedIn":"false"}'
     );
     assert_eq!(rig.gauge_calls().len(), 4);
     assert!(start_lanes(&api).is_empty());
-    for unwanted in ["private-status-output", "signed out", "claude auth login"] {
-        assert!(!log.contains(unwanted), "{log}");
+    for unwanted in [
+        "private-status-output",
+        "loggedIn",
+        "signed out",
+        "claude auth login",
+    ] {
+        assert!(
+            !stdout.contains(unwanted) && !log.contains(unwanted),
+            "{stdout}\n{log}"
+        );
     }
 }
 
