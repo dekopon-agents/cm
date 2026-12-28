@@ -2418,6 +2418,52 @@ fn bug_report(
     })
 }
 
+/// A hand merge supplies both the reason to resume ship and the revision
+/// for the bug result. Take and report under one launch, without a checkout.
+pub(crate) async fn resume_merge(
+    ctx: &Ctx,
+    lane: &str,
+    bug: &str,
+    merge: Oid,
+    launch: Id,
+) -> Result<(), Error> {
+    let mut request = ClaimRequest {
+        epoch: ctx.epoch()?,
+        lane: &linked(lane, "get_demand")?,
+        launch: &launch,
+        card: Some(&linked(bug, "get_demand")?),
+        plan: None,
+        trace: telemetry::Claim::new(None),
+        resume: None,
+        status: None,
+        marker: None,
+    };
+    let Some(types::ClaimReply::Claimed(claimed)) =
+        request.send(Some(merge.to_string()), None).await?
+    else {
+        // Another worker may have claimed it since the pull request read.
+        return Ok(());
+    };
+    let held = request.held(&claimed);
+    // A named claim can return a descendant. Never resume one on this evidence.
+    let report = if same(bug, &claimed.card) && claimed.card_kind == CardKind::Bug {
+        let reason = format!(
+            "The maintainer merged the pull request as {merge}. Ship can now check its tree."
+        );
+        let resume = Decision {
+            word: types::RemedyWord::Resume,
+            reason: Reason::given(Flag::Reason, Some(reason))?,
+        };
+        Report::result(bug_report(Some(resume), merge.to_string(), None))
+    } else {
+        Report::setup_release(
+            format!("The merge answers only {bug}, not {}.", claimed.card),
+            None,
+        )
+    };
+    ctx.answer(&bare(&held, Signer::Lane, &report, Some(&claimed.card)).await?)
+}
+
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     let decision = match args.result {
         Some(word) => Some(Decision {

@@ -4739,6 +4739,62 @@ fn on_main(w: &World, parent: &str, file: &str, text: &str) -> String {
     made
 }
 
+fn hand_merge(text: &str) -> (World, PathBuf, String) {
+    let (w, origin, before) = direct_world();
+    let merge = on_main(&w, &before, "a.txt", text);
+    sh(&origin, &["update-ref", "refs/heads/main", &merge]);
+    (w, origin, merge)
+}
+
+#[test]
+fn a_direct_grant_waits_for_the_runs_on_a_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    let pending = listed(&[(1, "cm API", "in_progress", "")]);
+    let calls = [
+        (READ, vec![ok(merged(&w.r, &merge))]),
+        (RUNS, vec![pending, green()]),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    s.accepted(&merge);
+    s.marks(&[]);
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(
+        w.log("log"),
+        [READ.to_owned(), runs_on(&merge), runs_on(&merge)]
+    );
+}
+
+#[test]
+fn a_direct_grant_asks_about_a_hand_merge_with_a_different_tree() {
+    let (w, origin, merge) = hand_merge("otherwise\n");
+    let read = ok(no_queue(merged(&w.r, &merge)));
+    let s = direct(&w, &[], &[(READ, vec![read])], |_| {});
+    s.asked(&format!(
+        "merged as {merge}, reviewed at {}: its tree is not the reviewed head",
+        w.r
+    ));
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ]);
+}
+
+#[test]
+fn a_direct_grant_never_reverts_a_red_hand_merge() {
+    let (w, origin, merge) = hand_merge("a, reviewed\n");
+    let calls = [
+        (READ, vec![ok(no_queue(merged(&w.r, &merge)))]),
+        (
+            RUNS,
+            vec![listed(&[(555, "cm API", "completed", "failure")])],
+        ),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked(&format!("run 555 of cm API on {merge} ended failure"));
+    s.marks(&[]);
+    assert!(s.notes.is_empty());
+    assert_eq!(main_of(&origin), merge);
+    assert_eq!(w.log("log"), [READ.to_owned(), runs_on(&merge)]);
+}
+
 /// The file on main is all it takes: no settings, and the wait is its default.
 #[test]
 fn a_direct_landing_whose_runs_pass_ships_one_commit_on_main() {

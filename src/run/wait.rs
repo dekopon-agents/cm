@@ -81,6 +81,7 @@ pub(super) struct Notices {
     /// The epoch's state directory, for the lock on the status file.
     dir: PathBuf,
     lanes: BTreeMap<String, Reason>,
+    merges: BTreeSet<String>,
     failed: BTreeMap<Read, String>,
     unread: BTreeMap<String, Window>,
     // Only a successful read at or above the limit can end a named run.
@@ -122,6 +123,7 @@ impl Notices {
             unread: BTreeMap::new(),
             spend_limit: None,
             lanes: BTreeMap::new(),
+            merges: BTreeSet::new(),
             failed: BTreeMap::new(),
             adjudication: None,
         })
@@ -263,7 +265,22 @@ impl Notices {
         }
     }
 
+    pub(super) fn hand_merge(&mut self, bug: &str, forge: &super::forge::Forge<'_>) {
+        if self.merges.insert(bug.to_ascii_lowercase()) {
+            tracing::info!(
+                card = bug,
+                "cm run: checking {}#{} for a merge by the maintainer",
+                forge.repo,
+                forge.number
+            );
+        }
+    }
+
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
+        self.merges.retain(|bug| {
+            rows.iter()
+                .any(|row| row.claimable.iter().any(|card| same(card, bug)))
+        });
         self.lanes.retain(|lane, _| {
             rows.iter()
                 .any(|row| same(&row.lane, lane) && !row.claimable.is_empty())

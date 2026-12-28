@@ -91,6 +91,50 @@ fn broken(checks: &[Ended]) -> End {
     End::Conflict(format!("{BROKEN}{}", names.join(", ")))
 }
 
+const BY_HAND: &str =
+    " is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch ";
+
+fn no_queue() -> String {
+    format!(" has no merge queue, and main has no {DIRECT_GRANT} to land without one")
+}
+
+/// Match the ask that opened this particular bug. A second question on the
+/// same gate (for example, about a different tree) belongs to triage.
+pub(super) fn hand_merge<'a>(
+    events: &'a [types::Logged],
+    bug: &str,
+) -> Option<(&'a str, Forge<'static>)> {
+    let (gate, reason) = events
+        .iter()
+        .rev()
+        .find_map(|row| match (&row.event, &row.receipt) {
+            (Some(types::EventView::AskView(ask)), Some(types::Receipt::Asked(receipt)))
+                if crate::id::same(&receipt.bug, bug)
+                    && crate::id::same(&ask.card, &receipt.card) =>
+            {
+                Some((ask.card.as_str(), ask.reason.as_str()))
+            }
+            _ => None,
+        })?;
+    let (pull, rest) = reason.split_once(" at ")?;
+    let (repo, number) = pull.split_once('#')?;
+    let (head, base) = rest.split_once(BY_HAND)?;
+    if !crate::adjudicate::why::repository_name(repo)
+        || Oid::parse(head).is_err()
+        || !base.ends_with(&no_queue())
+    {
+        return None;
+    }
+    Some((
+        gate,
+        Forge {
+            dir: Path::new("."),
+            repo: repo.to_owned(),
+            number: number.parse().ok()?,
+        },
+    ))
+}
+
 /// The gate the claim judges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gate {
@@ -1314,8 +1358,12 @@ impl<'a> Pass<'a> {
     /// The ask for a head that is ready where this script has no way to land it.
     fn by_hand(&self, pull: &Pull) -> End {
         End::Ask(format!(
-            "{}#{} at {} is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch {} has no merge queue, and main has no {DIRECT_GRANT} to land without one",
-            self.forge.repo, self.forge.number, self.reviewed, pull.base_ref_name
+            "{}#{} at {}{BY_HAND}{}{}",
+            self.forge.repo,
+            self.forge.number,
+            self.reviewed,
+            pull.base_ref_name,
+            no_queue()
         ))
     }
 
@@ -1346,24 +1394,35 @@ impl<'a> Pass<'a> {
             .map_err(|why| format!("the dequeue of entry {entry} failed: {why}")))
     }
 
-    /// Step 7: the merge is accepted only when an open arming note names `R`, its first
-    /// parent is on the base branch, and its tree is `R` put on that parent. A base with no
-    /// queue needs no arming note: a person merges there. A Git command that fails is a merge
-    /// that cannot be read yet, not one that differs.
+    /// Step 7: a queue merge also needs our open arming note for the reviewed head.
     fn accept(&self, pull: &Pull) -> Result<End, String> {
-        let merge = pull.merge_commit.as_ref().map(|c| c.oid.as_str());
-        let ask = |why: &str| {
-            End::Ask(format!(
-                "merged as {}, reviewed at {}: {why}",
-                merge.unwrap_or("no merge commit"),
-                self.reviewed
-            ))
-        };
         if pull.is_merge_queue_enabled && self.queue().arming().is_none() {
-            return Ok(ask("no arming note of this script names the reviewed head"));
+            return Ok(self.merge_ask(
+                pull,
+                "no arming note of this script names the reviewed head",
+            ));
         }
-        let Some(merge) = merge.map(Oid::parse).and_then(Result::ok) else {
-            return Ok(ask("the forge names no merge commit"));
+        self.verified_merge(pull)
+    }
+
+    fn merge_ask(&self, pull: &Pull, why: &str) -> End {
+        let merge = pull
+            .merge_commit
+            .as_ref()
+            .map_or("no merge commit", |c| c.oid.as_str());
+        End::Ask(format!(
+            "merged as {merge}, reviewed at {}: {why}",
+            self.reviewed
+        ))
+    }
+
+    /// The first parent must be on the base branch and the tree must be R put on
+    /// that parent. A failed Git command leaves the comparison undecided.
+    fn verified_merge(&self, pull: &Pull) -> Result<End, String> {
+        let ask = |why: &str| self.merge_ask(pull, why);
+        let merge = match pull.merge_oid() {
+            Ok(merge) => merge,
+            Err(why) => return Ok(ask(&why)),
         };
         let (dir, read) = (self.forge.dir, |e: Error| e.to_string());
         let base = git::remote_tip(dir, &pull.base_ref_name).map_err(read)?;

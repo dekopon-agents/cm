@@ -52,6 +52,7 @@ use ship::End;
 
 /// The one script lane 0.1.0 has. It judges ship gates and check gates.
 pub(crate) const SHIP: &str = "ship";
+const TRIAGE: &str = "triage";
 
 /// The gate before any review: the script's word on the required checks.
 pub(crate) const CHECK: &str = "check";
@@ -936,7 +937,10 @@ async fn stalls<'a>(
     });
     for lane in worked {
         for card in &lane.claimable {
-            if in_flight.contains(card.as_str()) {
+            // The board can be down or the lane full. The ask still explains the wait.
+            if in_flight.contains(card.as_str())
+                || (same(&lane.lane, TRIAGE) && ship::hand_merge(events, card).is_some())
+            {
                 continue;
             }
             let stall = tracing::info_span!("stall", lane = lane.lane, card);

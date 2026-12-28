@@ -977,6 +977,87 @@ impl<'p> Pass<'p> {
         }
     }
 
+    /// True when this pass should leave the bug off the agent list.
+    async fn hand_merge(
+        &mut self,
+        ctx: &Ctx,
+        lane: &str,
+        bug: &str,
+        events: &[types::Logged],
+        board: &[types::CardLine],
+        budget: &mut Budget,
+    ) -> bool {
+        let Some((gate, forge)) = super::ship::hand_merge(events, bug) else {
+            return false;
+        };
+        // The board is newer than demand. A worker can already have taken
+        // the bug, or asked a question of its own.
+        if !board.iter().any(|row| {
+            same(&row.card, bug)
+                && same(&row.lane, lane)
+                && row.state == types::StateWord::Planned
+                && row.waits_on.is_empty()
+        }) {
+            return true;
+        }
+        // A ship gate can have a custom name. Use the actual dependency.
+        if !board.iter().any(|row| {
+            same(&row.card, gate)
+                && same(&row.lane, SHIP)
+                && row.waits_on.iter().any(|w| same(&w.card, bug))
+        }) {
+            return false;
+        }
+        self.notices.hand_merge(bug, &forge);
+        // Only the first page matters here. Ship reads the tree after resume.
+        let pull = match forge.read_pull(None) {
+            Ok(pull) => pull,
+            Err(error) => {
+                tracing::info!(
+                    card = bug,
+                    "cm run: cannot check the hand merge, trying again next pass: {error}"
+                );
+                return true;
+            }
+        };
+        match pull.state {
+            super::forge::State::Closed => return false,
+            super::forge::State::Open => return true,
+            super::forge::State::Merged => {}
+        }
+        let merge = match pull.merge_oid() {
+            Ok(merge) => merge,
+            Err(why) => {
+                tracing::info!(card = bug, "cm run: waiting for the merge commit: {why}");
+                return true;
+            }
+        };
+        // Finish a confirmed start even if a stop arrives during the claim.
+        let resume = async {
+            let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+            let start = tracing::info_span!("start", lane, card = bug, %launch);
+            let authorize = async || (!self.halted().await).then(tokens::now);
+            if budget.slots() > 0
+                && confirm_start(
+                    ctx.epoch()?,
+                    lane,
+                    &launch,
+                    |at| budget.reserve(at),
+                    authorize,
+                    &start,
+                )
+                .await?
+            {
+                crate::work::resume_merge(ctx, lane, bug, merge, launch).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = resume.await {
+            tracing::info!(card = bug, "cm run: cannot resume ship: {error}");
+        }
+        true
+    }
+
     async fn starts<'a>(
         &mut self,
         ctx: &Ctx,
@@ -1072,7 +1153,7 @@ impl<'p> Pass<'p> {
                     .resolve_leases(epoch, lane, events, demand.received)
                     .await;
             }
-            let budget = history.budget(&events.entries, lane, demand, limit, self.history);
+            let mut budget = history.budget(&events.entries, lane, demand, limit, self.history);
             if budget.slots() == 0 {
                 if let Some((limit, release)) = budget.hold() {
                     self.notices.ceiling(lane, limit, release);
@@ -1087,6 +1168,20 @@ impl<'p> Pass<'p> {
                     );
                 }
                 continue;
+            }
+            if same(lane, super::TRIAGE) {
+                for &bug in &cards {
+                    if self.halted().await {
+                        return in_flight;
+                    }
+                    if self
+                        .hand_merge(ctx, lane, bug, &events.entries, board, &mut budget)
+                        .await
+                    {
+                        in_flight.insert(bug);
+                    }
+                }
+                cards.retain(|card| !in_flight.contains(card));
             }
             let ready = if let Some(ship) = ship {
                 Ready::Ship(ship)
