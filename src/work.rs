@@ -1732,17 +1732,8 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
     let mut adopts: Vec<Adopt> = Vec::new();
     for adopt in given {
         let bad = |why: &str| Error::Input(format!("--adopt {adopt}: {why}"));
-        let form = "<kind>/<id>=<path>";
-        let (name, path) = adopt.split_once('=').ok_or_else(|| bad(form))?;
-        if path.is_empty() {
-            return Err(bad(form));
-        }
-        let (kind, id) = name.split_once('/').ok_or_else(|| bad(form))?;
-        let kind: RecipeKind = kind
-            .parse()
-            .map_err(|_| bad("the kind is template, rule or skill"))?;
-        let id: Id = id.parse().map_err(|why: String| bad(&why))?;
-        let same = |a: &Adopt| a.kind == kind && a.id.as_str().eq_ignore_ascii_case(id.as_str());
+        let (kind, id, path) = crate::lanes::recipe_file(adopt).map_err(|why| bad(&why))?;
+        let same = |a: &Adopt| a.kind == kind && a.id == id;
         if adopts.iter().any(same) {
             return Err(bad("that name is adopted twice"));
         }

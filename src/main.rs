@@ -384,11 +384,19 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     /// the card it is filed on and of the cards their histories name (its gates among them): its text, standing
     /// and history, every verdict's findings and every submission's revision. The last plain
     /// line is the SHA-256 of the text above it, which `decide` and `escalate` are given.
+    #[command(
+        after_help = "Example: cm packet --card fix-index --generation 2 --with rule/review=review.md"
+    )]
     Packet {
         #[arg(long)]
         card: Id,
         #[arg(long)]
         generation: Option<u64>,
+        /// With --generation, replace a rule, skill or template with the text of FILE.
+        /// Repeat for different names. The API rebuilds the packet in one read-only
+        /// request (1 MiB total). --json includes the ordered parts when available.
+        #[arg(long, requires = "generation", value_name = "KIND/ID=FILE")]
+        with: Vec<String>,
         #[arg(long, requires_all = ["claim", "generation"])]
         lane: Option<Id>,
         #[arg(long, requires = "lane")]
@@ -1258,9 +1266,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Packet {
             card,
             generation: Some(generation),
+            with,
             lane,
             claim,
-        } => plan::packet(&ctx, &card, generation, lane.zip(claim)).await,
+        } => plan::packet(&ctx, &card, generation, lane.zip(claim), &with).await,
         Command::Packet {
             card,
             generation: None,
