@@ -423,28 +423,32 @@ fn ambiguous_slack_faults_never_repeat_a_send() {
     }
 }
 
+fn check_read_auth_rate_limit(step: &str, expected_link: &str) {
+    let first = case(step, "", 5);
+    let next = case(FIRST, "", 20).replace("sample", "next");
+    let run = play("read_429", &(first + &next), 1);
+    assert!(run.out.starts_with("fail sample:"), "{}", run.out);
+    assert!(
+        run.out.contains("auth.test") && run.out.contains("429"),
+        "{}",
+        run.out
+    );
+    assert!(run.out.contains(expected_link), "{}", run.out);
+    assert!(run.out.ends_with("pass next\n"));
+    assert_eq!(
+        run.calls("chat.postMessage").len() + run.calls("files.completeUploadExternal").len(),
+        2
+    );
+}
+
 #[test]
-fn read_auth_rate_limits_fail_only_the_current_case() {
-    for step in [FIRST, FILE] {
-        let first = case(step, "", 5);
-        let next = case(FIRST, "", 20).replace("sample", "next");
-        let run = play("read_429", &(first + &next), 1);
-        assert!(
-            run.out.contains("auth.test") && run.out.contains("429"),
-            "{}",
-            run.out
-        );
-        assert!(run.out.contains(if step == FILE {
-            "thread link unavailable"
-        } else {
-            LINK
-        }));
-        assert!(run.out.ends_with("pass next\n"));
-        assert_eq!(
-            run.calls("chat.postMessage").len() + run.calls("files.completeUploadExternal").len(),
-            2
-        );
-    }
+fn read_auth_rate_limit_after_text_fails_only_the_current_case() {
+    check_read_auth_rate_limit(FIRST, LINK);
+}
+
+#[test]
+fn read_auth_rate_limit_after_file_fails_only_the_current_case() {
+    check_read_auth_rate_limit(FILE, "thread link unavailable");
 }
 
 #[test]
