@@ -115,10 +115,18 @@ pub(super) fn state(word: impl std::fmt::Display, archived: bool) -> String {
 }
 
 pub(super) async fn ended(epoch: &Id, all: bool) -> Result<types::Ended, Error> {
+    read_ended(&with(epoch, "read")?, epoch, all).await
+}
+
+pub(super) async fn read_ended(
+    read: &api::Client,
+    epoch: &Id,
+    all: bool,
+) -> Result<types::Ended, Error> {
     let mut cards: Vec<types::EndedCard> = Vec::new();
     loop {
         let after = cards.last().map(|c| c.card.as_str());
-        let page = call!(with(epoch, "read")?, get_ended, epoch.as_str(), after)?;
+        let page = call!(read, get_ended, epoch.as_str(), after)?;
         let left_out = page.left_out;
         let more = all && left_out > 0;
         if more

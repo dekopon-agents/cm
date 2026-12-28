@@ -1377,7 +1377,13 @@ fn land(
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], None)?;
+        let commit = commit_files(
+            root,
+            &tip,
+            &format!("Add {path}"),
+            &[&entry],
+            Filing::Explicit(None),
+        )?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
                 if checkout == Checkout::Follows {
@@ -1462,7 +1468,7 @@ pub(crate) fn publish_move(root: &Path, mut tip: Oid, files: &[MovedFile]) -> Re
             &tip,
             "Move planned cards",
             &entries,
-            Some(&marks.join("\n")),
+            Filing::Explicit(Some(&marks.join("\n"))),
         )?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
@@ -1532,6 +1538,47 @@ fn on_main(root: &Path) -> Result<(), Error> {
     }
 }
 
+enum Filing<'a> {
+    Explicit(Option<&'a str>),
+    Scan { remove: &'a [String] },
+}
+
+/// Consume wishes and publish their briefs together. Never replay a decision
+/// on a newer tree: a withdrawal or a competing pass may have won the push.
+pub(crate) fn consume_wishes(
+    root: &Path,
+    tip: &Oid,
+    remove: &[String],
+    cards: &[(String, String)],
+) -> Result<Oid, Error> {
+    let mut entries = Vec::new();
+    for (path, text) in cards {
+        if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
+            return Err(Error::Input(format!(
+                "main already holds {path}. Check the pending request"
+            )));
+        }
+        let blob = blob(root, text.as_bytes())?;
+        entries.push(format!("100644,{blob},{path}"));
+    }
+    let entries: Vec<_> = entries.iter().map(String::as_str).collect();
+    let subject = if cards.is_empty() {
+        "Withdraw study request"
+    } else {
+        "Queue study reruns"
+    };
+    let commit = commit_files(root, tip, subject, &entries, Filing::Scan { remove })?;
+    match push_main(root, &commit) {
+        Ok(Pushed::Landed) => Ok(commit),
+        Ok(Pushed::Moved) => Err(Error::Input(
+            "main moved. Check cm study list and try again".into(),
+        )),
+        Err(why) => Err(Error::Input(format!(
+            "{why}. The push of {commit} may have landed. Check cm study list and main"
+        ))),
+    }
+}
+
 /// A commit on `tip` that sets `entries` (`<mode>,<blob>,<path>`) and changes nothing else,
 /// built in an index of its own, so neither the checkout's index nor its `main` moves.
 fn commit_files(
@@ -1539,7 +1586,7 @@ fn commit_files(
     tip: &Oid,
     subject: &str,
     entries: &[&str],
-    body: Option<&str>,
+    filing: Filing<'_>,
 ) -> Result<Oid, Error> {
     let scratch = tempfile::Builder::new()
         .prefix("cm-publish-")
@@ -1557,12 +1604,19 @@ fn commit_files(
     for entry in entries {
         indexed(&["update-index", "--add", "--cacheinfo", entry])?;
     }
+    if let Filing::Scan { remove } = &filing {
+        for path in *remove {
+            indexed(&["update-index", "--force-remove", "--", path])?;
+        }
+    }
     let tree = indexed(&["write-tree"])?;
     let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", subject];
-    if let Some(body) = body {
-        args.extend(["-m", body]);
+    if let Filing::Explicit(body) = filing {
+        if let Some(body) = body {
+            args.extend(["-m", body]);
+        }
+        args.extend(["-m", EXPLICIT]);
     }
-    args.extend(["-m", EXPLICIT]);
     let made = git(root, &args)?;
     Oid::parse(&made).map_err(|why| failed(root, &["commit-tree"], why))
 }

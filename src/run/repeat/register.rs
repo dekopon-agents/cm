@@ -30,14 +30,29 @@ impl Pass<'_> {
             return Ok(());
         }
         let root = CardFiles::beside(&config.lanes)?.root;
-        let tip = git::card_tip(&root)?;
+        let mut tip = git::card_tip(&root)?;
+        let read = with(epoch, "read")?;
+        let run = with(epoch, "run")?;
+        let publish = async {
+            let Some(batch) = plan::study::ready(&read, epoch, &root, &tip).await? else {
+                return Ok(None);
+            };
+            if self.halted().await {
+                return Ok(None);
+            }
+            batch.publish(&root, &tip).map(Some)
+        };
+        match publish.await {
+            Ok(Some(published)) => tip = published,
+            Ok(None) => {}
+            Err(why) => tracing::warn!("cm run: study requests: {why}"),
+        }
         let prefix = format!("store/factory/cards/{epoch}/");
         let paths = git::files(&root, &tip, &prefix)?;
         let taken = taken(events);
-        let run = with(epoch, "run")?;
         let scan = Scan {
             run: &run,
-            read: with(epoch, "read")?,
+            read,
             epoch,
             root: &root,
             tip: &tip,

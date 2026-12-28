@@ -6,7 +6,9 @@ mod header;
 pub mod ideas;
 mod moves;
 mod preview;
+mod registration;
 mod replace;
+pub(crate) mod study;
 mod sweep;
 mod trail;
 mod why;
@@ -167,9 +169,13 @@ fn as_main_has_it(
 /// judges the table, so a failed read is said and stops nothing; an epoch the API doesn't
 /// know has no lanes to compare.
 async fn say_lane_changes(epoch: &Id, table: &types::LanesBody) {
-    let read = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) };
-    let board = match read.await {
-        Ok(board) => board,
+    let compare = async {
+        let read = with(epoch, "read")?;
+        let board = call!(read, get_board, epoch.as_str(), None)?;
+        Ok((read, board))
+    };
+    let (read, board) = match compare.await {
+        Ok(pair) => pair,
         Err(error) if crate::line::no_such_epoch(&error) => return,
         Err(error) => {
             eprintln!(
@@ -178,6 +184,9 @@ async fn say_lane_changes(epoch: &Id, table: &types::LanesBody) {
             return;
         }
     };
+    if let Err(why) = study::warn(&read, epoch, table).await {
+        eprintln!("cm: can't compare study settings, sending the table anyway: {why}");
+    }
     let new: Vec<&str> = table.lanes.iter().map(|r| r.head().name.as_str()).collect();
     let now: Vec<&str> = board.lanes.iter().map(|l| l.lane.as_str()).collect();
     for lane in missing(&new, &now) {

@@ -107,8 +107,8 @@ pub enum Error {
     Quota(Vec<crate::quota::Problem>),
     /// `quota credential reload` got no answer, or a 5xx: the reload may go on in the API.
     ReloadUnanswered(Box<Error>),
-    /// Registration stopped after the API confirmed the preceding ideas.
-    IdeaRegistration {
+    /// Registration stopped after the API confirmed the preceding files.
+    Registration {
         path: String,
         registered: Vec<String>,
         why: Box<Error>,
@@ -297,7 +297,7 @@ impl Error {
             | Self::SecretNotDeleted { .. }
             | Self::Quota(_)
             | Self::ReloadUnanswered(_)
-            | Self::IdeaRegistration { .. }
+            | Self::Registration { .. }
             | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
@@ -660,7 +660,7 @@ impl fmt::Display for Error {
                 "{why}\nThe reload may have gone on all the same. Before sending it again, see the \
                  login's state with: cm quota account list"
             ),
-            Self::IdeaRegistration {
+            Self::Registration {
                 path,
                 registered,
                 why,

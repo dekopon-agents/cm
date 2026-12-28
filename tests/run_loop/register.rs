@@ -487,3 +487,5 @@ fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
     assert_eq!(pass(&rig, &api), json!([]));
     assert_eq!(requests(&api, "/register").len(), 4);
 }
+
+mod studies;

@@ -68,7 +68,41 @@ impl Scene {
 
 /// Take every recipe, but require a reason even on an identical reapply.
 fn api(board: (u16, String), applied: (u16, String)) -> StandIn {
+    with_studies(board, applied, None)
+}
+
+fn with_studies(
+    board: (u16, String),
+    applied: (u16, String),
+    effort: Option<&'static str>,
+) -> StandIn {
     StandIn::start(move |req, _| {
+        if req.path == "/v1/studies" {
+            if effort.is_none() {
+                return (200, json!({"studies":[]}).to_string());
+            }
+            return (
+                200,
+                json!({"studies":[{"study":"speed","cards":[],"newest":{
+                    "commit":"first","path":"speed.md","by":"writer","at":1,"text":"measure",
+                    "asks":"How fast?","answered":"2024-01-02","answer":"fast","due":"2024-01-03",
+                    "steers":["lane lane-a: effort"],"rests_on":[],
+                    "kept":{"steers":{"lane lane-a: effort":"low"},"rests_on":{}},
+                    "current":{"steers":{"lane lane-a: effort":effort},"rests_on":{}}
+                }}]})
+                .to_string(),
+            );
+        }
+        if req.path == "/v1/epochs/demo/tables" {
+            if effort == Some("unknown") {
+                return (503, problem("store", "history busy"));
+            }
+            return (200,json!({"tables":[{"number":1,"lanes":[{
+                "worker":"model","lane":{"name":"lane-a","asks":2,"preflight":null,"after":[],"adopts":false},
+                "kit":{"harness":"codex","model":"model-a","effort":effort,
+                    "recipe":{"template":"frame","rules":[],"skills":[]}}
+            }]}]}).to_string());
+        }
         if board_read(req) {
             return board.clone();
         }
@@ -203,7 +237,10 @@ fn an_apply_prints_each_lane_it_adds_and_drops_then_sends_the_table() {
         "cm: the table adds lane lane-c\ncm: the table drops lane lane-b\n"
     );
     let routes = routes(&api);
-    assert_eq!(routes[routes.len() - 2..], [BOARD, APPLY]);
+    assert_eq!(
+        routes[routes.len() - 3..],
+        [BOARD, "GET /v1/studies", APPLY]
+    );
 }
 
 #[test]
@@ -214,7 +251,10 @@ fn an_apply_that_changes_no_lane_prints_none() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(text(&out).1, "");
     let routes = routes(&api);
-    assert_eq!(routes[routes.len() - 2..], [BOARD, APPLY]);
+    assert_eq!(
+        routes[routes.len() - 3..],
+        [BOARD, "GET /v1/studies", APPLY]
+    );
 }
 
 #[test]
@@ -329,5 +369,29 @@ fn a_refused_apply_prints_the_apis_sentence_without_retrying() {
         assert!(!out.status.success(), "{said}");
         assert!(said.contains(&format!("{code}: {sentence}")), "{said}");
         assert_eq!(puts(&api).len(), 1);
+    }
+}
+
+#[test]
+fn study_warnings_compare_the_two_tables_and_never_stop_apply() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    for (effort, expected) in [
+        (
+            "medium",
+            "the table changes lane lane-a: effort for study speed",
+        ),
+        ("high", ""),
+        ("unknown", "history busy"),
+    ] {
+        let api = with_studies(board(&["lane-a"]), applied(), Some(effort));
+        let out = scene.apply(&api);
+        let said = text(&out).1;
+        assert!(out.status.success(), "{said}");
+        assert_eq!(puts(&api).len(), 1);
+        if expected.is_empty() {
+            assert_eq!(said, "");
+        } else {
+            assert!(said.contains(expected), "{said}");
+        }
     }
 }
