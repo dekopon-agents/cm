@@ -140,14 +140,16 @@ files. It names ideas without a checked header on stderr and omits them from the
 
 ## Studies
 
-Run these commands in the planning checkout. For list, show and again, `--lanes FILE`
-or the configured `lanes` path selects the checkout that holds the table.
+Run these examples in the planning checkout. List and show can use the current
+checkout. To file or withdraw a request, name the planning table with `--lanes FILE`
+or set `lanes` in `config.toml`. A table in the current project alone cannot select
+where to push a private request.
 
 ```sh
 cm study register --at HEAD studies/latency.md
 cm study list
 cm study show latency
-cm study again latency --after faster-cache --reason "Measure the new cache"
+cm study again latency --lanes lanes.toml --after faster-cache --reason "Measure the new cache"
 ```
 
 Register reads one or more files on origin/main with the plan token. Put the question
@@ -179,12 +181,12 @@ either way counts with at least eight priced runs on each side. Missing evidence
 is marked unavailable. When applying a table, cm warns only about settings changing
 from the last applied table. A failed comparison leaves the apply to the API.
 
-Again requires a valid lane table (by default `lanes.toml` at the checkout root)
-and one shared origin URL for fetch and push, without inline credentials.
+Again requires a valid lane table at a path without symlinks and one shared
+origin URL for fetch and push, without inline credentials.
 It pushes to planning main. Without `enough`, it uses read and plan to file the
 brief immediately, carrying each `--after` as a dependency. With `enough`, it uses
 read and saves one pending request per study and epoch under `store/factory/study-wishes/`.
-See the wait in `cm study list` and withdraw with `cm study again latency --drop`.
+See the wait in `cm study list` and withdraw with `cm study again latency --lanes lanes.toml --drop`.
 The standing loop counts completed runs after the last shipment, or after the request
 when there are no dependencies. An archived shipment counts. Cancellation or an
 unknown shipment time blocks the request. A request keeps its original run count

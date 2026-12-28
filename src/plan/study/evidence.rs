@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{
-    CardFiles, Client, Ctx, Error, Id, api, call, git, same, setting, table_path, types, wishes,
+    CardFiles, Client, Ctx, Error, Id, api, call, git, named_table, parse_table, same, setting,
+    types, wishes,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use types::{StudyLine, StudyRevision};
@@ -71,14 +72,17 @@ struct Main {
 
 impl Main {
     fn read(ctx: &Ctx, lanes: Option<&Path>) -> Result<Self, Error> {
-        let path = table_path(ctx, lanes)?;
+        // Only a read may fall back to the current checkout.
+        let named = named_table(ctx, lanes)?;
+        let path = match &named {
+            Some(path) => path.clone(),
+            None => git::folder(Path::new("."))?.0.join("lanes.toml"),
+        };
         let root = CardFiles::beside(&path)?.root;
         let tip = git::card_tip(&root)?;
         let (_, relative) = git::locate(&path)?;
-        let lanes = (lanes.is_some()
-            || ctx.config()?.lanes.is_some()
-            || git::files(&root, &tip, &relative)?.contains(&relative))
-        .then_some(relative);
+        let lanes = (named.is_some() || git::files(&root, &tip, &relative)?.contains(&relative))
+            .then_some(relative);
         Ok(Self { root, tip, lanes })
     }
 
@@ -86,7 +90,7 @@ impl Main {
         let oid = git::Oid::parse(commit).map_err(Error::Input)?;
         let path = if let Some(lanes) = &self.lanes {
             let file = git::revision(&self.root, lanes, &oid)?;
-            let table = crate::lanes::parse(&file.text, &format!("{oid}:{lanes}"))?;
+            let table = parse_table(&file.text, &format!("{oid}:{lanes}"))?;
             table
                 .recipes
                 .iter()
@@ -307,7 +311,11 @@ impl Costs {
             sampled = true;
             let a = before.sum / before.n as f64;
             let b = after.sum / after.n as f64;
-            if a != b && a.max(b) >= 1.4 * a.min(b) {
+            // The input prices and their means are rounded to binary floats.
+            // Allow rounding at equality (for example 4.15 * 1.4 and 5.81).
+            let high = a.max(b);
+            let cutoff = 1.4 * a.min(b);
+            if a != b && high >= cutoff - 4. * f64::EPSILON * cutoff {
                 out.reasons.push(format!(
                     "{lane} {model} cost per run changed from ${a:.4} to ${b:.4}"
                 ));

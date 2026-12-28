@@ -21,12 +21,13 @@ pub(crate) use wishes::ready;
 // query can make. An incomplete history cannot establish a comparison.
 const MAX_PAGES: usize = 1024;
 
-pub const HELP: &str = "Use the planning checkout's lanes.toml or give --lanes FILE to locate it.
+pub const HELP: &str = "For again and --drop, set lanes in config.toml or give --lanes FILE.
+Use the planning checkout’s table, with no symlinks in its path.
 cm study register --at HEAD studies/latency.md
 cm study list
 cm study show latency
-cm study again latency --after faster-cache --reason 'Check the new cache'
-cm study again latency --drop
+cm study again latency --lanes lanes.toml --after faster-cache --reason 'Check the new cache'
+cm study again latency --lanes lanes.toml --drop
 
 List reads main and paged evidence. Again pushes to main. Without enough it creates
 a card now (read and plan). With enough it saves a request for the standing loop
@@ -65,7 +66,7 @@ pub enum Command {
     #[command(after_help = HELP)]
     Again {
         study: Id,
-        /// Locate the planning checkout by its lane table.
+        /// Planning table, required unless configured.
         #[arg(long)]
         lanes: Option<PathBuf>,
         /// Local card id. Repeat to wait for several shipments.
@@ -112,16 +113,12 @@ pub async fn run(ctx: &Ctx, command: Command) -> Result<(), Error> {
             drop,
             lanes,
         } => {
-            let path = table_path(ctx, lanes.as_deref())?;
-            let table = path
-                .canonicalize()
-                .map_err(|why| Error::io(&path, why))
-                .and_then(|path| crate::run::read_lanes(&path).map(|_| path))
-                .map_err(|why| {
-                    Error::Input(format!("{why}. Give --lanes FILE in the planning checkout"))
-                })?;
-            let files = CardFiles::beside(&table)?;
-            check_destination(&files)?;
+            let path = named_table(ctx, lanes.as_deref())?.ok_or_else(|| {
+                Error::Input(
+                    "set lanes in config.toml or give --lanes FILE in the planning checkout".into(),
+                )
+            })?;
+            let files = destination(&path)?;
             if drop {
                 return wishes::withdraw(ctx, &files.root, epoch, &study);
             }
@@ -133,12 +130,60 @@ pub async fn run(ctx: &Ctx, command: Command) -> Result<(), Error> {
     }
 }
 
-fn table_path(ctx: &Ctx, lanes: Option<&Path>) -> Result<PathBuf, Error> {
+fn named_table(ctx: &Ctx, lanes: Option<&Path>) -> Result<Option<PathBuf>, Error> {
     match lanes {
-        Some(path) => Ok(path.to_owned()),
-        None if ctx.config()?.lanes.is_some() => ctx.config()?.lanes(),
-        None => Ok(git::folder(Path::new("."))?.0.join("lanes.toml")),
+        Some(path) => Ok(Some(path.to_owned())),
+        None if ctx.config()?.lanes.is_some() => ctx.config()?.lanes().map(Some),
+        None => Ok(None),
     }
+}
+
+// Open each component relative to the preceding directory. Following even a
+// directory link could select a different repository before Git sees the path.
+fn open_table(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let mut at = std::fs::File::open(".")?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let kind = if parts.peek().is_some() {
+            OFlags::DIRECTORY
+        } else {
+            OFlags::NONBLOCK
+        };
+        at = openat(at, part.as_os_str(), flags | kind, Mode::empty())?.into();
+    }
+    Ok(at)
+}
+
+fn destination(path: &Path) -> Result<CardFiles, Error> {
+    let io = |why| Error::io(path, why);
+    let file = open_table(path).map_err(|why| {
+        Error::Input(format!(
+            "{}. Give --lanes FILE without symlinks in the planning checkout",
+            io(why)
+        ))
+    })?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(Error::Input(
+            "give --lanes a regular file in the planning checkout".into(),
+        ));
+    }
+    let files = CardFiles::beside(path)?;
+    check_destination(&files)?;
+    let text = std::io::read_to_string(file).map_err(io)?;
+    parse_table(&text, &path.display().to_string())?;
+    Ok(files)
+}
+
+// Both syntax and schema errors can quote arbitrary input. Keep the cause
+// without displaying any of the contents of the selected file.
+fn parse_table(text: &str, name: &str) -> Result<crate::lanes::Lanes, Error> {
+    crate::lanes::parse(text, name).map_err(|why| Error::StudyTable {
+        name: name.to_owned(),
+        why: Box::new(why),
+    })
 }
 
 // Git can push to multiple destinations or redirect pushes away from the

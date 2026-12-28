@@ -79,8 +79,23 @@ pub(super) async fn request(
         return ctx.answer(&serde_json::json!({"published":study,"card":card,
             "commit":git::last_change(root, &tip, &published)?}));
     }
+    // A caller can lose the create reply and retry after a revision adds
+    // "enough". Keep the original route, including an explicit push whose
+    // registration still needs to finish.
+    let immediate = format!("study-{request}");
+    let file = card_path(epoch, &immediate);
+    let pushed = git::files(root, &tip, &file)?.contains(&file);
+    if pushed
+        && line
+            .cards
+            .iter()
+            .any(|c| same(&c.epoch, epoch.as_str()) && same(&c.card, &immediate))
+    {
+        return ctx.answer(&serde_json::json!({"published":study,"card":immediate,
+            "commit":git::last_change(root, &tip, &file)?}));
+    }
     let path = path(epoch, &study);
-    if git::files(root, &tip, &path)?.contains(&path) {
+    if !pushed && git::files(root, &tip, &path)?.contains(&path) {
         let pending = read_wish(root, &tip, epoch, &path)?;
         if pending.request == request {
             return ctx.answer(&serde_json::json!({"pending":study,"card":card,
@@ -90,7 +105,7 @@ pub(super) async fn request(
             "study {study} already has a pending request. Check cm study list or withdraw with cm study again {study} --drop"
         )));
     }
-    if let Some(enough) = line.newest.enough {
+    if !pushed && let Some(enough) = line.newest.enough {
         let wish = Wish {
             study,
             request,
@@ -107,14 +122,13 @@ pub(super) async fn request(
         return ctx.answer(&serde_json::json!({"pending":wish.study,"card":card,"commit":commit}));
     }
     let plan = with(epoch, "plan")?;
-    let card = format!("study-{request}");
-    let text = brief(files, epoch, &card, &study, &after, &reason)?;
+    let text = brief(files, epoch, &immediate, &study, &after, &reason)?;
     let body = types::CardBody {
-        file: git::put_on_main(root, &card_path(epoch, &card), &text)?,
+        file: git::put_on_main(root, &file, &text)?,
         lane: "study".into(),
         follows: None,
     };
-    let written = call!(plan, create_card, epoch.as_str(), &card, &body)?;
+    let written = call!(plan, create_card, epoch.as_str(), &immediate, &body)?;
     ctx.answer(&written)
 }
 

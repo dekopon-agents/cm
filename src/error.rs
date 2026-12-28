@@ -185,6 +185,10 @@ pub enum Error {
         origin: String,
         why: Box<Error>,
     },
+    StudyTable {
+        name: String,
+        why: Box<Error>,
+    },
     /// The lane table is in no checkout that cm can read card files from.
     LanesOutsideCheckout {
         lanes: PathBuf,
@@ -323,6 +327,7 @@ impl Error {
             | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
+            | Self::StudyTable { .. }
             | Self::LanesOutsideCheckout { .. }
             | Self::CardFile { .. }
             | Self::NoCardForBase { .. }
@@ -558,6 +563,10 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "could not prepare repository {repository} from {origin:?}: {why}"
+            ),
+            Self::StudyTable { name, .. } => write!(
+                f,
+                "{name}: invalid lane table. Give --lanes FILE in the planning checkout"
             ),
             Self::LanesOutsideCheckout { lanes, why } => write!(
                 f,

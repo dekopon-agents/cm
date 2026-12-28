@@ -171,7 +171,8 @@ fn registered_answers_age_by_setting_rule_price_due_date_and_missing_answer() {
                     .unwrap();
                 let answer = 1_704_240_000;
                 let (before, after) = match stage {
-                    "lower" => (1.4, 1.),
+                    "lower" => (5.81, 4.15),
+                    "cost" => (4.15, 5.81),
                     "unchanged" => (1., 1.39),
                     _ => (1., 1.4),
                 };
@@ -210,8 +211,8 @@ fn registered_answers_age_by_setting_rule_price_due_date_and_missing_answer() {
     for (row, want) in rows.iter().zip([
         "low to high",
         "1/10 new words",
-        "$1.0000 to $1.4000",
-        "$1.4000 to $1.0000",
+        "$4.1500 to $5.8100",
+        "$5.8100 to $4.1500",
         "due 2024-01-05",
         "no answer yet",
         "unchanged",
@@ -384,6 +385,69 @@ fn immediate_study_uses_plan_even_with_unshipped_dependencies() {
     assert_eq!(files(&rig), [body["file"]["path"].as_str().unwrap()]);
     assert_eq!(pass(&rig, &api), json!([]));
     assert!(requests(&api, "/register").is_empty());
+}
+
+#[test]
+fn retry_after_an_immediate_create_does_not_queue_a_new_sample() {
+    for created_before_failure in [true, false] {
+        let rig = planning();
+        token(&rig.path("tokens"), "demo", "plan", None);
+        let line = RefCell::new(study("speed", 0.4));
+        let api = StandIn::start(move |req, _| {
+            let mut line = line.borrow_mut();
+            if req.path == "/v1/studies/speed" {
+                return (
+                    200,
+                    json!({"line":*line,"revisions":[line["newest"]]}).to_string(),
+                );
+            }
+            assert_eq!(req.method, "PUT");
+            let card = req.path.rsplit('/').next().unwrap();
+            if line["newest"].get("enough").is_some() {
+                return created(card);
+            }
+            if created_before_failure {
+                line["cards"] = json!([{"epoch":"demo","card":card,"state":"planned"}]);
+            }
+            line["newest"]["enough"] = json!({"lane":"blue","runs":2});
+            (503, problem("store", "create reply lost"))
+        });
+        let out = rig
+            .cmd(&api)
+            .args([
+                "study",
+                "again",
+                "speed",
+                "--lanes",
+                LANES,
+                "--reason",
+                "changed route",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && text(&out).1.contains("create reply lost"));
+        let tip = || sh(&rig.path("cards/origin.git"), &["rev-parse", "main"]);
+        let published = tip();
+        let retry: Value = serde_json::from_str(&again(&rig, &api, "speed", &[])).unwrap();
+        assert_eq!(tip(), published);
+        let card = if created_before_failure {
+            assert_eq!(retry["published"], "speed");
+            &retry["card"]
+        } else {
+            &retry["receipt"]["card"]
+        };
+        assert_eq!(
+            files(&rig),
+            [format!("{CARDS}/{}.md", card.as_str().unwrap())]
+        );
+        let puts: Vec<_> = api
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), if created_before_failure { 1 } else { 2 });
+        assert_eq!(puts.first().unwrap().json(), puts.last().unwrap().json());
+    }
 }
 
 // Advance the stand-in's evidence without restarting it, keeping registrations
@@ -689,6 +753,7 @@ fn again_needs_a_real_planning_table_before_writing() {
             .current_dir(&work)
             .env("CM_TOKEN_DIR", rig.path("tokens"))
             .args(["study", "again", "speed", "--reason", "changed route"])
+            .env("XDG_CONFIG_HOME", rig.path("config"))
             .args(flags)
             .output()
             .unwrap();
@@ -702,11 +767,101 @@ fn again_needs_a_real_planning_table_before_writing() {
     assert!(api.requests().is_empty());
 }
 
+fn configure_table(rig: &Rig, table: &Path) {
+    fs::create_dir_all(rig.path("config/cm")).unwrap();
+    fs::write(
+        rig.path("config/cm/config.toml"),
+        format!("lanes = '{}'", table.display()),
+    )
+    .unwrap();
+}
+
 #[test]
-fn inferred_and_explicit_tables_reject_inline_credentials_before_reading_the_study() {
+fn again_and_drop_never_infer_a_destination_from_the_current_project() {
+    let rig = planning();
+    let api = deferred(&rig);
+    let work = rig.path("work");
+    fs::write(work.join("lanes.toml"), "lanes = []\n[files]\n").unwrap();
+    let tip = sh(&work, &["rev-parse", "origin/main"]);
+    let request = &["--reason", "changed route", "--after", "north"][..];
+    let invoke = |args: &[&str]| {
+        rig.cmd(&api)
+            .current_dir(&work)
+            .env("CM_TOKEN_DIR", rig.path("tokens"))
+            .env("XDG_CONFIG_HOME", rig.path("config"))
+            .args(["study", "again", "speed"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [request, &["--drop"]] {
+        let out = invoke(args);
+        let said = text(&out).1;
+        assert!(!out.status.success() && said.contains("--lanes"), "{said}");
+    }
+    assert!(api.requests().is_empty());
+    configure_table(&rig, &rig.path(LANES).canonicalize().unwrap());
+    for args in [request, &["--drop"]] {
+        let out = invoke(args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(list(&rig, &api).contains("pending"), args == request);
+    }
+    assert_eq!(sh(&rig.path("origin.git"), &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn again_and_drop_refuse_linked_tables_and_never_echo_source_values() {
+    use std::os::unix::fs::symlink;
+    let rig = planning();
+    let api = deferred(&rig);
+    let work = rig.path("work").canonicalize().unwrap();
+    let marker = "fictional-marker";
+    fs::write(rig.path("outside.txt"), marker).unwrap();
+    fs::write(work.join("invalid"), marker).unwrap();
+    fs::write(work.join("unknown"), format!("lanes = '{marker}'")).unwrap();
+    symlink(rig.path("outside.txt"), work.join("link")).unwrap();
+    symlink(rig.path("cards/work"), work.join("outside")).unwrap();
+    symlink(rig.path(LANES), work.join("redirect")).unwrap();
+    for (name, why) in [
+        ("link", "symlink"),
+        ("redirect", "symlink"),
+        ("outside/lanes.toml", "symlink"),
+        ("invalid", "invalid lane table"),
+        ("unknown", "invalid lane table"),
+    ] {
+        let table = work.join(name);
+        configure_table(&rig, &table);
+        for flags in [&[][..], &["--lanes", table.to_str().unwrap()]] {
+            for args in [&["--drop"][..], &["--reason", "changed route"]] {
+                let out = rig
+                    .cmd(&api)
+                    .env("XDG_CONFIG_HOME", rig.path("config"))
+                    .args(["study", "again", "speed"])
+                    .args(flags)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                let (stdout, stderr) = text(&out);
+                assert!(
+                    !out.status.success()
+                        && stdout.is_empty()
+                        && !stderr.contains(marker)
+                        && stderr.contains(why)
+                        && stderr.contains("--lanes"),
+                    "{name}: {stderr}"
+                );
+            }
+        }
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn configured_and_explicit_tables_reject_inline_credentials_before_reading_the_study() {
     let rig = planning();
     let api = deferred(&rig);
     let work = rig.path("cards/work");
+    configure_table(&rig, &rig.path(LANES).canonicalize().unwrap());
     let url = "https://demo:fictional@example.invalid/plans";
     sh(
         &work,
@@ -723,6 +878,7 @@ fn inferred_and_explicit_tables_reject_inline_credentials_before_reading_the_stu
             .current_dir(&work)
             .env("CM_TOKEN_DIR", rig.path("tokens"))
             .args(["study", "again", "speed", "--reason", "changed route"])
+            .env("XDG_CONFIG_HOME", rig.path("config"))
             .args(flags)
             .output()
             .unwrap();
