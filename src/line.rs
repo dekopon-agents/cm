@@ -27,21 +27,70 @@ const PEOPLE: [&str; 2] = [DISPUTES, "mac"];
 /// The refusals since the line last shipped or was answered that stop it.
 const STOPS_AT: usize = 2;
 
-/// What a registration says of its card's line. On a work lane, exactly one of the two.
+/// What a registration says of its card's line. A child on a work lane must say which.
 #[derive(clap::Args)]
 pub struct Said {
     /// Add this if the card is another try at that card's work, so its refusals count.
     #[arg(long, value_name = "CARD")]
     follows: Option<Id>,
-    /// Add this if it isn't: the card starts a line of its own.
+    /// Start a line of its own (the default for card create).
     #[arg(long)]
     new_line: bool,
 }
 
 impl Said {
+    /// Resolve the file and command together, before checking refusals or pushing.
+    pub fn create(mut self, lane: &Id, header: Option<Header>) -> Result<Option<Id>, Error> {
+        if let Some(header) = header {
+            self.agree(lane, header)?;
+        }
+        if self.follows.is_none() && !person(lane.as_str()) {
+            self.new_line = true;
+        }
+        self.follows(lane)
+    }
+
+    pub fn child(mut self, lane: &Id, text: &str) -> Result<Option<Id>, Error> {
+        match Header::read(text) {
+            Ok(header) => self.agree(lane, header)?,
+            Err(crate::plan::Unheaded::Missing) => {}
+            Err(why) => return Err(Error::Input(why.to_string())),
+        }
+        self.follows(lane)
+    }
+
+    fn agree(&mut self, lane: &Id, header: Header) -> Result<(), Error> {
+        let mut conflicts = Vec::new();
+        if let Some(given) = header.lane
+            && given != *lane
+        {
+            conflicts.push(format!("lane {lane} differs from header lane {given}"));
+        }
+        if let Some(given) = header.follows {
+            if self.new_line {
+                conflicts.push(format!("header follows {given} conflicts with --new-line"));
+            }
+            if let Some(said) = &self.follows
+                && *said != given
+            {
+                conflicts.push(format!(
+                    "--follows {said} differs from header follows {given}"
+                ));
+            }
+            self.follows = Some(given);
+        }
+        if !conflicts.is_empty() {
+            return Err(Error::Input(format!(
+                "{}. Make the command and header agree",
+                conflicts.join("; ")
+            )));
+        }
+        Ok(())
+    }
+
     /// The card a new card on `lane` follows. `None` where it starts a line, and on a
     /// person's lane, where a card is no version of one.
-    pub fn follows(self, lane: &Id) -> Result<Option<Id>, Error> {
+    fn follows(self, lane: &Id) -> Result<Option<Id>, Error> {
         let refused = match (person(lane.as_str()), self.follows, self.new_line) {
             (false, Some(card), false) => return Ok(Some(card)),
             (false, None, true) | (true, None, false) => return Ok(None),
@@ -178,7 +227,13 @@ fn short(commit: &str) -> &str {
 /// answer on a version, and the filing of the last stop card filed that has shipped. So
 /// shipping a stop card answers the refusals it was filed for and no later ones. A stop card
 /// filed before the ship or the answer changes nothing, and is not read.
-async fn count(epoch: &Id, line: LineView, checkout: &mut Checkout) -> Result<Counted, Error> {
+async fn count(
+    read: &api::Client,
+    epoch: &Id,
+    line: LineView,
+    checkout: &mut Checkout,
+    events: Option<&[Logged]>,
+) -> Result<Counted, Error> {
     let (mut restart, mut since) = match &line.restart {
         None => (Restart::Began, 0),
         Some(at) => match at.kind {
@@ -193,8 +248,10 @@ async fn count(epoch: &Id, line: LineView, checkout: &mut Checkout) -> Result<Co
             }
         },
     };
-    let read = with(epoch, "read")?;
-    let created = created(&call!(read, list_events, epoch.as_str(), None, None)?.entries);
+    let created = match events {
+        Some(entries) => created(entries),
+        None => created(&call!(read, list_events, epoch.as_str(), None, None)?.entries),
+    };
     let mut named: Vec<&Created> = created
         .iter()
         .filter(|c| c.seq > since && is_stop(&c.card, &line.line))
@@ -240,7 +297,7 @@ async fn stopped(epoch: &Id, follows: &str, file: &Path) -> Result<Option<Filing
         ))
     })?;
     let mut checkout = Checkout::of(file);
-    let counted = count(epoch, line, &mut checkout).await?;
+    let counted = count(&read, epoch, line, &mut checkout, None).await?;
     if counted.refusals >= STOPS_AT {
         return Ok(Some(Filing { counted, checkout }));
     }
@@ -286,6 +343,34 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path) -> Result<(), Error> {
     })))
 }
 
+/// The loop has no plan token to file a stop card. Give the board one actionable line.
+pub(crate) async fn check_registration(
+    read: &api::Client,
+    epoch: &Id,
+    follows: &Id,
+    root: &Path,
+    tip: &Oid,
+    events: &[Logged],
+) -> Result<(), Error> {
+    let line = call!(read, get_card_line, epoch.as_str(), follows.as_str())?;
+    // Only a shipped stop card can reduce the API's count further.
+    if line.refusals_since.len() < STOPS_AT {
+        return Ok(());
+    }
+    let mut checkout = Checkout::at(root);
+    checkout.main = Some(Main {
+        root: root.to_owned(),
+        tip: tip.clone(),
+    });
+    let counted = count(read, epoch, line, &mut checkout, Some(events)).await?;
+    if counted.refusals >= STOPS_AT {
+        return Err(Error::Input(format!(
+            "the line of {follows} was refused twice. If no stop card is waiting, run cm card create with --follows {follows} and a plan token to file one"
+        )));
+    }
+    Ok(())
+}
+
 /// As [`check`] for a yield's replacement, which follows the yield's subject. An adjudicator
 /// has only the read and adjudicate tokens: nothing is filed, and the yield goes to the owner.
 pub async fn check_replace(epoch: &Id, follows: &str, file: &Path) -> Result<(), Error> {
@@ -317,7 +402,7 @@ pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         return ctx.show(&line, String::new);
     }
     let versions = rows(&line);
-    match count(epoch, line, &mut Checkout::here()).await {
+    match count(&read, epoch, line, &mut Checkout::here(), None).await {
         Ok(counted) => {
             println!("{}", counted.text());
             Ok(())

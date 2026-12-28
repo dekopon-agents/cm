@@ -29,7 +29,7 @@ use crate::id::{Id, same};
 use crate::reason::{Flag, Reason};
 use crate::run::landing::{self, Action};
 use crate::tokens::Token;
-use header::Unheaded;
+pub(crate) use header::Unheaded;
 use types::StateWord;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
@@ -220,10 +220,8 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-/// A card's registration: first the refusals of the line it says it is in counted, then its
-/// file's header and Importance checked, then the file pushed, or read at `at`, then the card
-/// created. With `--replaces` the cards it names are read first of all, and the create is the one
-/// write that also ends them.
+/// Check the file and count the line's refusals before publishing the card.
+/// With `--replaces`, read the named cards first and end them in the same write.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
@@ -233,31 +231,27 @@ pub async fn create_card(
     said: crate::line::Said,
     replaces: Replaces,
 ) -> Result<(), Error> {
-    let follows = said.follows(lane)?;
     let asked = replaces.asked()?;
     let epoch = ctx.epoch()?;
     let replaced = match asked {
         Some(asked) => Some(asked.read(epoch).await?),
         None => None,
     };
-    // A line refused twice registers nothing, and its stop card is filed.
+    let source = match at {
+        Some(at) => CardFile::Registered(git::registered(file, at)?),
+        None => CardFile::Draft(git::Draft::read(file)?),
+    };
+    let (path, text) = source.content();
+    let header = check_header(epoch, &card, path, text)?;
+    let follows = said.create(lane, header)?;
     if let Some(follows) = &follows {
         crate::line::check(epoch, follows, file).await?;
     }
-    // The client next: without a plan token, nothing is pushed.
+    // Without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
-    let file = match at {
-        Some(at) => {
-            let body = git::registered(file, at)?;
-            check_header(epoch, &card, &body.path, &body.text)?;
-            body
-        }
-        None => {
-            // Read once: the bytes checked here are the bytes pushed.
-            let draft = git::Draft::read(file)?;
-            check_header(epoch, &card, draft.path(), draft.text())?;
-            git::publish(&draft)?
-        }
+    let file = match source {
+        CardFile::Registered(body) => body,
+        CardFile::Draft(draft) => git::publish(&draft)?,
     };
     let body = types::CardBody {
         file,
@@ -276,21 +270,45 @@ pub async fn create_card(
     )?)
 }
 
+/// A card being filed explicitly. Check the same bytes we will send or publish.
+pub(crate) enum CardFile {
+    Registered(types::FileBody),
+    Draft(git::Draft),
+}
+
+impl CardFile {
+    pub(crate) fn content(&self) -> (&str, &str) {
+        match self {
+            Self::Registered(file) => (&file.path, &file.text),
+            Self::Draft(draft) => (draft.path(), draft.text()),
+        }
+    }
+}
+
 /// Refuses a new card's file whose header can't be read or names another card, or whose
 /// Importance is no level, before it is on main, where cm never changes it. A file with no
 /// header, or a header with no name, is the API's to judge.
-fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Error> {
-    let unnamed = match Header::read(text) {
+fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<Option<Header>, Error> {
+    let mut whys = Vec::new();
+    let header = match Header::read(text) {
         Err(Unheaded::Missing) => None,
-        Err(why) => Some(why.to_string()),
+        Err(why) => {
+            whys.push(why.to_string());
+            None
+        }
         Ok(header) => {
-            let own = format!("cmrn:{epoch}:card/{card}");
-            header.name.and_then(|name| header::misnamed(&name, &own))
+            if let Some(name) = &header.name {
+                whys.extend(header::misnamed(
+                    name,
+                    &crate::line::card_name(epoch, card.as_str()),
+                ));
+            }
+            Some(header)
         }
     };
-    let whys: Vec<String> = unnamed.into_iter().chain(misjudged(text)).collect();
+    whys.extend(misjudged(text));
     match whys.is_empty() {
-        true => Ok(()),
+        true => Ok(header),
         false => Err(Error::Input(format!(
             "{path}: {}: nothing was pushed or registered",
             whys.join("; ")
@@ -859,6 +877,12 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
                 text
             })
             .collect();
+        rows.extend(
+            board
+                .unregistered
+                .iter()
+                .map(|file| format!("unregistered {}: {}", file.file, file.reason)),
+        );
         let paused: Vec<&str> = board
             .lanes
             .iter()

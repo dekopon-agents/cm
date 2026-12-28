@@ -43,6 +43,8 @@ mod references;
 mod refresh;
 #[path = "run_loop/refusals.rs"]
 mod refusals;
+#[path = "run_loop/register.rs"]
+mod register;
 #[path = "run_loop/release.rs"]
 mod release;
 #[path = "run_loop/repositories.rs"]
@@ -78,6 +80,7 @@ const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
+const UNREGISTERED: &str = "/v1/epochs/demo/unregistered";
 const LOOP: &str = "/v1/epochs/demo/loop";
 const WAIT: Duration = Duration::from_secs(30);
 const CODEXBAR: &str = r#"
@@ -524,7 +527,7 @@ impl Api {
                 }
                 health
             }
-            LOOP => json!({"epoch": "demo", "at": 1}),
+            LOOP | UNREGISTERED => json!({"epoch": "demo", "at": 1}),
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
             "/openapi.json" => return (200, DOCUMENT.to_owned()),
             p if p.ends_with("/starts") => {
@@ -2191,8 +2194,16 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         .map(|req| req.path.split('?').next().unwrap().to_owned())
         .collect();
     assert_eq!(
-        &paths[..6],
-        [DEMAND, EVENTS, "/health", "/v1/copies", LOOP, DEMAND]
+        &paths[..7],
+        [
+            DEMAND,
+            EVENTS,
+            UNREGISTERED,
+            "/health",
+            "/v1/copies",
+            LOOP,
+            DEMAND
+        ]
     );
 }
 

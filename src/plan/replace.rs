@@ -214,8 +214,9 @@ impl fmt::Display for NotReplaced {
                 write!(
                     f,
                     "{why}\nNo card changed. origin's main holds {path} at {commit}. To register it as it is, \
-                     run the same command again. To change it, commit the new version to main and give \
-                     that commit with --at"
+                     run the same command again. To change it, commit the new version with --trailer \
+                     '{}', push to main and give that commit with --at",
+                    crate::git::EXPLICIT
                 )
             }
             Self::Unanswered {

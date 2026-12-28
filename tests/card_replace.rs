@@ -358,6 +358,10 @@ fn made() -> String {
 fn two_planned_cards_are_replaced_in_one_request() {
     let rig = Rig::new(Then::Nothing);
     assert_eq!(printed(&rig.both()), made());
+    assert!(
+        sh(&rig.work, &["log", "-1", "--format=%B", &rig.main()])
+            .ends_with("Cm-Registration: explicit")
+    );
     assert_eq!(rig.writes(), [SENT]);
     let at = "1".repeat(40);
     assert_eq!(
@@ -424,22 +428,31 @@ fn without_a_reason_nothing_is_read_or_sent() {
     assert_eq!(rig.main(), before);
 }
 
-/// Replacing cards doesn't say whose refusals count, so the create still does.
+/// Replacing cards doesn't itself join their line.
 #[test]
-fn a_replacing_card_still_says_the_line_it_is_in() {
-    let rig = Rig::new(Then::Nothing);
-    let file = rig.work.join("cards/card-c.md");
-    let create = |more: &[&str]| {
-        let args = ["card", "create", "--lane", "build", "--file"];
-        let old = ["--replaces", "card-a", "--reason", REASON];
-        rig.cm(&[&args[..], &[file.to_str().unwrap()], &old, more].concat())
-    };
-    let stderr = refused(&create(&[]));
-    assert!(stderr.contains("Add --follows <card>"), "{stderr}");
-    assert!(rig.api.requests().is_empty());
-    printed(&create(&["--follows", "card-a"]));
-    assert_eq!(rig.writes(), [SENT]);
-    assert_eq!(rig.api.writes()[0].json()["follows"], "card-a");
+fn a_replacement_starts_a_line_unless_it_follows_a_card() {
+    for follows in [None, Some("card-a")] {
+        let rig = Rig::new(Then::Nothing);
+        let file = rig.work.join("cards/card-c.md");
+        let mut args = vec![
+            "card",
+            "create",
+            "--lane",
+            "build",
+            "--file",
+            file.to_str().unwrap(),
+            "--replaces",
+            "card-a",
+            "--reason",
+            REASON,
+        ];
+        if let Some(id) = follows {
+            args.extend(["--follows", id]);
+        }
+        printed(&rig.cm(&args));
+        assert_eq!(rig.writes(), [SENT]);
+        assert_eq!(rig.api.writes()[0].json()["follows"].as_str(), follows);
+    }
 }
 
 /// Every named card that can't be replaced is said at once, and nothing is pushed.
@@ -470,8 +483,8 @@ fn a_named_card_a_worker_has_is_refused_before_anything_is_written() {
 fn held(rig: &Rig) -> String {
     format!(
         "No card changed. origin's main holds cards/card-c.md at {}. To register it as it is, run \
-         the same command again. To change it, commit the new version to main and give that commit \
-         with --at\n",
+         the same command again. To change it, commit the new version with --trailer \
+         'Cm-Registration: explicit', push to main and give that commit with --at\n",
         rig.main()
     )
 }
@@ -532,7 +545,11 @@ fn a_file_corrected_after_a_refusal_goes_in_at_its_commit() {
     refused(&rig.both());
     rig.world.lock().unwrap().then = Then::Nothing;
     let better = BOTH.replace("body", "better");
-    let at = commit(&rig.work, &[("cards/card-c.md", &better)], "correct it");
+    let at = commit(
+        &rig.work,
+        &[("cards/card-c.md", &better)],
+        "correct it\n\nCm-Registration: explicit",
+    );
     let more = ["--at", &at, "--replaces", "card-a", "--reason", REASON];
     printed(&rig.create(&more));
     let sent = rig.api.writes().pop().unwrap().json();

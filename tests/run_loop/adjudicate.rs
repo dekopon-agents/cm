@@ -263,6 +263,8 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
     for instruction in [
         "when `cm moves` lists replace",
         "may first commit and push the new card's file and its why to main in the repository that holds the cards",
+        "first commit and every correction",
+        "--trailer 'Cm-Registration: explicit'",
         "does not count as your one write on the yield",
         "A refused replace wrote nothing on the yield",
         "If the new file was refused, correct it, push it and run replace again with the new commit",

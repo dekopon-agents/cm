@@ -2538,7 +2538,7 @@ pub struct ChildArgs {
 }
 
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
-    let follows = args.said.follows(&args.on)?;
+    use crate::plan::CardFile;
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
     // First, since the line check can push a stop card.
@@ -2551,18 +2551,19 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
                     file.path
                 )));
             }
-            ChildFile::Registered(file)
+            CardFile::Registered(file)
         }
-        None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
+        None => CardFile::Draft(child_draft(&args.file, &card, held.epoch())?),
     };
+    let follows = args.said.child(&args.on, source.content().1)?;
     if let Some(follows) = &follows {
         crate::line::check(held.epoch(), follows, &args.file).await?;
     }
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
     let (file, published) = match source {
-        ChildFile::Registered(file) => (file, None),
-        ChildFile::Draft(draft) => {
+        CardFile::Registered(file) => (file, None),
+        CardFile::Draft(draft) => {
             let file = crate::git::publish_child(&draft)?;
             let published = (file.path.clone(), file.commit.clone());
             (file, Some(published))
@@ -2593,17 +2594,11 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     }
 }
 
-/// Where a child's file comes from: a commit main holds (`--at`), or the checkout.
-enum ChildFile {
-    Registered(types::FileBody),
-    Draft(crate::git::Draft),
-}
-
 /// The child's file, read once, and refused with every reason it is not `card`'s: its path,
 /// its folder on origin's main, its header and its Importance. Once pushed it could not be
 /// corrected.
 fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, Error> {
-    let draft = crate::git::Draft::anywhere(file)?;
+    let draft = crate::git::Draft::read(file)?;
     let path = draft.path();
     let own = format!("{epoch}/{card}.md");
     let mut whys = Vec::new();

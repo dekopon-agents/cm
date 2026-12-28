@@ -1,0 +1,489 @@
+//! Exercise the standing loop against a planning origin and a separate API.
+use super::*;
+
+const CARDS: &str = "store/factory/cards/demo";
+
+fn planning() -> Rig {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("second", "codex-exec", "model-b", "high"),
+    ]);
+    let lanes = fs::read_to_string(rig.path(LANES))
+        .unwrap()
+        .replace(
+            "name = \"build\"",
+            "name = \"build\", repos = ['o/r', 'o/shared']",
+        )
+        .replace(
+            "name = \"second\"",
+            "name = \"second\", repos = ['o/shared']",
+        );
+    fs::write(
+        rig.path(LANES),
+        lanes
+            + r#"
+[[lanes]]
+worker = "person"
+kit = false
+lane = { name = "mac", asks = 2, preflight = false, after = [], adopts = false }
+"#,
+    )
+    .unwrap();
+    rig
+}
+
+fn card(id: &str, repo: &str, extra: &str) -> String {
+    format!(
+        "+++\nname = 'cmrn:demo:card/{id}'\ntitle = 'Work'\nclasses = ['change']\nrepo = '{repo}'\nrelies_on = []\n{extra}\n+++\n\nWork.\n"
+    )
+}
+
+fn push(rig: &Rig, files: &[(&str, &str)]) {
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (format!("{CARDS}/{name}.md"), *text))
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), *text))
+        .collect();
+    commit(&rig.path("cards/work"), &files, "Plan work");
+}
+
+fn created(id: &str) -> (u16, String) {
+    (
+        200,
+        json!({"repeated":false, "receipt":{"kind":"created","card":id}, "opened":[id]})
+            .to_string(),
+    )
+}
+
+fn recording(service: Api) -> StandIn {
+    let opened = RefCell::new(Vec::new());
+    StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":[
+                    {"seq":1,"at":1,"actor":"t","verb":"create","opened":*opened.borrow()}
+                ]})
+                .to_string(),
+            );
+        }
+        if req.path.ends_with("/register") {
+            let id = req.path.split('/').nth(5).unwrap();
+            opened.borrow_mut().push(id.to_owned());
+            return created(id);
+        }
+        service.answer(req)
+    })
+}
+
+fn pass(rig: &Rig, api: &StandIn) -> Value {
+    let next = requests(api, UNREGISTERED).len() + 1;
+    let runner = rig.run(api, "60");
+    let report = calls(api, UNREGISTERED, next);
+    runner.stop();
+    report[next - 1].json()["files"].clone()
+}
+
+#[test]
+fn a_push_without_a_plan_token_reaches_the_sole_builder_or_the_named_person() {
+    let rig = planning();
+    let service = rig.basic(vec![lane("mac", &["manual"], 1, 0)]);
+    let api = recording(service);
+    let work = rig.path("cards/work");
+    let other = rig.path("writer");
+    sh(
+        rig.dir.path(),
+        &["clone", "-q", "-b", "main", "cards/origin.git", "writer"],
+    );
+    sh(&other, &["config", "user.name", "t"]);
+    sh(&other, &["config", "user.email", "t@example.invalid"]);
+    fs::write(work.join(".git/FETCH_HEAD"), "another fetch\n").unwrap();
+    let checkout = || {
+        (
+            sh(&work, &["for-each-ref"]),
+            fs::read(work.join(".git/FETCH_HEAD")).unwrap(),
+        )
+    };
+    let before_push = checkout();
+    let runner = rig.run(&api, "1");
+    calls(&api, UNREGISTERED, 1);
+    commit(
+        &other,
+        &[
+            (&format!("{CARDS}/task.md"), &card("task", "O/R", "")),
+            (
+                &format!("{CARDS}/manual.md"),
+                &card("manual", "o/shared", "lane = 'mac'"),
+            ),
+            (&format!("{CARDS}/nested/ignore.md"), "broken"),
+            ("designs/ignore.md", "broken"),
+            ("store/factory/cards/other/ignore.md", "broken"),
+        ],
+        "Add cards",
+    );
+    let before = requests(&api, UNREGISTERED).len();
+    calls(&api, UNREGISTERED, before + 2);
+    assert_eq!(requests(&api, "/register").len(), 2);
+    calls(&api, UNREGISTERED, before + 3);
+    runner.stop();
+    let sent = requests(&api, "/register");
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].path.ends_with("/manual/register"));
+    assert_eq!(sent[0].json(), json!({"lane":"mac"}));
+    assert!(sent[1].path.ends_with("/task/register"));
+    assert_eq!(sent[1].json(), json!({"lane":"build"}));
+    let demand = requests(&api, DEMAND);
+    let run = demand[0].header("authorization").unwrap();
+    for req in sent.iter().chain(&requests(&api, UNREGISTERED)) {
+        assert!(req.header("authorization") == Some(run));
+        assert_eq!(
+            req.method,
+            if req.path == UNREGISTERED {
+                "PUT"
+            } else {
+                "POST"
+            }
+        );
+    }
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/claims").is_empty());
+    assert_eq!(checkout(), before_push);
+    assert!(!rig.path("tokens/demo/plan.jwt").exists());
+    assert!(
+        requests(&api, UNREGISTERED)
+            .iter()
+            .all(|r| r.json() == json!({"files":[]}))
+    );
+}
+
+#[test]
+fn cancelled_and_changed_cards_are_left_alone_after_restart() {
+    let rig = planning();
+    push(
+        &rig,
+        &[
+            ("ended", &card("ended", "o/r", "")),
+            ("other", "broken after registration"),
+            ("live", &card("live", "o/shared", "")),
+            (
+                "replacement",
+                &card("replacement", "o/r", "replaces = ['live']"),
+            ),
+        ],
+    );
+    let mut service = rig.basic(vec![]);
+    service.events = vec![
+        json!({"seq":1,"at":1,"actor":"t","verb":"create","opened":["OTHER"]}),
+        json!({"seq":2,"at":2,"actor":"t","verb":"create","receipt":{"kind":"created","card":"live"}}),
+        json!({"seq":3,"at":3,"actor":"t","verb":"cancel","receipt":{"kind":"cancelled","cards":["Ended"]}}),
+    ];
+    let api = service.serve();
+    for _ in 0..2 {
+        assert_eq!(pass(&rig, &api), json!([]));
+    }
+    assert!(api.requests().iter().all(|r| !r.path.contains("/cards/")));
+}
+
+#[test]
+fn board_replaces_failures_and_the_loop_respects_a_stopped_line() {
+    let rig = planning();
+    push(
+        &rig,
+        &[
+            ("ambiguous", &card("ambiguous", "o/shared", "")),
+            ("broken", "+++\nrepo =\n+++\n"),
+            ("missing", &card("missing", "o/other", "")),
+            ("retry", &card("retry", "o/r", "follows = 'previous'")),
+            ("timeout", &card("timeout", "o/r", "")),
+            ("valid", &card("valid", "o/r", "follows = 'first'")),
+        ],
+    );
+    let service = rig.basic(vec![]);
+    let latest = RefCell::new(json!([]));
+    let registered = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.split('?').next().unwrap();
+        if path == BOARD {
+            let mut board = board(json!([]));
+            board["unregistered"] = latest.borrow().clone();
+            return (200, board.to_string());
+        }
+        if path == UNREGISTERED {
+            *latest.borrow_mut() = req.json()["files"].clone();
+        }
+        if path.ends_with("/line") {
+            let id = path.split('/').nth(5).unwrap();
+            let count = if id == "previous" { 2 } else { 1 };
+            let refusals: Vec<_> = (1..=count)
+                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":id,"bug":"bug"}))
+                .collect();
+            return (
+                200,
+                json!({"line":id, "cards":[], "answers":[], "refusals_since":refusals}).to_string(),
+            );
+        }
+        if path.ends_with("/timeout/register") {
+            return (503, problem("github_timeout", "read timed out"));
+        }
+        if path == EVENTS && registered.get() {
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":[
+                    {"seq":1,"at":1,"actor":"t","verb":"create","opened":["valid"]}
+                ]})
+                .to_string(),
+            );
+        }
+        if path.ends_with("/valid/register") {
+            registered.set(true);
+            return created("valid");
+        }
+        service.answer(req)
+    });
+    let failed = pass(&rig, &api);
+    assert_eq!(pass(&rig, &api), failed);
+    assert_eq!(failed.as_array().unwrap().len(), 5, "{failed}");
+    assert!(requests(&api, "/retry/register").is_empty());
+    assert_eq!(requests(&api, "/valid/register").len(), 1);
+    assert_eq!(requests(&api, "/timeout/register").len(), 2);
+    assert_eq!(requests(&api, "/first/line").len(), 1);
+    let out = rig.cmd(&api).arg("board").output().unwrap();
+    let (plain, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    for (name, reason) in [
+        ("ambiguous", "build, second list o/shared. Set lane"),
+        ("broken", "its header"),
+        ("missing", "no lane lists o/other. Set lane"),
+        (
+            "retry",
+            "line of previous was refused twice. If no stop card is waiting, run cm card create with --follows previous",
+        ),
+        ("timeout", "github_timeout: read timed out"),
+    ] {
+        let lines: Vec<_> = plain
+            .lines()
+            .filter(|l| l.contains(&format!("{name}.md")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{plain}");
+        assert!(lines[0].contains(reason), "{plain}");
+    }
+    let out = rig.cmd(&api).args(["board", "--json"]).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["unregistered"],
+        failed
+    );
+    sh(&rig.path("cards/work"), &["rm", "-qr", CARDS]);
+    commit(&rig.path("cards/work"), &[], "Remove drafts");
+    assert_eq!(pass(&rig, &api), json!([]));
+}
+
+#[test]
+fn concurrent_loops_and_a_lost_reply_settle_on_the_taken_name() {
+    let first = planning();
+    let second = planning();
+    for rig in [&first, &second] {
+        push(rig, &[("once", &card("once", "o/r", ""))]);
+    }
+    let service = first.basic(vec![]);
+    let taken = Cell::new(false);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path.ends_with("/once/register") {
+            if !taken.replace(true) {
+                return Reply::Disconnect;
+            }
+            return (409, problem("card_exists", "already filed")).into();
+        }
+        service.answer(req).into()
+    });
+    let held = api.hold(1, |r| r.path == EVENTS);
+    let runner = first.run(&api, "60");
+    calls(&api, EVENTS, 1);
+    let lost = pass(&second, &api);
+    assert_eq!(lost[0]["file"], "once.md");
+    held.send(()).unwrap();
+    let reports = calls(&api, UNREGISTERED, 2);
+    runner.stop();
+    assert_eq!(reports[1].json(), json!({"files":[]}));
+    assert_eq!(requests(&api, "/register").len(), 2);
+}
+
+#[test]
+fn an_interrupted_pass_resumes_with_the_next_file_without_clearing_the_board() {
+    let rig = planning();
+    push(
+        &rig,
+        &[("a", &card("a", "o/r", "")), ("b", &card("b", "o/r", ""))],
+    );
+    let api = recording(rig.basic(vec![]));
+    let held = api.hold(1, |r| r.path.ends_with("/a/register"));
+    let runner = rig.run(&api, "60");
+    calls(&api, "/a/register", 1);
+    runner.interrupt();
+    held.send(()).unwrap();
+    runner.finish();
+    assert!(requests(&api, UNREGISTERED).is_empty());
+    assert!(requests(&api, "/b/register").is_empty());
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(requests(&api, "/a/register").len(), 1);
+    assert_eq!(requests(&api, "/b/register").len(), 1);
+}
+
+#[test]
+fn a_pushed_child_and_explicit_create_are_never_taken_as_roots() {
+    let rig = planning();
+    push(&rig, &[("other", &card("other", "o/r", ""))]);
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let service = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/other/register") {
+            return created("other");
+        }
+        if req.path.ends_with("/line") {
+            return (
+                200,
+                json!({"line":"old","cards":[],"answers":[],"refusals_since":[]}).to_string(),
+            );
+        }
+        if req.path.ends_with("/children/child") || req.path.ends_with("/cards/explicit") {
+            return (409, problem("not_ready", "interrupted filing"));
+        }
+        service.answer(req)
+    });
+    // Both commands publish, then the write is refused. No event can hide those names.
+    for (name, args) in [
+        (
+            "explicit",
+            &["card", "create", "--lane", "second", "--follows", "old"][..],
+        ),
+        (
+            "child",
+            &[
+                "child",
+                "--lane",
+                "build",
+                "--claim",
+                "claim-1",
+                "--on",
+                "second",
+                "--front",
+                "--new-line",
+            ],
+        ),
+    ] {
+        let path = rig.path(&format!("cards/work/{CARDS}/{name}.md"));
+        fs::write(&path, card(name, "o/shared", "")).unwrap();
+        let out = rig
+            .cmd(&api)
+            .args(args)
+            .arg("--file")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).1.contains("interrupted filing"),
+            "{:?}",
+            text(&out)
+        );
+    }
+    let child = requests(&api, "/children/child")[0].json();
+    assert_eq!(child["front"], true);
+    assert_eq!(child["lane"], "second");
+    let explicit = requests(&api, "/cards/explicit")[0].json();
+    assert_eq!(explicit["follows"], "old");
+    assert_eq!(explicit["lane"], "second");
+    assert_eq!(pass(&rig, &api), json!([]));
+    let sent = requests(&api, "/register");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/other/register"));
+}
+
+#[test]
+fn a_separate_push_for_at_stays_reserved_through_corrections() {
+    let rig = planning();
+    let work = rig.path("cards/work");
+    let api = recording(rig.basic(vec![]));
+    for subject in ["Add replacement", "Correct replacement"] {
+        let path = format!("{CARDS}/next.md");
+        fs::create_dir_all(work.join(CARDS)).unwrap();
+        fs::write(work.join(&path), card("next", "o/r", "") + subject).unwrap();
+        sh(&work, &["add", &path]);
+        sh(
+            &work,
+            &[
+                "commit",
+                "-m",
+                subject,
+                "--trailer",
+                "Cm-Registration: explicit",
+                "--trailer",
+                "Reviewed-by: test",
+            ],
+        );
+        sh(&work, &["push", "origin", "HEAD:main"]);
+        // A later unrelated push must not change who owns this file.
+        push(
+            &rig,
+            &[(
+                "ordinary",
+                &card("ordinary", "o/r", "").replace("Work.", subject),
+            )],
+        );
+        assert_eq!(pass(&rig, &api), json!([]));
+        assert!(requests(&api, "/next/register").is_empty());
+    }
+    assert_eq!(requests(&api, "/ordinary/register").len(), 1);
+}
+
+#[test]
+fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
+    let rig = planning();
+    let after = |id: &str, prior: &str| {
+        card(id, "o/r", "").replace(
+            "relies_on = []",
+            &format!("relies_on = ['cmrn:demo:card/{prior}']"),
+        )
+    };
+    push(
+        &rig,
+        &[
+            ("a", &after("a", "b")),
+            ("b", &card("b", "o/r", "follows = 'c'")),
+            ("c", &after("c", "D")),
+            ("d", &card("d", "o/r", "")),
+        ],
+    );
+    let service = rig.basic(vec![]);
+    let opened = RefCell::new(Vec::new());
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/c/line") {
+            if !opened.borrow().contains(&"c".to_owned()) {
+                return (404, problem("no_such_card", "no predecessor yet"));
+            }
+            return (
+                200,
+                json!({"line":"c","cards":[],"answers":[],"refusals_since":[]}).to_string(),
+            );
+        }
+        if req.path.ends_with("/register") {
+            let id = req.path.split('/').nth(5).unwrap();
+            let needs = match id {
+                "a" => Some("b"),
+                "c" => Some("d"),
+                _ => None,
+            };
+            if needs.is_some_and(|prior| !opened.borrow().contains(&prior.to_owned())) {
+                return (409, problem("rely_on_missing", "no dependency yet"));
+            }
+            opened.borrow_mut().push(id.to_owned());
+            return created(id);
+        }
+        service.answer(req)
+    });
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(requests(&api, "/register").len(), 4);
+}
