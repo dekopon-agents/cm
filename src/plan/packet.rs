@@ -63,13 +63,16 @@ fn rebuild_error(mut error: Error) -> Error {
 /// The plain form is the API's text, with no line ending added.
 fn show(ctx: &Ctx, reply: &impl serde::Serialize, text: Option<&str>) -> Result<(), Error> {
     if let (false, Some(text)) = (ctx.json, text) {
-        let mut out = std::io::stdout().lock();
-        return out
-            .write_all(text.as_bytes())
-            .and_then(|()| out.flush())
-            .map_err(|e| Error::io(Path::new("<stdout>"), e));
+        return write_text(text);
     }
     ctx.show(reply, || "(no packet: the lane has no recipe)".to_owned())
+}
+
+pub(super) fn write_text(text: &str) -> Result<(), Error> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| Error::io(Path::new("<stdout>"), e))
 }
 
 fn replacements(files: &[String]) -> Result<Option<RebuildBody>, Error> {

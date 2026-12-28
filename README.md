@@ -370,6 +370,14 @@ API refuses, no card changed, but the new file is on origin's main, and cm print
 the same command again to register the file as it is, or after a lost reply: the new card is
 registered once.
 
+## Preparing a subagent
+
+`cm subagent` prints the quoted preamble from the accepted `worker` rule. Each call uses the
+epoch's read token for one preview, so a launcher needs no checkout or local copy of the rule.
+Use `--claude` for a single `helper` definition or `--json` for a quoted string. See
+`cm subagent --help` for both launch commands. If the read fails or the rule lacks a single
+nonempty quote block, cm exits nonzero, explains why on stderr and leaves stdout empty.
+
 ## Changing an epoch's lanes
 
 Edit the epoch's lane table or a template, rule or skill it names, and look at what its agents

@@ -1,4 +1,4 @@
-//! `cm epoch preview`: the packets a lane table on disk would hand out, before it is published.
+//! Read-only previews from a table on disk or a single accepted rule.
 
 use std::path::Path;
 
@@ -6,7 +6,10 @@ use super::{call, with};
 use crate::Ctx;
 use crate::api::{
     self,
-    types::{DraftBody, PreviewBody, Previewed},
+    types::{
+        CardKind, DraftBody, FileBody, KitRow, LaneHead, LaneRowModelLane, LaneRowModelLaneWorker,
+        LimitsRow, Preview, PreviewBody, Previewed, RecipeKind, RecipeRow,
+    },
 };
 use crate::error::Error;
 use crate::git;
@@ -49,13 +52,7 @@ pub async fn preview(ctx: &Ctx, table: &Path, lane: &Id, file: &Path) -> Result<
         lane: lane.to_string(),
         lanes: lanes.body.lanes,
     };
-    let preview = call!(
-        with(epoch, "read")?,
-        preview_packets,
-        epoch.as_str(),
-        card.as_str(),
-        &body
-    )?;
+    let preview = packets(epoch, card.as_str(), &body).await?;
     ctx.show(&preview, || {
         let row = |claim: &Previewed| {
             let size = match &claim.packet {
@@ -67,4 +64,123 @@ pub async fn preview(ctx: &Ctx, table: &Path, lane: &Id, file: &Path) -> Result<
         let rows: Vec<String> = preview.claims.iter().map(row).collect();
         rows.join("\n")
     })
+}
+
+async fn packets(epoch: &Id, card: &str, body: &PreviewBody) -> Result<Preview, Error> {
+    call!(
+        with(epoch, "read")?,
+        preview_packets,
+        epoch.as_str(),
+        card,
+        body
+    )
+}
+
+const HELPER: &str = "helper";
+
+/// A preview needs a 40-digit revision even for text that has never been on disk.
+fn draft(path: String, text: String) -> FileBody {
+    let hash = git::sha256(text.as_bytes());
+    FileBody {
+        commit: hash[..40].to_owned(),
+        hash,
+        path,
+        text,
+    }
+}
+
+/// Supply the template alone so the API fills its only slot from the current acceptance.
+fn helper_preview(epoch: &Id) -> PreviewBody {
+    let lane = LaneRowModelLane {
+        worker: LaneRowModelLaneWorker::Model,
+        lane: LaneHead {
+            name: HELPER.into(),
+            asks: 0,
+            preflight: None,
+            after: vec![],
+            adopts: false,
+            conflicts: None,
+            direct: None,
+            merge_fixes: None,
+            replacements: None,
+            repos: vec![],
+            rounds: None,
+        },
+        limits: LimitsRow {
+            capacity: 1,
+            lease: 3600,
+            attempts: 1,
+            waiting: None,
+        },
+        kit: KitRow {
+            harness: "codex-exec".into(),
+            model: "preview".into(),
+            effort: "low".into(),
+            also: vec![],
+            recipe: RecipeRow {
+                template: HELPER.into(),
+                rules: vec!["worker".into()],
+                skills: vec![],
+            },
+        },
+    };
+    let card = format!(
+        "+++\nname = 'cmrn:{epoch}:card/{HELPER}'\ntitle = 'Preview'\nclasses = ['change']\n\
+         repo = 'demo/tools'\nrelies_on = []\n+++\nPreview the preamble.\n"
+    );
+    PreviewBody {
+        lane: HELPER.into(),
+        lanes: vec![lane.into()],
+        file: draft(format!("cards/{epoch}/{HELPER}.md"), card),
+        drafts: vec![DraftBody {
+            kind: RecipeKind::Template,
+            id: HELPER.into(),
+            file: draft(format!("templates/{HELPER}.md"), "{{rules}}\n".into()),
+        }],
+    }
+}
+
+/// Strip one quote marker and at most one space per line, including quoted blank lines.
+fn preamble(packet: &str) -> Result<String, Error> {
+    let mut lines = packet.lines().skip_while(|line| !line.starts_with('>'));
+    let text = lines
+        .by_ref()
+        .map_while(|line| line.strip_prefix('>'))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() || lines.any(|line| line.starts_with('>')) {
+        return Err(Error::Input(
+            "preamble unavailable. Give the accepted worker rule one nonempty quote block".into(),
+        ));
+    }
+    Ok(text)
+}
+
+pub async fn subagent(ctx: &Ctx, claude: bool) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    let preview = packets(epoch, HELPER, &helper_preview(epoch)).await?;
+    let packet = preview
+        .claims
+        .iter()
+        .find(|c| c.card_kind == CardKind::Work && c.card == HELPER && c.lane == HELPER)
+        .and_then(|c| c.packet.as_deref())
+        .ok_or_else(|| {
+            Error::Input(
+                "preamble unavailable. Check that the preview returned a work packet".into(),
+            )
+        })?;
+    let prompt = preamble(packet)?;
+    let output = if claude {
+        serde_json::json!({(HELPER): {
+            "description": "General-purpose helper for delegated tasks.",
+            "prompt": prompt,
+        }})
+        .to_string()
+    } else if ctx.json {
+        serde_json::Value::String(prompt).to_string()
+    } else {
+        prompt
+    };
+    super::packet::write_text(&output)
 }
