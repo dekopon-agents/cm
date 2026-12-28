@@ -154,7 +154,7 @@ enum Command {
   agents=$(cm --epoch demo subagent --claude) && claude --agents "$agents"
 
 Codex
-  prompt=$(cm --epoch demo subagent --json) && codex -c "developer_instructions=$prompt""#)]
+  cm_prompt=$(cm --epoch demo subagent --json) && codex -c "developer_instructions=$cm_prompt""#)]
     Subagent {
         /// Print one general-purpose helper as JSON for Claude Code's --agents.
         #[arg(long)]
