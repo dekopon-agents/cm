@@ -1594,8 +1594,8 @@ All are kept across a restart and a handoff to a newer cm.
 With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
 ready, as soon as it is, with no one approving it, unless it carries
 [config a person must merge](#config-a-release-needs) or the deploy before it failed live and
-`past` does not name that one yet. It says the release is deployed only once
-the new version is the one serving; otherwise it names the step that failed and what it saw.
+`past` does not name that one yet. It says the release is deployed once its live checks pass.
+On failure it names the step that failed and what it saw.
 
 ```toml
 [release.dekopon.deploy]
@@ -1644,6 +1644,29 @@ Use `{core}` and `{chart}` for versions without their tag prefixes and `{digest}
 image digest. Omit `{chart}` from all templates for a release without a chart. Omit
 `store_schema` to roll back without reading or comparing schema files.
 
+When a broker fetches a Wasm provider itself, set `no_pod = true`. The loop still takes the
+digest of `image` from the release notes. Keep the version and digest in the pin so a rollback
+can read both back. Upgrade the loop before adding the key. Older versions refuse it.
+
+```toml
+[release.weather.deploy]
+enabled = true
+repository = "example-org/example-deploy"
+workflow = "deploy.yml"
+file = "apps/example/pins.yaml"
+branch = "pins/weather-{core}"
+lines = ["weather: ghcr.io/example-org/weather:v{core}@{digest}"]
+render_check = "render"
+image = "ghcr.io/example-org/weather:v{core}"
+no_pod = true
+argo_url = "https://argo.example.net"
+argo_token_file = "argo-token"
+argo_apps = ["example-parent", "example"]
+```
+
+Rows can pin different lines in the same file. Give each its own branch and line templates.
+The loop requests one merge at a time for that file and updates the next branch when `main` moves.
+
 The keys `probe_workflow`, `check_url`, `check_secret_file` and `check_text` are refused at startup:
 each is now a key of a `probe` or `turn` check in `after`. A cm older than `after` refuses the new
 form too, so take the whole `deploy` table out before moving a loop from one to the other, and put
@@ -1671,8 +1694,8 @@ rollback waits for no client. With `line` and `branch` too, the loop also
 After the merge, the live check, within 30 minutes of looking from the pull request's
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
 30 minutes are spent, the deploy fails, naming each step that does not hold with what it saw or
-why it could not read it. Steps 1 to 3 are read in order, each once the one before it holds, and the
-`after` checks once all three do, so a check not looked at yet is not named. Holding too late does not
+why it could not read it. The loop reads the following steps in order, each once the one before it
+holds, then the `after` checks. It names only checks it has read. Holding too late does not
 count: when the 30 minutes run out before the end of the first look in which every step holds, the
 deploy fails, naming the turn it did not send, or with no turn the steps that held last.
 
@@ -1698,6 +1721,8 @@ deployed, so its silence counts, and fails the deploy once the 30 minutes are sp
 3. In the deployed app's resource tree, every pod image from the repository that `image` names is
    the pinned digest, and at least one pod runs it. Images from other repositories, such as an
    init container's or a scheduled job's, are ignored. Repositories are compared as written.
+   With `no_pod = true` the loop skips this step and logs that once per live check, including
+   on rollback. Steps 1 and 2 still apply. Use `after` for any further check of the provider.
 
 Then the checks in `after`, numbered on from 4. Every `http` and `probe` check is read each pass,
 whether or not the others hold. A rollback runs the same list, filled with the restored release's

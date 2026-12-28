@@ -2931,6 +2931,216 @@ fn without_a_chart(rig: &Rig, forge: &Forge, merge: &str) {
     forge.pins_at(merge, &format!("appVersion: 0.123.0\nimage: {}", new()));
 }
 
+const SKIP: &str = "skipping step 3 (the pods)";
+const TREE: &str = "/api/v1/applications/example/resource-tree";
+
+fn provider(rig: &Rig, forge: &Forge, merge: &str, after: &str) {
+    without_a_chart(rig, forge, merge);
+    declare(rig, after);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(
+        r#"lines = ["appVersion: {core}", "image: {digest}"]"#,
+        r#"no_pod = true
+lines = ["provider: v{core}@{digest}"]"#,
+    ));
+    forge.pins_at(&sha(40), &format!("provider: v0.122.0@{}", old()));
+    forge.pins_at(merge, &format!("provider: v0.123.0@{}", new()));
+}
+
+#[test]
+fn a_provider_skips_only_the_pods_even_across_a_restart() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut argo = no_chart(&merge, &old());
+    argo.tree = json!({"nodes":[]});
+    argo.parent["status"]["sync"]["status"] = json!("OutOfSync");
+    let (api, scene) = serve_deploy(&rig, argo);
+    provider(&rig, &forge, &merge, "");
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        "waiting at step 1 (the parent app): example-parent is OutOfSync",
+    );
+    assert_eq!(log.matches(SKIP).count(), 1);
+    let names: Vec<_> = stands(&rig).into_iter().map(|[name, ..]| name).collect();
+    assert_eq!(
+        names,
+        ["step 1 (the parent app)", "step 2 (the deployed app)"]
+    );
+    scene.argo.lock().unwrap().parent = parent(&merge);
+    scene.argo.lock().unwrap().app["status"]["health"]["status"] = json!("Degraded");
+    let log = passes(&rig, &api, 2);
+    has(&log, "waiting at step 2 (the deployed app)");
+    assert!(!log.contains(SKIP));
+    scene.argo.lock().unwrap().app = no_chart(&merge, &old()).app;
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("deployed v0.123.0 ({}) at {merge}", new()));
+    assert!(!log.contains(SKIP));
+    assert_eq!(argo_calls(&api, "GET", TREE), 0);
+}
+
+#[test]
+fn a_provider_still_fails_out_of_sync_and_a_regular_image_needs_a_pod() {
+    for (setting, failure) in [
+        ("", "step 3 (the pods): no pod in example"),
+        (
+            "no_pod = true",
+            "step 2 (the deployed app): example is OutOfSync",
+        ),
+    ] {
+        let rig = Rig::new();
+        let (_, _, merge) = ready(&rig);
+        let mut argo = live(&merge);
+        argo.tree = json!({"nodes":[]});
+        if !setting.is_empty() {
+            argo.app["status"]["sync"]["status"] = json!("OutOfSync");
+        }
+        let (api, _) = serve_deploy(&rig, argo);
+        declare(&rig, setting);
+        let log = passes(&rig, &api, 4);
+        assert_eq!(log.contains(SKIP), !setting.is_empty());
+        ends_in(&rig, 0);
+        has(&passes(&rig, &api, 1), &format!("failed at {failure}"));
+    }
+}
+
+#[test]
+fn a_provider_enabled_during_a_live_check_leaves_pods_out_of_the_timeout() {
+    let rig = Rig::new();
+    let (api, _, _) = waiting_at_the_pods(&rig);
+    declare(&rig, &format!("no_pod = true\n{PROBE}"));
+    ends_in(&rig, 0);
+    let log = passes(&rig, &api, 1);
+    has(&log, SKIP);
+    let failed = has(&log, "the deploy of v0.123.0 failed at step");
+    assert!(
+        failed.contains("step 4 (the probe): it holds, but"),
+        "{failed}"
+    );
+    assert!(!failed.contains("step 3"), "{failed}");
+}
+
+#[test]
+fn a_provider_failing_its_probe_restores_the_version_and_digest_and_probes_again() {
+    let rig = Rig::new();
+    let (forge, opened, merge) = ready(&rig);
+    opened.after().probe(&merge, "failure");
+    let back = rollback_after(&rig, &merge);
+    let (api, scene) = serve_deploy(&rig, no_chart(&merge, &old()));
+    provider(&rig, &forge, &merge, PROBE);
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        "failed at step 4 (the probe): the probe run 610 ended failure",
+    );
+    assert_eq!(log.matches(SKIP).count(), 1);
+    *scene.argo.lock().unwrap() = no_chart(&back, &new());
+    let log = passes(&rig, &api, 5);
+    has(
+        &log,
+        &format!("Rolled back to v0.122.0, merged as {back}: its live check passed"),
+    );
+    assert_eq!(log.matches(SKIP).count(), 1);
+    assert_eq!(argo_calls(&api, "GET", TREE), 0);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(calls.contains(&probe_runs(&back)), "{calls}");
+    let writes = deploy_writes(&rig);
+    assert_eq!(writes.len(), 4);
+    for write in &writes[2..] {
+        assert!(write.contains(&format!(r#"-f lines=["provider: v0.122.0@{}"]"#, old())));
+        assert!(write.ends_with("-f rollback=true"));
+    }
+}
+
+#[test]
+fn two_providers_in_one_file_merge_in_turn_and_keep_both_lines() {
+    let rig = Rig::new();
+    let (forge, opened, first) = ready(&rig);
+    let (second, later) = (sha(47), sha(48));
+    let (api, _) = serve_deploy(&rig, no_chart(&later, &old()));
+    provider(&rig, &forge, &first, "");
+    // Both repositories release on the same pass, each with its own image.
+    for entry in fs::read_dir(&forge.0).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name.contains("example-app") {
+            fs::copy(
+                entry.path(),
+                forge.0.join(name.replace("example-app", "other")),
+            )
+            .unwrap();
+        }
+    }
+    let other = digest(0xab);
+    forge.answer(
+        &format!("repos/{OTHER}/releases/tags/v0.123.0"),
+        json!({"body":format!("## Container images\n- `ghcr.io/{OTHER}:v0.123.0@{other}`\n")}),
+    );
+    let settings = another_deploy(&rig);
+    let (one, two) = settings.split_once("[release.other]").unwrap();
+    let two = two
+        .replace("pins/example-", "pins/other-")
+        .replace("provider:", "other:")
+        .replace(&format!("ghcr.io/{REPO}"), &format!("ghcr.io/{OTHER}"));
+    rig.settings(&format!("{one}[release.other]{two}"));
+
+    // Both pulls render green on the same main. The first merge is not even listed yet.
+    let branch = "pins/other-0.123.0";
+    let (head, updated) = (sha(43), sha(44));
+    fs::rename(opened.0.join("after"), rig.path("merged")).unwrap();
+    let both = opened.after();
+    both.deploy_runs(&[
+        deploy_run(501, "open", &sha(40), Some("success")),
+        deploy_run_on(branch, 503, "open", &sha(40), Some("success")),
+    ]);
+    both.pull_on(branch, 8, &head, None, unix_now());
+    both.render(&head, "success");
+    passes(&rig, &api, 3);
+    has(
+        &passes(&rig, &api, 1),
+        "waiting for dekopon to merge its change to the same pin file",
+    );
+    assert_eq!(deploy_writes(&rig).len(), 3);
+
+    fs::rename(rig.path("merged"), forge.0.join("after")).unwrap();
+    advance(&forge);
+    let done = |id, action, at| deploy_run_on(branch, id, action, at, Some("success"));
+    let update = forge.after();
+    update.deploy_runs(&[done(504, "update", &head)]);
+    update.pull_on(branch, 8, &updated, None, unix_now());
+    update.render(&updated, "success");
+    let merged = update.after();
+    merged.deploy_runs(&[done(505, "merge", &updated)]);
+    merged.pull_on(branch, 8, &updated, Some(&second), unix_now());
+    merged.main_at(&later);
+    merged.parent_of(&later, &second);
+    merged.parent_of(&second, &first);
+    let pin = format!("provider: v0.123.0@{}", new());
+    let other_pin = format!("other: v0.123.0@{other}");
+    merged.pins_at(&later, &format!("{pin}\n{other_pin}\n"));
+    let log = passes(&rig, &api, 5);
+    for repo in [REPO, OTHER] {
+        has(&log, &format!("{repo}: deployed v0.123.0"));
+    }
+    let write = |action: &str, branch: &str, line: &str, at: &str| {
+        format!(
+            "workflow run deploy.yml -R {DEPLOY} --ref main -f action={action} \
+             -f file=apps/example/pins.yaml -f branch={branch} -f lines=[\"{line}\"] \
+             -f expected_head={at} -f rollback=false"
+        )
+    };
+    assert_eq!(
+        deploy_writes(&rig),
+        [
+            write("open", BRANCH, &pin, &sha(40)),
+            write("open", branch, &other_pin, &sha(40)),
+            write("merge", BRANCH, &pin, &sha(41)),
+            write("update", branch, &other_pin, &head),
+            write("merge", branch, &other_pin, &updated),
+        ]
+    );
+}
+
 #[test]
 fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
     let rig = Rig::new();
