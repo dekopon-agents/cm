@@ -3191,6 +3191,44 @@ async fn post(file: &Path, line: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn idle_releases_skip_two_passes_at_60_seconds_and_none_at_61() {
+        let table: Settings = toml::from_str(
+            r#"
+[tool]
+repository = "example/tool"
+workflow = "release.yml"
+tag_prefix = "v"
+every = 1
+card_prefix = "card/"
+jobs = ["build"]
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (rows, files) = prepare(dir.path(), Some(table.clone())).unwrap_or_else(|e| match e {
+            PrepareError::Invalid(error) | PrepareError::Journal(error) => panic!("{error}"),
+        });
+        let row = &rows[0];
+        for (seconds, next_check) in [(60, 4), (61, 2)] {
+            let mut idle = Idle::default();
+            let tick = Tick {
+                pass: 1,
+                every: Duration::from_secs(seconds),
+                running: Version::new(1, 0, 0),
+            };
+            idle.counted_zero(tick, &row.name, &mut table.clone());
+            for pass in 2..=next_check {
+                idle.begin(pass, Some(&table));
+                assert_eq!(
+                    idle.waiting(row, &files),
+                    pass < next_check,
+                    "{seconds}s interval, pass {pass}"
+                );
+            }
+        }
+    }
+
     fn run(id: u64, title: &str) -> Run {
         Run {
             id,
