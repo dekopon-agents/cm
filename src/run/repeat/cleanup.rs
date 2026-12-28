@@ -18,6 +18,22 @@ use crate::worktree::{self, ClaimFile};
 /// the next pass's.
 const BOUND: Duration = Duration::from_secs(30);
 
+/// Only a debug build lets the slow-origin test shorten the sweep.
+fn bound() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("CM_TEST_SWEEP_SECONDS")
+        && let Ok(seconds) = value.parse()
+    {
+        return Duration::from_secs(seconds);
+    }
+    BOUND
+}
+
+#[test]
+fn a_sweep_defaults_to_thirty_seconds() {
+    assert_eq!(bound(), Duration::from_secs(30));
+}
+
 enum Stage {
     WaitingForCard,
     /// Deleted, or kept and reported. Either way it is left alone until the loop starts again.
@@ -112,7 +128,7 @@ impl Pass<'_> {
 
 impl Sweep<'_> {
     fn over(&self) -> bool {
-        self.interrupt.stopped() || self.began.elapsed() >= BOUND
+        self.interrupt.stopped() || self.began.elapsed() >= bound()
     }
 
     fn skips(&self, dir: &Path) -> bool {
