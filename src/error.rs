@@ -107,8 +107,8 @@ pub enum Error {
     Quota(Vec<crate::quota::Problem>),
     /// `quota credential reload` got no answer, or a 5xx: the reload may go on in the API.
     ReloadUnanswered(Box<Error>),
-    /// Registration stopped after the API confirmed the preceding ideas.
-    IdeaRegistration {
+    /// Registration stopped after the API confirmed the preceding files.
+    Registration {
         path: String,
         registered: Vec<String>,
         why: Box<Error>,
@@ -183,6 +183,10 @@ pub enum Error {
     CloneSetup {
         repository: String,
         origin: String,
+        why: Box<Error>,
+    },
+    StudyTable {
+        name: String,
         why: Box<Error>,
     },
     /// The lane table is in no checkout that cm can read card files from.
@@ -297,7 +301,7 @@ impl Error {
             | Self::SecretNotDeleted { .. }
             | Self::Quota(_)
             | Self::ReloadUnanswered(_)
-            | Self::IdeaRegistration { .. }
+            | Self::Registration { .. }
             | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
@@ -323,6 +327,7 @@ impl Error {
             | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
+            | Self::StudyTable { .. }
             | Self::LanesOutsideCheckout { .. }
             | Self::CardFile { .. }
             | Self::NoCardForBase { .. }
@@ -559,6 +564,10 @@ impl fmt::Display for Error {
                 f,
                 "could not prepare repository {repository} from {origin:?}: {why}"
             ),
+            Self::StudyTable { name, .. } => write!(
+                f,
+                "{name}: invalid lane table. Give --lanes FILE in the planning checkout"
+            ),
             Self::LanesOutsideCheckout { lanes, why } => write!(
                 f,
                 "the lane table {} must be in a Git checkout of the card files' repository, with an origin: {why}",
@@ -660,7 +669,7 @@ impl fmt::Display for Error {
                 "{why}\nThe reload may have gone on all the same. Before sending it again, see the \
                  login's state with: cm quota account list"
             ),
-            Self::IdeaRegistration {
+            Self::Registration {
                 path,
                 registered,
                 why,

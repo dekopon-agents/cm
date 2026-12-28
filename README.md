@@ -138,6 +138,71 @@ or submitted card. `--json` keeps the API response shape. `cm idea show <id>` in
 revision and card. `cm idea standing` prints a Markdown page with links relative to the idea
 files. It names ideas without a checked header on stderr and omits them from the page.
 
+## Studies
+
+Run these examples in the planning checkout. List and show can use the current
+checkout. To file or withdraw a request, name the planning table with `--lanes FILE`
+or set `lanes` in `config.toml`. A table in the current project alone cannot select
+where to push a private request.
+
+```sh
+cm study register --at HEAD studies/latency.md
+cm study list
+cm study show latency
+cm study again latency --lanes lanes.toml --after faster-cache --reason "Measure the new cache"
+```
+
+Register reads one or more files on origin/main with the plan token. Put the question
+and its settings in the TOML header and explain how to repeat the measurement below it.
+
+```toml
++++
+id = "latency"
+asks = "How long does a warm lookup take?"
+steers = ["lane lookup: effort"]
+rests_on = ["rule/cache"]
+answered = 2026-03-15
+answer = "A warm lookup takes six seconds."
+changes = "Keep the cache below seven seconds. Otherwise test a smaller index."
+enough = { lane = "lookup", runs = 40 }
++++
+```
+
+List and show use the read token. Show includes every revision and the saved and current
+values. List puts aged answers first, highest `share` first in each group. A changed
+setting, a passed due date or a missing answer qualifies. So does a rule with at least
+10% new words at its current commit. cm matches word occurrences against the kept
+commit, using each commit's `[files]` paths or a unique `<rule-id>.md` without a table.
+For each steered or sampled lane, cm compares mean cost per run for the same model
+from the answer onward against the preceding two days. Use bare TOML dates or
+timestamps for `answered` and `due`. Times without offsets use UTC. A date alone
+starts the sample at midnight UTC and stays due through that day. A factor of 1.4
+either way counts with at least eight priced runs on each side. Missing evidence
+is marked unavailable. When applying a table, cm warns only about settings changing
+from the last applied table. A failed comparison leaves the apply to the API.
+
+Again requires a valid lane table at a path without symlinks and one shared
+origin URL for fetch and push, without inline credentials.
+It pushes to planning main. Without `enough`, it uses read and plan to file the
+brief immediately, carrying each `--after` as a dependency. With `enough`, it uses
+read and saves one pending request per study and epoch under `store/factory/study-wishes/`.
+See the wait in `cm study list` and withdraw with `cm study again latency --lanes lanes.toml --drop`.
+The standing loop counts completed runs after the last shipment, or after the request
+when there are no dependencies. An archived shipment counts. Cancellation or an
+unknown shipment time blocks the request. A request keeps its original run count
+and sampling lane. A history read stops after 1,024 pages and reports incomplete
+evidence as unavailable.
+
+After a lost reply, retry with the same study, dependencies in the same order and
+reason. Within the epoch this identifies the same request, even after the loop
+has published its brief. Give a new reason to request a separate measurement.
+
+The loop needs Git push access. It replaces ready requests with briefs on main for
+the ordinary scanner, using read and run. At most two loop-filed briefs wait to start.
+At registration the API attaches the study revision it pins to the worker's packet.
+Both kinds of brief use that copy for the question, last answer, instructions and
+decisions. Each asks a researcher to land the next answer in the study file.
+
 ## Check a draft's promises offline
 
 `cm card promises` checks a writer's JSON declaration against a local draft. It prints the

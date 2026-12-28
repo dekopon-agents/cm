@@ -152,6 +152,9 @@ enum Command {
     /// Ideas.
     #[command(subcommand)]
     Idea(plan::ideas::Command),
+    /// Inspect study evidence and request another run.
+    #[command(subcommand, after_help = plan::study::HELP)]
+    Study(plan::study::Command),
     /// Inspect and judge changes to landed work.
     #[command(subcommand)]
     Clobber(clobber::Command),
@@ -1144,6 +1147,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             plan::unarchive(&ctx, card, reason).await
         }
         Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
+        Command::Study(command) => plan::study::run(&ctx, command).await,
         Command::Idea(command) => plan::ideas::run(&ctx, command).await,
         Command::Card(CardCommand::Promises { file, declaration }) => {
             promises::check(&file, &declaration)
