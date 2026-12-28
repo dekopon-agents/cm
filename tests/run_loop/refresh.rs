@@ -1037,6 +1037,15 @@ fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
     // One pass of the old version, the handoff at once after it, and one pass of the new.
     let runner = start();
     calls(&api, "/health", 2);
+    // An interrupt after health can still stop the pass before it records the new copy.
+    let refresh = rig.path("state/cm/demo/loops/refresh");
+    let working = until(|| {
+        let bytes = fs::read(refresh.join("working.json")).unwrap();
+        let working: Value = serde_json::from_slice(&bytes).unwrap();
+        (working["version"] == NEW).then_some(working)
+    });
+    let slot = refresh.join("b/cm").canonicalize().unwrap();
+    assert_eq!(working["cm"], json!(slot));
     let log = text(&runner.stop()).1;
     let loops = brew.lines("loops");
     assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
@@ -1044,12 +1053,25 @@ fn the_loop_keeps_the_files_and_the_interval_it_started_with() {
     assert!(requests(&api, "/starts").is_empty(), "{log}");
 
     // A restart continues as the copy that worked, with the files it was started on.
+    let before = loops.len();
     let runner = start();
-    calls(&api, "/health", 3);
+    let pid = runner.0.as_ref().unwrap().id();
+    // This process asks Homebrew only after its first pass, including the paused lane.
+    brew.checked(pid, 0, 1);
     runner.stop();
     let loops = brew.lines("loops");
     assert!(loops.last().unwrap().ends_with(&kept), "{loops:?}");
     assert!(requests(&api, "/starts").is_empty());
+
+    // Two new launches (the installed cm and its working copy), but no new check.
+    let restarted = &loops[before..];
+    assert_eq!(restarted.len(), 2, "{loops:?}");
+    assert!(
+        restarted[1].starts_with(NEW) && restarted[1].contains(slot.to_str().unwrap()),
+        "{loops:?}"
+    );
+    let checks = brew.lines("start-checks");
+    assert_eq!(checks.len(), 1, "{checks:?}");
 }
 
 /// The first loop is as it was started, then as a handoff left it.
