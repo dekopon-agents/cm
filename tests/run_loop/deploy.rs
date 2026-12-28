@@ -24,6 +24,7 @@ const CARD: &str = "deploy-dekopon.v0.123.0-stays-up-across-a-schema-move";
 const IMAGE: &str = "ghcr.io/example-org/example-app:v0.123.0";
 const SECRET: &str = "s3cret";
 const TEXT: &str = "deploy check: answer with one word";
+const LIVE_SECONDS: u64 = 30 * 60;
 /// What the line of a deploy that merged and then failed ends with.
 const UNTIL: &str =
     "Nothing more is deployed until [release.dekopon.deploy] says past = \"0.123.0\".";
@@ -686,7 +687,7 @@ fn backdate(rig: &Rig, field: &str, seconds: u64) {
 /// The loop spent all but `seconds` of the live check's 30 minutes looking.
 fn ends_in(rig: &Rig, seconds: u64) {
     restage(rig, |stage| {
-        stage["spent"] = json!({"secs": 30 * 60 - seconds, "nanos": 0});
+        stage["spent"] = json!({"secs": LIVE_SECONDS - seconds, "nanos": 0});
     });
 }
 
@@ -2302,28 +2303,32 @@ fn a_gateway_busy_until_the_minutes_run_out_fails_step_5() {
 #[test]
 fn the_turn_is_held_no_longer_than_the_minutes_left() {
     let rig = Rig::new();
-    let (_, _, merge) = ready(&rig);
-    let mut argo = live(&merge);
-    argo.tree = tree(&old(), &old());
-    let (api, scene) = serve_deploy(&rig, argo);
-    let kept = hold_the_turn(&rig, &api);
-    passes(&rig, &api, 4);
+    let (api, scene, _) = waiting_at_the_pods(&rig);
+    let _held = api.hold(1, |req| req.path == "/webhooks/check");
     // Ten seconds are left when the pods come right.
     ends_in(&rig, 10);
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
-    let log = whole_second_passes(&rig, &api, 14);
-    let began: Vec<u64> = run_lines(&log)
-        .filter(|line| line.starts_with(PASS_LINE))
-        .map(pass_time)
-        .collect();
-    assert!(began[14] - began[0] >= 13, "{log}");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/webhooks/check", 1);
+    let sent = Instant::now();
+    assert!(turn_open(&rig));
+    let left = Duration::from_secs(LIVE_SECONDS) - spent(&rig);
+    until(|| (!turn_open(&rig)).then_some(()));
+    let elapsed = sent.elapsed();
+    let log = text(&runner.stop()).1;
+    assert_eq!(checks(&api), 1);
     has(&log, "sent the check's turn; waiting for its answer");
-    let line = has(
+    has(
         &log,
-        "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: none within",
+        &format!(
+            "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: none within {left:?}"
+        ),
     );
-    assert!(!line.contains("600s"), "{line}");
-    assert_eq!(kept.lock().unwrap().len(), 1);
+    // We see the request just after it was sent and the timeout on a later pass.
+    assert!(
+        elapsed + Duration::from_millis(500) >= left && elapsed <= left + Duration::from_secs(5),
+        "turn ended after {elapsed:?} with {left:?} left"
+    );
 }
 
 #[test]
