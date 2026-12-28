@@ -171,6 +171,36 @@ fn failing(rig: &Rig) -> (Forge, StandIn, Scene) {
 }
 
 #[test]
+fn a_client_sorted_after_the_app_reads_after_the_minimum_version_check() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &settings
+            .replace("[release.client]", "[release.sdk]")
+            .replace("row = \"client\"", "row = \"sdk\""),
+    );
+    forge.answer(
+        &runs_path(OTHER),
+        json!({"workflow_runs":[run(803, &format!("0.33.0 preview {}", sha(71)), None, 1)]}),
+    );
+    let mut command = rig.cmd(&api);
+    command.env("CM_RUN_VERSION", "0.32.0");
+    let runner = rig.run_with(command, "60");
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    has_line(
+        &log,
+        &format!("{OTHER}: waiting for the preview run 803 of 0.33.0"),
+    );
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    let (before, after) = calls.split_once(&runs_path(OTHER)).unwrap();
+    let tags = format!("repos/{OTHER}/git/matching-refs/tags/client-");
+    assert!(before.contains(&tags) && after.contains(&tags), "{calls}");
+}
+
+#[test]
 fn six_hours_after_the_loop_first_ran_a_client_its_line_alone_is_raised() {
     let rig = Rig::new();
     let (_, api, scene) = deployed(&rig);

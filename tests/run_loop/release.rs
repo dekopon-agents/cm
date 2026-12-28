@@ -812,6 +812,69 @@ fn independent_reads_overlap_within_four_slots_and_report_in_order() {
 }
 
 #[test]
+fn a_preview_started_while_queued_is_not_dispatched_again() {
+    manual_dispatch(false);
+}
+
+#[test]
+fn a_publish_started_while_queued_is_not_dispatched_again() {
+    manual_dispatch(true);
+}
+
+fn manual_dispatch(publish: bool) {
+    let (rig, forge, source) = counted(6, &SIX);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!(
+        r#"{settings}
+[release.before]
+repository = "{OTHER}"
+workflow = "release.yml"
+tag_prefix = "v"
+every = 1
+card_prefix = "card/"
+jobs = ["build"]
+"#
+    ));
+    forge.answer(
+        &runs_path(OTHER),
+        json!({"workflow_runs":[preview_run(800, &source, None)]}),
+    );
+    forge.answer(
+        &format!("repos/{OTHER}/git/matching-refs/tags/v"),
+        json!([[{"ref":"refs/tags/v0.122.0","object":{"sha":sha(9),"type":"commit"}}]]),
+    );
+    let preview = preview_run(801, &source, Some("success"));
+    if publish {
+        forge.runs(std::slice::from_ref(&preview));
+        forge.preview(&source, &sha(30));
+    }
+    let first = forge.hold(&runs_path(OTHER));
+    let tags = forge.hold(&format!("repos/{REPO}/git/matching-refs/tags/v"));
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    first.entered();
+    // The second row has already read its runs. A person now starts the
+    // same workflow the loop would have dispatched from that list.
+    tags.entered();
+    let waiting = if publish {
+        forge.runs(&[preview, publish_run(802, &source, None)]);
+        "publish run 802"
+    } else {
+        forge.runs(&[preview_run(801, &source, None)]);
+        "preview run 801"
+    };
+    tags.release();
+    first.release();
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    assert!(writes(&rig).is_empty(), "{log}");
+    has_line(
+        &log,
+        &format!("{REPO}: waiting for the {waiting} of 0.123.0"),
+    );
+}
+
+#[test]
 fn a_signal_during_overlapping_reads_starts_no_release() {
     for signal in ["TERM", "INT"] {
         let (rig, forge, _) = counted(6, &SIX);
