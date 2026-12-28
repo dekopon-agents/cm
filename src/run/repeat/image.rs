@@ -659,13 +659,12 @@ impl Refresh {
         }
     }
 
-    /// Refreshes if it is time, then waits out the pass. True once interrupted. A drain
-    /// refreshes nothing, and one that begins here ends the wait.
+    /// Refreshes if it is time. True once interrupted. A drain refreshes nothing.
     pub(super) async fn between_passes(
         &mut self,
         interrupt: &mut Interrupt,
         began: Instant,
-        every: Duration,
+        minimum: Duration,
     ) -> bool {
         if interrupt.wait(Duration::ZERO).await {
             return true;
@@ -686,8 +685,14 @@ impl Refresh {
                 })
             });
             self.refreshed = Some(Instant::now());
-            // A signal that came as the search ended still wins over the handoff.
-            if interrupt.wait(Duration::ZERO).await {
+            // The replacement starts a pass immediately. Observe the same floor
+            // before exec and let a signal win over the handoff.
+            let wait = if found.is_ok() {
+                minimum.saturating_sub(began.elapsed())
+            } else {
+                Duration::ZERO
+            };
+            if interrupt.rest(wait).await {
                 if let Err(held) = found {
                     tracing::debug!("cm run: refresh interrupted: {held}");
                 }
@@ -705,7 +710,7 @@ impl Refresh {
             };
             self.keep(&held);
         }
-        idle(interrupt, every.saturating_sub(began.elapsed())).await
+        false
     }
 
     /// Returns only if the candidate could not start.
@@ -740,16 +745,21 @@ impl fmt::Display for Refresh {
     }
 }
 
-async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
+/// A worker exit ends the wait. A stray SIGCHLD from a tool does not.
+pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
     let wait = interrupt.rest(duration);
     tokio::pin!(wait);
     // Register before draining exits, including those during exec. No
     // command is in flight here, even on cancellation of a refresh.
     let mut children = signal(SignalKind::child());
     loop {
-        if let Err(cause) = spawn::reap_detached() {
-            tracing::warn!("cm run: reaping agents: {cause}");
-            return wait.await;
+        match spawn::reap_detached() {
+            Ok(workers) if workers.ended => return false,
+            Ok(_) => {}
+            Err(cause) => {
+                tracing::warn!("cm run: reaping agents: {cause}");
+                return wait.await;
+            }
         }
         let children = match &mut children {
             Err(cause) => {

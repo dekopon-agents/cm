@@ -22,6 +22,13 @@ hold() {
         while [ -f "$1.hold" ]; do sleep 0.05; done
     fi
 }
+case "$*" in
+"api graphql -f query=query ReleaseTips "*)
+    hold "$d/tips"
+    if [ -f "$d/tips.error" ]; then cat "$d/tips.error" >&2; exit 1; fi
+    if [ -f "$d/tips.json" ]; then cat "$d/tips.json"; else echo '{"data":{}}'; fi
+    exit 0 ;;
+esac
 if [ ! -f "$HOME/gh-order" ]; then
     if ls "$HOME"/../logs/build/*.log >/dev/null 2>&1; then
         echo after-start > "$HOME/gh-order"
@@ -404,8 +411,7 @@ fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
     text(&runner.stop()).1
 }
 
-/// As `passes`, a real second from one pass to the next, as `--every 1` is in a release build:
-/// for a test of the time the passes take.
+/// As `passes`, with a real second from one pass to the next on the test clock.
 fn whole_second_passes(rig: &Rig, api: &StandIn, n: usize) -> String {
     let before = requests(api, DEMAND).len();
     let runner = rig.run(api, "1");
@@ -603,11 +609,17 @@ fn every_one_starts_on_one_card() {
 }
 
 #[test]
-fn the_release_waits_for_the_pass_starts() {
-    let (rig, _forge, _) = counted(1, &["card/demo/a"]);
+fn a_slow_tip_query_does_not_delay_starts_and_full_reads_wait_for_them() {
+    let (rig, forge, _) = counted(1, &["card/demo/a"]);
+    let tips = forge.hold("tips");
     let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
-    passes(&rig, &api, 1);
-    assert_eq!(requests(&api, "/starts").len(), 1);
+    let runner = rig.run(&api, "60");
+    tips.entered();
+    calls(&api, "/starts", 1);
+    assert!(!rig.path("home/gh-order").exists());
+    tips.release();
+    calls(&api, LOOP, 1);
+    runner.stop();
     assert_eq!(
         fs::read_to_string(rig.path("home/gh-order")).unwrap(),
         "after-start\n"
@@ -692,6 +704,14 @@ fn history_path(repo: &str) -> String {
     format!("graphql-{}", repo.replace('/', "-"))
 }
 
+fn tips(heads: &[u32]) -> Value {
+    let mut tips = json!({"data": {}});
+    for (index, head) in heads.iter().enumerate() {
+        tips["data"][format!("r{index}")] = json!({"main":{"target":{"oid":sha(*head)}}});
+    }
+    tips
+}
+
 fn idle_rows(rig: &Rig, count: usize) -> (Forge, Vec<String>) {
     let forge = Forge::new(rig);
     let mut settings = default_harnesses() + &rig.lane_settings("build", "");
@@ -725,6 +745,7 @@ jobs = ["build"]
         repos.push(repo);
     }
     rig.settings(&settings);
+    forge.answer("tips", tips(&vec![10; count]));
     (forge, repos)
 }
 
@@ -768,70 +789,63 @@ fn minute_passes(rig: &Rig, n: usize, mut after: impl FnMut(usize, Value, &str))
 }
 
 #[test]
-fn idle_rows_read_twice_in_six_minute_passes() {
+fn twelve_settled_rows_share_one_tip_query_per_pass() {
     let rig = Rig::new();
     let (_, repos) = idle_rows(&rig, 12);
     let mut counts = Vec::new();
     let mut first = None;
-    let log = minute_passes(&rig, 6, |_, report, calls| {
+    let log = minute_passes(&rig, 7, |_, report, calls| {
         assert_eq!(report["releases"].as_array().unwrap().len(), repos.len());
         assert_eq!(report["releases"][0]["newest"], "1.0.0");
         assert_eq!(first.get_or_insert_with(|| report.clone()), &report);
+        let query = calls.lines().next().unwrap();
+        assert_eq!(query.matches("repository(").count(), repos.len(), "{query}");
+        for (i, repo) in repos.iter().enumerate() {
+            let (owner, name) = repo.split_once('/').unwrap();
+            let field = format!(r#"r{i}: repository(owner: "{owner}", name: "{name}")"#);
+            let main = r#"main: ref(qualifiedName: "refs/heads/main") { target { oid } }"#;
+            assert!(query.contains(&format!("{field} {{ {main} }}")), "{query}");
+        }
         let graphql = calls.matches("api graphql").count();
         counts.push((calls.lines().count() - graphql, graphql));
     });
-    assert_eq!(counts, [(24, 12), (0, 0), (0, 0), (24, 12), (0, 0), (0, 0)]);
-    assert_eq!(log.matches("0 of 1 card merges").count(), 2 * repos.len());
+    assert_eq!(counts[1..], [(0, 1); 6]);
+    assert_eq!(counts[0], (24, 13));
+    assert_eq!(log.matches("0 of 1 card merges").count(), repos.len());
 }
 
 #[test]
-fn idle_rows_find_a_merge_and_a_manual_preview_on_the_third_following_pass() {
+fn a_hand_merge_is_counted_on_the_next_pass() {
     let rig = Rig::new();
-    let (forge, repos) = idle_rows(&rig, 2);
-    let head = sha(11);
-    let log = minute_passes(&rig, 5, |pass, report, calls| {
+    let (forge, repos) = idle_rows(&rig, 12);
+    let repo = &repos[5];
+    let log = minute_passes(&rig, 3, |pass, _, calls| {
         if pass == 1 {
-            for repo in &repos {
-                forge.history_for(
-                    repo,
-                    "",
-                    &sha(9),
-                    line(&merges(10, &["card/one"]), &sha(10)),
-                    None,
-                );
-                forge.answer(
-                    &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
-                    json!({"workflow_runs":[]}),
-                );
-            }
-        }
-        if pass == 2 {
-            let manual = run(801, &format!("1.1.0 preview {head}"), None, 1);
-            forge.answer(&runs_path(&repos[1]), json!({"workflow_runs":[manual]}));
-        }
-        if matches!(pass, 2 | 3) {
-            assert!(calls.is_empty(), "{calls}");
-        }
-        if pass >= 4 {
-            for repo in &repos {
-                let mut reads = calls
-                    .lines()
-                    .filter(|line| line.starts_with(&format!("api repos/{repo}/")));
-                assert_eq!(reads.next().unwrap(), format!("api {}", runs_path(repo)));
-                assert_eq!(
-                    reads.next().unwrap(),
-                    format!("api repos/{repo}/git/matching-refs/tags/v --paginate --slurp")
-                );
-            }
-            assert_eq!(
-                report["releases"][1]["stands"],
-                "waiting for the preview run 801 of 1.1.0"
+            let mut heads = [10; 12];
+            heads[5] = 11;
+            forge.answer("tips", tips(&heads));
+            forge.history_for(
+                repo,
+                "",
+                &sha(9),
+                line(&merges(10, &["card/one"]), &sha(10)),
+                None,
             );
+            forge.answer(
+                &format!(
+                    "repos/{repo}/actions/runs?head_sha={}&per_page=100",
+                    sha(11)
+                ),
+                json!({"workflow_runs":[]}),
+            );
+        } else {
+            assert_eq!(calls.matches("/actions/workflows/").count(), 1, "{calls}");
+            assert!(calls.contains(&runs_path(repo)), "{calls}");
             assert_eq!(
                 writes(&rig),
                 [format!(
-                    "workflow run release.yml -R {} --ref main -f sha={head} -f version=1.1.0 -f publish_commit=",
-                    repos[0]
+                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=1.1.0 -f publish_commit=",
+                    sha(11)
                 )]
             );
         }
@@ -840,7 +854,105 @@ fn idle_rows_find_a_merge_and_a_manual_preview_on_the_third_following_pass() {
 }
 
 #[test]
-fn idle_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass() {
+fn a_missing_tip_reads_only_that_row_and_a_refusal_reads_all_twelve() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 12);
+    let error = forge.file("tips", "error");
+    let log = minute_passes(&rig, 4, |pass, _, calls| {
+        assert_eq!(calls.matches("query ReleaseTips").count(), 1, "{calls}");
+        let reads = match pass {
+            1 | 3 => 12,
+            2 => 1,
+            _ => 0,
+        };
+        assert_eq!(calls.matches("api repos/").count(), reads * 2, "{calls}");
+        assert_eq!(
+            calls.matches("query ReleaseMerges").count(),
+            reads,
+            "{calls}"
+        );
+        match pass {
+            1 => forge.answer("tips", tips(&[10; 11])),
+            2 => {
+                assert!(calls.contains(&runs_path(&repos[11])));
+                fs::write(&error, "HTTP 403: refused tips").unwrap();
+            }
+            3 => {
+                fs::remove_file(&error).unwrap();
+                forge.answer("tips", tips(&[10; 12]));
+            }
+            _ => {}
+        }
+    });
+    assert!(log.contains("HTTP 403: refused tips"), "{log}");
+}
+
+#[test]
+fn a_manual_preview_on_unchanged_main_is_seen_at_the_next_full_read_and_stays_in_flight() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 2);
+    let repo = &repos[1];
+    minute_passes(&rig, 5, |pass, report, calls| match pass {
+        1 => {
+            let manual = run(801, &format!("1.1.0 preview {}", sha(10)), None, 1);
+            forge.answer(&runs_path(repo), json!({"workflow_runs":[manual]}));
+        }
+        2 => {
+            assert_eq!(calls.lines().count(), 1);
+            forge.answer("tips", tips(&[10]));
+        }
+        _ => {
+            assert_eq!(
+                report["releases"][1]["stands"],
+                "waiting for the preview run 801 of 1.1.0"
+            );
+            let mut reads = calls.lines();
+            assert!(reads.next().unwrap().contains("query ReleaseTips"));
+            assert_eq!(
+                reads.collect::<Vec<_>>(),
+                [
+                    format!("api {}", runs_path(repo)),
+                    format!("api repos/{repo}/git/matching-refs/tags/v --paginate --slurp"),
+                ]
+            );
+            forge.answer("tips", tips(&[10; 2]));
+        }
+    });
+}
+
+#[test]
+fn an_agent_exit_five_seconds_into_a_minute_wait_starts_its_successor_at_ten() {
+    for refresh in [false, true] {
+        let rig = Rig::new();
+        drain::hold_workers(&rig);
+        idle_rows(&rig, 1);
+        let api = serve(&rig, vec![lane("build", &["first", "next"], 1, 0)]);
+        tool(&rig.path("bin"), "brew", "exit 1");
+        let extra: &[&str] = if refresh {
+            &["--refresh-from-brew"]
+        } else {
+            &[]
+        };
+        let began = Instant::now();
+        let runner = rig.run_with_args(rig.cmd(&api), "60", extra);
+        drain::held(&rig, &api);
+        calls(&api, LOOP, 1);
+        thread::sleep(Duration::from_secs(5));
+        assert_eq!(requests(&api, DEMAND).len(), 1);
+        let released = Instant::now();
+        drain::let_go(&rig);
+        calls(&api, "/starts", 2);
+        let elapsed = began.elapsed();
+        assert!(elapsed >= Duration::from_secs(10), "{elapsed:?}");
+        assert!(released.elapsed() < Duration::from_secs(10), "{elapsed:?}");
+        assert_eq!(calls(&api, "/claims", 2)[1].json()["card"], "next");
+        calls(&api, "/asks", 2);
+        runner.stop();
+    }
+}
+
+#[test]
+fn settled_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass() {
     let rig = Rig::new();
     let (forge, repos) = idle_rows(&rig, 3);
     let settings = fs::read_to_string(rig.path("settings.toml"))
@@ -856,10 +968,10 @@ fn idle_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass
     );
     let error = forge.file(&runs_path(&repos[1]), "error");
     let log = minute_passes(&rig, 5, |pass, _, calls| {
-        // Only the first row changes. The second fails when its wait expires.
+        // Only the first row changes. The second fails after its tip moves.
         assert_eq!(
             calls.contains(&runs_path(&repos[0])),
-            matches!(pass, 1 | 2 | 5),
+            matches!(pass, 1 | 2),
             "{calls}"
         );
         assert_eq!(
@@ -870,8 +982,14 @@ fn idle_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass
         assert!(calls.contains(&runs_path(&repos[2])), "{calls}");
         match pass {
             1 => rig.settings(&settings.replacen("every = 2", "every = 3", 1)),
-            3 => fs::write(&error, "HTTP 503: busy").unwrap(),
-            4 => fs::remove_file(&error).unwrap(),
+            3 => {
+                forge.answer("tips", tips(&[10, 11, 11]));
+                fs::write(&error, "HTTP 503: busy").unwrap();
+            }
+            4 => {
+                forge.answer("tips", tips(&[10, 10, 11]));
+                fs::remove_file(&error).unwrap();
+            }
             _ => {}
         }
     });
@@ -884,7 +1002,7 @@ fn idle_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass
 }
 
 #[test]
-fn idle_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
+fn settled_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
     let rig = Rig::new();
     let (_, repos) = idle_rows(&rig, 3);
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
@@ -898,8 +1016,8 @@ fn idle_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
     );
     let hook = serve_hook(&rig, vec![], 1);
     let log = minute_passes(&rig, 3, |pass, _, calls| {
-        assert_eq!(calls.contains(&repos[0]), pass == 1, "{calls}");
-        assert!(calls.contains(&repos[2]), "{calls}");
+        assert_eq!(calls.contains(&runs_path(&repos[0])), pass == 1, "{calls}");
+        assert!(calls.contains(&runs_path(&repos[2])), "{calls}");
         if pass == 1 {
             let ended = json!({"repository":repos[1],"ended":[
                 {"version":"1.0.1","source":sha(10),"ending":"released","untold":"released"}
@@ -925,7 +1043,7 @@ fn idle_release_pass() {
     let api = serve(&rig, vec![]);
     let log = one_pass(&rig, &api);
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
-    assert_eq!(calls.lines().count(), 3 * repos.len());
+    assert_eq!(calls.lines().count(), 3 * repos.len() + 1);
     assert_eq!(
         log.matches("0 of 1 card merges").count(),
         repos.len(),
@@ -959,7 +1077,7 @@ fn independent_reads_overlap_within_four_slots_and_report_in_order() {
     tags.entered();
     let calls_file = rig.path("home/gh-calls");
     let started = fs::read_to_string(&calls_file).unwrap();
-    assert_eq!(started.lines().count(), 5, "{started}");
+    assert_eq!(started.lines().count(), 6, "{started}");
     tags.release();
     for hold in holds.into_iter().rev() {
         hold.release();
@@ -1025,10 +1143,10 @@ fn idle_histories_overlap_and_report_a_failure_in_order() {
     let file = rig.path("home/gh-calls");
     let started = until(|| {
         let calls = fs::read_to_string(&file).unwrap();
-        (calls.lines().count() >= 12).then_some(calls)
+        (calls.lines().count() >= 13).then_some(calls)
     });
-    assert_eq!(started.lines().count(), 12, "{started}");
-    assert!(!started.contains(&repos[4]), "{started}");
+    assert_eq!(started.lines().count(), 13, "{started}");
+    assert!(!started.contains(&runs_path(&repos[4])), "{started}");
     assert!(!started.contains("cursor=older"), "{started}");
     first.release();
     calls(&api, LOOP, 1);
@@ -1047,7 +1165,7 @@ fn idle_histories_overlap_and_report_a_failure_in_order() {
         }
     }
     let calls = fs::read_to_string(file).unwrap();
-    assert_eq!(calls.lines().count(), 3 * repos.len() + 1, "{calls}");
+    assert_eq!(calls.lines().count(), 3 * repos.len() + 2, "{calls}");
     assert!(calls.contains("cursor=older"), "{calls}");
 }
 
@@ -1088,7 +1206,7 @@ fn a_new_tag_while_queued_leaves_too_few_merges_to_dispatch() {
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     let reads: Vec<_> = calls
         .lines()
-        .filter(|call| call.contains("tool-01"))
+        .filter(|call| !call.contains("query ReleaseTips") && call.contains("tool-01"))
         .collect();
     assert_eq!(reads.len(), 6, "{calls}");
     for (round, tag) in reads.as_chunks::<3>().0.iter().zip([sha(10), head]) {
@@ -1140,7 +1258,7 @@ fn a_hold_and_a_manual_preview_stop_before_history() {
     has_line(&log, "waiting for the preview run 801 of 1.0.3");
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     has_line(&log, "0 of 1 card merges since v1.0.3");
-    assert_eq!(calls.matches("api graphql").count(), 2, "{calls}");
+    assert_eq!(calls.matches("query ReleaseMerges").count(), 2, "{calls}");
     assert!(!calls.contains("name=tool-01"), "{calls}");
     assert!(!calls.contains("name=tool-02"), "{calls}");
 }
@@ -1206,6 +1324,20 @@ jobs = ["build"]
         &log,
         &format!("{REPO}: waiting for the {waiting} of 0.123.0"),
     );
+}
+
+#[test]
+fn an_interrupt_during_the_tip_query_starts_no_release() {
+    let (rig, forge, _) = counted(1, &["card/demo/a"]);
+    let tips = forge.hold("tips");
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    tips.entered();
+    runner.signal("INT");
+    tips.release();
+    runner.finish();
+    assert!(!rig.path("home/gh-order").exists());
+    assert!(writes(&rig).is_empty());
 }
 
 #[test]
@@ -2697,6 +2829,11 @@ fn a_second_asset_and_a_pending_dispatch_read_at_their_turn() {
             &format!("{second}: waiting for the preview run 811 of 0.4.3"),
         );
         let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        let query = calls.lines().next().unwrap();
+        assert_eq!(
+            query.matches("repository(").count(),
+            if second == OTHER { 2 } else { 1 }
+        );
         let (before, _) = calls.split_once("workflow run release.yml").unwrap();
         assert!(!before.contains(&path), "{calls}");
         assert_eq!(writes(&rig).len(), 1);

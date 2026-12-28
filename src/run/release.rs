@@ -39,11 +39,13 @@ mod condition;
 mod deploy;
 mod paths;
 mod state;
+mod tips;
 mod turn;
 
 use above::{Above, Seen};
 use paths::{Paths, Touched};
 pub(super) use state::{PrepareError, prepare};
+pub(super) use tips::Settled;
 
 const MAIN: &str = "main";
 /// What a tag, a prefix or a workflow's name cannot hold as is in a path or a query.
@@ -934,6 +936,7 @@ fn chart_label(chart: Option<Version>) -> String {
 /// Where the pass stopped.
 enum Step {
     Counting {
+        head: String,
         cards: usize,
         every: NonZeroU32,
         tag: String,
@@ -1012,6 +1015,7 @@ impl fmt::Display for Step {
                 every,
                 tag,
                 source,
+                ..
             } => write!(
                 f,
                 "{cards} of {every} card merges since {tag} (source {source}); no release yet"
@@ -2060,45 +2064,6 @@ impl Gh<'_> {
 
 type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
 
-/// A zero count can postpone a read, never supply evidence for a release.
-/// Keep the whole settings row so any edit ends the wait.
-#[derive(Default)]
-pub(super) struct Idle(BTreeMap<String, (u64, toml::Value)>);
-
-impl Idle {
-    pub(super) fn begin(&mut self, pass: u64, table: Option<&Settings>) {
-        self.0.retain(|name, (due, was)| {
-            pass < *due && table.and_then(|rows| rows.get(name)) == Some(was)
-        });
-    }
-
-    // The loop reloads the journals each pass. Work there takes precedence
-    // over a wait, including a webhook that still needs its line.
-    fn waiting(&mut self, row: &Release, files: &state::Files) -> bool {
-        if !self.0.contains_key(&row.name) {
-            return false;
-        }
-        let kept = files.releases.get(&row.name);
-        if files.in_flight(&row.name)
-            || !row.plain(kept)
-            || kept.is_some_and(|k| k.ended.iter().any(|e| e.untold.is_some()))
-        {
-            self.0.remove(&row.name);
-            return false;
-        }
-        true
-    }
-
-    pub(super) fn counted_zero(&mut self, tick: Tick, name: &str, table: &mut Settings) {
-        // Skip two passes only where that costs at most two extra minutes.
-        if tick.every <= Duration::from_secs(60)
-            && let Some(row) = table.remove(name)
-        {
-            self.0.insert(name.to_owned(), (tick.pass + 3, row));
-        }
-    }
-}
-
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
 pub(super) struct Reads<'a> {
@@ -2132,7 +2097,7 @@ impl<'a> Reads<'a> {
     pub(super) async fn next(
         &mut self,
         files: &state::Files,
-        idle: &mut Idle,
+        settled: &mut Settled,
         dir: &Path,
         interrupt: &mut Interrupt,
     ) -> Option<Read<'a>> {
@@ -2143,7 +2108,7 @@ impl<'a> Reads<'a> {
             {
                 // Skip before either a read ahead or the first synchronous read.
                 // Keep the row in settings for deploy clients and in the last status.
-                if idle.waiting(row, files) {
+                if settled.waiting(row, files) {
                     continue;
                 }
                 let dependent = self
@@ -2249,7 +2214,8 @@ pub(super) struct Releaser {
 
 /// Where a pass left a row, and its versions as `X.Y.Z`.
 pub(super) struct Passed {
-    pub(super) counted_zero: bool,
+    /// Main as the full history read saw it, even if it moved after the batch query.
+    pub(super) counted_zero: Option<String>,
     pub(super) row: Row,
     /// The newest version that is out, when one is known.
     pub(super) newest: Option<String>,
@@ -2292,8 +2258,12 @@ impl Releaser {
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
         let step = self.step(read, &gh, &mut store, &mut version).await;
-        let counted_zero = matches!(step, Ok(Step::Counting { cards: 0, .. }))
-            && settings.plain(Some(&store.kept));
+        let counted_zero = match &step {
+            Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
+                Some(head.clone())
+            }
+            _ => None,
+        };
         let stood = match step {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
@@ -2484,6 +2454,7 @@ impl Releaser {
             let tag = gh.peel(&newest_tag.object)?;
             let line = gh.line(&tag, s, &mut self.known, first)?;
             // The commit to release, then with `paths` those above it, where its floor may be.
+            let head = line.commits.first().map_or(&line.source, |c| &c.oid);
             let (cards, from) = match &s.paths {
                 Some(paths) => {
                     let mut touched =
@@ -2500,7 +2471,6 @@ impl Releaser {
                     (selected.cards, selected.from)
                 }
                 None => {
-                    let head = line.commits.first().map_or(&line.source, |c| &c.oid);
                     let cards = line.commits.iter().filter(|c| c.card).count();
                     (cards, vec![head.clone()])
                 }
@@ -2522,6 +2492,7 @@ impl Releaser {
                 Some(source) if cards >= s.every.get() as usize => source.clone(),
                 _ => {
                     return Ok(Step::Counting {
+                        head: head.clone(),
                         cards,
                         every: s.every,
                         tag: newest_tag.name.clone(),
@@ -3190,44 +3161,6 @@ async fn post(file: &Path, line: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn idle_releases_skip_two_passes_at_60_seconds_and_none_at_61() {
-        let table: Settings = toml::from_str(
-            r#"
-[tool]
-repository = "example/tool"
-workflow = "release.yml"
-tag_prefix = "v"
-every = 1
-card_prefix = "card/"
-jobs = ["build"]
-"#,
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (rows, files) = prepare(dir.path(), Some(table.clone())).unwrap_or_else(|e| match e {
-            PrepareError::Invalid(error) | PrepareError::Journal(error) => panic!("{error}"),
-        });
-        let row = &rows[0];
-        for (seconds, next_check) in [(60, 4), (61, 2)] {
-            let mut idle = Idle::default();
-            let tick = Tick {
-                pass: 1,
-                every: Duration::from_secs(seconds),
-                running: Version::new(1, 0, 0),
-            };
-            idle.counted_zero(tick, &row.name, &mut table.clone());
-            for pass in 2..=next_check {
-                idle.begin(pass, Some(&table));
-                assert_eq!(
-                    idle.waiting(row, &files),
-                    pass < next_check,
-                    "{seconds}s interval, pass {pass}"
-                );
-            }
-        }
-    }
 
     fn run(id: u64, title: &str) -> Run {
         Run {
