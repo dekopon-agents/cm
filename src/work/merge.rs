@@ -320,6 +320,7 @@ async fn own(
         let merged = alone.into_iter().filter(|f| !left.contains(f)).collect();
         return Err(Left::Conflict { by, merged, left }.into());
     }
+    let (tree, formatting) = formatted(dir, tree, &alone);
     let soon = crate::tokens::now() + (minute() * READS).as_secs();
     let brief = Bounds {
         until: Some(bounds.until.map_or(soon, |end| end.min(soon))),
@@ -344,7 +345,7 @@ async fn own(
         usage: None,
     };
     // Without the note, a later claim would take this merge for an agent's: no note, no push.
-    let note = format!("{PUSHING}{}: {merge}", merge.commit);
+    let note = format!("{PUSHING}{}: {merge}{formatting}", merge.commit);
     if let Err(error) = held.add_note(note).await {
         return Err(unmade(error));
     }
@@ -396,6 +397,126 @@ fn merge(dir: &Path, accepted: &Oid, main: &Oid) -> Result<(Vec<String>, Merged)
     let file = format!("core.attributesFile={}", attributes.path().display());
     let merged = merged_with(dir, &["-c", DRIVER, "-c", &file], &sides)?;
     Ok((alone, merged))
+}
+
+/// A structural merge can leave imports wrapped differently than rustfmt would.
+/// Keep each failure local to its file and its diagnostic in the push note, off the PR.
+fn formatted(dir: &Path, mut tree: String, alone: &[String]) -> (String, String) {
+    let mut note = String::new();
+    for path in alone.iter().filter(|path| path.ends_with(".rs")) {
+        match rustfmt(dir, &tree, path) {
+            Ok(Some(updated)) => {
+                tree = updated;
+                note.push_str(&format!("; rustfmt formatted {path}"));
+            }
+            Ok(None) => note.push_str(&format!("; rustfmt left {path} unchanged")),
+            Err(error) => note.push_str(&format!("; kept Mergiraf's {path} ({error})")),
+        }
+    }
+    (tree, note)
+}
+
+fn rustfmt(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> {
+    let (mode, source) = git::regular(dir, path, tree)?;
+    let edition = edition(dir, tree, path)?;
+    let settings = settings(dir, tree, path)?;
+    let mut command = Spec::new("rustfmt");
+    command
+        .current_dir(settings.path())
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["--emit", "stdout"]);
+    if let Some(edition) = edition {
+        command.arg("--edition").arg(edition);
+    }
+    let out = command.start(
+        "rustfmt",
+        Mode::Run {
+            class: Class::Probe,
+            shorter: None,
+            stdin: Some(&source),
+        },
+    )?;
+    if !out.status.success() {
+        // Skip rustup progress and source excerpts. Keep just the diagnostic heading.
+        let stderr = git::stderr(&out);
+        let heading = stderr.lines().find(|line| line.starts_with("error"));
+        return Err(Error::Tool {
+            command: "rustfmt".to_owned(),
+            why: match heading {
+                Some(line) => format!("{}: {line}", out.status),
+                None => out.status.to_string(),
+            },
+        });
+    }
+    if out.stdout == source {
+        return Ok(None);
+    }
+    let blob = git::blob(dir, &out.stdout)?;
+    let entry = format!("{mode},{blob},{path}");
+    git::edited_tree(dir, tree, &[&entry], &[]).map(Some)
+}
+
+/// Let rustup and rustfmt discover the nearest merged settings without following checkout links.
+fn settings(dir: &Path, tree: &str, path: &str) -> Result<tempfile::TempDir, Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let settings = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    for names in [
+        ["rust-toolchain", "rust-toolchain.toml"],
+        [".rustfmt.toml", "rustfmt.toml"],
+    ] {
+        'nearest: for parent in Path::new(path).ancestors().skip(1) {
+            for name in names {
+                let file = parent.join(name);
+                if let Some((_, bytes)) =
+                    git::regular_if_present(dir, &file.to_string_lossy(), tree)?
+                {
+                    std::fs::write(settings.path().join(name), bytes)
+                        .map_err(|e| Error::io(&file, e))?;
+                    break 'nearest;
+                }
+            }
+        }
+    }
+    Ok(settings)
+}
+
+/// stdin has no Cargo edition. Follow an inherited edition up to the workspace.
+fn edition(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> {
+    let mut inherited = false;
+    for parent in Path::new(path).ancestors().skip(1) {
+        let manifest = parent.join("Cargo.toml");
+        let Some((_, bytes)) = git::regular_if_present(dir, &manifest.to_string_lossy(), tree)?
+        else {
+            continue;
+        };
+        // Display includes the offending source line, which does not belong in a claim note.
+        let cargo: toml::Table = toml::from_slice(&bytes).map_err(|e| {
+            Error::Input(format!(
+                "{}: invalid TOML: {}",
+                manifest.display(),
+                e.message()
+            ))
+        })?;
+        if !inherited && let Some(package) = cargo.get("package") {
+            match package.get("edition") {
+                Some(toml::Value::String(value)) => return Ok(Some(value.clone())),
+                Some(_) => inherited = true,
+                None => return Ok(None),
+            }
+        }
+        if let Some(workspace) = cargo.get("workspace") {
+            return Ok(workspace
+                .get("package")
+                .and_then(|p| p.get("edition"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Waits for the required checks on `head`, read as ship reads them and for as long, or to the
