@@ -12,7 +12,7 @@
 //! the attempt in flight asked for and saw that the forge's reads may not carry, and the
 //! attempts that ended, with any line the webhook has not taken yet.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
@@ -2018,6 +2018,131 @@ pub(super) struct Tick {
     pub(super) running: Version,
 }
 
+/// Runs precede tags: a publish run seen finished has pushed its tags.
+struct Initial {
+    runs: Vec<Run>,
+    core: BTreeMap<Version, Tag>,
+}
+
+impl Gh<'_> {
+    fn initial(&self, workflow: &str, prefix: &str) -> Result<Initial, Problem> {
+        let runs = self.runs(workflow)?;
+        let core = self.tags(prefix)?;
+        Ok(Initial { runs, core })
+    }
+}
+
+type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
+
+/// The pass owns at most four rows, including the one it is acting on.
+/// Deferred rows still take a slot: their writes matter to later reads too.
+pub(super) struct Reads<'a> {
+    rows: &'a [Release],
+    remaining: std::slice::Iter<'a, Release>,
+    queued: VecDeque<(&'a Release, Option<ReadTask>)>,
+}
+
+pub(super) struct Read<'a> {
+    pub(super) release: &'a Release,
+    evidence: Evidence,
+}
+
+enum Evidence {
+    Deferred,
+    AtTurn(Result<Initial, Problem>),
+    Ahead(Result<Initial, Problem>),
+}
+
+impl<'a> Reads<'a> {
+    pub(super) fn new(rows: &'a [Release]) -> Self {
+        Self {
+            rows,
+            remaining: rows.iter(),
+            queued: VecDeque::new(),
+        }
+    }
+
+    /// Take results in settings order. On a signal join what we started, leaving
+    /// any further reads to the loop as it decides which rows may still run.
+    pub(super) async fn next(
+        &mut self,
+        files: &state::Files,
+        dir: &Path,
+        interrupt: &mut Interrupt,
+    ) -> Option<Read<'a>> {
+        let halted = interrupt.halted().await;
+        if !halted {
+            while self.queued.len() < 4
+                && let Some(row) = self.remaining.next()
+            {
+                let dependent = self
+                    .queued
+                    .iter()
+                    .any(|(earlier, _)| earlier.uses(&row.repository, self.rows));
+                // Read in-flight attempts at their turn. In particular a queued
+                // list cannot prove a dispatch was missing after its deadline.
+                let in_flight = files.releases.get(&row.name).is_some_and(Kept::in_flight);
+                let task = (!self.queued.is_empty() && !dependent && !in_flight)
+                    .then(|| row.read_ahead(dir));
+                self.queued.push_back((row, task));
+            }
+        }
+        let (release, task) = match self.queued.pop_front() {
+            Some(slot) => slot,
+            None => (self.remaining.next()?, None),
+        };
+        let evidence = match task {
+            Some(task) => Evidence::Ahead(task.await.unwrap_or_else(|error| {
+                Err(Problem::Forge(Failed::Other(format!(
+                    "reading release: {error}"
+                ))))
+            })),
+            None if halted => Evidence::Deferred,
+            None => {
+                let gh = Gh {
+                    dir,
+                    repo: &release.repository,
+                };
+                Evidence::AtTurn(gh.initial(&release.workflow, &release.tag_prefix))
+            }
+        };
+        Some(Read { release, evidence })
+    }
+}
+
+impl Release {
+    fn client<'a>(&self, rows: &'a [Release]) -> Option<&'a Release> {
+        let name = self.deploy.as_ref()?.client_row()?;
+        rows.iter().find(|row| row.name == name)
+    }
+
+    fn uses(&self, repo: &str, rows: &[Release]) -> bool {
+        self.repository.eq_ignore_ascii_case(repo)
+            || self.deploy.as_ref().is_some_and(|deploy| {
+                // A deploy can write its target and read its client's tags.
+                deploy.enabled
+                    && (deploy.repository.eq_ignore_ascii_case(repo)
+                        || self
+                            .client(rows)
+                            .is_some_and(|row| row.repository.eq_ignore_ascii_case(repo)))
+            })
+    }
+
+    fn read_ahead(&self, dir: &Path) -> ReadTask {
+        let dir = dir.to_owned();
+        let repo = self.repository.clone();
+        let workflow = self.workflow.clone();
+        let prefix = self.tag_prefix.clone();
+        tokio::task::spawn_blocking(move || {
+            let gh = Gh {
+                dir: &dir,
+                repo: &repo,
+            };
+            gh.initial(&workflow, &prefix)
+        })
+    }
+}
+
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
 /// deploy's check in flight.
 #[derive(Default)]
@@ -2053,11 +2178,12 @@ impl Releaser {
         tick: Tick,
         interrupt: &mut Interrupt,
         epoch: &Id,
-        settings: &Release,
+        read: Read<'_>,
         rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
     ) -> Passed {
+        let settings = read.release;
         let repo = &settings.repository;
         let gh = Gh { dir, repo };
         let name = &settings.name;
@@ -2074,7 +2200,7 @@ impl Releaser {
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let stood = match self.step(settings, &gh, &mut store, &mut version).await {
+        let stood = match self.step(read, &gh, &mut store, &mut version).await {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
@@ -2107,12 +2233,12 @@ impl Releaser {
         let mut deploy_report = None;
         let mut live = None;
         if let Some(file) = &mut files.deploys {
-            let client = (settings.deploy.as_ref()).and_then(deploy::Settings::client_row);
+            let client = settings.client(rows);
             let newest = deploy::Newest {
                 released: kept.ready(),
-                row: client.and_then(|name| rows.iter().find(|row| row.name == name)),
+                row: client,
                 client: client
-                    .and_then(|row| files.releases.get(row))
+                    .and_then(|row| files.releases.get(&row.name))
                     .and_then(|row| {
                         Some(deploy::Tagged {
                             repository: &row.repository,
@@ -2151,144 +2277,167 @@ impl Releaser {
     /// `version` is set to the one the step is about, once there is one.
     async fn step(
         &mut self,
-        s: &Release,
+        read: Read<'_>,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
         version: &mut Option<Version>,
     ) -> Result<Step, Problem> {
-        if !store.kept.in_flight() && store.interrupt.halted().await {
-            return Ok(Step::Stopping);
-        }
-        // The runs before the tags: a publish run seen finished has pushed its tags.
-        let runs = gh.runs(&s.workflow)?;
-        let core = gh.tags(&s.tag_prefix)?;
-        let Some((&newest, newest_tag)) = core.last_key_value() else {
-            return Err(Problem::NoTag(s.tag_prefix.clone()));
-        };
-        self.newest = Some(newest);
-        let (chart, charted) = match &s.chart_tag_prefix {
-            Some(prefix) => {
-                let tags = gh.tags(prefix)?;
-                let Some((&latest, _)) = tags.last_key_value() else {
-                    return Err(Problem::NoTag(prefix.clone()));
-                };
-                (tags, Some(latest))
+        let s = read.release;
+        let mut evidence = read.evidence;
+        let (newest, charted, source, from) = loop {
+            if !store.kept.in_flight() && store.interrupt.halted().await {
+                return Ok(Step::Stopping);
             }
-            None => (BTreeMap::new(), None),
-        };
-        let named: Vec<Named> = runs
-            .iter()
-            .filter_map(|run| Named::read(run, &s.tag_prefix))
-            .collect();
-        if let Some(step) = reconcile(s, gh, store, &named)? {
-            return Ok(step);
-        }
-        // Before any attempt is adopted: a preview of the held source, by hand or not, is no
-        // release until the owner tags a newer one, or the row goes by its own `bump`.
-        match &store.kept.held {
-            Some(held) if newest > held.after || s.bump.is_some() => {
-                store.kept.held = None;
-                store.save()?;
-            }
-            Some(held) => return Ok(Step::Held(held.clone())),
-            None => {}
-        }
-        // The attempt in flight stands until it ends: a newer run, by hand or not, does not
-        // replace it. With none in flight, the loop adopts the newest preview.
-        let attempt = match &store.kept.flight {
-            Some(f) => {
-                let missing = |kind| Step::Missing {
-                    kind,
-                    version: f.version,
-                    source: f.source.clone(),
-                };
-                let bound = f.sent.as_ref().map(|sent| sent.preview);
-                match Attempt::of(&named, f.version, &f.source, bound) {
-                    // A publish the loop dispatched and the runs no longer list is waited for,
-                    // not dispatched again.
-                    Some(attempt) if f.sent.is_some() && attempt.publish.is_none() => {
-                        return Ok(missing(Kind::Publish));
-                    }
-                    Some(attempt) => Some(attempt),
-                    None => return Ok(missing(Kind::Preview)),
-                }
-            }
-            // A preview of another attempt is the next loop's.
-            None if store.interrupt.halted().await => None,
-            None => Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()]),
-        };
-        if let Some(attempt) = attempt
-            && !store.ended(attempt.version, attempt.source)
-        {
-            *version = Some(attempt.version);
-            let found = Found {
-                core: &core,
-                chart: &chart,
-                charted,
+            let ahead = matches!(evidence, Evidence::Ahead(_));
+            let Initial { runs, core } = match evidence {
+                Evidence::Ahead(result) | Evidence::AtTurn(result) => result?,
+                Evidence::Deferred => gh.initial(&s.workflow, &s.tag_prefix)?,
             };
-            match self.progress(s, gh, store, &attempt, &found).await? {
-                Progress::Step(step) => return Ok(step),
-                Progress::Done(outcome) => {
-                    store.end(s, attempt.version, attempt.source, &outcome)?;
+            // Only a read ahead can need another look. On the second trip
+            // through, read runs and then tags just as for a deferred row.
+            evidence = Evidence::Deferred;
+            let Some((&newest, newest_tag)) = core.last_key_value() else {
+                return Err(Problem::NoTag(s.tag_prefix.clone()));
+            };
+            self.newest = Some(newest);
+            let (chart, charted) = match &s.chart_tag_prefix {
+                Some(prefix) => {
+                    let tags = gh.tags(prefix)?;
+                    let Some((&latest, _)) = tags.last_key_value() else {
+                        return Err(Problem::NoTag(prefix.clone()));
+                    };
+                    (tags, Some(latest))
                 }
+                None => (BTreeMap::new(), None),
+            };
+            let named: Vec<Named> = runs
+                .iter()
+                .filter_map(|run| Named::read(run, &s.tag_prefix))
+                .collect();
+            if let Some(step) = reconcile(s, gh, store, &named)? {
+                return Ok(step);
             }
-        }
-        *version = None;
-        if store.interrupt.halted().await {
-            return Ok(Step::Stopping);
-        }
-        if let Some(failed) = store.failed().map(|e| e.version)
-            && later_released(s, gh, failed, &core, &chart)?
-            && let Some(last) = store.kept.ended.last_mut()
-        {
-            last.superseded = true;
-            store.save()?;
-        }
-        let tag = gh.peel(&newest_tag.object)?;
-        let line = gh.line(&tag, s, &mut self.known)?;
-        // The commit to release, then with `paths` those above it, where its floor may be.
-        let (cards, from) = match &s.paths {
-            Some(paths) => {
-                let mut touched = Touched::kept(store.kept.touched.take(), paths, &line.commits);
-                let read = touched.len();
-                let selected = touched.select(gh, &line.commits);
-                let more = touched.len() > read;
-                store.kept.touched = Some(touched);
-                // Kept even when a later read failed: no commit's files are read twice.
-                if more {
+            // Before any attempt is adopted: a preview of the held source, by hand or not, is no
+            // release until the owner tags a newer one, or the row goes by its own `bump`.
+            match &store.kept.held {
+                Some(held) if newest > held.after || s.bump.is_some() => {
+                    store.kept.held = None;
                     store.save()?;
                 }
-                let selected = selected?;
-                (selected.cards, selected.from)
+                Some(held) => return Ok(Step::Held(held.clone())),
+                None => {}
             }
-            None => {
-                let head = line.commits.first().map_or(&line.source, |c| &c.oid);
-                let cards = line.commits.iter().filter(|c| c.card).count();
-                (cards, vec![head.clone()])
+            // The attempt in flight stands until it ends: a newer run, by hand or not, does not
+            // replace it. With none in flight, the loop adopts the newest preview.
+            let attempt = match &store.kept.flight {
+                Some(f) => {
+                    let missing = |kind| Step::Missing {
+                        kind,
+                        version: f.version,
+                        source: f.source.clone(),
+                    };
+                    let bound = f.sent.as_ref().map(|sent| sent.preview);
+                    match Attempt::of(&named, f.version, &f.source, bound) {
+                        // A publish the loop dispatched and the runs no longer list is waited for,
+                        // not dispatched again.
+                        Some(attempt) if f.sent.is_some() && attempt.publish.is_none() => {
+                            return Ok(missing(Kind::Publish));
+                        }
+                        Some(attempt) => Some(attempt),
+                        None => return Ok(missing(Kind::Preview)),
+                    }
+                }
+                // A preview of another attempt is the next loop's.
+                None if store.interrupt.halted().await => None,
+                None => {
+                    Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()])
+                }
+            };
+            if let Some(attempt) = attempt
+                && !store.ended(attempt.version, attempt.source)
+            {
+                // Someone may have published this preview while an earlier row
+                // ran. Check again before acting, including before judging its tags.
+                if ahead && attempt.publish.is_none() && attempt.preview.ended() == Some("success")
+                {
+                    continue;
+                }
+                *version = Some(attempt.version);
+                let found = Found {
+                    core: &core,
+                    chart: &chart,
+                    charted,
+                };
+                match self.progress(s, gh, store, &attempt, &found).await? {
+                    Progress::Step(step) => return Ok(step),
+                    Progress::Done(outcome) => {
+                        store.end(s, attempt.version, attempt.source, &outcome)?;
+                    }
+                }
             }
-        };
-        let source = from.first();
-        if let Some(failed) = store
-            .kept
-            .ended
-            .iter()
-            .rev()
-            .find(|e| e.ending == Ending::Failed && Some(&e.source) == source)
-        {
-            return Ok(Step::Blocked {
-                version: failed.version,
-                source: failed.source.clone(),
-            });
-        }
-        let source = match source {
-            Some(source) if cards >= s.every.get() as usize => source.clone(),
-            _ => {
-                return Ok(Step::Counting {
-                    cards,
-                    every: s.every,
-                    tag: newest_tag.name.clone(),
-                    source: line.source,
+            *version = None;
+            if store.interrupt.halted().await {
+                return Ok(Step::Stopping);
+            }
+            if let Some(failed) = store.failed().map(|e| e.version)
+                && later_released(s, gh, failed, &core, &chart)?
+                && let Some(last) = store.kept.ended.last_mut()
+            {
+                last.superseded = true;
+                store.save()?;
+            }
+            let tag = gh.peel(&newest_tag.object)?;
+            let line = gh.line(&tag, s, &mut self.known)?;
+            // The commit to release, then with `paths` those above it, where its floor may be.
+            let (cards, from) = match &s.paths {
+                Some(paths) => {
+                    let mut touched =
+                        Touched::kept(store.kept.touched.take(), paths, &line.commits);
+                    let read = touched.len();
+                    let selected = touched.select(gh, &line.commits);
+                    let more = touched.len() > read;
+                    store.kept.touched = Some(touched);
+                    // Kept even when a later read failed: no commit's files are read twice.
+                    if more {
+                        store.save()?;
+                    }
+                    let selected = selected?;
+                    (selected.cards, selected.from)
+                }
+                None => {
+                    let head = line.commits.first().map_or(&line.source, |c| &c.oid);
+                    let cards = line.commits.iter().filter(|c| c.card).count();
+                    (cards, vec![head.clone()])
+                }
+            };
+            let source = from.first();
+            if let Some(failed) = store
+                .kept
+                .ended
+                .iter()
+                .rev()
+                .find(|e| e.ending == Ending::Failed && Some(&e.source) == source)
+            {
+                return Ok(Step::Blocked {
+                    version: failed.version,
+                    source: failed.source.clone(),
                 });
+            }
+            let source = match source {
+                Some(source) if cards >= s.every.get() as usize => source.clone(),
+                _ => {
+                    return Ok(Step::Counting {
+                        cards,
+                        every: s.every,
+                        tag: newest_tag.name.clone(),
+                        source: line.source,
+                    });
+                }
+            };
+            // A queued list cannot rule out a preview started by hand. Only
+            // rows ready to cut need a fresh count from the latest tags.
+            if !ahead {
+                break (newest, charted, source, from);
             }
         };
         let floor = s.floor();

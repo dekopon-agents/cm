@@ -236,9 +236,7 @@ impl Forge {
 
     fn runs(&self, runs: &[Value]) {
         self.answer(
-            &format!(
-                "repos/{REPO}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=50"
-            ),
+            &runs_path(REPO),
             json!({"total_count": runs.len(), "workflow_runs": runs}),
         );
     }
@@ -673,12 +671,232 @@ impl Hold {
         Self(file)
     }
 
-    /// SIGTERM while the read is open, which then ends.
-    fn terminate(self, runner: &Runner) {
+    fn entered(&self) {
         let held = self.0.with_extension("held");
         until(|| held.exists().then_some(()));
-        runner.signal("TERM");
+    }
+
+    fn release(self) {
         fs::remove_file(self.0).unwrap();
+    }
+
+    /// SIGTERM while the read is open, which then ends.
+    fn terminate(self, runner: &Runner) {
+        self.entered();
+        runner.signal("TERM");
+        self.release();
+    }
+}
+
+fn runs_path(repo: &str) -> String {
+    format!("repos/{repo}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=50")
+}
+
+fn idle_rows(rig: &Rig, count: usize) -> (Forge, Vec<String>) {
+    let forge = Forge::new(rig);
+    let mut settings = default_harnesses() + &rig.lane_settings("build", "");
+    let mut repos = Vec::new();
+    for i in 0..count {
+        let repo = format!("example-org/tool-{i:02}");
+        settings.push_str(&format!(
+            r#"
+[release.tool-{i:02}]
+repository = "{repo}"
+workflow = "release.yml"
+tag_prefix = "v"
+every = 1
+card_prefix = "card/"
+jobs = ["build"]
+"#
+        ));
+        let tag = sha(10);
+        forge.answer(&runs_path(&repo), json!({"workflow_runs":[]}));
+        forge.answer(
+            &format!("repos/{repo}/git/matching-refs/tags/v"),
+            json!([[{"ref":format!("refs/tags/v1.0.{i}"),"object":{"sha":tag,"type":"commit"}}]]),
+        );
+        forge.history_for(
+            &repo,
+            "",
+            &sha(9),
+            line(&[(tag, "released")], &sha(9)),
+            None,
+        );
+        repos.push(repo);
+    }
+    rig.settings(&settings);
+    (forge, repos)
+}
+
+/// Stop after the loop reports this pass and before it begins another.
+fn one_pass(rig: &Rig, api: &StandIn) -> String {
+    let runner = rig.run(api, "60");
+    calls(api, LOOP, 1);
+    text(&runner.stop()).1
+}
+
+#[test]
+#[ignore = "measure one pass with artificial forge latency"]
+fn idle_release_pass() {
+    let rig = Rig::new();
+    let (_, repos) = idle_rows(&rig, 12);
+    tool(&rig.path("bin"), "gh", &format!("sleep 0.1\n{GH}"));
+    let api = serve(&rig, vec![]);
+    let log = one_pass(&rig, &api);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3 * repos.len());
+    assert_eq!(
+        log.matches("0 of 1 card merges").count(),
+        repos.len(),
+        "{log}"
+    );
+    let pass = log
+        .lines()
+        .find(|line| line.contains("pass ended"))
+        .unwrap();
+    eprintln!("{} requests, {pass}", calls.lines().count());
+}
+
+#[test]
+fn independent_reads_overlap_within_four_slots_and_report_in_order() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 6);
+    let mut holds: Vec<_> = repos
+        .iter()
+        .map(|repo| forge.hold(&runs_path(repo)))
+        .collect();
+    let tags = forge.hold(&format!("repos/{}/git/matching-refs/tags/v", repos[2]));
+    fs::write(forge.file(&runs_path(&repos[1]), "error"), "HTTP 503: busy").unwrap();
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    for hold in &holds[..4] {
+        hold.entered();
+    }
+    // Let another repository get as far as tags while the first is still
+    // reading runs. Neither call frees a slot for a fifth repository.
+    holds.remove(2).release();
+    tags.entered();
+    let calls_file = rig.path("home/gh-calls");
+    let started = fs::read_to_string(&calls_file).unwrap();
+    assert_eq!(started.lines().count(), 5, "{started}");
+    tags.release();
+    for hold in holds.into_iter().rev() {
+        hold.release();
+    }
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    let lines = release_lines(&log);
+    assert_eq!(lines.len(), repos.len(), "{log}");
+    let calls = fs::read_to_string(calls_file).unwrap();
+    for (i, repo) in repos.iter().enumerate() {
+        let paths: Vec<_> = calls
+            .lines()
+            .filter(|line| line.starts_with(&format!("api repos/{repo}/")))
+            .collect();
+        assert_eq!(paths[0], format!("api {}", runs_path(repo)));
+        assert!(lines[i].contains(repo), "{log}");
+        if i == 1 {
+            assert_eq!(paths.len(), 1);
+            assert!(lines[i].contains("HTTP 503: busy"), "{log}");
+        } else {
+            assert_eq!(
+                paths[1],
+                format!("api repos/{repo}/git/matching-refs/tags/v --paginate --slurp")
+            );
+            assert!(
+                lines[i].contains(&format!("0 of 1 card merges since v1.0.{i}")),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_preview_started_while_queued_is_not_dispatched_again() {
+    manual_dispatch(false);
+}
+
+#[test]
+fn a_publish_started_while_queued_is_not_dispatched_again() {
+    manual_dispatch(true);
+}
+
+fn manual_dispatch(publish: bool) {
+    let (rig, forge, source) = counted(6, &SIX);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!(
+        r#"{settings}
+[release.before]
+repository = "{OTHER}"
+workflow = "release.yml"
+tag_prefix = "v"
+every = 1
+card_prefix = "card/"
+jobs = ["build"]
+"#
+    ));
+    forge.answer(
+        &runs_path(OTHER),
+        json!({"workflow_runs":[preview_run(800, &source, None)]}),
+    );
+    forge.answer(
+        &format!("repos/{OTHER}/git/matching-refs/tags/v"),
+        json!([[{"ref":"refs/tags/v0.122.0","object":{"sha":sha(9),"type":"commit"}}]]),
+    );
+    let preview = preview_run(801, &source, Some("success"));
+    if publish {
+        forge.runs(std::slice::from_ref(&preview));
+        forge.preview(&source, &sha(30));
+    }
+    let first = forge.hold(&runs_path(OTHER));
+    let tags = forge.hold(&format!("repos/{REPO}/git/matching-refs/tags/v"));
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "60");
+    first.entered();
+    // The second row has already read its runs. A person now starts the
+    // same workflow the loop would have dispatched from that list.
+    tags.entered();
+    let waiting = if publish {
+        forge.runs(&[preview, publish_run(802, &source, None)]);
+        "publish run 802"
+    } else {
+        forge.runs(&[preview_run(801, &source, None)]);
+        "preview run 801"
+    };
+    tags.release();
+    first.release();
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    assert!(writes(&rig).is_empty(), "{log}");
+    has_line(
+        &log,
+        &format!("{REPO}: waiting for the {waiting} of 0.123.0"),
+    );
+}
+
+#[test]
+fn a_signal_during_overlapping_reads_starts_no_release() {
+    for signal in ["TERM", "INT"] {
+        let (rig, forge, _) = counted(6, &SIX);
+        pair(&rig, OTHER, None);
+        pair_tags(&forge, OTHER, "0.1.2", "0.4.2", &sha(10));
+        forge.history_for(OTHER, "", &sha(9), line(&merges(100, &SIX), &sha(10)), None);
+        ci_floor(&forge, OTHER, &sha(106), "minor");
+        let first = forge.hold(&runs_path(REPO));
+        let second = forge.hold(&format!("repos/{OTHER}/git/matching-refs/tags/cm-ci-"));
+        let api = serve(&rig, vec![]);
+        let runner = start(&rig, &api);
+        first.entered();
+        second.entered();
+        runner.signal(signal);
+        second.release();
+        first.release();
+        let log = text(&runner.finish()).1;
+        assert!(writes(&rig).is_empty(), "{signal}: {log}");
+        assert!(!rig.path("state/cm/demo/release.json").exists(), "{log}");
+        assert_eq!(log.contains("cm run: drained"), signal == "TERM", "{log}");
+        passes(&rig, &api, 1);
+        assert_eq!(writes(&rig).len(), 2);
     }
 }
 
@@ -2101,6 +2319,47 @@ fn pair_tags(forge: &Forge, second: &str, version: &str, ci_version: &str, ci_ta
         ),
         json!({"workflow_runs":[]}),
     );
+}
+
+/// The first dispatch makes the second workflow's preview visible. A second
+/// asset of the same repository must see it. So must a pending dispatch in
+/// another repository, whose absence would otherwise end the attempt.
+#[test]
+fn a_second_asset_and_a_pending_dispatch_read_at_their_turn() {
+    for second in [REPO.to_ascii_uppercase().as_str(), OTHER] {
+        let (rig, forge, head) = counted(6, &SIX);
+        pair(&rig, second, None);
+        pair_tags(&forge, second, "0.1.2", "0.4.2", &sha(10));
+        if second == OTHER {
+            let dir = rig.path("state/cm/demo");
+            create(&dir);
+            let kept = json!({"repository":second,"ended":[],"pending":{
+                "write":{"dispatch":"preview"},"version":"0.4.3","source":head,"at":1
+            }});
+            fs::write(
+                dir.join("release.json"),
+                json!({"releases":{"cm-ci":kept}}).to_string(),
+            )
+            .unwrap();
+        }
+        let preview = run(811, &format!("0.4.3 preview {head}"), None, 1);
+        let path = format!(
+            "repos/{second}/actions/workflows/ci.yml/runs?event=workflow_dispatch&per_page=50"
+        );
+        forge
+            .after()
+            .answer(&path, json!({"workflow_runs":[preview]}));
+        let api = serve(&rig, vec![]);
+        let log = one_pass(&rig, &api);
+        has_line(
+            &log,
+            &format!("{second}: waiting for the preview run 811 of 0.4.3"),
+        );
+        let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        let (before, _) = calls.split_once("workflow run release.yml").unwrap();
+        assert!(!before.contains(&path), "{calls}");
+        assert_eq!(writes(&rig).len(), 1);
+    }
 }
 
 fn ci_floor(forge: &Forge, second: &str, head: &str, bump: &str) {

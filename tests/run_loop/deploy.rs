@@ -697,6 +697,38 @@ fn spent(rig: &Rig) -> Duration {
 }
 
 #[test]
+fn a_release_in_the_deploy_target_reads_after_the_deploy_dispatch() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let repo = DEPLOY.to_ascii_uppercase();
+    rig.settings(&format!(
+        r#"{settings}
+[release.pins]
+repository = "{repo}"
+workflow = "release.yml"
+tag_prefix = "v"
+every = 1
+card_prefix = "card/"
+jobs = ["build"]
+"#
+    ));
+    let preview = preview_run(901, &sha(40), None);
+    opened.answer(&runs_path(&repo), json!({"workflow_runs":[preview]}));
+    opened.answer(
+        &format!("repos/{repo}/git/matching-refs/tags/v"),
+        json!([[{"ref":"refs/tags/v0.122.0","object":{"sha":sha(39),"type":"commit"}}]]),
+    );
+    let log = one_pass(&rig, &api);
+    has_line(
+        &log,
+        &format!("{repo}: waiting for the preview run 901 of 0.123.0"),
+    );
+    assert_eq!(writes(&rig), [dispatch("open", &sha(40))]);
+}
+
+#[test]
 fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
