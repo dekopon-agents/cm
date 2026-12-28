@@ -234,6 +234,32 @@ fn a_conflict_goes_to_merge_unless_the_checks_have_passed() {
 }
 
 #[test]
+fn a_conflict_found_while_reading_a_rerun_goes_to_merge_unless_it_passed() {
+    for (result, passed) in [
+        (check("SUCCESS", "pass", 10), true),
+        (check("FAILURE", "fail", 10), false),
+    ] {
+        let w = world();
+        let test = told("test", "FAILURE", "job test (failure)", 9);
+        let notes = [retry(&w.r, "9", &[test])];
+        let unknown = set(pr(&w.r), "mergeable", json!("UNKNOWN"));
+        let c = [
+            (READ, vec![ok(unknown), ok(conflicting(pr(&w.r)))]),
+            (CHECKS, vec![result]),
+        ];
+        let s = check_card(&w, &notes, &c);
+        if passed {
+            accepted(&s);
+        } else {
+            s.finding("conflict", "conflicts with the base");
+            assert!(s.notes.is_empty());
+        }
+        assert_eq!(w.count(READ), 2);
+        assert_eq!(w.count(RERUN), 0);
+    }
+}
+
+#[test]
 fn a_pull_request_that_moved_closed_or_merged_is_not_judged_by_its_checks() {
     let w = world();
     let moved = [(READ, vec![ok(pr(&w.merge))])];

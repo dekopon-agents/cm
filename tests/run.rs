@@ -2536,6 +2536,17 @@ fn a_queue_compile_error_skips_the_second_entry_and_names_the_first_error() {
             "error[E0308]: mismatched types",
         ),
         (
+            "lint\tClippy\t2026-01-01T00:00:00.1234567Z ^[[91merror^[[0m^[[1m: use of a disallowed method `std::process::Command::new`^[[0m\n\
+             lint\tClippy\t2026-01-01T00:00:01.1234567Z ^[[91merror^[[0m: could not compile `app` (bin) due to 1 previous error",
+            "error: use of a disallowed method `std::process::Command::new`",
+        ),
+        (
+            "build\tUNKNOWN STEP\t2026-01-01T00:00:00Z printf '::error::install-action: %s'\n\
+             build\tUNKNOWN STEP\t2026-01-01T00:00:01Z ^[[91merror[E0061]^[[0m^[[1m: missing argument^[[0m\n\
+             build\tUNKNOWN STEP\t2026-01-01T00:00:02Z error: could not compile `app`",
+            "error[E0061]: missing argument",
+        ),
+        (
             "error: unused import: `Read`\nerror: could not compile `app` (lib)",
             "error: unused import: `Read`",
         ),

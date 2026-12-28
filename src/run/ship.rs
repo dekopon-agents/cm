@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
 use super::forge::{
     self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, Rules, State,
 };
@@ -83,33 +85,43 @@ pub(crate) const CONFLICT: &str = "conflicts with the base";
 /// The merge with the base was made, and checks on it failed: which ones follow.
 const BROKEN: &str = "the merge with the base fails checks: ";
 
+/// Only accept a diagnostic at the start of the message. A step can echo shell
+/// commands containing `::error::` before the compiler runs.
+fn cargo_diagnostic(line: &str) -> Option<String> {
+    if !line.contains("error") {
+        return None;
+    }
+    // gh prefixes each message with the job, step and timestamp.
+    let message = line.splitn(3, '\t').nth(2).unwrap_or(line);
+    let message = match message.split_once(' ') {
+        Some((time, rest)) if OffsetDateTime::parse(time, &Rfc3339).is_ok() => rest,
+        _ => message,
+    };
+    // gh can print Cargo's ESC byte as the two characters `^[`.
+    let colors = message.replace("^[[", "\x1b[");
+    let mut parts = colors.split("\x1b[");
+    let mut plain = parts.next()?.to_owned();
+    for part in parts {
+        plain.push_str(part.split_once('m')?.1);
+    }
+    let plain = plain.trim_start();
+    (plain.starts_with("error[") || plain.starts_with("error:")).then(|| plain.to_owned())
+}
+
 /// Cargo's final line distinguishes a compile or lint error from a test failure.
-/// `gh` prefixes each line with the job, step and time. Keep the first diagnostic
-/// from the failing job, without Cargo's terminal colors.
+/// Keep the first diagnostic from the failing job.
 fn compile_error(log: &str) -> Option<String> {
     const MARKER: &str = "could not compile";
     let (summary, at) = log
         .lines()
         .find_map(|line| Some((line, line.find(MARKER)?)))?;
     let job = summary.split_once('\t').map(|(name, _)| name);
-    let diagnostic = |line: &str| {
-        if !line.contains("error") {
-            return None;
-        }
-        let mut parts = line.split("\x1b[");
-        let mut plain = parts.next()?.to_owned();
-        for part in parts {
-            plain.push_str(part.split_once('m')?.1);
-        }
-        let at = plain.find("error[").or_else(|| plain.find("error:"))?;
-        Some(plain[at..].to_owned())
-    };
     let error = log
         .lines()
         .take_while(|line| *line != summary)
         .filter(|line| job.is_none_or(|name| line.split_once('\t').is_some_and(|(j, _)| j == name)))
-        .find_map(diagnostic)
-        .or_else(|| diagnostic(summary))
+        .find_map(cargo_diagnostic)
+        .or_else(|| cargo_diagnostic(summary))
         .unwrap_or_else(|| summary[at..].to_owned());
     Some(
         git::unsigned(&error)
@@ -1272,9 +1284,12 @@ impl<'a> Pass<'a> {
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
         let rules = self.patient(|f| f.rules(before)).await?;
         let checks = self.classify(&rules).await?;
-        if !matches!(checks, Checks::Passed)
-            && let Some(end) = self.unrunnable(before)
-        {
+        // GitHub can resolve UNKNOWN to CONFLICTING while we read the checks.
+        let conflict = |pull: &Pull| match checks {
+            Checks::Passed => None,
+            _ => self.unrunnable(pull),
+        };
+        if let Some(end) = conflict(before) {
             return Ok(Flow::End(end));
         }
         match checks {
@@ -1294,6 +1309,9 @@ impl<'a> Pass<'a> {
             || rules != self.patient(|f| f.rules(&pull)).await?
         {
             return Ok(Flow::Wait);
+        }
+        if let Some(end) = conflict(&pull) {
+            return Ok(Flow::End(end));
         }
         let the = match rules {
             Rules::Required(_) => "the required",
