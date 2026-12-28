@@ -4949,6 +4949,19 @@ fn a_by_hand_file_on_a_fresh_tip_asks_before_any_push() {
 }
 
 #[test]
+fn a_by_hand_file_that_conflicts_goes_to_the_merge_worker() {
+    let (w, origin, before) = granting(&format!("{GRANT}by_hand = ['a.txt']\n"));
+    let clash = on_main(&w, &before, "a.txt", "a, otherwise\n");
+    sh(&origin, &["update-ref", "refs/heads/main", &clash]);
+    let pull = set(no_queue(pr(&w.r)), "mergeable", json!("CONFLICTING"));
+    let s = direct(&w, &[], &[(READ, vec![ok(pull)])], |_| {});
+    s.finding("conflict", "conflicts with the base");
+    s.marks(&[]);
+    assert!(s.notes.is_empty());
+    assert_eq!(main_of(&origin), clash);
+}
+
+#[test]
 fn by_hand_counts_both_names_of_a_rename_out_of_a_folder() {
     let (mut w, origin, _) = granting(&format!("{GRANT}by_hand = ['private/', 'new name']\n"));
     let c = &w.checkout;

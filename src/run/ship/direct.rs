@@ -391,14 +391,14 @@ impl Pass<'_> {
                     "{MAIN} at {tip} no longer holds {DIRECT_GRANT}, so nothing landed: given back to ship through the merge queue"
                 ))));
             };
+            let Some(tree) = merge_tree(dir, &[tip.as_str(), self.head()])? else {
+                return Ok(Err(End::Conflict(CONFLICT.to_owned())));
+            };
             if let Some(paths) = grant.by_hand(dir, &tip, &self.reviewed)? {
                 return Ok(Err(
                     self.by_hand(format!("{}{paths}", super::reserved_paths()))
                 ));
             }
-            let Some(tree) = merge_tree(dir, &[tip.as_str(), self.head()])? else {
-                return Ok(Err(End::Conflict(CONFLICT.to_owned())));
-            };
             if tree == tree_of(dir, &tip)? {
                 return Err(Halt::Out(format!(
                     "{MAIN} at {tip} already holds every change of {}: nothing to land",

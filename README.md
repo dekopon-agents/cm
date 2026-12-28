@@ -1082,8 +1082,9 @@ the workflow checks.
 
 `by_hand` lists literal paths from the repository root. End a folder with `/`.
 Ship checks changes since the reviewed head's merge base with `main`, counting both
-names of a rename. If any paths match, ship names them and asks the maintainer
-to merge the pull request. The loop resumes ship after the merge as described
+names of a rename. Conflicts go to the merge worker first. If the head merges
+cleanly and any paths match, ship names them and asks the maintainer to merge
+the pull request. The loop resumes ship after the merge as described
 above. A direct `cm submit` checks the rebased change and refuses to push it
 if any paths match.
 
