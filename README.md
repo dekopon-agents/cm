@@ -1437,6 +1437,13 @@ hyphens for the name. The loop reads the settings each pass and uses `gh` on `PA
 after starting agents. Each asset cuts independently when `every` cards have
 landed on its repository's `main` since its newest tag.
 
+To save GitHub requests, the loop skips the next two checks after counting zero
+merges on a row without a chart, `paths` or a deploy. This applies when the loop's
+`--every` is 60 seconds or less. It keeps the last report and checks again on the
+third pass, so a new merge or a manual preview can take two extra passes to show up.
+Editing the row or restarting the loop ends the wait. Releases in progress, holds,
+failures and webhook retries still get a turn every pass.
+
 ```toml
 [release.dekopon]
 repository = "dekopon-agents/dekopon"
@@ -1482,7 +1489,7 @@ When configured, the chart takes the next patch of the newest chart tag.
 
 `also_counts` names more branches whose merged pull requests count as a card's do. With
 `every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
-released at once. Left out, only cards count.
+released on the next check. Left out, only cards count.
 
 `bump = "minor"`, or `"patch"`, makes every release that bump, from 1.0 on too. The row then reads
 no floor and waits for no CI run: it cuts on the first pass that finds enough merges and no release

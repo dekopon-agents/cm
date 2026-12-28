@@ -143,6 +143,7 @@ pub(super) async fn run(
     let mut last_archive_try = None;
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
+    let mut idle_releases = release::Idle::default();
     let mut word = word::Word::default();
     let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
@@ -187,7 +188,7 @@ pub(super) async fn run(
         // edit after startup must not stop token renewal or unrelated workers.
         let mut runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
-        let release_table = runner
+        let mut release_table = runner
             .as_mut()
             .ok()
             .and_then(|runner| runner.release.take());
@@ -199,7 +200,7 @@ pub(super) async fn run(
         let mut unprepared = None;
         let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
         {
-            match release::prepare(&dir, release_table) {
+            match release::prepare(&dir, release_table.clone()) {
                 Ok((settings, mut files)) => {
                     release::ran(&settings, &mut files, running);
                     Some((settings, files))
@@ -344,6 +345,12 @@ pub(super) async fn run(
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
+        idle_releases.begin(
+            tick.pass,
+            release_table
+                .as_ref()
+                .filter(|_| releases.is_some() && config.is_ok()),
+        );
         if matches!(scope, Scope::Standing) && config.is_ok() {
             if let Some((settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
@@ -351,7 +358,10 @@ pub(super) async fn run(
                 word.keep(&names);
                 let dir = Path::new(".");
                 let mut reads = release::Reads::new(&settings);
-                while let Some(read) = reads.next(&files, dir, &mut interrupt).await {
+                while let Some(read) = reads
+                    .next(&files, &mut idle_releases, dir, &mut interrupt)
+                    .await
+                {
                     // A signal during the read wins. Keep joining outstanding reads on stop.
                     if interrupt.wait(Duration::ZERO).await {
                         continue;
@@ -376,9 +386,13 @@ pub(super) async fn run(
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
                     let now = tokens::now();
-                    let release::Passed { row, newest, live } = passed;
-                    let stands = (notices.status.releases).observe(&release.name, row, now);
-                    word.passed(&release.name, stands, newest, live, now);
+                    if passed.counted_zero
+                        && let Some(table) = &mut release_table
+                    {
+                        idle_releases.counted_zero(tick, &release.name, table);
+                    }
+                    let stands = (notices.status.releases).observe(&release.name, passed.row, now);
+                    word.passed(&release.name, stands, passed.newest, passed.live, now);
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);
