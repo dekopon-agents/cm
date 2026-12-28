@@ -32,10 +32,10 @@ cargo test --locked --bin cm
 Then run every test you added or changed, by name, and the test file or module for the code you
 changed: `cargo test --locked --test run_loop gauges::` for the gauges,
 `cargo test --locked --test work supervision::` for `src/spawn.rs`, `cargo test --locked -p cm-ci`
-for `cm-ci/`. GitHub runs the whole suite on Linux, on the pull request and again in the merge
-queue, and the tests that need a Mac on a Mac. Don't run the whole suite yourself, even when a task
-says it passes: that means GitHub's run. It takes a long time on a busy machine, and what fails is
-usually the machine.
+for `cm-ci/`. Linux CI skips only the test step in the merge queue and runs the whole suite on
+pull requests, pushes to `main` and release tags. Don't run the whole suite yourself, even when
+a task says it passes: that means GitHub's run. It takes a long time on a busy machine, and what
+fails is usually the machine.
 
 When a test your change doesn't reach fails, and passes when run alone, name it in the pull request
 and go on.
