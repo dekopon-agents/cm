@@ -978,7 +978,14 @@ fn terminal_error(e: io::Error) -> Error {
 
 fn poll_interval() -> Duration {
     #[cfg(debug_assertions)]
-    if let Ok(value) = std::env::var("CM_OPERATOR_POLL_MS")
+    if let Ok(value) = std::env::var("CM_OPERATOR_POLL_MS") {
+        return poll_interval_for(Some(&value));
+    }
+    poll_interval_for(None)
+}
+
+fn poll_interval_for(value: Option<&str>) -> Duration {
+    if let Some(value) = value
         && let Ok(ms) = value.parse::<u64>()
     {
         return Duration::from_millis(ms.max(100));
@@ -1013,7 +1020,13 @@ mod tests {
 
     #[test]
     fn ordinary_polls_are_fifteen_seconds_apart() {
-        assert_eq!(poll_interval(), Duration::from_secs(15));
+        assert_eq!(poll_interval_for(None), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn debug_polls_have_a_hundred_millisecond_minimum() {
+        assert_eq!(poll_interval_for(Some("200")), Duration::from_millis(200));
+        assert_eq!(poll_interval_for(Some("1")), Duration::from_millis(100));
     }
 
     fn desk(dir: &Path) -> Service {
