@@ -962,32 +962,31 @@ fn a_pass_starts_work_before_clearing_and_a_slow_origin_leaves_clones_to_later_p
         trees.push(claim_clone(&rig, &mut service, "build", name));
     }
     let api = serve(service);
-    // Clearing begins with the first clean, which lists the launch logs there are by then. Each
-    // check outlasts the 30 seconds until the test says otherwise.
-    let command = rig.git_wrapper(
+    // Keep the next pass from starting while we inspect the first one's work.
+    let resume = api.hold(1, |req| req.path == "/health");
+    // The first clean records which launches have started. Only the first origin check
+    // takes a whole sweep, so ignoring the cutoff would clear the other clones too.
+    let mut command = rig.git_wrapper(
         &api,
         r#"
 case " $* " in
     *" clean -dfqX "*)
         [ -f "$HOME/logs-then" ] || ls "$HOME/../logs/build" > "$HOME/logs-then" ;;
     *" ls-remote --refs "*)
-        n=0
-        while [ ! -f "$HOME/fast" ] && [ -d "$HOME" ] && [ $n -lt 31 ]; do
-            sleep 1
-            n=$((n + 1))
-        done ;;
+        if [ ! -f "$HOME/checks" ]; then
+            sleep "$CM_TEST_SWEEP_SECONDS" || exit 1
+        fi
+        echo check >> "$HOME/checks" ;;
 esac
 "#,
     );
+    command.env("CM_TEST_SWEEP_SECONDS", "4");
     let left = || trees.iter().filter(|t| t.join(".git").exists()).count();
-    let began = Instant::now();
     let runner = rig.run_with(command, "1");
-    while requests(&api, "/health").is_empty() {
-        // Checking every clone would take over two minutes.
-        assert!(began.elapsed() < Duration::from_secs(90), "still clearing");
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(began.elapsed() >= Duration::from_secs(30));
+    calls(&api, "/health", 1);
+    let checks = fs::read_to_string(rig.path("home/checks"))
+        .expect("the first pass ended before the slow origin check finished");
+    assert_eq!(checks, "check\n", "the pass checked another clone");
     assert!(left() >= trees.len() - 1, "the pass did not stop clearing");
     // Scratch waits for no origin, so the first pass already cleared all of it.
     assert!(trees.iter().all(|t| !t.join("cache/output").exists()));
@@ -995,7 +994,7 @@ esac
     let logs = fs::read_to_string(rig.path("home/logs-then")).unwrap();
     let started = format!("{}.log", launch.as_str().unwrap());
     assert!(logs.lines().any(|log| log == started), "{started}: {logs}");
-    fs::write(rig.path("home/fast"), "").unwrap();
+    resume.send(()).unwrap();
     until(|| (left() == 0).then_some(()));
     let stderr = text(&runner.stop()).1;
     assert!(!stderr.contains("keeping"), "{stderr}");
