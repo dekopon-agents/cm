@@ -114,6 +114,11 @@ pub struct Ended {
 }
 
 impl Ended {
+    pub fn run(&self) -> Option<&str> {
+        let (run, _) = ids(self.address.as_deref()?)?;
+        Some(run)
+    }
+
     /// What the note of a head's one more entry says of it, so a reader of the notes counts
     /// which checks fail by chance and can open the run.
     pub fn told(&self) -> String {
@@ -404,15 +409,15 @@ impl Check {
     /// The ids of the run and the job the check is, from its link, `…/actions/runs/<run>/job/<job>`.
     /// A re-run gives each job a new id under the same run.
     pub fn ids(&self) -> Option<(&str, &str)> {
-        let number = |id: &'_ str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-        let (run, job) = self
-            .link
-            .split("/actions/runs/")
-            .nth(1)?
-            .split_once("/job/")?;
-        let job = job.split(['/', '?', '#']).next()?;
-        (number(run) && number(job)).then_some((run, job))
+        ids(&self.link)
     }
+}
+
+fn ids(link: &str) -> Option<(&str, &str)> {
+    let number = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    let (run, job) = link.split_once("/actions/runs/")?.1.split_once("/job/")?;
+    let job = job.split(['/', '?', '#']).next()?;
+    (number(run) && number(job)).then_some((run, job))
 }
 
 /// The attempt advances even if the required checks still show the old jobs.
@@ -757,6 +762,14 @@ impl Forge<'_> {
             ],
         )?;
         read(&text, "gh run view")
+    }
+
+    /// The required job may only summarize the failure of another job in this run.
+    pub fn failed_steps(&self, run: &str) -> Result<String, Failed> {
+        self.gh(
+            Class::Local,
+            &["run", "view", run, "-R", &self.repo, "--log-failed"],
+        )
     }
 
     pub fn rerun(&self, run: &str) -> Result<(), Failed> {

@@ -70,6 +70,7 @@ const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
 /// The read of run 123's own status, which every job of it decides, required or not.
 const RUN: &str = "run view 123 -R o/r --json status,attempt";
+const FAILED_STEPS: &str = "run view 123 -R o/r --log-failed";
 const JOBS: &str = "api repos/o/r/actions/runs/123/jobs --paginate --slurp";
 const CARD: &str = "card-1~ship~1";
 const QUEUE: &str = "github-merge-queue";
@@ -342,6 +343,9 @@ impl World {
             .collect();
         if !calls.iter().any(|(call, _)| *call == RULES) {
             rules.push(json!({"call": RULES, "answers": [ok(json!([[]]))]}));
+        }
+        if !calls.iter().any(|(call, _)| *call == FAILED_STEPS) {
+            rules.push(json!({"call": FAILED_STEPS, "answers": [{"out": ""}]}));
         }
         std::fs::create_dir_all(self.path("gh")).unwrap();
         std::fs::write(
@@ -794,10 +798,10 @@ fn calls(owned: &[(String, Vec<Value>)]) -> Vec<(&str, Vec<Value>)> {
 }
 
 fn writes(w: &World) -> Vec<String> {
-    let reads = [READ.to_owned(), RULES.to_owned(), CHECKS.to_owned()];
+    let reads = [READ, RULES, CHECKS, FAILED_STEPS];
     w.log("log")
         .into_iter()
-        .filter(|l| !reads.contains(l))
+        .filter(|l| !reads.contains(&l.as_str()))
         .collect()
 }
 
@@ -2520,6 +2524,93 @@ fn a_queue_failure_on_a_base_that_now_conflicts_is_a_conflict_at_once() {
     assert_eq!(s.notes, [arming(&w.r, "none"), armed(&w.r, "E1")]);
 }
 
+/// The required summary points at its own job. The compiler ran in another job of that run.
+#[test]
+fn a_queue_compile_error_skips_the_second_entry_and_names_the_first_error() {
+    for (log, error) in [
+        (
+            "test\tRun\terror: test failed\n\
+             build\tCheck\t2026-01-01T00:00:00Z \x1b[1;31merror[E0308]\x1b[0m: mismatched types\n\
+             build\tCheck\terror[E0425]: cannot find value\n\
+             build\tCheck\terror: could not compile `app` (lib) due to 2 previous errors",
+            "error[E0308]: mismatched types",
+        ),
+        (
+            "lint\tClippy\t2026-01-01T00:00:00.1234567Z ^[[91merror^[[0m^[[1m: use of a disallowed method `std::process::Command::new`^[[0m\n\
+             lint\tClippy\t2026-01-01T00:00:01.1234567Z ^[[91merror^[[0m: could not compile `app` (bin) due to 1 previous error",
+            "error: use of a disallowed method `std::process::Command::new`",
+        ),
+        (
+            "build\tUNKNOWN STEP\t2026-01-01T00:00:00Z printf '::error::install-action: %s'\n\
+             build\tUNKNOWN STEP\t2026-01-01T00:00:01Z ^[[91merror[E0061]^[[0m^[[1m: missing argument^[[0m\n\
+             build\tUNKNOWN STEP\t2026-01-01T00:00:02Z error: could not compile `app`",
+            "error[E0061]: missing argument",
+        ),
+        (
+            "error: unused import: `Read`\nerror: could not compile `app` (lib)",
+            "error: unused import: `Read`",
+        ),
+        (
+            "error: could not compile `app`",
+            "error: could not compile `app`",
+        ),
+    ] {
+        let w = world();
+        let drop = broke(&w.r, "M1", "CI result", 8);
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![
+            ok(pr(&w.r)),
+            ok(pr(&w.r)),
+            ok(drop),
+            ok(merged(&w.r, &w.merge)),
+        ];
+        c.push((FAILED_STEPS.to_owned(), vec![json!({"out": log})]));
+        let s = ship(&w, &[], &calls(&c));
+        s.finding(
+            "conflict",
+            &format!("the merge with the base fails checks: CI result: {error}"),
+        );
+        s.marks(&["set", "clear"]);
+        assert_eq!(w.count(FAILED_STEPS), 1);
+        assert_eq!(w.count(&enqueue(&w.r)), 1);
+        assert_eq!(s.notes, [arming(&w.r, "none"), armed(&w.r, "E1")]);
+    }
+}
+
+#[test]
+fn a_queue_test_failure_or_an_unreadable_log_still_gets_one_more_entry() {
+    for log in [
+        Some(json!({"out": "test result: FAILED\nerror: test failed, to rerun pass --lib"})),
+        Some(refused(1, "log unavailable")),
+        None,
+    ] {
+        let w = world();
+        let (check, told) = match log {
+            Some(_) => (
+                group_failure("test", 8),
+                format!("test FAILURE at {}", first_run(8)),
+            ),
+            None => (
+                group_check("test", "FAILURE", true),
+                "test FAILURE".to_owned(),
+            ),
+        };
+        let drop = ok(group(&w.r, "M1", QUEUE, json!([check])));
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![drop.clone(), drop, ok(merged(&w.r, &w.merge))];
+        c[3].1 = vec![entered("E2")];
+        let reads = usize::from(log.is_some());
+        if let Some(log) = log {
+            c.push((FAILED_STEPS.to_owned(), vec![log]));
+        }
+        let s = ship(&w, &[arming(&w.r, "none"), armed(&w.r, "E1")], &calls(&c));
+        s.accepted(&w.merge);
+        assert_eq!(w.count(FAILED_STEPS), reads);
+        assert_eq!(w.count(&enqueue(&w.r)), 1);
+        assert_eq!(s.notes[0], again(&w.r, "M1", &told));
+    }
+}
+
 /// The note names only the required checks that failed, each with where it ran when the forge
 /// says.
 #[test]
@@ -2879,6 +2970,11 @@ fn a_pass_killed_around_the_second_entry_resumes_to_exactly_one() {
         c[3].1 = vec![entered("E2")];
         let s = ship(&w, &all[..wrote], &calls(&c));
         s.accepted(&w.merge);
+        assert_eq!(
+            w.count(FAILED_STEPS),
+            usize::from(failed && wrote == 2),
+            "{case}"
+        );
         assert_eq!(w.count(&enqueue(&w.r)), usize::from(!made), "{case}");
         let notes = [&all[..wrote], &s.notes[..]].concat();
         let bought: Vec<_> = (notes.iter())

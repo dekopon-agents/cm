@@ -145,6 +145,60 @@ fn told_apart<'a>(attempt: &'a Attempt, how: &str) -> &'a str {
 }
 
 #[test]
+fn cm_merges_a_conflict_reported_by_a_check_without_an_agent() {
+    let mut scene = scene(OURS, THEIRS);
+    let rig = &scene.rig;
+    token(&rig.path("tokens"), "demo", "work", Some("ship"));
+    ship::checkout_origin(rig, "o/r.git");
+    let card = "card-1~check~1";
+    let state = rig.basic(vec![lane("ship", &[card], 1, 0)]);
+    let (_, reply) = ship::ship_claim(card, "check", "o/r", &scene.accepted);
+    let mut claim: Value = serde_json::from_str(&reply).unwrap();
+    claim["card_kind"] = json!("check");
+    claim["judges"]["pull"] = json!("https://forge.example.invalid/o/r/pull/1");
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            return (200, claim.to_string());
+        }
+        if req.path.ends_with(card) {
+            return ship::gate(card);
+        }
+        if req.path.ends_with("/result") {
+            let judged = json!({"kind":"judged", "card":card, "verdict":req.json()["verdict"]});
+            return (
+                200,
+                json!({"repeated":false,"receipt":judged,"opened":[]}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let out = rig
+        .cmd(&api)
+        .env("MERGEABLE", "CONFLICTING")
+        .args(["run", "--once", "--worktree", "work"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let report = requests(&api, "/result")[0].json();
+    let event = verdict(
+        2,
+        "check",
+        report["verdict"].as_str().unwrap(),
+        report["findings"][0]["text"].as_str().unwrap(),
+    );
+    scene.view = Some(seen(vec![submission(1, &scene.accepted), event], &[]));
+
+    let attempt = merge(&scene, 1, "exit 1", &[]);
+    assert_eq!(home(&scene, "ran"), None, "{report}");
+    assert_eq!(attempt.revision()["head"], scene.tip());
+    assert_eq!(
+        show(&scene, &scene.tip()),
+        format!("{} {}", scene.accepted, scene.main)
+    );
+    told_apart(&attempt, "merged by cm");
+}
+
+#[test]
 fn cm_merges_two_functions_at_one_place_without_an_agent_even_while_main_moves() {
     for moves in [false, true] {
         let scene = scene(OURS, THEIRS);

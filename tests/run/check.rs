@@ -200,8 +200,8 @@ fn a_repository_with_no_required_checks_is_accepted_at_once() {
 
 /// GitHub starts no run for a pull request that conflicts, so there is nothing to wait for.
 #[test]
-fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
-    let why = "conflicts with the base, so its checks can't run";
+fn a_conflict_goes_to_merge_unless_the_checks_have_passed() {
+    let why = "conflicts with the base";
     for checks in [
         refused(1, "no checks reported on the 'card' branch"),
         check("FAILURE", "fail", 9),
@@ -211,7 +211,7 @@ fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
             (READ, vec![ok(conflicting(protected(&w.r)))]),
             (CHECKS, vec![checks]),
         ];
-        check_card(&w, &[], &c).finding("fix", why);
+        check_card(&w, &[], &c).finding("conflict", why);
         assert_eq!(w.count(CHECKS), 1);
     }
 
@@ -230,7 +230,33 @@ fn a_conflict_is_a_fix_unless_the_checks_have_passed() {
         (READ, reads),
         (CHECKS, vec![check("IN_PROGRESS", "pending", 9)]),
     ];
-    check_card(&w, &[], &c).finding("fix", why);
+    check_card(&w, &[], &c).finding("conflict", why);
+}
+
+#[test]
+fn a_conflict_found_while_reading_a_rerun_goes_to_merge_unless_it_passed() {
+    for (result, passed) in [
+        (check("SUCCESS", "pass", 10), true),
+        (check("FAILURE", "fail", 10), false),
+    ] {
+        let w = world();
+        let test = told("test", "FAILURE", "job test (failure)", 9);
+        let notes = [retry(&w.r, "9", &[test])];
+        let unknown = set(pr(&w.r), "mergeable", json!("UNKNOWN"));
+        let c = [
+            (READ, vec![ok(unknown), ok(conflicting(pr(&w.r)))]),
+            (CHECKS, vec![result]),
+        ];
+        let s = check_card(&w, &notes, &c);
+        if passed {
+            accepted(&s);
+        } else {
+            s.finding("conflict", "conflicts with the base");
+            assert!(s.notes.is_empty());
+        }
+        assert_eq!(w.count(READ), 2);
+        assert_eq!(w.count(RERUN), 0);
+    }
 }
 
 #[test]
