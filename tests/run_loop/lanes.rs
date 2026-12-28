@@ -164,7 +164,7 @@ fn a_loop_takes_its_lane_table_and_settings_from_the_users_config() {
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
     let start = |extra: &[&str]| {
         let mut command = rig.without_epoch(&api, Path::new(env!("CARGO_BIN_EXE_cm")));
-        command.env_remove("XDG_CONFIG_HOME");
+        command.env_remove("XDG_CONFIG_HOME").env_remove("CM_EPOCH");
         command.args(["run", "--loop"]).args(extra);
         command
             .stdin(Stdio::null())
