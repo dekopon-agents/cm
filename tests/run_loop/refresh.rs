@@ -1,5 +1,7 @@
 //! `--refresh-from-brew`, on the real loop with a stand-in Homebrew in its own prefix.
 
+use std::ffi::{OsStr, OsString};
+
 use super::*;
 
 const OLD: &str = "0.30.0";
@@ -91,8 +93,52 @@ exec "$TEST_CM" "$@""#
     ))
 }
 
+/// Never this machine's own Homebrew, even where a test takes the stand-in away.
+fn runner_path(bin: PathBuf, path: &OsStr) -> OsString {
+    // Homebrew may supply Git too. Link just the Git selected before filtering.
+    let git = Command::new("/bin/sh")
+        .env("PATH", path)
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "command -v git: {git:?}");
+    let git = std::str::from_utf8(&git.stdout).unwrap().trim_end();
+    let cwd = std::env::current_dir().unwrap();
+    std::os::unix::fs::symlink(cwd.join(git), bin.join("git")).unwrap();
+
+    let path = std::env::split_paths(path)
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| !dir.join("brew").exists());
+    std::env::join_paths([bin].into_iter().chain(path)).unwrap()
+}
+
+#[test]
+fn hiding_homebrew_keeps_the_git_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    let fallback = dir.path().join("fallback");
+    let bin = dir.path().join("bin");
+    tool(&shared, "git", "echo selected");
+    tool(&shared, "brew", "exit 99");
+    tool(&fallback, "git", "echo old");
+    tool(&bin, "brew", "echo stand-in");
+
+    let path = std::env::join_paths([shared, fallback]).unwrap();
+    let path = runner_path(bin.clone(), &path);
+    let run = |tool: &str| Command::new(tool).env("PATH", &path).output();
+    assert_eq!(text(&run("git").unwrap()).0, "selected\n");
+    assert_eq!(text(&run("brew").unwrap()).0, "stand-in\n");
+    fs::remove_file(bin.join("brew")).unwrap();
+    assert_eq!(text(&run("git").unwrap()).0, "selected\n");
+    assert_eq!(
+        run("brew").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 struct Brew {
     rig: Rig,
+    runner_path: OsString,
     /// Present once the second card is claimable.
     second: PathBuf,
 }
@@ -104,6 +150,7 @@ impl Brew {
         tool(&rig.path("bin"), "brew", BREW);
         tool(&rig.path("bin"), "harness", &format!("{RECORD}{HARNESS}"));
         let brew = Self {
+            runner_path: runner_path(rig.path("bin"), &std::env::var_os("PATH").unwrap()),
             second: rig.path("home/second"),
             rig,
         };
@@ -181,12 +228,8 @@ impl Brew {
 
     fn command(&self, api: &StandIn, env: &[(&str, &str)]) -> Command {
         let mut command = self.rig.without_epoch(api, &self.path("opt/cm/bin/cm"));
-        // Never this machine's own Homebrew, even where a test takes the stand-in away.
-        let path = std::env::var_os("PATH").unwrap();
-        let path = std::env::split_paths(&path).filter(|dir| !dir.join("brew").exists());
-        let path = std::env::join_paths([self.rig.path("bin")].into_iter().chain(path)).unwrap();
         command
-            .env("PATH", path)
+            .env("PATH", &self.runner_path)
             .env("TEST_CM", env!("CARGO_BIN_EXE_cm"))
             .env("CM_RUN_VERSION", OLD)
             .env("CM_REFRESH_MS", "200")
