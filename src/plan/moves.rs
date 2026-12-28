@@ -296,8 +296,13 @@ impl Selection {
                     }
                 }
             }
-            let text = rewrite(source.text, &card.new_name(to), &waits)
-                .map_err(|why| Error::Input(format!("{}: {why}", source.path)))?;
+            let text = rewrite(
+                source.text,
+                &card.new_name(to),
+                request.lane.as_deref(),
+                &waits,
+            )
+            .map_err(|why| Error::Input(format!("{}: {why}", source.path)))?;
             files.push(git::MovedFile {
                 path: format!("{prefix}{to}/{}.md", card.id),
                 text,
@@ -454,12 +459,18 @@ fn card_pin(reference: &str) -> Option<(&str, &str)> {
     ))
 }
 
-/// Replace just the two TOML values, leaving comments, other fields, and the
+/// Update the name, explicit lane and live waits, leaving comments, other fields and the
 /// Markdown (including any further +++ lines) byte for byte as pinned.
-fn rewrite(mut text: String, name: &str, waits: &[String]) -> Result<String, String> {
+fn rewrite(
+    mut text: String,
+    name: &str,
+    lane: Option<&str>,
+    waits: &[String],
+) -> Result<String, String> {
     #[derive(serde::Deserialize)]
     struct Fields {
         name: toml::Spanned<String>,
+        lane: Option<toml::Spanned<String>>,
         relies_on: Option<toml::Spanned<Vec<String>>>,
     }
     let header = header_range(&text).map_err(|e| e.to_string())?;
@@ -471,6 +482,11 @@ fn rewrite(mut text: String, name: &str, waits: &[String]) -> Result<String, Str
         .collect::<Vec<_>>()
         .join(", ");
     let mut edits = vec![(fields.name.span(), format!("\"{name}\""))];
+    if let (Some(old), Some(lane)) = (fields.lane, lane)
+        && old.get_ref() != lane
+    {
+        edits.push((old.span(), toml::Value::from(lane).to_string()));
+    }
     match fields.relies_on {
         Some(old) => edits.push((old.span(), format!("[{names}]"))),
         None => {

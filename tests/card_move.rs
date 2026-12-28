@@ -11,10 +11,9 @@ use common::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const ONE: &str =
-    "+++\nname = 'cmrn:rain:card/one'\ntitle = 'First'\nrepo = 'demo/tools'\n+++\nOriginal\n";
+const ONE: &str = "+++\nname = 'cmrn:rain:card/one'\ntitle = 'First'\nlane = \"green\" # routing\nrepo = 'demo/tools'\n+++\nlane = \"green\"\nOriginal\n";
 const TWO: &str = "+++\nrelies_on = [\n 'cmrn:rain:card/one', 'cmrn:rain:card/done',\n] # waits\nname = 'cmrn:rain:card/two'\ntitle = 'Second'\nrepo = 'demo/tools'\n+++\nBody\n+++\nname = 'untouched'";
-const MACHINE: &str = "+++\nname = 'cmrn:rain:card/two'\nrelies_on = []\ntitle = 'Second'\nrepo = 'demo/tools'\n+++\nBody";
+const MACHINE: &str = "+++\nname = 'cmrn:rain:card/two'\nrelies_on = []\ntitle = 'Second'\nrepo = 'demo/tools'\nlane = 'green'\n+++\nBody";
 const BOTH: &[&str] = &["--to", "sun", "one", "two"];
 
 fn hash(text: &str) -> String {
@@ -151,6 +150,16 @@ impl Rig {
         sh(&self.dir.path().join("origin.git"), &["rev-parse", "main"])
     }
 
+    fn file(&self, tip: &str, id: &str, expected: &str) -> Value {
+        let path = format!("cards/sun/{id}.md");
+        assert_eq!(
+            sh(&self.work, &["show", &format!("{tip}:{path}")]),
+            expected.trim_end()
+        );
+        assert_eq!(fs::read_to_string(self.work.join(&path)).unwrap(), expected);
+        json!({"path":path,"text":expected,"commit":tip,"hash":hash(expected)})
+    }
+
     fn run(&self, api: &StandIn, args: &[&str]) -> Output {
         cm_command()
             .current_dir(&self.work)
@@ -225,25 +234,20 @@ fn one_commit_and_request_use_both_pins_and_only_live_edges() {
             "cmrn:rain:card/one -> cmrn:sun:card/one\ncmrn:rain:card/two -> cmrn:sun:card/two\ncommit {tip}\n"
         )
     );
-    let file = |id: &str, expected: &str| {
-        let path = format!("cards/sun/{id}.md");
-        assert_eq!(fs::read_to_string(rig.work.join(&path)).unwrap(), expected);
-        assert_eq!(
-            sh(&rig.work, &["show", &format!("{tip}:{path}")]),
-            expected.trim_end()
-        );
-        json!({"path":path,"text":expected,"commit":tip,"hash":hash(expected)})
-    };
-    let one = file(
+    let body = sent(&api);
+    assert_eq!(body["cards"][0]["lane"], "red");
+    let one = rig.file(
+        &tip,
         "one",
-        "+++\nrelies_on = []\nname = \"cmrn:sun:card/one\"\ntitle = 'First'\nrepo = 'demo/tools'\n+++\nOriginal\n",
+        "+++\nrelies_on = []\nname = \"cmrn:sun:card/one\"\ntitle = 'First'\nlane = \"red\" # routing\nrepo = 'demo/tools'\n+++\nlane = \"green\"\nOriginal\n",
     );
-    let two = file(
+    let two = rig.file(
+        &tip,
         "two",
         "+++\nrelies_on = [\"cmrn:sun:card/one\"] # waits\nname = \"cmrn:sun:card/two\"\ntitle = 'Second'\nrepo = 'demo/tools'\n+++\nBody\n+++\nname = 'untouched'",
     );
     assert_eq!(
-        sent(&api),
+        body,
         json!({"from":"rain","to":"sun","reason":"make room","cards":[
             {"id":"one","file":one,"lane":"red","source":rig.first},
             {"id":"two","file":two,"lane":"blue","source":rig.second}
@@ -262,15 +266,18 @@ fn machine_waits_must_move_both_ways_and_become_file_edges() {
     let out = rig.run(&api, BOTH);
     assert!(out.status.success(), "{:?}", text(&out));
     let body = sent(&api);
-    let text = body["cards"][1]["file"]["text"].as_str().unwrap();
-    assert!(
-        text.contains("relies_on = [\"cmrn:sun:card/one\"]"),
-        "{text}"
-    );
+    // The pinned header still says green, but the live card is now blue.
+    assert_eq!(body["cards"][1]["lane"], "blue");
     assert_eq!(
-        fs::read_to_string(rig.work.join("cards/sun/two.md")).unwrap(),
-        text
+        body["cards"][1]["file"],
+        rig.file(&rig.origin(), "two", &moved_machine("blue"))
     );
+}
+
+fn moved_machine(lane: &str) -> String {
+    format!(
+        "+++\nname = \"cmrn:sun:card/two\"\nrelies_on = [\"cmrn:sun:card/one\"]\ntitle = 'Second'\nrepo = 'demo/tools'\nlane = \"{lane}\"\n+++\nBody"
+    )
 }
 
 #[test]
@@ -419,10 +426,9 @@ fn limbo_includes_archived_arrivals_on_request_and_restores_the_whole_parked_pai
         assert!(card.get("source").is_none());
         assert_eq!(card["file"]["commit"], rig.origin());
     }
-    assert!(
-        fs::read_to_string(rig.work.join("cards/sun/two.md"))
-            .unwrap()
-            .contains("relies_on = [\"cmrn:sun:card/one\"]")
+    assert_eq!(
+        body["cards"][1]["file"],
+        rig.file(&rig.origin(), "two", &moved_machine("red"))
     );
 }
 
