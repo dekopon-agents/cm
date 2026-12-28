@@ -12,7 +12,7 @@
 //! the attempt in flight asked for and saw that the forge's reads may not carry, and the
 //! attempts that ended, with any line the webhook has not taken yet.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
@@ -2018,6 +2018,107 @@ pub(super) struct Tick {
     pub(super) running: Version,
 }
 
+/// Runs precede tags: a publish run seen finished has pushed its tags.
+struct Initial {
+    runs: Vec<Run>,
+    core: BTreeMap<Version, Tag>,
+}
+
+impl Gh<'_> {
+    fn initial(&self, workflow: &str, prefix: &str) -> Result<Initial, Problem> {
+        let runs = self.runs(workflow)?;
+        let core = self.tags(prefix)?;
+        Ok(Initial { runs, core })
+    }
+}
+
+type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
+
+/// The pass owns at most four rows, including the one it is acting on.
+/// Deferred rows still take a slot: their writes matter to later reads too.
+pub(super) struct Reads<'a> {
+    remaining: std::slice::Iter<'a, Release>,
+    queued: VecDeque<(&'a Release, Option<ReadTask>)>,
+}
+
+pub(super) struct Read<'a> {
+    pub(super) release: &'a Release,
+    initial: Option<Result<Initial, Problem>>,
+}
+
+impl<'a> Reads<'a> {
+    pub(super) fn new(rows: &'a [Release]) -> Self {
+        Self {
+            remaining: rows.iter(),
+            queued: VecDeque::new(),
+        }
+    }
+
+    /// Take results in settings order. On a signal join what we started, leaving
+    /// any further reads to the loop as it decides which rows may still run.
+    pub(super) async fn next(
+        &mut self,
+        files: &state::Files,
+        dir: &Path,
+        interrupt: &mut Interrupt,
+    ) -> Option<Read<'a>> {
+        if !interrupt.halted().await {
+            while self.queued.len() < 4
+                && let Some(row) = self.remaining.next()
+            {
+                let earlier_write = self
+                    .queued
+                    .iter()
+                    .any(|(earlier, _)| earlier.writes_to(&row.repository));
+                // A runs list queued before a pending dispatch's deadline cannot
+                // prove it was still missing after the deadline. Read at its turn.
+                let pending = files
+                    .releases
+                    .get(&row.name)
+                    .is_some_and(|k| k.pending.is_some());
+                let task = (!earlier_write && !pending).then(|| row.read_ahead(dir));
+                self.queued.push_back((row, task));
+            }
+        }
+        let (release, task) = match self.queued.pop_front() {
+            Some(slot) => slot,
+            None => (self.remaining.next()?, None),
+        };
+        let initial = match task {
+            None => None,
+            Some(task) => Some(task.await.unwrap_or_else(|error| {
+                Err(Problem::Forge(Failed::Other(format!(
+                    "reading release: {error}"
+                ))))
+            })),
+        };
+        Some(Read { release, initial })
+    }
+}
+
+impl Release {
+    fn writes_to(&self, repo: &str) -> bool {
+        self.repository.eq_ignore_ascii_case(repo)
+            || self.deploy.as_ref().is_some_and(|deploy| {
+                deploy.enabled && deploy.repository.eq_ignore_ascii_case(repo)
+            })
+    }
+
+    fn read_ahead(&self, dir: &Path) -> ReadTask {
+        let dir = dir.to_owned();
+        let repo = self.repository.clone();
+        let workflow = self.workflow.clone();
+        let prefix = self.tag_prefix.clone();
+        tokio::task::spawn_blocking(move || {
+            let gh = Gh {
+                dir: &dir,
+                repo: &repo,
+            };
+            gh.initial(&workflow, &prefix)
+        })
+    }
+}
+
 /// What the loop keeps between passes besides `release.json`: the artifacts read, and the
 /// deploy's check in flight.
 #[derive(Default)]
@@ -2053,11 +2154,12 @@ impl Releaser {
         tick: Tick,
         interrupt: &mut Interrupt,
         epoch: &Id,
-        settings: &Release,
+        read: Read<'_>,
         rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
     ) -> Passed {
+        let settings = read.release;
         let repo = &settings.repository;
         let gh = Gh { dir, repo };
         let name = &settings.name;
@@ -2074,7 +2176,7 @@ impl Releaser {
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let stood = match self.step(settings, &gh, &mut store, &mut version).await {
+        let stood = match self.step(read, &gh, &mut store, &mut version).await {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
@@ -2151,7 +2253,7 @@ impl Releaser {
     /// `version` is set to the one the step is about, once there is one.
     async fn step(
         &mut self,
-        s: &Release,
+        read: Read<'_>,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
         version: &mut Option<Version>,
@@ -2159,9 +2261,11 @@ impl Releaser {
         if !store.kept.in_flight() && store.interrupt.halted().await {
             return Ok(Step::Stopping);
         }
-        // The runs before the tags: a publish run seen finished has pushed its tags.
-        let runs = gh.runs(&s.workflow)?;
-        let core = gh.tags(&s.tag_prefix)?;
+        let s = read.release;
+        let Initial { runs, core } = match read.initial {
+            Some(result) => result?,
+            None => gh.initial(&s.workflow, &s.tag_prefix)?,
+        };
         let Some((&newest, newest_tag)) = core.last_key_value() else {
             return Err(Problem::NoTag(s.tag_prefix.clone()));
         };

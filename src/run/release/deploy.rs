@@ -104,7 +104,7 @@ pub(super) struct Settings {
     #[serde(default)]
     pub(super) enabled: bool,
     /// The deploy repository, `owner/name`.
-    repository: String,
+    pub(super) repository: String,
     /// Its deploy workflow, which takes `action`, `file`, `branch`, `lines`, `expected_head`,
     /// `rollback` and, only for a deploy with config or its rollback, `config` or `revert`. It
     /// names its runs `deploy <branch> <action> <expected_head>`.

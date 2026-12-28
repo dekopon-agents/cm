@@ -349,10 +349,14 @@ pub(super) async fn run(
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
                 word.keep(&names);
-                for release in &settings {
+                let dir = Path::new(".");
+                let mut reads = release::Reads::new(&settings);
+                while let Some(read) = reads.next(&files, dir, &mut interrupt).await {
+                    // A signal during the read wins. Keep joining outstanding reads on stop.
                     if interrupt.wait(Duration::ZERO).await {
-                        break;
+                        continue;
                     }
+                    let release = read.release;
                     // The next loop begins it. What `cm watch` was told of it stands.
                     if interrupt.draining() && !files.in_flight(&release.name) {
                         continue;
@@ -364,9 +368,9 @@ pub(super) async fn run(
                             tick,
                             &mut interrupt,
                             epoch,
-                            release,
+                            read,
                             &settings,
-                            Path::new("."),
+                            dir,
                             &mut files,
                         )
                         .instrument(tracing::info_span!("release", name = %release.name))
