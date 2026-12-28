@@ -201,15 +201,19 @@ mod tests {
         leave(&path, &[export(2, HERE, Some("down"))]);
         traces.refresh();
         assert_eq!(traces.failed[HERE], 2);
-        assert!(path.exists());
+        assert!(path.try_exists().unwrap());
+        assert!(traces.files.contains_key(&path));
         // Its last result, then part of one: it was killed as it wrote.
         leave(&path, &[export(3, HERE, Some("down"))]);
         let cut = fs::read_to_string(&path).unwrap() + "{\"at\":";
         fs::write(&path, cut).unwrap();
-        drop(lock);
+        // A parallel fork can hold a copy until exec. With that copy open,
+        // dropping the worker's handle alone would leave the log locked.
+        let _inherited = lock.try_clone().unwrap();
+        lock.unlock().unwrap();
         traces.refresh();
         assert_eq!(traces.failed[HERE], 3);
-        assert!(!path.exists());
+        assert!(!path.try_exists().unwrap());
         assert!(traces.files.is_empty());
     }
 
