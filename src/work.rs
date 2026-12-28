@@ -691,11 +691,59 @@ pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DirectGrant {
+pub(crate) struct DirectGrant {
     repository: String,
     /// The workflows whose runs a direct ship waits for.
     #[serde(default)]
-    workflows: Vec<String>,
+    pub(crate) workflows: Vec<String>,
+    #[serde(default)]
+    pub(crate) one_at_a_time: bool,
+    #[serde(default)]
+    by_hand: Vec<String>,
+}
+
+impl DirectGrant {
+    /// Only changes on the head's side count. A rename is a deletion and
+    /// an addition so either name can require the maintainer's merge.
+    pub(crate) fn by_hand(
+        &self,
+        dir: &Path,
+        main: &Oid,
+        head: &Oid,
+    ) -> Result<Option<String>, Error> {
+        use std::os::unix::ffi::OsStrExt;
+
+        if self.by_hand.is_empty() {
+            return Ok(None);
+        }
+        let changed = crate::git::bytes(
+            dir,
+            &[
+                "diff",
+                "--merge-base",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-relative",
+                "--ignore-submodules=none",
+                main.as_str(),
+                head.as_str(),
+                "--",
+            ],
+        )?;
+        let paths: Vec<_> = changed
+            .split(|b| *b == 0)
+            .filter(|path| {
+                !path.is_empty()
+                    && self.by_hand.iter().any(|entry| {
+                        *path == entry.as_bytes()
+                            || (entry.ends_with('/') && path.starts_with(entry.as_bytes()))
+                    })
+            })
+            .map(|path| format!("{:?}", std::ffi::OsStr::from_bytes(path)))
+            .collect();
+        Ok((!paths.is_empty()).then(|| paths.join(", ")))
+    }
 }
 
 fn direct_target(file: &ClaimFile) -> Result<&types::Target, Error> {
@@ -705,9 +753,8 @@ fn direct_target(file: &ClaimFile) -> Result<&types::Target, Error> {
     })
 }
 
-/// Read the grant from the fetched commit's root, before trusting the worktree or its changes:
-/// the workflows it names.
-pub(crate) fn direct_grant(dir: &Path, repository: &str, main: &Oid) -> Result<Vec<String>, Error> {
+/// Read the grant from the fetched commit's root, before trusting the worktree or its changes.
+pub(crate) fn direct_grant(dir: &Path, repository: &str, main: &Oid) -> Result<DirectGrant, Error> {
     let refusal = |why| Error::DirectGrant {
         repository: repository.to_owned(),
         why,
@@ -738,7 +785,7 @@ pub(crate) fn direct_grant(dir: &Path, repository: &str, main: &Oid) -> Result<V
     if grant.repository != repository {
         return Err(refusal(GrantProblem::OtherRepository(grant.repository)));
     }
-    Ok(grant.workflows)
+    Ok(grant)
 }
 
 fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Preparation> {
@@ -2050,7 +2097,7 @@ fn push_to_main(
                 finishing(dir, file, &head, args)
             )).into());
         }
-        direct_grant(dir, &direct_target(file)?.repository, &tip)?;
+        let grant = direct_grant(dir, &direct_target(file)?.repository, &tip)?;
         git(
             dir,
             &[
@@ -2073,6 +2120,12 @@ fn push_to_main(
             return Err(Error::Input(format!(
                 "nothing of the card's is left to push: main already holds every change. If main's {tip} holds the card's work, this finishes the submit:\n{}",
                 finishing(dir, file, &tip, args)
+            )).into());
+        }
+        if let Some(paths) = grant.by_hand(dir, &tip, &head)? {
+            return Err(Error::Input(format!(
+                "{}'s {DIRECT_GRANT} on main requires a merge by hand for {paths}. Ask the maintainer to merge the change.",
+                grant.repository
             )).into());
         }
         for adopt in adopts {

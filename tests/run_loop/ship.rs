@@ -1220,10 +1220,17 @@ const BUG: &str = "change~land~1~bug~1";
 
 /// Let ship write the question, then restart with its bug still on the board.
 fn hand_merge_ask() -> (Rig, Api, String) {
+    merge_ask(&[])
+}
+
+fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
     let rig = Rig::new();
     rig.configure(&[("triage", "codex-exec", "model-a", "high")]);
     configure(&rig, 6);
     let work = rig.path("work");
+    if !files.is_empty() {
+        commit(&work, files, "grant");
+    }
     fs::write(work.join("reviewed"), "yes").unwrap();
     sh(&work, &["add", "reviewed"]);
     sh(&work, &["commit", "-qm", "reviewed"]);
@@ -1241,6 +1248,10 @@ fn hand_merge_ask() -> (Rig, Api, String) {
     let runner = rig.run(&api, "60");
     let reason = calls(&api, "/asks", 1)[0].json()["reason"].clone();
     runner.stop();
+    assert!(
+        reason.as_str().unwrap().contains("to be merged by hand"),
+        "{reason}"
+    );
     let merge = sh(
         &work,
         &["commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "squash"],
@@ -1286,7 +1297,18 @@ fn held_gate(state: &str, bug: &str) -> (u16, String) {
 
 #[test]
 fn the_loop_waits_for_a_hand_merge_then_resumes_once_and_ships() {
-    let (rig, state, merge) = hand_merge_ask();
+    resumes_and_ships(hand_merge_ask());
+}
+
+#[test]
+fn the_loop_resumes_a_by_hand_path_after_the_maintainer_merges() {
+    resumes_and_ships(merge_ask(&[(
+        DIRECT_GRANT.0,
+        "repository = 'o/r'\nby_hand = ['reviewed']\n",
+    )]));
+}
+
+fn resumes_and_ships((rig, state, merge): (Rig, Api, String)) {
     let file = rig.path("home/state");
     let pass = Cell::new(0);
     let resumed = Cell::new(false);

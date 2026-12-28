@@ -295,11 +295,11 @@ impl Pass<'_> {
     /// `workflows` are for a landing an earlier pass made: a new one waits for those its parent
     /// names.
     async fn land(&mut self, workflows: Vec<String>, wait: u32) -> Result<End, Halt> {
-        let pull = self.patient(Forge::pull).await?;
+        let mut pull = self.patient(Forge::pull).await?;
         let tip = git::remote_tip(self.forge.dir, MAIN)?;
         let (landing, workflows) = match self.landed(&tip)? {
             Some(landing) => (landing, workflows),
-            None => match self.put(&pull, &workflows, wait).await? {
+            None => match self.put(&mut pull, &workflows, wait).await? {
                 Ok(put) => put,
                 Err(end) => {
                     if matches!(end, End::Fix(_) | End::Conflict(_)) {
@@ -322,14 +322,13 @@ impl Pass<'_> {
         }
     }
 
-    /// The reviewed head's changes on main's tip as one commit, noted, then pushed without
-    /// force; once more if main moved. With it, the workflows its parent names.
-    async fn put(
+    /// Only the open, reviewed pull request can still be landed.
+    async fn before_landing(
         &mut self,
         pull: &Pull,
         workflows: &[String],
         wait: u32,
-    ) -> Result<Result<(Landing, Vec<String>), End>, Halt> {
+    ) -> Result<Option<End>, Halt> {
         match pull.state {
             State::Merged => {
                 // A maintainer's merge has no landing note and is never ours to revert.
@@ -339,17 +338,17 @@ impl Pass<'_> {
                 if let End::Accept(merge) = &end
                     && let Runs::Red(why) = self.runs(merge, workflows, wait).await?
                 {
-                    return Ok(Err(End::Ask(format!(
+                    return Ok(Some(End::Ask(format!(
                         "{why}. The maintainer merged this pull request and decides whether to revert it."
                     ))));
                 }
-                return Ok(Err(end));
+                return Ok(Some(end));
             }
-            State::Closed => return Ok(Err(End::Fix(CLOSED.to_owned()))),
+            State::Closed => return Ok(Some(End::Fix(CLOSED.to_owned()))),
             State::Open => {}
         }
         if pull.head_ref_oid != self.head() {
-            return Ok(Err(End::Fix(MOVED.to_owned())));
+            return Ok(Some(End::Fix(MOVED.to_owned())));
         }
         // The review read the diff against the pull request's base, and the landing goes only
         // to main: a retargeted pull request lands nothing.
@@ -358,6 +357,20 @@ impl Pass<'_> {
                 "the pull request's base is {}, and a direct landing goes only to {MAIN}: nothing landed",
                 pull.base_ref_name
             )));
+        }
+        Ok(None)
+    }
+
+    /// The reviewed head's changes on main's tip as one commit, noted, then pushed without
+    /// force; once more if main moved. With it, the workflows its parent names.
+    async fn put(
+        &mut self,
+        pull: &mut Pull,
+        workflows: &[String],
+        wait: u32,
+    ) -> Result<Result<(Landing, Vec<String>), End>, Halt> {
+        if let Some(end) = self.before_landing(pull, workflows, wait).await? {
+            return Ok(Err(end));
         }
         self.fetch_reviewed()?;
         let dir = self.forge.dir;
@@ -373,11 +386,16 @@ impl Pass<'_> {
         );
         for _ in 0..2 {
             let tip = git::remote_tip(dir, MAIN)?;
-            let Some(workflows) = self.grant(&tip)? else {
+            let Some(grant) = self.grant(&tip)? else {
                 return Ok(Err(End::Release(format!(
                     "{MAIN} at {tip} no longer holds {DIRECT_GRANT}, so nothing landed: given back to ship through the merge queue"
                 ))));
             };
+            if let Some(paths) = grant.by_hand(dir, &tip, &self.reviewed)? {
+                return Ok(Err(
+                    self.by_hand(format!("{}{paths}", super::reserved_paths()))
+                ));
+            }
             let Some(tree) = merge_tree(dir, &[tip.as_str(), self.head()])? else {
                 return Ok(Err(End::Conflict(CONFLICT.to_owned())));
             };
@@ -386,6 +404,15 @@ impl Pass<'_> {
                     "{MAIN} at {tip} already holds every change of {}: nothing to land",
                     self.reviewed
                 )));
+            }
+            if grant.one_at_a_time
+                && !grant.workflows.is_empty()
+                && self.wait_turn(&grant.workflows, wait).await?
+            {
+                *pull = self.patient(Forge::pull).await?;
+                if let Some(end) = self.before_landing(pull, &grant.workflows, wait).await? {
+                    return Ok(Err(end));
+                }
             }
             let landed = commit_tree(dir, &tree, &[&tip], &message)?;
             self.note(format!(
@@ -401,7 +428,7 @@ impl Pass<'_> {
                     landed,
                     after: tip,
                 };
-                return Ok(Ok((landing, workflows)));
+                return Ok(Ok((landing, grant.workflows)));
             }
         }
         Ok(Err(End::Release(format!(
@@ -433,6 +460,32 @@ impl Pass<'_> {
             Err(read) => Err(Halt::Out(format!(
                 "the push of {commit} to {MAIN} failed: {error}; {MAIN} could not be read back: {read}"
             ))),
+        }
+    }
+
+    /// An older run can still be active after a newer one finishes. Its
+    /// conclusion belongs to whoever pushed it, even when it fails. Return
+    /// whether we waited long enough to need a fresh pull request read.
+    async fn wait_turn(&mut self, workflows: &[String], wait: u32) -> Result<bool, Halt> {
+        let start = self.now();
+        self.deadline = start + self.minute.saturating_mul(wait);
+        let mut noted = None;
+        loop {
+            let Some(run) = self.patient(|f| f.blocking_run(MAIN, workflows)).await? else {
+                return Ok(noted.is_some() || self.now().duration_since(start) >= self.minute);
+            };
+            let blocking = format!("run {} of {} on {MAIN}", run.database_id, run.workflow_name);
+            if self.now() >= self.deadline {
+                return Err(Halt::Out(format!(
+                    "{blocking} did not finish in {wait} minutes. Check the run before retrying the landing."
+                )));
+            }
+            if noted != Some(run.database_id) {
+                self.note(format!("waiting for {blocking} before landing"))
+                    .await?;
+                noted = Some(run.database_id);
+            }
+            self.wait().await;
         }
     }
 

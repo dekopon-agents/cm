@@ -37,7 +37,7 @@ use crate::id::Id;
 use crate::origins::Origins;
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
-use crate::work::{Held, direct_grant};
+use crate::work::{DirectGrant, Held, direct_grant};
 use crate::worktree;
 
 /// How a pass ends: its report, a give-back, or cancellation without a report.
@@ -132,8 +132,16 @@ fn compile_error(log: &str) -> Option<String> {
     )
 }
 
-const BY_HAND: &str =
-    " is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch ";
+const REVIEWED: &str = " is reviewed";
+const BY_HAND: &str = " and to be merged by hand, as a squash or a merge commit: ";
+
+fn reserved_paths() -> String {
+    format!("{BY_HAND}{DIRECT_GRANT} on main leaves these paths to the maintainer: ")
+}
+
+fn green_head() -> String {
+    format!(", green{BY_HAND}the base branch ")
+}
 
 fn no_queue() -> String {
     format!(" has no merge queue, and main has no {DIRECT_GRANT} to land without one")
@@ -159,10 +167,13 @@ pub(super) fn hand_merge<'a>(
         })?;
     let (pull, rest) = reason.split_once(" at ")?;
     let (repo, number) = pull.split_once('#')?;
-    let (head, base) = rest.split_once(BY_HAND)?;
+    let (head, why) = rest.split_once(REVIEWED)?;
     if !crate::adjudicate::why::repository_name(repo)
         || Oid::parse(head).is_err()
-        || !base.ends_with(&no_queue())
+        || !(why.starts_with(&green_head()) && why.ends_with(&no_queue())
+            || why
+                .strip_prefix(&reserved_paths())
+                .is_some_and(|paths| !paths.is_empty()))
     {
         return None;
     }
@@ -529,7 +540,7 @@ pub(super) async fn run(
         return pass.run().await;
     }
     match pass.granted().await {
-        Ok(Some(workflows)) => pass.direct(workflows, landings.wait_minutes).await,
+        Ok(Some(grant)) => pass.direct(grant.workflows, landings.wait_minutes).await,
         Ok(None) => pass.run().await,
         Err(halt) => Pass::ended(Err(halt)),
     }
@@ -707,17 +718,16 @@ impl<'a> Pass<'a> {
     }
 
     /// Which way this pass ships, by main's tip now: [`Self::grant`] of it.
-    async fn granted(&self) -> Result<Option<Vec<String>>, Halt> {
+    async fn granted(&self) -> Result<Option<DirectGrant>, Halt> {
         let tip =
             |f: &Forge<'_>| git::main_tip(f.dir).map_err(|error| Failed::Other(error.to_string()));
         self.grant(&self.patient(tip).await?)
     }
 
-    /// The workflows a direct landing on `main` waits for, when that commit grants one; `None`
-    /// for the queue.
-    fn grant(&self, main: &Oid) -> Result<Option<Vec<String>>, Halt> {
+    /// The grant on this commit, or `None` for the queue.
+    fn grant(&self, main: &Oid) -> Result<Option<DirectGrant>, Halt> {
         match direct_grant(self.forge.dir, &self.forge.repo, main) {
-            Ok(workflows) => Ok(Some(workflows)),
+            Ok(grant) => Ok(Some(grant)),
             Err(Error::DirectGrant {
                 why: GrantProblem::Missing,
                 ..
@@ -1374,7 +1384,12 @@ impl<'a> Pass<'a> {
                     Gate::Ship if pull.is_merge_queue_enabled => self.arm(&pull).await,
                     Gate::Ship => {
                         self.clear_queue(&pull, false).await?;
-                        Ok(Flow::End(self.by_hand(&pull)))
+                        Ok(Flow::End(self.by_hand(format!(
+                            "{}{}{}",
+                            green_head(),
+                            pull.base_ref_name,
+                            no_queue()
+                        ))))
                     }
                     Gate::Check => Ok(Flow::End(End::Passed)),
                 }
@@ -1455,14 +1470,10 @@ impl<'a> Pass<'a> {
     }
 
     /// The ask for a head that is ready where this script has no way to land it.
-    fn by_hand(&self, pull: &Pull) -> End {
+    fn by_hand(&self, why: String) -> End {
         End::Ask(format!(
-            "{}#{} at {}{BY_HAND}{}{}",
-            self.forge.repo,
-            self.forge.number,
-            self.reviewed,
-            pull.base_ref_name,
-            no_queue()
+            "{}#{} at {}{REVIEWED}{why}",
+            self.forge.repo, self.forge.number, self.reviewed
         ))
     }
 

@@ -1065,9 +1065,29 @@ A repository that takes direct commits ships without a queue. It says so itself,
 ```toml
 repository = "owner/repository"
 workflows = ["CI"]   # optional: the runs a landing waits for
+one_at_a_time = true
+by_hand = ["config/agents/careful.yaml", "config/skills/careful/"]
 ```
 
-Ship then puts the reviewed head's changes on main as one commit, pushes it without
+Upgrade the loop before adding `one_at_a_time` or `by_hand`. Both are optional.
+Older versions of cm refuse keys they don't recognize.
+
+With `one_at_a_time = true`, ship checks the named workflows on `main` before
+each new landing, whoever pushed the commits. It notes the run it's waiting for
+and checks again each minute, up to `direct_wait_minutes`. A full page of 100
+runs can hide older ones, so ship also checks each active status before it
+proceeds. A completed run no longer blocks the landing, even if it failed.
+Without this key, ship checks runs only after landing. Direct submits skip
+the workflow checks.
+
+`by_hand` lists literal paths from the repository root. End a folder with `/`.
+Ship checks changes since the reviewed head's merge base with `main`, counting both
+names of a rename. If any paths match, ship names them and asks the maintainer
+to merge the pull request. The loop resumes ship after the merge as described
+above. A direct `cm submit` checks the rebased change and refuses to push it
+if any paths match.
+
+For a direct landing, ship puts the reviewed head's changes on main as one commit, pushes it without
 force to origin's one URL (once more if main moved), and waits for the named workflows'
 runs on that commit, up to `direct_wait_minutes` under `[lanes.ship]` (default 45). With
 no `workflows` it waits for none. Without the file, ship uses the merge queue. A file
@@ -1076,8 +1096,7 @@ that says which. Ship reads the file again before each push, on the commit it pu
 onto, and waits for the workflows named there: if the file has gone, nothing lands and
 the next pass takes the queue, and a revert whose main no longer grants it asks instead.
 cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
-An older cm refuses a `.cm-direct.toml` with `workflows`, so upgrade cm before adding
-it. A pull request based on another branch lands nothing. A workflow with no run after
+A pull request based on another branch lands nothing. A workflow with no run after
 five minutes counts as passed, since its path filters matched nothing. When the runs
 pass and the forge's own main holds the commit, the pull request is closed with a
 comment naming it. For a commit ship pushed, a red run lands a revert as a new commit
