@@ -132,8 +132,90 @@ struct Rig {
     now: u64,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // A detached worker can outlive runner.stop() and recreate the rig to record spend.
+        // It holds its log lock until it exits. Let it finish before TempDir removes the rig.
+        if thread::panicking() {
+            return;
+        }
+        let mut folders = vec![self.path("adjudicate/logs")];
+        let lanes = self.path("logs");
+        if lanes.is_dir() {
+            folders.extend(
+                fs::read_dir(lanes)
+                    .unwrap()
+                    .map(|lane| lane.unwrap().path()),
+            );
+        }
+        for folder in folders.into_iter().filter(|path| path.is_dir()) {
+            for entry in fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "log")
+                    && entry.file_type().unwrap().is_file()
+                {
+                    let log = fs::File::open(&path).unwrap();
+                    until(|| match log.try_lock() {
+                        Ok(()) => Some(()),
+                        Err(fs::TryLockError::WouldBlock) => None,
+                        Err(fs::TryLockError::Error(error)) => panic!("locking {path:?}: {error}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// An ordinary loop can hard-link the debug binary instead of copying it at every start.
+#[cfg(target_os = "linux")]
+fn rig_dir(build: &Path, binary_device: u64) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    let temp = std::env::temp_dir();
+    if temp.metadata().unwrap().dev() != binary_device {
+        match builder.tempdir_in(build) {
+            Ok(dir) => return dir,
+            Err(error) => eprintln!("making a rig in {build:?}: {error}; using {temp:?}"),
+        }
+    }
+    builder.tempdir_in(temp).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rig_directories_are_private_and_fall_back_when_the_build_directory_is_unavailable() {
+    let build = tempfile::tempdir().unwrap();
+    let here = build.path().metadata().unwrap().dev();
+    let other = here ^ 1;
+    let file = build.path().join("file");
+    fs::write(&file, "").unwrap();
+    let temp = std::path::absolute(std::env::temp_dir()).unwrap();
+    for (parent, device, expected) in [
+        (build.path(), here, temp.as_path()),
+        (build.path(), other, build.path()),
+        (file.as_path(), other, temp.as_path()),
+    ] {
+        let dir = rig_dir(parent, device);
+        let path = dir.path().to_owned();
+        assert_eq!(path.parent(), Some(expected));
+        assert_eq!(path.metadata().unwrap().mode() & 0o077, 0);
+        drop(dir);
+        assert!(!path.try_exists().unwrap());
+    }
+}
+
 impl Rig {
     fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let dir = {
+            let binary = Path::new(env!("CARGO_BIN_EXE_cm"));
+            rig_dir(binary.parent().unwrap(), binary.metadata().unwrap().dev())
+        };
+        #[cfg(not(target_os = "linux"))]
         let dir = tempfile::tempdir().unwrap();
         repository(dir.path(), &[("source", "from the origin\n")]);
         repository(&dir.path().join("cards"), &[("README", "card files\n")]);
@@ -232,6 +314,9 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         api.quota();
         let mut command = Command::new(exe);
         common::telemetry::isolate(&mut command);
+        // Even from the rig root or a broken clone, Git must not find the enclosing checkout.
+        #[cfg(target_os = "linux")]
+        command.env("GIT_CEILING_DIRECTORIES", self.dir.path().parent().unwrap());
         command
             .current_dir(self.dir.path())
             .env("CM_API", &api.url)
