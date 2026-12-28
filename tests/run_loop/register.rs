@@ -88,6 +88,140 @@ fn pass(rig: &Rig, api: &StandIn) -> Value {
     report[next - 1].json()["files"].clone()
 }
 
+fn shared_repo() -> Rig {
+    let rig = Rig::new();
+    rig.configure(
+        &["build", "study", "rules", "second"].map(|lane| (lane, "codex-exec", "model-a", "high")),
+    );
+    let mut table = fs::read_to_string(rig.path(LANES)).unwrap();
+    for (name, repos) in [
+        ("build", "'o/r', 'o/shared'"),
+        ("study", "'o/r', 'o/only'"),
+        ("rules", "'o/r', 'o/shared'"),
+        ("second", "'o/shared'"),
+    ] {
+        let key = format!("name = \"{name}\"");
+        table = table.replace(&key, &format!("{key}, repos = [{repos}]"));
+    }
+    fs::write(rig.path(LANES), table).unwrap();
+    rig
+}
+
+#[test]
+fn kind_routes_shared_repositories_and_leaves_untyped_cards_ambiguous() {
+    let rig = shared_repo();
+    push(
+        &rig,
+        &[
+            ("code", &card("code", "O/R", "kind = 'build'")),
+            ("read", &card("read", "o/r", "kind = 'study'")),
+            ("measure", &card("measure", "o/r", "kind = 'eval'")),
+            ("plan", &card("plan", "o/r", "kind = 'design'")),
+            (
+                "named",
+                &card("named", "o/r", "kind = 'build'\nlane = 'rules'"),
+            ),
+            ("bare", &card("bare", "o/r", "")),
+            ("several", &card("several", "o/shared", "kind = 'build'")),
+            ("none", &card("none", "o/only", "kind = 'build'")),
+            ("outside", &card("outside", "o/other", "kind = 'study'")),
+        ],
+    );
+    let api = recording(rig.basic(vec![]));
+    let failed = pass(&rig, &api);
+    for (name, lane) in [
+        ("code", "build"),
+        ("read", "study"),
+        ("measure", "study"),
+        ("plan", "study"),
+        ("named", "rules"),
+    ] {
+        assert_eq!(
+            requests(&api, &format!("/{name}/register"))[0].json(),
+            json!({"lane":lane}),
+            "{failed}"
+        );
+    }
+    assert_eq!(requests(&api, "/register").len(), 5);
+    assert_eq!(
+        failed,
+        json!([
+            {"file":"bare.md","reason":"build, study, rules list o/r. Set lane in the header"},
+            {"file":"none.md","reason":"no lane besides study and rules lists o/only. Set lane in the header"},
+            {"file":"outside.md","reason":"study does not list o/other. Set lane in the header"},
+            {"file":"several.md","reason":"build, second list o/shared. Set lane in the header"},
+        ])
+    );
+}
+
+#[test]
+fn create_prints_its_choice_and_respects_explicit_lanes_before_pushing() {
+    let rig = shared_repo();
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let api = StandIn::start(|req, _| created(req.path.rsplit('/').next().unwrap()));
+    fs::create_dir_all(rig.path("config/cm")).unwrap();
+    let table = rig.path("config/cm/lanes.toml");
+    fs::copy(rig.path(LANES), &table).unwrap();
+    let create = |id: &str, header: &str, args: &[&str]| {
+        let path = rig.path(&format!("cards/work/{id}.md"));
+        fs::write(&path, card(id, "o/r", header)).unwrap();
+        rig.cmd(&api)
+            .env("XDG_CONFIG_HOME", rig.path("config"))
+            .args(["card", "create", "--file"])
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = create("x", "kind = 'eval'", &[]);
+    assert!(
+        out.status.success() && text(&out).0.contains("lane=study"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(requests(&api, "/cards/x")[0].json()["lane"], "study");
+
+    rig.lane_table(&[("build", "codex-exec", "model-a", "high")], &[]);
+    fs::copy(rig.path(LANES), &table).unwrap();
+    let main = || sh(&rig.path("cards/origin.git"), &["rev-parse", "main"]);
+    let before = main();
+    let named = "kind = 'design'\nlane = 'rules'";
+    for (header, args, why) in [
+        (
+            "kind = 'study'",
+            &[][..],
+            "no study lane in the table. Set lane in the header",
+        ),
+        (
+            named,
+            &["--lane", "build"],
+            "lane build differs from header lane rules",
+        ),
+        ("kind = 'typo'", &[], "unknown variant"),
+    ] {
+        let out = create("bad", header, args);
+        assert!(
+            !out.status.success() && text(&out).1.contains(why),
+            "{:?}",
+            text(&out)
+        );
+    }
+    assert_eq!(main(), before);
+    assert!(requests(&api, "/cards/bad").is_empty());
+
+    fs::remove_file(table).unwrap();
+    let out = create("flag", "kind = 'study'", &["--lane", "build"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(requests(&api, "/cards/flag")[0].json()["lane"], "build");
+    let out = create("named", named, &["--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["lane"],
+        "rules"
+    );
+    assert_eq!(requests(&api, "/cards/named")[0].json()["lane"], "rules");
+}
+
 #[test]
 fn a_push_without_a_plan_token_reaches_the_sole_builder_or_the_named_person() {
     let rig = planning();

@@ -194,8 +194,10 @@ fn preflight() -> (Value, Value) {
 }
 
 #[test]
-fn waiting_preflight() {
-    let (a, pre) = preflight();
+fn waiting_preflight_shows_the_promise_of_the_work_and_its_review() {
+    let (mut a, mut pre) = preflight();
+    a["detail"]["role"]["promise"] = json!("design");
+    pre["line"]["promise"] = json!("design");
     let data = explain(
         vec![a, pre],
         vec![
@@ -204,13 +206,15 @@ fn waiting_preflight() {
         ],
         None,
         &[
-            "held: preflight",
-            "\n  pre on screen: planned, preflight open",
+            "kind=design, held: preflight",
+            "\n  pre on screen: planned, kind=design, preflight open",
             "1 claimable ahead\n    - other",
             "next: wait for the reader on pre (screen)",
         ],
     );
     assert_eq!(data["demand"]["seconds_ago"], 599);
+    assert_eq!(data["steps"][0]["promise"], "design");
+    assert_eq!(data["steps"][1]["promise"], "design");
     assert_eq!(data["steps"][1]["kind"], "preflight");
     assert_eq!(
         data["steps"][1]["queue"]["claimable"]["ahead"],

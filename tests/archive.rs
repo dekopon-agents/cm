@@ -271,6 +271,32 @@ fn endings() -> Vec<Value> {
 }
 
 #[test]
+fn board_shows_kind_only_on_the_live_and_finished_cards_that_have_one() {
+    let api = StandIn::start(|req, _| {
+        if board_read(req) {
+            let mut board = board();
+            let mut typed = board["cards"][0].clone();
+            typed["card"] = json!("typed");
+            typed["promise"] = json!("eval");
+            board["cards"].as_array_mut().unwrap().push(typed);
+            return (200, board.to_string());
+        }
+        let mut cards = endings();
+        cards[2]["promise"] = json!("design");
+        (200, json!({"cards":cards,"left_out":0}).to_string())
+    });
+    let text = success(run(&api, "read", &["board", "--archived"]));
+    assert!(
+        text.starts_with("live blue planned\ntyped blue planned kind=eval\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("one blue shipped - kind=design First\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn archived_board_appends_one_or_three_pages_in_api_order() {
     let first = "Finished cards:\nthree blue archived (shipped) 1970-01-01 00:05 UTC Third\n";
     for all in [false, true] {

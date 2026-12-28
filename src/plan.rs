@@ -236,7 +236,7 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
-    lane: &Id,
+    lane: Option<Id>,
     file: &Path,
     at: Option<&str>,
     said: crate::line::Said,
@@ -254,7 +254,13 @@ pub async fn create_card(
     };
     let (path, text) = source.content();
     let header = check_header(epoch, &card, path, text)?;
-    let follows = said.create(lane, header)?;
+    let chosen = lane.is_none();
+    let lane = crate::lanes::card_lane(lane, header.as_ref(), || {
+        ctx.lane_table(None)
+            .map(|(_, table)| table)
+            .map_err(|why| Error::Input(format!("{why}. Set lane in the header or give --lane")))
+    })?;
+    let follows = said.create(&lane, header)?;
     if let Some(follows) = &follows {
         crate::line::check(epoch, follows, file).await?;
     }
@@ -272,13 +278,18 @@ pub async fn create_card(
     if let Some(replaced) = replaced {
         return replaced.send(ctx, &plan, &card, body).await;
     }
-    ctx.answer(&call!(
-        plan,
-        create_card,
-        epoch.as_str(),
-        card.as_str(),
-        &body
-    )?)
+    let written = call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
+    #[derive(serde::Serialize)]
+    struct Created {
+        #[serde(flatten)]
+        written: types::Written,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lane: Option<Id>,
+    }
+    ctx.answer(&Created {
+        written,
+        lane: chosen.then_some(lane),
+    })
 }
 
 /// A card being filed explicitly. Check the same bytes we will send or publish.
@@ -881,6 +892,9 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
             .map(|c| {
                 let waits: Vec<&str> = c.waits_on.iter().map(|w| w.card.as_str()).collect();
                 let mut text = format!("{} {} {}", c.card, c.lane, c.state);
+                if let Some(word) = c.promise {
+                    text.push_str(&format!(" kind={word}"));
+                }
                 if !waits.is_empty() {
                     text.push_str(&format!(" waits on {}", waits.join(" ")));
                 }

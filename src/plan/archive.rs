@@ -153,6 +153,9 @@ pub(super) fn append(mut text: String, ended: &types::Ended) -> String {
         let state = state(card.state, card.archived_at.is_some());
         let at = card.ended_at.map_or_else(|| "-".into(), crate::line::utc);
         text.push_str(&format!("\n{} {} {state} {at}", card.card, card.lane));
+        if let Some(word) = card.promise {
+            text.push_str(&format!(" kind={word}"));
+        }
         if let Some(title) = &card.title {
             text.push(' ');
             text.push_str(title);

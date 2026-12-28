@@ -12,7 +12,7 @@ use crate::api::{
 use crate::card_files::CardFiles;
 use crate::error::Error;
 use crate::git;
-use crate::id::{Id, same};
+use crate::id::Id;
 use crate::lanes::Lanes;
 use crate::line;
 use crate::plan::{self, Header, call, with};
@@ -205,7 +205,7 @@ impl Scan<'_> {
         if !problems.is_empty() {
             return Err(Error::Input(problems.join("; ")));
         }
-        let lane = lane(&header, self.table)?;
+        let lane = crate::lanes::card_lane(None, Some(&header), || Ok(self.table))?;
         let mut after = header.relies_on;
         if let Some(follows) = &header.follows {
             after.push(line::card_name(self.epoch, follows.as_str()));
@@ -215,7 +215,7 @@ impl Scan<'_> {
         }
         Ok(Some(Candidate {
             id: card,
-            lane,
+            lane: lane.into(),
             follows: header.follows,
             after,
         }))
@@ -254,36 +254,5 @@ impl Scan<'_> {
             }
             Err(why) => Err(why),
         }
-    }
-}
-
-/// Only a repository listed by a builder is evidence of where its cards go. A lane
-/// accepting any repository (such as a reader) is not a default for every file.
-fn lane(header: &Header, table: &Lanes) -> Result<String, Error> {
-    if let Some(lane) = &header.lane {
-        return Ok(lane.to_string());
-    }
-    let repo = header
-        .repo
-        .as_deref()
-        .ok_or_else(|| Error::Input("its header lacks repo".into()))?;
-    let choices: Vec<_> = table
-        .body
-        .lanes
-        .iter()
-        .filter(|row| matches!(row, types::LaneRow::ModelLane(_)))
-        .map(|row| row.head())
-        .filter(|head| head.repos.iter().any(|r| same(r, repo)))
-        .map(|head| head.name.as_str())
-        .collect();
-    match choices.as_slice() {
-        [one] => Ok((*one).to_owned()),
-        [] => Err(Error::Input(format!(
-            "no lane lists {repo}. Set lane in the header"
-        ))),
-        _ => Err(Error::Input(format!(
-            "{} list {repo}. Set lane in the header",
-            choices.join(", ")
-        ))),
     }
 }
