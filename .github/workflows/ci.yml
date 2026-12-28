@@ -15,8 +15,9 @@ env:
 
 jobs:
   # One job on purpose. Running the musl build beside the rest was measured on 2026-12-21: with a
-  # warm cache it saved about a minute in ten and almost no machine time. The tests are what to
-  # shorten.
+  # warm cache it saved about a minute in ten and almost no machine time.
+  # The merge queue skips only the workspace tests. They run on pull requests, pushes to main
+  # and release tags.
   check:
     name: fmt, clippy, test
     runs-on: ubuntu-24.04
@@ -34,6 +35,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+        if: github.event_name != 'merge_group'
       - name: Check the built binary
         run: |
           cargo build --locked
