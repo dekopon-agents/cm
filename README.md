@@ -786,16 +786,24 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
 
+After the daily copy check, the standing loop uses its run token to archive eligible cards
+that finished more than a week ago in its epoch. It tries on the first pass after startup
+and on the first pass 24 hours after each try, even if that try failed. It sets the cutoff
+two minutes further back to allow for clock differences. If it archives any cards, it logs
+the total. See them with `cm board --archived --all`. Cards brought back with
+`cm card unarchive` stay visible.
+
 To stop a loop for the night or for maintenance, send its process SIGTERM. It logs `cm run:
 draining` once and starts nothing more: no agent, ship or merge, no release or
 deploy, and no move to a newer cm. It keeps passing while work it started still runs, renewing
 tokens and recording how each agent ended, and goes on with a release or deploy already under way
 without waiting for its end. A deploy's one real turn is asked by the next loop, unless it was
 already sent: then the drain waits for its answer. Behind a motorcade that wait lasts until the
-motorcade ends. A drain still files faults and makes the daily copy. Once nothing it started is
-running it logs `cm run: drained` and exits 0. That can take an hour or more. A second SIGTERM, or
-Ctrl-C at any time, exits at the next step and leaves the work running with nobody renewing its
-tokens. Agents that an earlier process of the loop started don't hold the exit.
+motorcade ends. A drain still files faults, makes the daily copy and archives finished cards
+when due. Once nothing it started is running it logs `cm run: drained` and exits 0. That can
+take an hour or more. A second SIGTERM, or Ctrl-C at any time, exits at the next step and leaves
+the work running with nobody renewing its tokens. Agents that an earlier process of the loop
+started don't hold the exit.
 
 When the owner calls a motorcade, `cm motorcade` drives the cards the owner names before
 everything else, with the lane settings of the standing loop (requires cm-api 0.2.11 or newer).
@@ -815,7 +823,7 @@ the spend limit or missing logins. A provider needs at least one registered acco
 local login folder. A named run also ends if the API holds every available login at a five-hour
 or weekly ceiling. It waits for running agents, pending starts, lane capacity, hourly ceilings,
 temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
-It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate's
+It skips filing faults and stalls, adjudication, releases, daily copies and archiving. If a ship gate's
 repository has no merge queue and takes no direct commits, the named run asks for a merge by
 hand once the checks pass, as the loop does. SIGTERM drains it as it does a loop, and it logs
 the cards it left unfinished.
@@ -1155,8 +1163,9 @@ If demand, events or the board cannot be read, the loop skips starts and logs th
 failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
-After a day without an epoch write other than starts, both modes file at most one
-stall per lane per pass. They try cards in claimable order until a filing succeeds.
+After a day without an epoch write, both modes file at most one stall per lane per pass.
+Starts, `archive` and `unarchive` don't count as writes in the epoch or a card's history.
+Both modes try cards in claimable order until a filing succeeds.
 They skip cards covered by pending or newly confirmed starts and lanes where the
 pass filed a fault. A newer card write or lease end delays that card's stall.
 The loop also skips lanes it holds this pass for an account gauge or failed

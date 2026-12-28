@@ -248,7 +248,7 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
             fs::write(rig.path("config/cm/config.toml"), "epoch = 'demo'").unwrap();
         }
         let runner = rig.run_with(command, "60");
-        calls(&api, "/health", 1);
+        calls(&api, ARCHIVE, 1);
         let log = text(&runner.stop()).1;
         has(
             &log,
@@ -262,7 +262,7 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
         );
         // The stop can come before or after the loop says where the releases stand.
         let calls = log.lines().filter(|line| !line.contains("{epoch}/loop"));
-        assert_eq!(calls.count(), 2, "{log}");
+        assert_eq!(calls.count(), 3, "{log}");
     }
 }
 

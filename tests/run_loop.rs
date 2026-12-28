@@ -4,6 +4,8 @@
 
 #[path = "run_loop/adjudicate.rs"]
 mod adjudicate;
+#[path = "run_loop/archive.rs"]
+mod archive;
 #[path = "run_loop/claude.rs"]
 mod claude;
 #[path = "run_loop/cleanup.rs"]
@@ -82,6 +84,7 @@ const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const UNREGISTERED: &str = "/v1/epochs/demo/unregistered";
 const LOOP: &str = "/v1/epochs/demo/loop";
+const ARCHIVE: &str = "/v1/epochs/demo/archive";
 const WAIT: Duration = Duration::from_secs(30);
 const CODEXBAR: &str = r#"
 if read -r unused; then
@@ -529,6 +532,7 @@ impl Api {
             }
             LOOP | UNREGISTERED => json!({"epoch": "demo", "at": 1}),
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
+            ARCHIVE => json!({"cards": [], "left": 0}),
             "/openapi.json" => return (200, DOCUMENT.to_owned()),
             p if p.ends_with("/starts") => {
                 let body = req.json();
@@ -2127,7 +2131,10 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     calls(&api, "/stalls", 1);
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
-    assert_eq!(&paths[..5], [DEMAND, "/health", "/v1/copies", LOOP, DEMAND]);
+    assert_eq!(
+        &paths[..6],
+        [DEMAND, "/health", "/v1/copies", ARCHIVE, LOOP, DEMAND]
+    );
     assert!(
         text(&out)
             .1
@@ -2194,13 +2201,14 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         .map(|req| req.path.split('?').next().unwrap().to_owned())
         .collect();
     assert_eq!(
-        &paths[..7],
+        &paths[..8],
         [
             DEMAND,
             EVENTS,
             UNREGISTERED,
             "/health",
             "/v1/copies",
+            ARCHIVE,
             LOOP,
             DEMAND
         ]

@@ -1,5 +1,5 @@
 //! One pass of starts, faults, stalls and the daily copy. A one-off pass prints
-//! counts and optionally works the ship lane. The loop launches workers.
+//! counts and optionally works the ship lane. The standing loop also archives old work.
 
 pub(crate) mod forge;
 mod gauge;
@@ -75,13 +75,17 @@ const EVERY: u64 = 60;
 /// The default hourly limit per lane.
 const DEFAULT_CEILING: usize = 6;
 const HOUR: u64 = 60 * 60;
+const DAY: u64 = 24 * HOUR;
 
 /// How long a claimable card sits taken by nobody before it is a stall: a day, so a card that
 /// waits while the session is down overnight is not one.
-const AGE: u64 = 24 * 60 * 60;
+const AGE: u64 = DAY;
 
 /// How old the newest copy of the store may be before the pass asks for another: a day.
-const COPY: u64 = 24 * 60 * 60;
+const COPY: u64 = DAY;
+
+/// The API checks the run token's week on its own clock. Allow for a fast loop clock.
+const ARCHIVE_AGE: u64 = 7 * DAY + 2 * 60;
 
 #[derive(clap::Args)]
 #[command(
@@ -97,6 +101,7 @@ pub struct RunArgs {
     /// Use read to send local gauges and ask the API which login may start each job.
     /// Each pass fetches planning main and uses run to register new card files.
     /// The API reads the head and file from GitHub. See cm board for files needing attention.
+    /// Once a day, archive eligible cards that finished more than a week ago.
     ///
     /// SIGTERM: starts nothing new, sees running work through, then exits; that can take an
     /// hour or more. A second SIGTERM, or Ctrl-C, exits now and leaves the work running with
@@ -557,6 +562,16 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     if let Err(error) = copy(ctx, epoch).await {
         fail("copy", error);
     }
+    if let Mode::Loop(pass) = &mut mode {
+        let mut marked = 0;
+        if let Err(error) = archive(epoch, pass, &mut marked).await {
+            fail("archive", error);
+        }
+        if marked > 0 {
+            tracing::info!("cm run: {marked} confirmed archived");
+        }
+        return Ok(());
+    }
     if let Mode::Once {
         checkout,
         landings,
@@ -583,9 +598,6 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             }
             (false, Some(_), Some(_), _) => out.line(format_args!("{SHIP}: nothing claimable")),
         }
-    } else {
-        // The loop already printed each failed duty and can try again next pass.
-        return Ok(());
     }
     match failed.is_empty() {
         true => Ok(()),
@@ -879,6 +891,17 @@ async fn file_faults(ctx: &Ctx, epoch: &Id, faulted: &mut [LaneFault]) -> Filing
     Ok(())
 }
 
+/// Starts and changes of visibility leave work where it was, in both histories.
+fn newest_work(events: &[types::Logged]) -> u64 {
+    use types::VerbWord::{Archive, Start, Unarchive};
+    events
+        .iter()
+        .filter(|e| !matches!(e.verb, Start | Archive | Unarchive))
+        .map(|e| e.at)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Duty 5: file at most one stall on `disputes` per lane, in claimable order. A card's day
 /// starts at the epoch's newest write or the end of its lapsed lease, whichever is later.
 /// A card that was held is read, and a write in its history newer than the events counts
@@ -894,8 +917,7 @@ async fn stalls<'a>(
     now: u64,
     in_flight: &BTreeSet<&str>,
 ) -> FilingResult {
-    let written = events.iter().filter(|e| e.verb != types::VerbWord::Start);
-    let newest = written.map(|e| e.at).max().unwrap_or(0);
+    let newest = newest_work(events);
     if now.saturating_sub(newest) <= AGE {
         return Ok(());
     }
@@ -926,11 +948,7 @@ async fn stalls<'a>(
                 let Some(view) = alone(&stall, &format!("the card {card}"), view)? else {
                     continue;
                 };
-                let wrote = view
-                    .history
-                    .iter()
-                    .filter(|e| e.verb != types::VerbWord::Start);
-                since = since.max(wrote.map(|e| e.at).max().unwrap_or(0));
+                since = since.max(newest_work(&view.history));
                 if let types::StateView::ClaimView(claim) = &view.detail.standing {
                     since = since.max(claim.lease_until.unwrap_or(0));
                 }
@@ -976,6 +994,36 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
         return Ok(());
     }
     ctx.answer(&call!(with(epoch, "run")?, write_copy)?)
+}
+
+/// Count a try before any fallible work so a failure also waits a day.
+fn archive_cutoff(last_try: &mut Option<u64>, now: u64) -> Option<u64> {
+    if last_try.is_some_and(|last| now.saturating_sub(last) < DAY) {
+        return None;
+    }
+    *last_try = Some(now);
+    Some(now.saturating_sub(ARCHIVE_AGE))
+}
+
+/// Duty 7: one cutoff for all batches. Count only replies the loop received.
+async fn archive(epoch: &Id, pass: &mut repeat::Pass<'_>, marked: &mut usize) -> Result<(), Error> {
+    let Some(cutoff) = archive_cutoff(pass.last_archive_try, crate::tokens::now()) else {
+        return Ok(());
+    };
+    let run = with(epoch, RUN)?;
+    let body = types::ArchiveBody {
+        cards: Vec::new(),
+        ended_before: Some(cutoff),
+        reason: "finished more than a week ago".into(),
+    };
+    while !pass.interrupted().await {
+        let reply = call!(run, archive_cards, epoch.as_str(), &body)?;
+        *marked += reply.cards.len();
+        if reply.cards.is_empty() || reply.left.unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn once_status(ctx: &Ctx) -> Out {
@@ -1209,6 +1257,16 @@ fn stamp(at: u64) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn archive_is_due_at_start_and_a_day_after_each_try() {
+        let mut last = None;
+        let now = 1_800_000_000;
+        assert_eq!(archive_cutoff(&mut last, now), Some(now - 604_920));
+        assert_eq!(archive_cutoff(&mut last, now + 23 * HOUR), None);
+        assert!(archive_cutoff(&mut last, now + 24 * HOUR).is_some());
+        assert_eq!(archive_cutoff(&mut last, now + 25 * HOUR), None);
+    }
 
     #[test]
     fn only_a_failed_pre_claim_start_in_the_demand_snapshot_frees_a_pending_slot() {
