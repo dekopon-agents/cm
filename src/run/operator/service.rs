@@ -1011,6 +1011,11 @@ pub(super) async fn run(epoch: &Id, path: &Path) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ordinary_polls_are_fifteen_seconds_apart() {
+        assert_eq!(poll_interval(), Duration::from_secs(15));
+    }
+
     fn desk(dir: &Path) -> Service {
         let settings = Settings {
             directory: dir.to_owned(),

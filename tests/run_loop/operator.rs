@@ -237,42 +237,96 @@ fn kill(pid: &str) {
     );
 }
 
+fn live_group(group: &str) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    text(&out)
+        .0
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pgid, state, pid) = (fields.next()?, fields.next()?, fields.next()?);
+            (pgid == group && !state.starts_with('Z')).then(|| pid.to_owned())
+        })
+        .collect()
+}
+
+// Timestamp the first matching report at the API, even if the test is
+// asleep. The caller decides when the service can read the reply.
+fn hold_report(
+    api: &StandIn,
+    matches: fn(&Value) -> bool,
+) -> (mpsc::Receiver<(Instant, Value)>, mpsc::Sender<()>) {
+    let (sent, received) = mpsc::channel();
+    let pending = api.hold(1, move |r| {
+        if r.path != REPORT {
+            return false;
+        }
+        let report = r.json();
+        if !matches(&report) {
+            return false;
+        }
+        sent.send((Instant::now(), report)).unwrap();
+        true
+    });
+    (received, pending)
+}
+
 #[test]
 fn full_grace_stops_the_group_before_advertising_stopped() {
     let (rig, api) = setup();
     fs::write(rig.path("stubborn"), "").unwrap();
-    let runner = service(&rig, &api, false);
+    let runner = service(&rig, &api, true);
     seen(&api, |r| r["state"] == "stopped");
     assert!(control(&rig, &api, &["start", "desk"]).contains("/session_"));
-    linked(&api, 0);
+    let descendant = fs::read_to_string(rig.path("descendant")).unwrap();
     let pid = launches(&rig)[0][0].clone();
     let group = Command::new("ps")
         .args(["-o", "pgid=", "-p", &pid])
         .output()
         .unwrap();
     let group = text(&group).0.trim().to_owned();
-    assert!(!group.is_empty() && rig.path("descendant").exists());
+    assert!(!group.is_empty());
+
+    // Start can return an old link. Let a fresh poll read "running" before
+    // requesting stop, so the service must wait for the following poll.
+    let (received, pending) = hold_report(&api, |_| true);
+    let (_, poll) = received.recv_timeout(WAIT).unwrap();
+    assert_eq!(poll["state"], "running");
+    assert_eq!(poll["restarts"], 0);
+    assert!(poll["link"].is_string());
     let began = Instant::now();
     control(&rig, &api, &["stop", "desk"]);
+    let (next, deliver_stop) = hold_report(&api, |_| true);
+    pending.send(()).unwrap();
+    let (_, running) = next.recv_timeout(WAIT).unwrap();
+    assert_eq!(running["link"], poll["link"]);
+
+    // Measure from the reply carrying stop. Time spent waiting for that
+    // poll must not count towards the grace period.
+    let (finished, release) = hold_report(&api, |r| r["state"] == "stopped" || event(r, "killed"));
+    let delivered_at = Instant::now();
+    deliver_stop.send(()).unwrap();
     let stopping = seen(&api, |r| event(r, "stopping"));
     assert!(began.elapsed() < WAIT && stopping["link"].is_null());
-    let stopping_at = Instant::now();
-    thread::sleep(Duration::from_secs(27));
-    assert_ne!(
-        requests(&api, REPORT).last().unwrap().json()["state"],
-        "stopped"
+
+    // A delayed report alone cannot prove the processes got their grace.
+    thread::sleep(Duration::from_secs(29));
+    let live = live_group(&group);
+    assert!(live.contains(&pid), "operator killed early: {live:?}");
+    assert!(
+        live.iter().any(|p| p == descendant.trim()),
+        "descendant killed early: {live:?}"
     );
-    let stopped = seen(&api, |r| r["state"] == "stopped");
-    assert!(stopping_at.elapsed() >= Duration::from_secs(29) && event(&stopped, "killed"));
-    let out = Command::new("ps")
-        .args(["-axo", "pgid=,stat="])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(!text(&out).0.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        fields.next() == Some(&group) && !fields.next().unwrap().starts_with('Z')
-    }));
+    let (at, stopped) = finished.recv_timeout(WAIT).unwrap();
+    assert!(at.duration_since(delivered_at) >= Duration::from_secs(30));
+    assert_eq!(stopped["state"], "stopped");
+    assert!(event(&stopped, "killed"));
+    assert!(live_group(&group).is_empty());
+    release.send(()).unwrap();
     runner.stop();
 }
 
