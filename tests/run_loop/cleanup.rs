@@ -963,7 +963,14 @@ fn a_pass_starts_work_before_clearing_and_a_slow_origin_leaves_clones_to_later_p
     }
     let api = serve(service);
     // Keep the next pass from starting while we inspect the first one's work.
-    let resume = api.hold(1, |req| req.path == "/health");
+    let (report, reported) = mpsc::channel();
+    let resume = api.hold(1, move |req| {
+        if req.path != "/health" {
+            return false;
+        }
+        report.send(()).unwrap();
+        true
+    });
     // The first clean records which launches have started. Only the first origin check
     // takes a whole sweep, so ignoring the cutoff would clear the other clones too.
     let mut command = rig.git_wrapper(
@@ -980,10 +987,14 @@ case " $* " in
 esac
 "#,
     );
-    command.env("CM_TEST_SWEEP_SECONDS", "4");
+    // Release ignores the override, so the fake origin must wait out the default sweep.
+    let sweep = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 30 });
+    command.env("CM_TEST_SWEEP_SECONDS", sweep.as_secs().to_string());
     let left = || trees.iter().filter(|t| t.join(".git").exists()).count();
     let runner = rig.run_with(command, "1");
-    calls(&api, "/health", 1);
+    reported
+        .recv_timeout(sweep + WAIT)
+        .expect("waiting for the first health report after the slow origin check");
     let checks = fs::read_to_string(rig.path("home/checks"))
         .expect("the first pass ended before the slow origin check finished");
     assert_eq!(checks, "check\n", "the pass checked another clone");
