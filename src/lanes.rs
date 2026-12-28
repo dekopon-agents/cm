@@ -48,6 +48,21 @@ pub struct Recipe {
     pub path: String,
 }
 
+/// The recipe file syntax shared by `submit --adopt` and `packet --with`.
+pub(crate) fn recipe_file(arg: &str) -> Result<(RecipeKind, crate::id::Id, &str), String> {
+    let form = "<kind>/<id>=<path>";
+    let (name, path) = arg
+        .split_once('=')
+        .filter(|(_, path)| !path.is_empty())
+        .ok_or(form)?;
+    let (kind, id) = name.split_once('/').ok_or(form)?;
+    let kind = kind.parse().map_err(|why| {
+        tracing::debug!(%why, "invalid recipe kind");
+        "the kind is template, rule or skill"
+    })?;
+    Ok((kind, id.parse()?, path))
+}
+
 #[derive(Debug)]
 pub struct Lanes {
     pub recipes: Vec<Recipe>,

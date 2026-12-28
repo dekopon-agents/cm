@@ -6037,6 +6037,28 @@
         "title": "PacketFaultBody",
         "type": "object"
       },
+      "PacketReplacement": {
+        "additionalProperties": false,
+        "description": "One name in the original packet. Use rule/rubric for class-filtered rows\nand the full marked rule if the recipe also lists it.\nChanged rules and skills show @replaced- and the first 12 hex digits of\nthe text's SHA-256. Identical bytes keep the original commit mark.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RecipeKind"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "text"
+        ],
+        "title": "PacketReplacement",
+        "type": "object"
+      },
       "PageWord": {
         "enum": [
           "after",
@@ -7208,6 +7230,24 @@
           "reason"
         ],
         "title": "Reason",
+        "type": "object"
+      },
+      "RebuildBody": {
+        "additionalProperties": false,
+        "description": "Supply each name once, for example\n`{\"replacements\":[{\"kind\":\"rule\",\"id\":\"style\",\"text\":\"Write plainly.\"}]}`.",
+        "properties": {
+          "replacements": {
+            "items": {
+              "$ref": "#/components/schemas/PacketReplacement"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "replacements"
+        ],
+        "title": "RebuildBody",
         "type": "object"
       },
       "Receipt": {
@@ -10459,7 +10499,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.7.2"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -11205,6 +11245,91 @@
           }
         },
         "summary": "Read the whole saved packet and its ordered parts. As on `packet`, a\n`work` token must name its own claim in `claim`.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/rebuild": {
+      "post": {
+        "description": "Read only, up to 1 MiB per request. The packet may grow by up to 8 MiB.\nA work token must name its own claim in `claim` and may only reuse slots\nfrom the original template. Use a read token to add slots.\nFirst reproduce the saved bytes from the original pins and events.\nPruned events (history_unavailable), a missing revision (unregistered) or a\nchanged compiler (other_packet) stop the rebuild. GET the saved packet instead.\nFor an unknown name, bad_request lists the available names by kind.",
+        "operationId": "rebuild_packet",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "claim",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RebuildBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithParts_Packet"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Rebuild one claim with replacement texts and return its packet and ordered parts.",
         "tags": [
           "Read"
         ]

@@ -5,6 +5,7 @@ mod first;
 mod header;
 pub mod ideas;
 mod moves;
+mod packet;
 mod preview;
 mod replace;
 mod sweep;
@@ -14,6 +15,7 @@ pub use archive::{archive, unarchive};
 pub use first::first;
 pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
+pub use packet::packet;
 pub use preview::preview;
 pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
@@ -927,35 +929,6 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
         left_out: ended.left_out,
     };
     ctx.show(&out, || archive::append(live(), &ended))
-}
-
-pub async fn packet(
-    ctx: &Ctx,
-    card: &Id,
-    generation: u64,
-    holder: Option<(Id, String)>,
-) -> Result<(), Error> {
-    let epoch = ctx.epoch()?;
-    let (client, claim) = match &holder {
-        Some((lane, claim)) => (with(epoch, lane.as_str())?, Some(claim.as_str())),
-        None => (with(epoch, "read")?, None),
-    };
-    let packet = call!(
-        client,
-        get_packet,
-        epoch.as_str(),
-        card.as_str(),
-        generation,
-        claim
-    )?;
-    // Ruling 111: the plain form is the bytes the claim stored, with no line ending added.
-    if let (false, Some(text)) = (ctx.json, &packet.packet) {
-        let mut out = std::io::stdout().lock();
-        return std::io::Write::write_all(&mut out, text.as_bytes())
-            .and_then(|()| std::io::Write::flush(&mut out))
-            .map_err(|e| Error::io(Path::new("<stdout>"), e));
-    }
-    ctx.show(&packet, || "(no packet: the lane has no recipe)".to_owned())
 }
 
 pub async fn events(ctx: &Ctx, after: Option<u64>, lineage: Option<String>) -> Result<(), Error> {
