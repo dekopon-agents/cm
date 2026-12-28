@@ -4,7 +4,7 @@
 //! version or whether: the version is the bump the CI on the released commit says it needs, its
 //! configured floor. A row that sets `bump` takes that one always, and waits for no CI.
 //!
-//! Each pass reads where the release stands back from the forge: the workflow's runs, whose
+//! Each check reads where the release stands back from the forge: the workflow's runs, whose
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
 //! runs for the tags. It makes at most one write, a dispatch or a re-run, and returns; waits
 //! are passes. `release.json` in the state directory keeps what the forge cannot tell: a write
@@ -2060,6 +2060,45 @@ impl Gh<'_> {
 
 type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
 
+/// A zero count can postpone a read, never supply evidence for a release.
+/// Keep the whole settings row so any edit ends the wait.
+#[derive(Default)]
+pub(super) struct Idle(BTreeMap<String, (u64, toml::Value)>);
+
+impl Idle {
+    pub(super) fn begin(&mut self, pass: u64, table: Option<&Settings>) {
+        self.0.retain(|name, (due, was)| {
+            pass < *due && table.and_then(|rows| rows.get(name)) == Some(was)
+        });
+    }
+
+    // The loop reloads the journals each pass. Work there takes precedence
+    // over a wait, including a webhook that still needs its line.
+    fn waiting(&mut self, row: &Release, files: &state::Files) -> bool {
+        if !self.0.contains_key(&row.name) {
+            return false;
+        }
+        let kept = files.releases.get(&row.name);
+        if files.in_flight(&row.name)
+            || !row.plain(kept)
+            || kept.is_some_and(|k| k.ended.iter().any(|e| e.untold.is_some()))
+        {
+            self.0.remove(&row.name);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn counted_zero(&mut self, tick: Tick, name: &str, table: &mut Settings) {
+        // Skip two passes only where that costs at most two extra minutes.
+        if tick.every <= Duration::from_secs(60)
+            && let Some(row) = table.remove(name)
+        {
+            self.0.insert(name.to_owned(), (tick.pass + 3, row));
+        }
+    }
+}
+
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
 pub(super) struct Reads<'a> {
@@ -2093,6 +2132,7 @@ impl<'a> Reads<'a> {
     pub(super) async fn next(
         &mut self,
         files: &state::Files,
+        idle: &mut Idle,
         dir: &Path,
         interrupt: &mut Interrupt,
     ) -> Option<Read<'a>> {
@@ -2101,6 +2141,11 @@ impl<'a> Reads<'a> {
             while self.queued.len() < 4
                 && let Some(row) = self.remaining.next()
             {
+                // Skip before either a read ahead or the first synchronous read.
+                // Keep the row in settings for deploy clients and in the last status.
+                if idle.waiting(row, files) {
+                    continue;
+                }
                 let dependent = self
                     .queued
                     .iter()
@@ -2155,16 +2200,21 @@ impl Release {
             })
     }
 
-    fn read_ahead(&self, dir: &Path, kept: Option<&Kept>) -> ReadTask {
-        // In-flight rows already wait for their turn. Leave holds, failed
-        // releases and rows with additional reads before counting there too.
-        let last = kept.and_then(|k| k.ended.last());
-        let plain = self.chart_tag_prefix.is_none()
+    fn plain(&self, kept: Option<&Kept>) -> bool {
+        self.chart_tag_prefix.is_none()
             && self.deploy.is_none()
             && self.paths.is_none()
             && !kept.is_some_and(|k| k.held.is_some())
-            && !last.is_some_and(|e| e.ending == Ending::Failed);
-        let ended = last.map(|e| (e.version, e.source.clone()));
+            && !kept
+                .and_then(|k| k.ended.last())
+                .is_some_and(|e| e.ending == Ending::Failed)
+    }
+
+    fn read_ahead(&self, dir: &Path, kept: Option<&Kept>) -> ReadTask {
+        let plain = self.plain(kept);
+        let ended = kept
+            .and_then(|k| k.ended.last())
+            .map(|e| (e.version, e.source.clone()));
         let dir = dir.to_owned();
         let repo = self.repository.clone();
         let workflow = self.workflow.clone();
@@ -2199,6 +2249,7 @@ pub(super) struct Releaser {
 
 /// Where a pass left a row, and its versions as `X.Y.Z`.
 pub(super) struct Passed {
+    pub(super) counted_zero: bool,
     pub(super) row: Row,
     /// The newest version that is out, when one is known.
     pub(super) newest: Option<String>,
@@ -2240,7 +2291,10 @@ impl Releaser {
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let stood = match self.step(read, &gh, &mut store, &mut version).await {
+        let step = self.step(read, &gh, &mut store, &mut version).await;
+        let counted_zero = matches!(step, Ok(Step::Counting { cards: 0, .. }))
+            && settings.plain(Some(&store.kept));
+        let stood = match step {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
@@ -2294,6 +2348,7 @@ impl Releaser {
             live = tag.map(|tag| settings.bare(tag).to_owned());
         }
         Passed {
+            counted_zero,
             row: Row {
                 release,
                 deploy: deploy_report,

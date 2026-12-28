@@ -735,6 +735,187 @@ fn one_pass(rig: &Rig, api: &StandIn) -> String {
     text(&runner.stop()).1
 }
 
+/// Scale a minute down and hold each end-of-pass report until the test has
+/// inspected the reads and set up what the next pass will find.
+fn minute_passes(rig: &Rig, n: usize, mut after: impl FnMut(usize, Value, &str)) -> String {
+    let state = rig.basic(vec![]);
+    let (send, reports) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == LOOP {
+            let (resume, wait) = mpsc::channel();
+            send.send((req.json(), resume)).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+        }
+        state.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command
+        .env("CM_TEST_EVERY_MS", "50")
+        .env("CM_TEST_AGAIN_SECONDS", "0");
+    let runner = rig.run_with(command, "60");
+    let mut offset = 0;
+    for pass in 1..=n {
+        let (report, resume) = reports.recv_timeout(WAIT).unwrap();
+        let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        after(pass, report, &calls[offset..]);
+        offset = calls.len();
+        if pass == n {
+            runner.interrupt();
+        }
+        resume.send(()).unwrap();
+    }
+    text(&runner.finish()).1
+}
+
+#[test]
+fn idle_rows_read_twice_in_six_minute_passes() {
+    let rig = Rig::new();
+    let (_, repos) = idle_rows(&rig, 12);
+    let mut counts = Vec::new();
+    let mut first = None;
+    let log = minute_passes(&rig, 6, |_, report, calls| {
+        assert_eq!(report["releases"].as_array().unwrap().len(), repos.len());
+        assert_eq!(report["releases"][0]["newest"], "1.0.0");
+        assert_eq!(first.get_or_insert_with(|| report.clone()), &report);
+        let graphql = calls.matches("api graphql").count();
+        counts.push((calls.lines().count() - graphql, graphql));
+    });
+    assert_eq!(counts, [(24, 12), (0, 0), (0, 0), (24, 12), (0, 0), (0, 0)]);
+    assert_eq!(log.matches("0 of 1 card merges").count(), 2 * repos.len());
+}
+
+#[test]
+fn idle_rows_find_a_merge_and_a_manual_preview_on_the_third_following_pass() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 2);
+    let head = sha(11);
+    let log = minute_passes(&rig, 5, |pass, report, calls| {
+        if pass == 1 {
+            for repo in &repos {
+                forge.history_for(
+                    repo,
+                    "",
+                    &sha(9),
+                    line(&merges(10, &["card/one"]), &sha(10)),
+                    None,
+                );
+                forge.answer(
+                    &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
+                    json!({"workflow_runs":[]}),
+                );
+            }
+        }
+        if pass == 2 {
+            let manual = run(801, &format!("1.1.0 preview {head}"), None, 1);
+            forge.answer(&runs_path(&repos[1]), json!({"workflow_runs":[manual]}));
+        }
+        if matches!(pass, 2 | 3) {
+            assert!(calls.is_empty(), "{calls}");
+        }
+        if pass >= 4 {
+            for repo in &repos {
+                let mut reads = calls
+                    .lines()
+                    .filter(|line| line.starts_with(&format!("api repos/{repo}/")));
+                assert_eq!(reads.next().unwrap(), format!("api {}", runs_path(repo)));
+                assert_eq!(
+                    reads.next().unwrap(),
+                    format!("api repos/{repo}/git/matching-refs/tags/v --paginate --slurp")
+                );
+            }
+            assert_eq!(
+                report["releases"][1]["stands"],
+                "waiting for the preview run 801 of 1.1.0"
+            );
+            assert_eq!(
+                writes(&rig),
+                [format!(
+                    "workflow run release.yml -R {} --ref main -f sha={head} -f version=1.1.0 -f publish_commit=",
+                    repos[0]
+                )]
+            );
+        }
+    });
+    has_line(&log, "the forge does not show it yet");
+}
+
+#[test]
+fn idle_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 3);
+    let settings = fs::read_to_string(rig.path("settings.toml"))
+        .unwrap()
+        .replace("every = 1", "every = 2");
+    rig.settings(&settings);
+    forge.history_for(
+        &repos[2],
+        "",
+        &sha(9),
+        line(&merges(10, &["card/one"]), &sha(10)),
+        None,
+    );
+    let error = forge.file(&runs_path(&repos[1]), "error");
+    let log = minute_passes(&rig, 5, |pass, _, calls| {
+        // Only the first row changes. The second fails when its wait expires.
+        assert_eq!(
+            calls.contains(&runs_path(&repos[0])),
+            matches!(pass, 1 | 2 | 5),
+            "{calls}"
+        );
+        assert_eq!(
+            calls.contains(&runs_path(&repos[1])),
+            matches!(pass, 1 | 4 | 5),
+            "{calls}"
+        );
+        assert!(calls.contains(&runs_path(&repos[2])), "{calls}");
+        match pass {
+            1 => rig.settings(&settings.replacen("every = 2", "every = 3", 1)),
+            3 => fs::write(&error, "HTTP 503: busy").unwrap(),
+            4 => fs::remove_file(&error).unwrap(),
+            _ => {}
+        }
+    });
+    has_line(&log, "HTTP 503: busy");
+    assert_eq!(log.matches("1 of 2 card merges").count(), 5, "{log}");
+    let log = one_pass(&rig, &serve(&rig, vec![]));
+    has_line(&log, "0 of 3 card merges since v1.0.0");
+    has_line(&log, "0 of 2 card merges since v1.0.1");
+    assert!(writes(&rig).is_empty());
+}
+
+#[test]
+fn idle_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
+    let rig = Rig::new();
+    let (_, repos) = idle_rows(&rig, 3);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &settings
+            .replace(
+                "[release.tool-01]",
+                "[release.tool-01]\nwebhook_file = \"hook-url\"",
+            )
+            .replace("[release.tool-02]", "[release.tool-02]\npaths = [\"src/\"]"),
+    );
+    let hook = serve_hook(&rig, vec![], 1);
+    let log = minute_passes(&rig, 3, |pass, _, calls| {
+        assert_eq!(calls.contains(&repos[0]), pass == 1, "{calls}");
+        assert!(calls.contains(&repos[2]), "{calls}");
+        if pass == 1 {
+            let ended = json!({"repository":repos[1],"ended":[
+                {"version":"1.0.1","source":sha(10),"ending":"released","untold":"released"}
+            ]});
+            fs::write(
+                rig.path("state/cm/demo/release.json"),
+                json!({"releases":{"tool-01":ended}}).to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(told(&hook), vec!["released"; pass - 1]);
+    });
+    has_line(&log, "the webhook was not told, trying again next pass");
+    assert_eq!(log.matches("0 of 1 card merges since v1.0.2").count(), 3);
+}
+
 #[test]
 #[ignore = "measure one pass with artificial forge latency"]
 fn idle_release_pass() {
