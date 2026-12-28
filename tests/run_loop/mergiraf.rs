@@ -107,6 +107,7 @@ fn scene(reviewed: &str, upstream: &str) -> Scene {
     let mut scene = Scene::of("lib.rs", [BEFORE, reviewed, upstream]);
     let bin = scene.rig.path("bin");
     tool(&bin, "mergiraf", MERGIRAF);
+    tool(&bin, "rustfmt", "cat");
     tool(&bin, "gh", &format!("{REST}{CHECKS}\n{FORGE}"));
     scene.view = Some(seen(conflict(), &[]));
     let out = Command::new("git")
@@ -209,6 +210,104 @@ fn cm_merges_two_functions_at_one_place_without_an_agent_even_while_main_moves()
 
 const RUN: &str =
     r#"[{"databaseId":5,"workflowName":"CI","status":"in_progress","conclusion":""}]"#;
+
+#[test]
+fn rustfmt_formats_only_the_conflicted_rust_in_the_merge() {
+    let mut scene = scene(OURS, "fn first() {}\nasync fn added(){work();}\n");
+    let work = scene.rig.path("work");
+    sh(&work, &["checkout", "-q", BRANCH]);
+    for (name, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nedition.workspace = true\n[workspace.package]\nedition = \"2024\"\n",
+        ),
+        ("rustfmt.toml", "hard_tabs = true\n"),
+        (
+            "rust-toolchain.toml",
+            include_str!("../../rust-toolchain.toml"),
+        ),
+        ("untouched.rs", "fn untouched(){}\n"),
+        ("other.txt", "ours\n"),
+    ] {
+        fs::write(work.join(name), text).unwrap();
+    }
+    sh(&work, &["add", "--all"]);
+    sh(&work, &["commit", "-qm", "configure formatting"]);
+    sh(&work, &["push", "-q", "origin", BRANCH]);
+    scene.accepted = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "main"]);
+    scene.main = commit(&work, &[("other.txt", "theirs\n")], "another conflict");
+    let bin = scene.rig.path("bin");
+    tool(&bin, "mergiraf", &MERGIRAF.replace("*.rs", "*"));
+    fs::remove_file(bin.join("rustfmt")).unwrap();
+    let attempt = merge(&scene, 1, "exit 1", &[("RUSTUP_TOOLCHAIN", "wrong")]);
+    let head = pushed(&attempt);
+    assert_eq!(attempt.revision()["head"], head);
+    assert!(
+        attempt.notes[0].ends_with("rustfmt formatted lib.rs"),
+        "{:?}",
+        attempt.notes
+    );
+    assert_eq!(
+        show(&scene, &head),
+        format!("{} {}", scene.accepted, scene.main)
+    );
+    let origin = scene.rig.path("origin.git");
+    let read = |file| sh(&origin, &["show", &format!("{head}:{file}")]);
+    assert_eq!(
+        read("lib.rs"),
+        format!("{OURS}async fn added() {{\n\twork();\n}}")
+    );
+    assert_eq!(read("untouched.rs"), "fn untouched(){}");
+    assert_eq!(read("other.txt"), "ours\ntheirs");
+    assert_eq!(sh(&attempt.tree, &["rev-parse", "HEAD"]), scene.accepted);
+    assert_eq!(sh(&attempt.tree, &["status", "--porcelain"]), "");
+}
+
+/// Keep the test's Git without picking up neighboring tools.
+fn system_path(scene: &Scene) -> String {
+    let bin = scene.rig.path("bin");
+    let real = Command::new("which").arg("git").output().unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    tool(&bin, "git", &format!("exec '{}' \"$@\"", real.trim()));
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+#[test]
+fn rustfmt_leaves_a_formatted_tree_alone_and_falls_back_on_failure() {
+    for (formatter, outcome) in [
+        (Some("cat"), "rustfmt left lib.rs unchanged"),
+        (
+            Some("echo partial; echo 'parse error' >&2; exit 1"),
+            "parse error",
+        ),
+        (None, "could not start"),
+    ] {
+        let scene = scene(OURS, THEIRS);
+        let bin = scene.rig.path("bin");
+        if let Some(script) = formatter {
+            tool(&bin, "rustfmt", script);
+        } else {
+            fs::remove_file(bin.join("rustfmt")).unwrap();
+        }
+        let path = system_path(&scene);
+        let attempt = merge(&scene, 1, "exit 1", &[("PATH", &path)]);
+        assert_eq!(attempt.revision()["head"], scene.tip());
+        let work = scene.rig.path("work");
+        fs::write(work.join("lib.rs"), format!("{OURS}fn theirs() {{}}\n")).unwrap();
+        sh(&work, &["add", "lib.rs"]);
+        let tree = sh(
+            &scene.rig.path("origin.git"),
+            &["rev-parse", &format!("{BRANCH}^{{tree}}")],
+        );
+        assert_eq!(tree, sh(&work, &["write-tree"]));
+        let note = &attempt.notes[0];
+        assert!(note.contains(outcome), "{note}");
+        if formatter != Some("cat") {
+            assert!(note.contains("kept Mergiraf's lib.rs"), "{note}");
+        }
+    }
+}
 
 #[test]
 fn a_conflict_mergiraf_leaves_goes_to_an_agent_with_nothing_of_the_try() {
@@ -353,13 +452,8 @@ fn only_a_conflict_is_tried() {
 #[test]
 fn without_mergiraf_the_agent_starts_as_before() {
     let scene = scene(OURS, THEIRS);
-    let bin = scene.rig.path("bin");
-    fs::remove_file(bin.join("mergiraf")).unwrap();
-    // This machine's own Mergiraf is beside its Git.
-    let real = Command::new("which").arg("git").output().unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    tool(&bin, "git", &format!("exec '{}' \"$@\"", real.trim()));
-    let path = format!("{}:/usr/bin:/bin", bin.display());
+    fs::remove_file(scene.rig.path("bin/mergiraf")).unwrap();
+    let path = system_path(&scene);
     let attempt = merge(&scene, 1, AGENT, &[("PATH", &path)]);
     attempt.submitted();
     assert_eq!(home(&scene, "told").unwrap(), "work\n");

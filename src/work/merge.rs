@@ -320,6 +320,7 @@ async fn own(
         let merged = alone.into_iter().filter(|f| !left.contains(f)).collect();
         return Err(Left::Conflict { by, merged, left }.into());
     }
+    let (tree, formatting) = formatted(dir, tree, &alone);
     let soon = crate::tokens::now() + (minute() * READS).as_secs();
     let brief = Bounds {
         until: Some(bounds.until.map_or(soon, |end| end.min(soon))),
@@ -344,7 +345,7 @@ async fn own(
         usage: None,
     };
     // Without the note, a later claim would take this merge for an agent's: no note, no push.
-    let note = format!("{PUSHING}{}: {merge}", merge.commit);
+    let note = format!("{PUSHING}{}: {merge}{formatting}", merge.commit);
     if let Err(error) = held.add_note(note).await {
         return Err(unmade(error));
     }
@@ -396,6 +397,90 @@ fn merge(dir: &Path, accepted: &Oid, main: &Oid) -> Result<(Vec<String>, Merged)
     let file = format!("core.attributesFile={}", attributes.path().display());
     let merged = merged_with(dir, &["-c", DRIVER, "-c", &file], &sides)?;
     Ok((alone, merged))
+}
+
+/// A structural merge can leave imports wrapped differently than rustfmt would.
+/// Keep each failure local to its file and its diagnostic in the push note, off the PR.
+fn formatted(dir: &Path, mut tree: String, alone: &[String]) -> (String, String) {
+    let mut note = String::new();
+    for path in alone.iter().filter(|path| path.ends_with(".rs")) {
+        match rustfmt(dir, &tree, path) {
+            Ok(Some(updated)) => {
+                tree = updated;
+                note.push_str(&format!("; rustfmt formatted {path}"));
+            }
+            Ok(None) => note.push_str(&format!("; rustfmt left {path} unchanged")),
+            Err(error) => note.push_str(&format!("; kept Mergiraf's {path} ({error})")),
+        }
+    }
+    (tree, note)
+}
+
+fn rustfmt(dir: &Path, tree: &str, path: &str) -> Result<Option<String>, Error> {
+    let (mode, source) = git::regular(dir, path, tree)?;
+    // Let rustup and rustfmt find the checkout's toolchain and rustfmt.toml.
+    let mut command = Spec::new("rustfmt");
+    command
+        .current_dir(dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["--emit", "stdout"]);
+    if let Some(edition) = edition(dir, path)? {
+        command.arg("--edition").arg(edition);
+    }
+    let out = command.start(
+        "rustfmt",
+        Mode::Run {
+            class: Class::Probe,
+            shorter: None,
+            stdin: Some(&source),
+        },
+    )?;
+    if !out.status.success() {
+        return Err(Error::Tool {
+            command: "rustfmt".to_owned(),
+            why: format!(
+                "{}: {}",
+                out.status,
+                git::stderr(&out).lines().next().unwrap_or_default()
+            ),
+        });
+    }
+    if out.stdout == source {
+        return Ok(None);
+    }
+    let blob = git::blob(dir, &out.stdout)?;
+    let entry = format!("{mode},{blob},{path}");
+    git::edited_tree(dir, tree, &[&entry], &[]).map(Some)
+}
+
+/// stdin has no Cargo edition. Follow an inherited edition up to the workspace.
+fn edition(dir: &Path, path: &str) -> Result<Option<String>, Error> {
+    let mut inherited = false;
+    for parent in Path::new(path).ancestors().skip(1) {
+        let manifest = dir.join(parent).join("Cargo.toml");
+        let bytes = match std::fs::read(&manifest) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&manifest, e)),
+        };
+        let cargo: toml::Table = toml::from_slice(&bytes)
+            .map_err(|e| Error::Input(format!("{}: {e}", manifest.display())))?;
+        if !inherited && let Some(package) = cargo.get("package") {
+            match package.get("edition") {
+                Some(toml::Value::String(value)) => return Ok(Some(value.clone())),
+                Some(_) => inherited = true,
+                None => return Ok(None),
+            }
+        }
+        if let Some(workspace) = cargo.get("workspace") {
+            return Ok(workspace
+                .get("package")
+                .and_then(|p| p.get("edition"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Waits for the required checks on `head`, read as ship reads them and for as long, or to the

@@ -1256,8 +1256,12 @@ inherit work from other attempts.
 
 When ship's reason is `conflicts with the base`, `cm` first tries the merge itself, with
 [Mergiraf](https://mergiraf.org) as Git's merge driver for that one command. No Git settings
-change. If no conflict is left, it pushes the merge, waits for the pull request's required
-checks for up to two hours, and submits it once they pass. No agent starts. If a conflict is
+change. If no conflict is left, `cm` runs `rustfmt` on just the merged Rust files that Git alone
+couldn't merge. The push note says which files changed and where a missing or failed formatter
+left Mergiraf's text in place.
+
+`cm` pushes the merge, waits for the pull request's required checks for up to two hours,
+and submits it once they pass. No agent starts. If a conflict is
 left, or a check fails or doesn't finish, the lane's agent starts in the same claim, from the
 accepted head, and reads what was tried and why it wasn't enough. `cm` never forces a push: when
 its own merge is already on the branch, it submits the agent's with one commit on top that ties

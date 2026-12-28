@@ -993,32 +993,34 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// registers it: one tree entry, a regular file, read by its id. A folder, a symlink or a
 /// submodule there is refused. The caller has checked the commit is on `origin/main`.
 pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error> {
-    let missing = || Error::Input(format!("{commit} holds no file {path}"));
-    let listed = literal(
-        root,
-        &["ls-tree", "-z", "--full-tree", commit.as_str(), "--", path],
-    )?;
+    let (_, blob) = regular(root, path, commit.as_str())?;
+    let text = String::from_utf8(blob)
+        .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
+    Ok(file_body(path.to_owned(), commit, text))
+}
+
+/// A regular file's mode and contents, from a tree or commit.
+pub(crate) fn regular(root: &Path, path: &str, tree: &str) -> Result<(String, Vec<u8>), Error> {
+    let missing = || Error::Input(format!("{tree} holds no file {path}"));
+    let listed = literal(root, &["ls-tree", "-z", "--full-tree", tree, "--", path])?;
     let entries: Vec<&[u8]> = listed
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
         .collect();
-    let id = match entries.as_slice() {
+    let (mode, id) = match entries.as_slice() {
         [entry] => match std::str::from_utf8(entry)
             .ok()
             .and_then(|e| e.split_once('\t'))
         {
             Some((meta, name)) if name == path => match meta.split(' ').collect::<Vec<_>>()[..] {
-                ["100644" | "100755", "blob", id] => id.to_owned(),
+                [mode @ ("100644" | "100755"), "blob", id] => (mode, id),
                 _ => return Err(missing()),
             },
             Some(_) | None => return Err(missing()),
         },
         _ => return Err(missing()),
     };
-    let blob = bytes(root, &["cat-file", "blob", &id])?;
-    let text = String::from_utf8(blob)
-        .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
-    Ok(file_body(path.to_owned(), commit, text))
+    Ok((mode.to_owned(), bytes(root, &["cat-file", "blob", id])?))
 }
 
 /// The path of every regular file `commit` holds under `prefix`, a folder's path as
@@ -1501,7 +1503,7 @@ fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
 
 /// `bytes` written as a blob, as they are: the bytes that were read and checked, not the
 /// file again, and with no `.gitattributes` filter.
-fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
+pub(crate) fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
     let args = ["hash-object", "-w", "--no-filters", "--stdin"];
     with_input(root, &args, Class::Local, bytes)
 }
@@ -1581,15 +1583,13 @@ pub(crate) fn change_wishes(
     }
 }
 
-/// A commit on `tip` that sets `entries` (`<mode>,<blob>,<path>`) and changes nothing else,
-/// built in an index of its own, so neither the checkout's index nor its `main` moves.
-fn commit_files(
+/// Set `entries` (`<mode>,<blob>,<path>`) and drop `remove` in a private index.
+pub(crate) fn edited_tree(
     root: &Path,
-    tip: &Oid,
-    subject: &str,
+    tree: &str,
     entries: &[&str],
-    filing: Filing<'_>,
-) -> Result<Oid, Error> {
+    remove: &[String],
+) -> Result<String, Error> {
     let scratch = tempfile::Builder::new()
         .prefix("cm-publish-")
         .tempdir()
@@ -1602,16 +1602,28 @@ fn commit_files(
             .start(&shown(root, args), Mode::run(Class::Local))?;
         checked_text(root, args, out)
     };
-    indexed(&["read-tree", tip.as_str()])?;
+    indexed(&["read-tree", tree])?;
     for entry in entries {
         indexed(&["update-index", "--add", "--cacheinfo", entry])?;
     }
-    if let Filing::Scan { remove } = &filing {
-        for path in *remove {
-            indexed(&["update-index", "--force-remove", "--", path])?;
-        }
+    for path in remove {
+        indexed(&["update-index", "--force-remove", "--", path])?;
     }
-    let tree = indexed(&["write-tree"])?;
+    indexed(&["write-tree"])
+}
+
+fn commit_files(
+    root: &Path,
+    tip: &Oid,
+    subject: &str,
+    entries: &[&str],
+    filing: Filing<'_>,
+) -> Result<Oid, Error> {
+    let remove = match filing {
+        Filing::Explicit(_) => &[][..],
+        Filing::Scan { remove } => remove,
+    };
+    let tree = edited_tree(root, tip.as_str(), entries, remove)?;
     let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", subject];
     if let Filing::Explicit(body) = filing {
         if let Some(body) = body {
