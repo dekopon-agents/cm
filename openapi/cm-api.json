@@ -10499,7 +10499,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.7.5"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -10803,7 +10803,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Archive finished work cards and lane bugs, including their gates and bugs.\nSend {\"cards\":[\"work\"],\"reason\":\"complete\"} or replace cards with\nended_before (Unix seconds) for the oldest 500 eligible cards. Age selection\nskips parked cards, returned cards and cards with live gates or bugs.",
+        "summary": "Archive finished work cards and lane bugs, including their gates and bugs.\nSend {\"cards\":[\"work\"],\"reason\":\"complete\"} or replace cards with\nended_before (Unix seconds) for the oldest 500 eligible cards. Age selection\nskips parked cards, returned cards and cards with live gates or bugs.\nA plan token may use either form. A run token may only send ended_before\nin its own epoch, at least seven days ago by the API's clock. For example,\n{\"ended_before\":1700000000,\"reason\":\"old work\"} selects cards that ended\nstrictly before that second. Archive events credit the token's sub.",
         "tags": [
           "Plan"
         ]
@@ -13943,7 +13943,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nA card already visible stays as it was.",
+        "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nOnly a plan token can unarchive cards. A card already visible stays as it was.",
         "tags": [
           "Plan"
         ]
