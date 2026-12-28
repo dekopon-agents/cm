@@ -2341,7 +2341,7 @@ impl Releaser {
                     }),
             };
             let deployer = &mut self.deployer;
-            let pass = deployer.pass(tick, interrupt, epoch, settings, dir, newest, file);
+            let pass = deployer.pass(tick, interrupt, epoch, settings, rows, dir, newest, file);
             deploy_report = pass.await;
             let deployed = file.get(name).filter(|_| deploy_report.is_some());
             let tag = deployed.and_then(deploy::Kept::live);

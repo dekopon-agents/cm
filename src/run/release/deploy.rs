@@ -10,8 +10,8 @@
 //! Synced on the pinned chart version, last compared with the sources its spec names now.
 //! The parent is refreshed once after a minute if needed. The deployed app must be Healthy
 //! and its last operation must have succeeded, on the new chart if any. An operation stuck on the old
-//! chart for two minutes is terminated once. Every pod image from the release's own repository
-//! must be the pinned digest, with at least one. Then come the checks the settings declare in
+//! chart for two minutes is terminated once. Unless `no_pod` is true, every pod image from the
+//! release's own repository must be the pinned digest, with at least one. Then come the checks in
 //! `after`, each read by the driver of its kind ([`condition`]): a value in an HTTP answer, a
 //! workflow's push run for the merge commit, and last at most one signed turn to the gateway's
 //! check transport, sent once every other check holds and within the time left. A turn cut off
@@ -120,6 +120,9 @@ pub(super) struct Settings {
     /// The image tag whose digest the release names under "Container images", a template
     /// filled with `{core}` and `{chart}`.
     image: String,
+    /// The app fetches this image itself, so no pod runs it.
+    #[serde(default)]
+    no_pod: bool,
     argo_url: String,
     /// A file holding the Argo CD token.
     argo_token_file: PathBuf,
@@ -237,10 +240,16 @@ impl Settings {
             .map(|(at, after)| (Check::After(at, after.kind()), after))
     }
 
+    fn argo_steps(&self) -> impl Iterator<Item = Check> {
+        Check::ARGO
+            .into_iter()
+            .filter(|check| *check != Check::Pods || !self.no_pod)
+    }
+
     /// Every step of the live check, in order: Argo CD's, then the declared checks.
     fn steps(&self) -> impl Iterator<Item = Check> {
         let after = self.checks().map(|(check, _)| check);
-        Check::ARGO.into_iter().chain(after)
+        self.argo_steps().chain(after)
     }
 
     fn turn(&self) -> Option<(Check, &condition::Turn)> {
@@ -867,7 +876,7 @@ enum Check {
 }
 
 impl Check {
-    /// The steps every deploy has, read before any other.
+    /// The numbers of the Argo CD steps stay reserved even when one is skipped.
     const ARGO: [Self; 3] = [Self::Parent, Self::App, Self::Pods];
 }
 
@@ -1037,6 +1046,7 @@ enum Step {
         action: Action,
         run: u64,
     },
+    Merging(String),
     Render {
         head: String,
     },
@@ -1119,6 +1129,10 @@ impl fmt::Display for Step {
                 write!(f, "the {action} run {run} was already made; following it")
             }
             Self::Running { action, run } => write!(f, "waiting for the {action} run {run}"),
+            Self::Merging(row) => write!(
+                f,
+                "waiting for {row} to merge its change to the same pin file"
+            ),
             Self::Render { head } => write!(f, "waiting for the render check on {head}"),
             Self::Person(what) => f.write_str(what),
             Self::Waiting(unmet) => write!(f, "waiting at {unmet}"),
@@ -1296,6 +1310,18 @@ impl Kept {
         self.flight.is_some()
     }
 
+    fn merging(&self) -> bool {
+        self.flight.as_ref().is_some_and(|flight| {
+            matches!(
+                flight.stage,
+                Stage::Run {
+                    action: Action::Merge,
+                    ..
+                }
+            )
+        })
+    }
+
     /// The core tag of the newest deploy that did not fail. It runs unless a later one failed
     /// after its merge and could not be rolled back.
     pub(super) fn live(&self) -> Option<&str> {
@@ -1368,6 +1394,7 @@ enum Ending {
 
 struct Store<'a> {
     file: &'a mut super::state::File<Kept>,
+    rows: &'a [super::Release],
     name: &'a str,
     kept: Kept,
     /// The cm that makes the pass.
@@ -2178,6 +2205,7 @@ impl Deployer {
         interrupt: &mut Interrupt,
         epoch: &Id,
         release: &super::Release,
+        rows: &[super::Release],
         dir: &Path,
         newest: Newest<'_>,
         file: &mut super::state::File<Kept>,
@@ -2189,6 +2217,7 @@ impl Deployer {
         let kept = file.get(name).cloned().unwrap_or_default();
         let mut store = Store {
             file,
+            rows,
             name,
             kept,
             running: tick.running,
@@ -2212,16 +2241,7 @@ impl Deployer {
             stopped,
             Ok(Some(Step::Unanswered { .. } | Step::Unasked)) | Err(Problem::Silent(_))
         );
-        let merging = store.kept.flight.as_ref().is_some_and(|flight| {
-            matches!(
-                flight.stage,
-                Stage::Run {
-                    action: Action::Merge,
-                    ..
-                }
-            )
-        });
-        self.watch.end(tick, !silent, merging);
+        self.watch.end(tick, !silent, store.kept.merging());
         let stood = match stopped {
             Ok(Some(Step::Ended) | None) => Stood::Idle(None),
             Ok(Some(step)) => {
@@ -2740,8 +2760,7 @@ impl Deployer {
         let argo = self.argo(release, s, gh, store, &flight, &mut live).await;
         // The steps before the one it stopped at hold.
         let hold = |stopped: Option<Check>| {
-            Check::ARGO
-                .into_iter()
+            s.argo_steps()
                 .take_while(move |check| Some(*check) != stopped)
                 .map(|check| (check, Read::Met("it holds".to_owned())))
         };
@@ -2770,12 +2789,25 @@ impl Deployer {
         {
             live.spent = live.with(self.watch.take());
         }
+        // The saved list survives a restart. It can still include the pods if the settings
+        // changed while this live check was waiting.
+        let skipping = s.no_pod && {
+            let pods = Check::Pods.to_string();
+            live.checks.is_empty() || live.checks.iter().any(|check| check.is(&pods))
+        };
         if state.is_none() {
             live.stand(s, &looks);
         }
         store.keep_live(&flight, &live)?;
         if let Some(problem) = state {
             return Err(problem);
+        }
+        if skipping {
+            tracing::info!(
+                "cm run: deploy: {}: {tag}: skipping {} because no_pod is true",
+                release.repository,
+                Check::Pods
+            );
         }
         if let Some(step) = wrote {
             return Ok(step);
@@ -2921,6 +2953,9 @@ impl Deployer {
             return Err(at(Check::App)(app.saw(app_name)));
         }
 
+        if s.no_pod {
+            return Ok(());
+        }
         let tree = argo.tree(app_name).await.map_err(unread(Check::Pods, ""))?;
         let image = pins.fill(&s.image);
         if let Some(saw) = tree.unpinned(app_name, repository(&image), &flight.digest) {
@@ -3427,6 +3462,21 @@ async fn dispatch(
             store.keep(flight)?;
         }
         return Ok(step);
+    }
+    // A merge can already be dispatched without a run in the listing. Stay at the pull
+    // request so the next pass reads main again and updates the branch when it moves.
+    if action == Action::Merge
+        && let Some(other) = store.rows.iter().find(|row| {
+            row.name != store.name
+                && row.deploy.as_ref().is_some_and(|other| {
+                    other.enabled
+                        && other.repository.eq_ignore_ascii_case(&s.repository)
+                        && other.file == s.file
+                })
+                && store.file.get(&row.name).is_some_and(Kept::merging)
+        })
+    {
+        return Ok(Step::Merging(other.name.clone()));
     }
     let before = store.kept.flight.clone();
     flight.stage = Stage::Run {
