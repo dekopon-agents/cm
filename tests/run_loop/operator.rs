@@ -314,7 +314,7 @@ fn full_grace_stops_the_group_before_advertising_stopped() {
     assert!(began.elapsed() < WAIT && stopping["link"].is_null());
 
     // A delayed report alone cannot prove the processes got their grace.
-    thread::sleep(Duration::from_secs(29));
+    thread::sleep(Duration::from_secs(29).saturating_sub(delivered_at.elapsed()));
     let live = live_group(&group);
     assert!(live.contains(&pid), "operator killed early: {live:?}");
     assert!(
