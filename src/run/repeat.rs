@@ -140,6 +140,7 @@ pub(super) async fn run(
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     let mut cleanup = cleanup::Progress::default();
+    let mut last_archive_try = None;
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
     let mut word = word::Word::default();
@@ -302,6 +303,7 @@ pub(super) async fn run(
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
             cleanup: &mut cleanup,
+            last_archive_try: &mut last_archive_try,
             ship_gates: &mut ship_gates,
             began: pass_time,
             every,
@@ -524,6 +526,7 @@ pub(super) struct Pass<'a> {
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
     cleanup: &'a mut cleanup::Progress,
+    pub(super) last_archive_try: &'a mut Option<u64>,
     /// The ship gates on the board, once a pass read it.
     ship_gates: &'a mut Option<Vec<String>>,
     began: SystemTime,
