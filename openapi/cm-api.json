@@ -10499,7 +10499,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.7.5"
+    "version": "0.7.6"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -15126,7 +15126,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a study file at a commit. Between two +++ lines give TOML id,\nasks, steers (e.g. [\"lane review: effort\"]) and rests_on (e.g. [\"rule/read\"]).\nUse an empty steers list with a due date for an external question. Give answered\nand answer together. The first registration of each answer date records the\nsettings and accepted commits. Optional fields are enough (e.g. { lane = \"review\",\nruns = 40 }), share, worth and changes. A bad_study response lists the corrections.",
+        "summary": "Register a study file at a commit. Between two +++ lines give TOML id,\nasks, steers (e.g. [\"lane review: effort\"]) and rests_on (e.g. [\"rule/read\"]).\nUse an empty steers list with a due date for an external question. Give answered\nand answer together. Each answered date fixes one answer and its comparison\nsettings and accepted commits. Use a new date for a different answer.\nProgress skips the first registration, then shows new answers until the owner\ndecides. Record their words in the commit and add e.g. decided = \"kept at high, 2026-12-30\"\nto that answer. Register each pending date separately, even for an older answer.\nRemove decided for the next answer. Registration never changes settings.\nOptional fields also include enough (e.g. { lane = \"review\",\nruns = 40 }), share, worth and changes. A bad_study response lists the corrections.",
         "tags": [
           "Plan"
         ]
