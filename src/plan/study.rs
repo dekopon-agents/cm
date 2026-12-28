@@ -10,13 +10,18 @@ use serde_json::Value;
 
 use super::{call, registration::Resource, with};
 use crate::api::{self, Client, types};
+use crate::card_files::CardFiles;
 use crate::git;
 use crate::id::{Id, same};
 use crate::{Ctx, Error};
 
 pub(crate) use wishes::ready;
 
-pub const HELP: &str = "Run in the planning checkout or give --lanes FILE to locate it.
+// Bound cursor and run-id storage, and the requests any one evidence
+// query can make. An incomplete history cannot establish a comparison.
+const MAX_PAGES: usize = 1024;
+
+pub const HELP: &str = "Use the planning checkout's lanes.toml or give --lanes FILE to locate it.
 cm study register --at HEAD studies/latency.md
 cm study list
 cm study show latency
@@ -26,7 +31,8 @@ cm study again latency --drop
 List reads main and paged evidence. Again pushes to main. Without enough it creates
 a card now (read and plan). With enough it saves a request for the standing loop
 (read). Registration from main costs two GitHub reads and sometimes an App login.
-Each filed card queues one research job.";
+Each filed card queues one research job. Retry with the same reason and dependencies
+to recover a request. Give a new reason to request another measurement.";
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -106,33 +112,50 @@ pub async fn run(ctx: &Ctx, command: Command) -> Result<(), Error> {
             drop,
             lanes,
         } => {
-            let (root, _) = checkout(ctx, lanes.as_deref())?;
+            let path = table_path(ctx, lanes.as_deref())?;
+            let table = path
+                .canonicalize()
+                .map_err(|why| Error::io(&path, why))
+                .and_then(|path| crate::run::read_lanes(&path).map(|_| path))
+                .map_err(|why| {
+                    Error::Input(format!("{why}. Give --lanes FILE in the planning checkout"))
+                })?;
+            let files = CardFiles::beside(&table)?;
+            check_destination(&files)?;
             if drop {
-                return wishes::withdraw(ctx, &root, epoch, &study);
+                return wishes::withdraw(ctx, &files.root, epoch, &study);
             }
             let reason = crate::reason::Reason::given(crate::reason::Flag::Reason, reason)?;
             let read = with(epoch, "read")?;
             let view = call!(read, get_study, study.as_str())?;
-            wishes::request(ctx, &root, epoch, view.line, after, reason.into_text()).await
+            wishes::request(ctx, &files, epoch, view.line, after, reason.into_text()).await
         }
     }
 }
 
-fn checkout(ctx: &Ctx, lanes: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), Error> {
-    let path = match lanes {
-        Some(path) => path.to_owned(),
-        None if ctx.config()?.lanes.is_some() => ctx.config()?.lanes()?,
-        None => {
-            let (root, _) = git::folder(Path::new("."))?;
-            let path = root.join("lanes.toml");
-            let found = path.try_exists().map_err(|why| Error::io(&path, why))?;
-            return Ok((root, found.then_some(path)));
-        }
-    };
-    Ok((
-        crate::card_files::CardFiles::beside(&path)?.root,
-        Some(path),
-    ))
+fn table_path(ctx: &Ctx, lanes: Option<&Path>) -> Result<PathBuf, Error> {
+    match lanes {
+        Some(path) => Ok(path.to_owned()),
+        None if ctx.config()?.lanes.is_some() => ctx.config()?.lanes(),
+        None => Ok(git::folder(Path::new("."))?.0.join("lanes.toml")),
+    }
+}
+
+// Git can push to multiple destinations or redirect pushes away from the
+// planning checkout. A wish contains the caller's reason for commissioning work.
+fn check_destination(files: &CardFiles) -> Result<(), Error> {
+    let fetch = git::git(&files.root, &["remote", "get-url", "origin"])?;
+    let push = git::git(
+        &files.root,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )?;
+    if fetch != push || crate::run::has_inline_credentials(&fetch) {
+        return Err(Error::Input(
+            "use a planning origin with one shared fetch and push URL and no inline credentials"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn setting(name: &str) -> Option<(&str, &str)> {
@@ -147,10 +170,16 @@ fn value<'a>(rows: &'a [Value], lane: &str, field: &str) -> Option<&'a Value> {
             .as_str()
             .is_some_and(|id| same(id, lane))
     })?;
-    ["kit", "limits", "lane"]
-        .iter()
-        .find_map(|section| row[section].get(field))
-        .or_else(|| row.get(field))
+    match field {
+        "model" | "effort" => row["kit"].get(field),
+        "asks" => row["lane"].get(field),
+        "seats" | "capacity" => row["limits"].get("capacity"),
+        "lease" | "attempts" => row["limits"].get(field),
+        // A missing key on a lane with limits means unlimited. JSON indexing
+        // returns null for it, distinct from a missing lane or absent limits.
+        "waiting" if row["limits"].is_object() => Some(&row["limits"]["waiting"]),
+        _ => None,
+    }
 }
 
 /// Compare the two tables, never the older values kept with an answer.

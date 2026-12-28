@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Client, Ctx, Error, Id, api, call, git, same, types, with};
+use super::{CardFiles, Client, Ctx, Error, Id, api, call, git, same, types, with};
 use crate::line::card_name;
 
 const LOOP_PREFIX: &str = "study-run-";
@@ -36,7 +36,6 @@ struct Wish {
     at: u64,
     after: Vec<Id>,
     reason: String,
-    commit: String,
     enough: types::EnoughRuns,
 }
 
@@ -54,49 +53,62 @@ pub(super) fn withdraw(ctx: &Ctx, root: &Path, epoch: &Id, study: &Id) -> Result
             "no pending request for {study}. Check cm study list"
         )));
     }
-    let commit = git::consume_wishes(root, &tip, &[path], &[])?;
+    let commit = git::change_wishes(root, &tip, &[path], &[])?;
     ctx.answer(&serde_json::json!({"withdrawn":study,"commit":commit}))
 }
 
 pub(super) async fn request(
     ctx: &Ctx,
-    root: &Path,
+    files: &CardFiles,
     epoch: &Id,
     line: types::StudyLine,
     after: Vec<Id>,
     reason: String,
 ) -> Result<(), Error> {
     let study: Id = line.study.parse().map_err(Error::Input)?;
-    let rev = line.newest;
-    if let Some(enough) = rev.enough {
+    let root = &files.root;
+    // The request must survive a lost push reply, including when a standing
+    // pass already replaced it with a card and the study has since changed.
+    let key = serde_json::to_vec(&(&study, &after, &reason))
+        .map_err(|why| Error::Input(why.to_string()))?;
+    let request: Id = git::sha256(&key)[..32].parse().map_err(Error::Input)?;
+    let tip = git::card_tip(root)?;
+    let card = format!("{LOOP_PREFIX}{request}");
+    let published = card_path(epoch, &card);
+    if git::files(root, &tip, &published)?.contains(&published) {
+        return ctx.answer(&serde_json::json!({"published":study,"card":card,
+            "commit":git::last_change(root, &tip, &published)?}));
+    }
+    let path = path(epoch, &study);
+    if git::files(root, &tip, &path)?.contains(&path) {
+        let pending = read_wish(root, &tip, epoch, &path)?;
+        if pending.request == request {
+            return ctx.answer(&serde_json::json!({"pending":study,"card":card,
+                "commit":git::last_change(root, &tip, &path)?}));
+        }
+        return Err(Error::Input(format!(
+            "study {study} already has a pending request. Check cm study list or withdraw with cm study again {study} --drop"
+        )));
+    }
+    if let Some(enough) = line.newest.enough {
         let wish = Wish {
             study,
-            request: Id::random().map_err(|why| Error::Input(format!("no randomness: {why}")))?,
+            request,
             at: crate::tokens::now(),
             after,
             reason,
-            commit: rev.commit,
             enough,
         };
-        let path = path(epoch, &wish.study);
         let text =
             serde_json::to_string_pretty(&wish).map_err(|why| Error::Input(why.to_string()))?;
-        let file = git::put_on_main(root, &path, &text).map_err(|why| {
-            Error::Input(format!(
-                "{why}. Check cm study list. Withdraw an existing request with cm study again {} --drop",
-                wish.study
-            ))
+        let commit = git::change_wishes(root, &tip, &[], &[(path, text)]).map_err(|why| {
+            Error::Input(format!("{why}. To recover {card}, retry the same command"))
         })?;
-        return ctx.answer(
-            &serde_json::json!({"pending":wish.study,"card":wish.card(),"commit":file.commit}),
-        );
+        return ctx.answer(&serde_json::json!({"pending":wish.study,"card":card,"commit":commit}));
     }
     let plan = with(epoch, "plan")?;
-    // A retry after an uncertain push or reply must find the same file.
-    let key = serde_json::to_vec(&(&study, &rev.commit, &after, &reason))
-        .map_err(|why| Error::Input(why.to_string()))?;
-    let card = format!("study-{}", &git::sha256(&key)[..32]);
-    let text = brief(root, epoch, &card, &study, &rev, &after, &reason)?;
+    let card = format!("study-{request}");
+    let text = brief(files, epoch, &card, &study, &after, &reason)?;
     let body = types::CardBody {
         file: git::put_on_main(root, &card_path(epoch, &card), &text)?,
         lane: "study".into(),
@@ -106,44 +118,52 @@ pub(super) async fn request(
     ctx.answer(&written)
 }
 
+// Creation pins carded_from and appends that exact study to the worker's
+// packet. Copying a revision here would race an edit before either PUT or scan.
 fn brief(
-    root: &Path,
+    files: &CardFiles,
     epoch: &Id,
     card: &str,
     study: &Id,
-    rev: &types::StudyRevision,
     after: &[Id],
     reason: &str,
 ) -> Result<String, Error> {
-    let origin = git::origin(root)?
-        .ok_or_else(|| Error::Input("set origin to the planning repository".into()))?;
-    let repo = crate::worktree::repository_of(&origin);
+    let repo = crate::worktree::repository_of(&files.origin);
     let dependencies: Vec<_> = after
         .iter()
         .map(|id| card_name(epoch, id.as_str()))
         .collect();
     let header = toml::to_string(&serde_json::json!({
         "name":card_name(epoch,card), "title":format!("Run study {study} again"),
-        "classes":["study"],"repo":repo,"lane":"study","carded_from":format!("cmrn::study/{study}"),
+        "classes":[],"repo":repo,"lane":"study","carded_from":format!("cmrn::study/{study}"),
         "relies_on":dependencies,
     }))
     .map_err(|why| Error::Input(why.to_string()))?;
     Ok(format!(
         "+++\n{header}+++\n\nImportance: should work.\n\n{reason}\n\n\
-         Question: {}\nLast answer: {}\nWhat each result changes: {}\n\n\
-         Follow the rerun instructions in the pinned study below ({} at {}). \
-         Report the evidence and what each result changes. \
-         Land the new answer and answer date in the study file {}.\n\n{}\n",
-        rev.asks,
-        rev.answer.as_deref().unwrap_or("no answer yet"),
-        rev.changes
-            .as_deref()
-            .unwrap_or("explain which decision each outcome would change"),
-        rev.path,
-        rev.commit,
-        rev.path,
-        rev.text
+         Use the pinned study {study} attached to this packet. Answer its question \
+         (asks), compare with its last answer if any, and follow its rerun instructions. \
+         Report the evidence and what each result changes, using its changes field when present. \
+         Land the new answer and answer date in the pinned study's file.\n"
     ))
+}
+
+fn read_wish(root: &Path, tip: &git::Oid, epoch: &Id, file: &str) -> Result<Wish, Error> {
+    let body = git::revision(root, file, tip)?;
+    let wish: Wish =
+        serde_json::from_str(&body.text).map_err(|why| Error::Input(format!("{file}: {why}")))?;
+    if !loop_card(&wish.card()) {
+        return Err(Error::Input(format!(
+            "{file}: request must be a 32-digit hex id"
+        )));
+    }
+    if path(epoch, &wish.study) != file {
+        return Err(Error::Input(format!(
+            "{file}: use the filename for study {}",
+            wish.study
+        )));
+    }
+    Ok(wish)
 }
 
 fn wishes(root: &Path, tip: &git::Oid, epoch: &Id) -> Result<Vec<Wish>, Error> {
@@ -152,21 +172,10 @@ fn wishes(root: &Path, tip: &git::Oid, epoch: &Id) -> Result<Vec<Wish>, Error> {
         if !file.ends_with(".json") {
             continue;
         }
-        let body = git::revision(root, &file, tip)?;
-        let wish: Wish = serde_json::from_str(&body.text)
-            .map_err(|why| Error::Input(format!("{file}: {why}")))?;
-        if !loop_card(&wish.card()) {
-            return Err(Error::Input(format!(
-                "{file}: request must be a 32-digit hex id"
-            )));
+        match read_wish(root, tip, epoch, &file) {
+            Ok(wish) => wishes.push(wish),
+            Err(why) => eprintln!("cm: skipping study request: {why}"),
         }
-        if path(epoch, &wish.study) != file {
-            return Err(Error::Input(format!(
-                "{file}: use the filename for study {}",
-                wish.study
-            )));
-        }
-        wishes.push(wish);
     }
     wishes.sort_by_key(|wish| wish.at);
     Ok(wishes)
@@ -236,23 +245,54 @@ fn threshold(wish: &Wish, ended: &[types::EndedCard]) -> Result<u64, String> {
     }
 }
 
+enum Purpose {
+    List,
+    File,
+}
+
+async fn shipments(
+    read: &Client,
+    epoch: &Id,
+    wishes: &[Wish],
+) -> Result<Vec<types::EndedCard>, Error> {
+    let mut missing: BTreeSet<_> = wishes
+        .iter()
+        .flat_map(|w| &w.after)
+        .map(|id| id.as_str().to_ascii_lowercase())
+        .collect();
+    let mut found = Vec::new();
+    if !missing.is_empty() {
+        let mut pages = 0;
+        let left = super::super::archive::read_ended(read, epoch, |page| {
+            pages += 1;
+            found.extend(
+                page.into_iter()
+                    .filter(|row| missing.remove(&row.card.to_ascii_lowercase())),
+            );
+            !missing.is_empty() && pages < super::MAX_PAGES
+        })
+        .await?;
+        if left > 0 && !missing.is_empty() {
+            return Err(Error::Input(format!(
+                "stopped after {pages} pages of endings with {left} left"
+            )));
+        }
+    }
+    Ok(found)
+}
+
 async fn assess(
     read: &Client,
     epoch: &Id,
-    root: &Path,
-    tip: &git::Oid,
-    studies: &types::Studies,
     wishes: Vec<Wish>,
-) -> Result<Vec<(Wish, Status)>, Error> {
-    let mut slots = slots(root, tip, epoch, studies)?;
-    let ended = if wishes.iter().any(|w| !w.after.is_empty()) {
-        super::super::archive::read_ended(read, epoch, true)
-            .await
-            .map(|page| page.cards)
-    } else {
-        Ok(Vec::new())
-    };
+    mut slots: usize,
+    purpose: Purpose,
+) -> Vec<(Wish, Status)> {
     let mut result = Vec::new();
+    if slots == 0 && matches!(purpose, Purpose::File) {
+        return result;
+    }
+    let ended = shipments(read, epoch, &wishes).await;
     for wish in wishes {
         let start = match &ended {
             Ok(cards) => threshold(&wish, cards),
@@ -285,8 +325,11 @@ async fn assess(
             }
         };
         result.push((wish, status));
+        if slots == 0 && matches!(purpose, Purpose::File) {
+            break;
+        }
     }
-    Ok(result)
+    result
 }
 
 pub(super) async fn pending(
@@ -301,7 +344,8 @@ pub(super) async fn pending(
         return Ok(BTreeMap::new());
     }
     let mut pending = BTreeMap::new();
-    for (wish, status) in assess(read, epoch, root, tip, studies, wishes).await? {
+    let slots = slots(root, tip, epoch, studies)?;
+    for (wish, status) in assess(read, epoch, wishes, slots, Purpose::List).await {
         let why = match status {
             Status::Waiting(why) => why,
             Status::Ready => "ready for the next standing pass".into(),
@@ -321,7 +365,7 @@ pub(crate) struct Batch {
 
 impl Batch {
     pub(crate) fn publish(self, root: &Path, tip: &git::Oid) -> Result<git::Oid, Error> {
-        git::consume_wishes(root, tip, &self.remove, &self.cards)
+        git::change_wishes(root, tip, &self.remove, &self.cards)
     }
 }
 
@@ -329,50 +373,26 @@ impl Batch {
 pub(crate) async fn ready(
     read: &Client,
     epoch: &Id,
-    root: &Path,
+    files: &CardFiles,
     tip: &git::Oid,
 ) -> Result<Option<Batch>, Error> {
+    let root = &files.root;
     let wishes = wishes(root, tip, epoch)?;
     if wishes.is_empty() {
         return Ok(None);
     }
+    super::check_destination(files)?;
     let studies = call!(read, list_studies)?;
     let mut remove = Vec::new();
     let mut cards = Vec::new();
-    for (wish, status) in assess(read, epoch, root, tip, &studies, wishes).await? {
+    let slots = slots(root, tip, epoch, &studies)?;
+    for (wish, status) in assess(read, epoch, wishes, slots, Purpose::File).await {
         if let Status::Waiting(why) = status {
             tracing::debug!("study {}: {why}", wish.study);
             continue;
         }
-        let id = wish.study.as_str();
-        let history;
-        let rev = match studies
-            .studies
-            .iter()
-            .find(|s| same(&s.study, id) && s.newest.commit == wish.commit)
-        {
-            Some(line) => &line.newest,
-            None => {
-                history = call!(read, get_study, id)?;
-                history
-                    .revisions
-                    .iter()
-                    .find(|r| r.commit == wish.commit)
-                    .ok_or_else(|| {
-                        Error::Input(format!("study {id}: revision {} unavailable", wish.commit))
-                    })?
-            }
-        };
         let card = wish.card();
-        let text = brief(
-            root,
-            epoch,
-            &card,
-            &wish.study,
-            rev,
-            &wish.after,
-            &wish.reason,
-        )?;
+        let text = brief(files, epoch, &card, &wish.study, &wish.after, &wish.reason)?;
         cards.push((card_path(epoch, &card), text));
         remove.push(path(epoch, &wish.study));
     }

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::{Client, Ctx, Error, Id, api, call, checkout, git, same, setting, types, wishes};
+use super::{
+    CardFiles, Client, Ctx, Error, Id, api, call, git, same, setting, table_path, types, wishes,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use types::{StudyLine, StudyRevision};
 
 /// The endpoint's time bound is inclusive. Keep only the ids needed to
@@ -50,6 +53,12 @@ pub(super) async fn runs(
                 why: "repeated page cursor".into(),
             });
         }
+        if cursors.len() == super::MAX_PAGES {
+            return Err(Error::Input(format!(
+                "stopped after {} pages of {lane} runs",
+                cursors.len()
+            )));
+        }
         after = Some(next);
     }
 }
@@ -57,23 +66,27 @@ pub(super) async fn runs(
 struct Main {
     root: PathBuf,
     tip: git::Oid,
-    lanes: Option<Result<crate::lanes::Lanes, Error>>,
+    lanes: Option<String>,
 }
 
 impl Main {
     fn read(ctx: &Ctx, lanes: Option<&Path>) -> Result<Self, Error> {
-        let (root, lanes) = checkout(ctx, lanes)?;
+        let path = table_path(ctx, lanes)?;
+        let root = CardFiles::beside(&path)?.root;
         let tip = git::card_tip(&root)?;
-        let lanes = lanes.map(|path| crate::run::read_lanes(&path));
+        let (_, relative) = git::locate(&path)?;
+        let lanes = (lanes.is_some()
+            || ctx.config()?.lanes.is_some()
+            || git::files(&root, &tip, &relative)?.contains(&relative))
+        .then_some(relative);
         Ok(Self { root, tip, lanes })
     }
 
     fn rule(&self, name: &str, commit: &str) -> Result<String, Error> {
         let oid = git::Oid::parse(commit).map_err(Error::Input)?;
         let path = if let Some(lanes) = &self.lanes {
-            let table = lanes
-                .as_ref()
-                .map_err(|why| Error::Input(why.to_string()))?;
+            let file = git::revision(&self.root, lanes, &oid)?;
+            let table = crate::lanes::parse(&file.text, &format!("{oid}:{lanes}"))?;
             table
                 .recipes
                 .iter()
@@ -124,6 +137,24 @@ struct Comparison {
     unavailable: Vec<String>,
 }
 
+// Re-registering the same answer with an edited header keeps the original
+// evidence. Missing values on either side must remain visible as well.
+fn settings(rev: &StudyRevision) -> BTreeSet<&String> {
+    rev.steers
+        .iter()
+        .chain(rev.current.steers.keys())
+        .chain(rev.kept.iter().flat_map(|v| v.steers.keys()))
+        .collect()
+}
+
+fn recipes(rev: &StudyRevision) -> BTreeSet<&String> {
+    rev.rests_on
+        .iter()
+        .chain(rev.current.rests_on.keys())
+        .chain(rev.kept.iter().flat_map(|v| v.rests_on.keys()))
+        .collect()
+}
+
 impl Comparison {
     fn compare(rev: &StudyRevision, main: &Result<Main, Error>) -> Self {
         let mut out = Self::default();
@@ -131,10 +162,8 @@ impl Comparison {
             out.reasons.push("no answer yet".into());
         }
         if let Some(due) = &rev.due {
-            match date(due) {
-                Ok(day) if day < time::OffsetDateTime::now_utc().date() => {
-                    out.reasons.push(format!("due {due}"))
-                }
+            match instant(due) {
+                Ok(at) if at.passed() => out.reasons.push(format!("due {due}")),
                 Ok(_) => {}
                 Err(why) => out.unavailable.push(format!("due date {due}: {why}")),
             }
@@ -146,7 +175,7 @@ impl Comparison {
             out.unavailable.push("saved comparison".into());
             return out;
         };
-        for key in &rev.steers {
+        for key in settings(rev) {
             match (kept.steers.get(key), rev.current.steers.get(key)) {
                 (Some(a), Some(b)) if a != b => {
                     out.reasons.push(format!("{key} changed from {a} to {b}"))
@@ -155,7 +184,7 @@ impl Comparison {
                 _ => out.unavailable.push(key.clone()),
             }
         }
-        for key in &rev.rests_on {
+        for key in recipes(rev) {
             let (Some(a), Some(b)) = (kept.rests_on.get(key), rev.current.rests_on.get(key)) else {
                 out.unavailable.push(key.clone());
                 continue;
@@ -197,14 +226,52 @@ impl Comparison {
     }
 }
 
-fn date(text: &str) -> Result<time::Date, time::error::Parse> {
-    time::Date::parse(text, &time::format_description::well_known::Iso8601::DATE)
+enum Instant {
+    Day(time::Date),
+    Time(OffsetDateTime),
+}
+
+impl Instant {
+    fn passed(&self) -> bool {
+        let now = OffsetDateTime::now_utc();
+        match self {
+            Self::Day(day) => *day < now.date(),
+            Self::Time(at) => *at < now,
+        }
+    }
+
+    fn first_second(&self) -> u64 {
+        let at = match self {
+            Self::Day(day) => day.midnight().assume_utc(),
+            Self::Time(at) => *at,
+        };
+        // Runs have whole-second timestamps. Round the inclusive lower
+        // bound up when the study specifies a fractional second.
+        (at.unix_timestamp() + i64::from(at.nanosecond() != 0)).max(0) as u64
+    }
+}
+
+fn instant(text: &str) -> Result<Instant, time::error::Parse> {
+    if text.len() == 10 {
+        return time::Date::parse(text, &time::format_description::well_known::Iso8601::DATE)
+            .map(Instant::Day);
+    }
+    // A TOML local datetime has no offset. Treat it as UTC like a bare date.
+    if text
+        .get(10..)
+        .is_some_and(|tail| !tail.contains(['+', '-', 'Z', 'z']))
+    {
+        OffsetDateTime::parse(&format!("{text}Z"), &Rfc3339).map(Instant::Time)
+    } else {
+        OffsetDateTime::parse(text, &Rfc3339).map(Instant::Time)
+    }
 }
 
 #[derive(Default)]
 struct Mean {
     n: u64,
     sum: f64,
+    correction: f64,
 }
 
 #[derive(Default)]
@@ -222,7 +289,12 @@ impl Costs {
             let side = usize::from(run.ended >= answer);
             let mean = &mut self.models.entry(run.model.clone()).or_default()[side];
             mean.n += 1;
-            mean.sum += cost;
+            // Compensate for rounding when many equal prices add up
+            // exactly to the inclusive ratio boundary.
+            let value = cost - mean.correction;
+            let sum = mean.sum + value;
+            mean.correction = (sum - mean.sum) - value;
+            mean.sum = sum;
         }
     }
 
@@ -263,8 +335,8 @@ async fn comparisons(
         let Some(answered) = &rev.answered else {
             continue;
         };
-        let answer = match date(answered) {
-            Ok(day) => day.midnight().assume_utc().unix_timestamp().max(0) as u64,
+        let answer = match instant(answered) {
+            Ok(at) => at.first_second(),
             Err(why) => {
                 results[i]
                     .unavailable
@@ -272,9 +344,8 @@ async fn comparisons(
                 continue;
             }
         };
-        let mut names: BTreeSet<_> = rev
-            .steers
-            .iter()
+        let mut names: BTreeSet<_> = settings(rev)
+            .into_iter()
             .filter_map(|s| setting(s).map(|(lane, _)| lane))
             .collect();
         if let Some(enough) = &rev.enough {
@@ -418,7 +489,7 @@ pub(super) async fn show(
                     rev.answered.as_deref().unwrap_or("-")
                 ));
             }
-            for key in rev.steers.iter().chain(&rev.rests_on) {
+            for key in settings(rev).into_iter().chain(recipes(rev)) {
                 let value = |v: &types::StudyValues| {
                     v.steers.get(key).or_else(|| v.rests_on.get(key)).cloned()
                 };

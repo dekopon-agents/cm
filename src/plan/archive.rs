@@ -115,35 +115,35 @@ pub(super) fn state(word: impl std::fmt::Display, archived: bool) -> String {
 }
 
 pub(super) async fn ended(epoch: &Id, all: bool) -> Result<types::Ended, Error> {
-    read_ended(&with(epoch, "read")?, epoch, all).await
+    let mut cards = Vec::new();
+    let left_out = read_ended(&with(epoch, "read")?, epoch, |page| {
+        cards.extend(page);
+        all
+    })
+    .await?;
+    Ok(types::Ended { cards, left_out })
 }
 
+/// Visit a page at a time until the caller has the endings it needs.
 pub(super) async fn read_ended(
     read: &api::Client,
     epoch: &Id,
-    all: bool,
-) -> Result<types::Ended, Error> {
-    let mut cards: Vec<types::EndedCard> = Vec::new();
+    mut more: impl FnMut(Vec<types::EndedCard>) -> bool,
+) -> Result<u64, Error> {
+    let mut after = None;
     loop {
-        let after = cards.last().map(|c| c.card.as_str());
-        let page = call!(read, get_ended, epoch.as_str(), after)?;
-        let left_out = page.left_out;
-        let more = all && left_out > 0;
-        if more
-            && page
-                .cards
-                .last()
-                .is_none_or(|c| Some(c.card.as_str()) == after)
-        {
+        let page = call!(read, get_ended, epoch.as_str(), after.as_deref())?;
+        let next = page.cards.last().map(|c| c.card.clone());
+        if !more(page.cards) || page.left_out == 0 {
+            return Ok(page.left_out);
+        }
+        if next.is_none() || next == after {
             return Err(Error::BadReply {
                 operation: "get_ended",
                 why: "more cards but no new name for the next page".into(),
             });
         }
-        cards.extend(page.cards);
-        if !more {
-            return Ok(types::Ended { cards, left_out });
-        }
+        after = next;
     }
 }
 

@@ -86,7 +86,7 @@ fn with_studies(
                 json!({"studies":[{"study":"speed","cards":[],"newest":{
                     "commit":"first","path":"speed.md","by":"writer","at":1,"text":"measure",
                     "asks":"How fast?","answered":"2024-01-02","answer":"fast","due":"2024-01-03",
-                    "steers":["lane lane-a: effort"],"rests_on":[],
+                    "steers":["lane lane-a: effort","lane lane-a: seats","lane lane-a: waiting"],"rests_on":[],
                     "kept":{"steers":{"lane lane-a: effort":"low"},"rests_on":{}},
                     "current":{"steers":{"lane lane-a: effort":effort},"rests_on":{}}
                 }}]})
@@ -97,8 +97,13 @@ fn with_studies(
             if effort == Some("unknown") {
                 return (503, problem("store", "history busy"));
             }
+            let mut limits = json!({"capacity":1,"attempts":3,"lease":3600});
+            if effort == Some("medium") {
+                limits["capacity"] = json!(2);
+                limits["waiting"] = json!(4);
+            }
             return (200,json!({"tables":[{"number":1,"lanes":[{
-                "worker":"model","lane":{"name":"lane-a","asks":2,"preflight":null,"after":[],"adopts":false},
+                "worker":"model","limits":limits,"lane":{"name":"lane-a","asks":2,"preflight":null,"after":[],"adopts":false},
                 "kit":{"harness":"codex","model":"model-a","effort":effort,
                     "recipe":{"template":"frame","rules":[],"skills":[]}}
             }]}]}).to_string());
@@ -392,6 +397,30 @@ fn study_warnings_compare_the_two_tables_and_never_stop_apply() {
             assert_eq!(said, "");
         } else {
             assert!(said.contains(expected), "{said}");
+        }
+    }
+}
+
+#[test]
+fn study_seats_and_unlimited_waiting_compare_effective_limits() {
+    let scene = Scene::new(&["lane-a"], &["plan", "admin", "read"]);
+    for effort in ["medium", "high"] {
+        let api = with_studies(board(&["lane-a"]), applied(), Some(effort));
+        let out = scene.apply(&api);
+        let said = text(&out).1;
+        assert!(out.status.success(), "{said}");
+        assert_eq!(puts(&api).len(), 1);
+        if effort == "high" {
+            assert_eq!(said, "");
+        } else {
+            for field in ["seats", "waiting"] {
+                assert!(
+                    said.contains(&format!(
+                        "the table changes lane lane-a: {field} for study speed"
+                    )),
+                    "{said}"
+                );
+            }
         }
     }
 }

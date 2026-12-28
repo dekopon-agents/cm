@@ -29,18 +29,24 @@ impl Pass<'_> {
         if self.halted().await {
             return Ok(());
         }
-        let root = CardFiles::beside(&config.lanes)?.root;
-        let mut tip = git::card_tip(&root)?;
+        let planning = CardFiles::beside(&config.lanes)?;
+        let root = &planning.root;
+        let mut tip = git::card_tip(root)?;
         let read = with(epoch, "read")?;
         let run = with(epoch, "run")?;
         let publish = async {
-            let Some(batch) = plan::study::ready(&read, epoch, &root, &tip).await? else {
+            let batch = tokio::select! {
+                biased;
+                _ = self.interrupt.rest(std::time::Duration::MAX) => return Ok(None),
+                result = plan::study::ready(&read, epoch, &planning, &tip) => result?,
+            };
+            let Some(batch) = batch else {
                 return Ok(None);
             };
             if self.halted().await {
                 return Ok(None);
             }
-            batch.publish(&root, &tip).map(Some)
+            batch.publish(root, &tip).map(Some)
         };
         match publish.await {
             Ok(Some(published)) => tip = published,
@@ -48,13 +54,13 @@ impl Pass<'_> {
             Err(why) => tracing::warn!("cm run: study requests: {why}"),
         }
         let prefix = format!("store/factory/cards/{epoch}/");
-        let paths = git::files(&root, &tip, &prefix)?;
+        let paths = git::files(root, &tip, &prefix)?;
         let taken = taken(events);
         let scan = Scan {
             run: &run,
             read,
             epoch,
-            root: &root,
+            root,
             tip: &tip,
             table: &config.table,
             events: &events.entries,

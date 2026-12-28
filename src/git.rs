@@ -1543,9 +1543,9 @@ enum Filing<'a> {
     Scan { remove: &'a [String] },
 }
 
-/// Consume wishes and publish their briefs together. Never replay a decision
+/// Add or withdraw a wish, or exchange wishes for their briefs. Never replay a decision
 /// on a newer tree: a withdrawal or a competing pass may have won the push.
-pub(crate) fn consume_wishes(
+pub(crate) fn change_wishes(
     root: &Path,
     tip: &Oid,
     remove: &[String],
@@ -1562,7 +1562,9 @@ pub(crate) fn consume_wishes(
         entries.push(format!("100644,{blob},{path}"));
     }
     let entries: Vec<_> = entries.iter().map(String::as_str).collect();
-    let subject = if cards.is_empty() {
+    let subject = if remove.is_empty() {
+        "Request a study rerun"
+    } else if cards.is_empty() {
         "Withdraw study request"
     } else {
         "Queue study reruns"

@@ -1,7 +1,30 @@
 //! Requests on a planning origin and registrations on a separate API.
 use super::*;
 
-const TEXT: &str = "+++\nid = 'speed'\nasks = 'How fast?'\nsteers = ['lane blue: effort']\nrests_on = []\nanswered = '2024-01-03'\nanswer = 'six seconds'\nchanges = 'Keep if faster, revert if slower'\n+++\nTime the ferry twice.\n";
+const TEXT: &str = "+++\nid = 'speed'\nasks = 'How fast?'\nsteers = ['lane blue: effort']\nrests_on = []\nanswered = 2024-01-03\nanswer = 'six seconds'\nchanges = 'Keep if faster, revert if slower'\n+++\nTime the ferry twice.\n";
+
+fn checked_header(text: &str) -> toml::Table {
+    let header: toml::Table = toml::from_str(text.split("+++").nth(1).unwrap()).unwrap();
+    for field in ["id", "asks", "answer", "changes"] {
+        assert!(header[field].is_str(), "{field}");
+    }
+    for field in ["steers", "rests_on"] {
+        assert!(header[field].as_array().unwrap().iter().all(|v| v.is_str()));
+    }
+    assert!(header["answered"].is_datetime(), "{text}");
+    header
+}
+
+#[test]
+fn example_study_uses_a_toml_date() {
+    let example = include_str!("../../README.md")
+        .split_once("## Studies")
+        .unwrap()
+        .1;
+    let header = checked_header(example.split_once("```toml").unwrap().1);
+    assert_eq!(header["id"].as_str(), Some("latency"));
+    assert_eq!(header["enough"]["runs"].as_integer(), Some(40));
+}
 
 fn study(id: &str, share: f64) -> Value {
     let values = json!({"steers":{},"rests_on":{}});
@@ -111,9 +134,28 @@ fn registered_answers_age_by_setting_rule_price_due_date_and_missing_answer() {
     speed["newest"]["kept"]["steers"]["lane blue: effort"] = json!("low");
     speed["newest"]["current"]["steers"]["lane blue: effort"] = json!("high");
     lines.extend([unanswered, due, rule, small, unknown, speed.clone()]);
+    let registered = Cell::new(false);
     let api = StandIn::start(move |req, _| {
+        if req.method == "GET" {
+            assert!(registered.get());
+        }
         let body = match req.path.split('?').next().unwrap() {
             "/v1/studies/speed" if req.method == "PUT" => {
+                let file = req.json();
+                let revision = &speed["newest"];
+                let header = checked_header(file["text"].as_str().unwrap());
+                assert_eq!(header["id"].as_str().unwrap(), speed["study"]);
+                for field in ["text", "commit", "path"] {
+                    assert_eq!(file[field], revision[field]);
+                }
+                for field in ["asks", "answer", "changes"] {
+                    assert_eq!(header[field].as_str().unwrap(), revision[field]);
+                }
+                assert_eq!(
+                    header["answered"].as_datetime().unwrap().to_string(),
+                    revision["answered"]
+                );
+                registered.set(true);
                 json!({"reference":"cmrn::study/speed","hash":req.json()["hash"]})
             }
             "/v1/studies" => json!({"studies":lines}),
@@ -211,6 +253,7 @@ fn registered_answers_age_by_setting_rule_price_due_date_and_missing_answer() {
 fn check_brief(text: &str, id: &str, after: &[&str]) {
     let header: toml::Table = toml::from_str(text.split("+++").nth(1).unwrap()).unwrap();
     assert_eq!(header["lane"].as_str(), Some("study"));
+    assert!(header["classes"].as_array().unwrap().is_empty());
     assert_eq!(
         header["carded_from"].as_str().unwrap(),
         format!("cmrn::study/{id}")
@@ -229,16 +272,48 @@ fn check_brief(text: &str, id: &str, after: &[&str]) {
             .collect::<Vec<_>>()
     );
     for words in [
-        "How fast?",
-        "six seconds",
-        "Time the ferry twice.",
-        "Keep if faster, revert if slower",
+        "pinned study",
+        "question",
+        "last answer",
+        "rerun instructions",
+        "what each result changes",
         "Land the new answer",
         "changed route",
-        "first",
-        &format!("studies/{id}.md"),
     ] {
         assert!(text.contains(words), "{text}");
+    }
+}
+
+// As at creation, resolve carded_from when assembling the packet, even
+// when a newer revision arrived after the caller last read the study.
+fn revised() -> String {
+    TEXT.replace("How fast?", "How far?")
+        .replace("six seconds", "a mile")
+        .replace("Time the ferry twice.", "Follow the trail.")
+        .replace(
+            "Keep if faster, revert if slower",
+            "Walk if shorter, ride if longer",
+        )
+}
+
+fn check_packet(text: &str, pinned: &str) {
+    let packet = format!("{text}\n{pinned}");
+    for expected in [
+        "How far?",
+        "a mile",
+        "Follow the trail.",
+        "Walk if shorter, ride if longer",
+    ] {
+        assert_eq!(packet.matches(expected).count(), 1, "{packet}");
+    }
+    for stale in [
+        "How fast?",
+        "six seconds",
+        "Time the ferry",
+        "Keep if faster",
+        "first",
+    ] {
+        assert!(!packet.contains(stale), "{packet}");
     }
 }
 
@@ -282,6 +357,7 @@ fn immediate_study_uses_plan_even_with_unshipped_dependencies() {
         }
         if req.path.starts_with("/v1/epochs/demo/cards/") {
             assert_eq!(req.method, "PUT");
+            check_packet(req.json()["file"]["text"].as_str().unwrap(), &revised());
             return created(req.path.rsplit('/').next().unwrap());
         }
         service.answer(req)
@@ -315,6 +391,7 @@ fn immediate_study_uses_plan_even_with_unshipped_dependencies() {
 fn deferred(rig: &Rig) -> StandIn {
     let service = rig.basic(vec![]);
     let home = rig.path("home");
+    let origin = rig.path("cards/origin.git");
     let now = rig.now;
     let opened = RefCell::new(Vec::<String>::new());
     StandIn::start(move |req, _| {
@@ -327,7 +404,8 @@ fn deferred(rig: &Rig) -> StandIn {
                 line["newest"]["commit"] = json!("second");
                 line["newest"]["asks"] = json!("How far?");
                 line["newest"]["answer"] = json!("a mile");
-                line["newest"]["text"] = json!("Follow the trail");
+                line["newest"]["text"] = json!(revised());
+                line["newest"]["changes"] = json!("Walk if shorter, ride if longer");
             }
             line["cards"] = opened
                 .borrow()
@@ -395,6 +473,18 @@ fn deferred(rig: &Rig) -> StandIn {
                 if opened.borrow().iter().any(|name| name == id) {
                     return (409, problem("card_exists", "already filed"));
                 }
+                let text = sh(&origin, &["show", &format!("main:{CARDS}/{id}.md")]);
+                let header: toml::Table =
+                    toml::from_str(text.split("+++").nth(1).unwrap()).unwrap();
+                assert!(header["classes"].as_array().unwrap().is_empty());
+                let study = header["carded_from"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("cmrn::study/")
+                    .unwrap();
+                if has("revised") {
+                    check_packet(&text, line(study)["newest"]["text"].as_str().unwrap());
+                }
                 opened.borrow_mut().push(id.to_owned());
                 return created(id);
             }
@@ -419,6 +509,9 @@ fn the_first_pass_with_two_runs_after_both_shipments_registers_once() {
     let queued: Value =
         serde_json::from_str(&again(&rig, &api, "speed", &["north", "south"])).unwrap();
     let id = queued["card"].as_str().unwrap();
+    let repeated: Value =
+        serde_json::from_str(&again(&rig, &api, "speed", &["north", "south"])).unwrap();
+    assert_eq!(queued, repeated);
     mark(&rig, "offline");
     let unavailable = list(&rig, &api);
     assert!(
@@ -451,7 +544,6 @@ fn the_first_pass_with_two_runs_after_both_shipments_registers_once() {
         &["show", &format!("main:{}", cards[0])],
     );
     check_brief(&body, "speed", &["north", "south"]);
-    assert!(!body.contains("Follow the trail"));
     assert!(!list(&rig, &api).contains("pending"));
     assert_eq!(pass(&rig, &api), json!([]));
     let sent = requests(&api, "/register");
@@ -492,8 +584,16 @@ fn only_two_loop_studies_wait_for_a_start() {
     assert_eq!(pass(&rig, &api), json!([]));
     assert!(files(&rig).is_empty());
     mark(&rig, "enough");
-    for _ in 0..2 {
+    for remaining in [2, 0] {
+        let pages = || {
+            api.requests()
+                .iter()
+                .filter(|r| r.path.contains("stage=blue"))
+                .count()
+        };
+        let before = pages();
         assert_eq!(pass(&rig, &api), json!([]));
+        assert_eq!(pages() - before, 2 * remaining);
         assert_eq!(files(&rig).len(), 2);
         assert_eq!(requests(&api, "/register").len(), 2);
         assert_eq!(
@@ -575,4 +675,274 @@ fn withdrawal_during_an_evidence_read_wins_over_the_stale_pass() {
     assert!(files(&rig).is_empty());
     assert!(requests(&api, "/register").is_empty());
     assert!(!list(&rig, &api).contains("pending"));
+}
+
+#[test]
+fn again_needs_a_real_planning_table_before_writing() {
+    let rig = planning();
+    let api = deferred(&rig);
+    let work = rig.path("work");
+    let tip = sh(&work, &["rev-parse", "origin/main"]);
+    for flags in [&[][..], &["--lanes", "absent.toml"], &["--lanes", "source"]] {
+        let out = rig
+            .cmd(&api)
+            .current_dir(&work)
+            .env("CM_TOKEN_DIR", rig.path("tokens"))
+            .args(["study", "again", "speed", "--reason", "changed route"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let said = text(&out).1;
+        assert!(
+            !out.status.success() && said.contains("--lanes"),
+            "{flags:?} {said}"
+        );
+        assert_eq!(sh(&rig.path("origin.git"), &["rev-parse", "main"]), tip);
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn inferred_and_explicit_tables_reject_inline_credentials_before_reading_the_study() {
+    let rig = planning();
+    let api = deferred(&rig);
+    let work = rig.path("cards/work");
+    let url = "https://demo:fictional@example.invalid/plans";
+    sh(
+        &work,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", rig.path("cards/origin.git").display()),
+            url,
+        ],
+    );
+    sh(&work, &["remote", "set-url", "origin", url]);
+    for flags in [&[][..], &["--lanes", "lanes.toml"]] {
+        let out = rig
+            .cmd(&api)
+            .current_dir(&work)
+            .env("CM_TOKEN_DIR", rig.path("tokens"))
+            .args(["study", "again", "speed", "--reason", "changed route"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let said = text(&out).1;
+        assert!(
+            !out.status.success()
+                && said.contains("inline credentials")
+                && !said.contains("fictional"),
+            "{said}"
+        );
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn a_lost_wish_reply_recovers_the_same_card_after_the_loop_consumes_it() {
+    let rig = planning();
+    let api = deferred(&rig);
+    let out = rig
+        .git_wrapper(
+            &api,
+            r#"
+case " $* " in
+  *" push "*) "$CM_TEST_REAL_GIT" "$@" || exit 1
+              echo 'reply lost' >&2
+              exit 1 ;;
+esac
+"#,
+        )
+        .args([
+            "study",
+            "again",
+            "speed",
+            "--lanes",
+            LANES,
+            "--reason",
+            "changed route",
+            "--after",
+            "south",
+        ])
+        .output()
+        .unwrap();
+    let said = text(&out).1;
+    assert!(
+        !out.status.success() && said.contains("reply lost"),
+        "{said}"
+    );
+    fs::remove_file(rig.path("bin/git")).unwrap();
+    mark(&rig, "shipped");
+    mark(&rig, "enough");
+    assert_eq!(pass(&rig, &api), json!([]));
+    let before = files(&rig);
+    assert_eq!(before.len(), 1);
+    mark(&rig, "revised");
+    let retry: Value = serde_json::from_str(&again(&rig, &api, "speed", &["south"])).unwrap();
+    assert_eq!(
+        before[0],
+        format!("{CARDS}/{}.md", retry["card"].as_str().unwrap())
+    );
+    assert!(!list(&rig, &api).contains("pending"));
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(files(&rig), before);
+    assert_eq!(requests(&api, "/register").len(), 1);
+    assert!(!said.contains("--at") && said.contains("retry"), "{said}");
+}
+
+#[test]
+fn timestamps_split_costs_at_the_answer_instant_and_expire_within_the_day() {
+    let rig = planning();
+    let mut line = study("speed", 0.1);
+    let today = time::OffsetDateTime::now_utc().date();
+    let due = format!("{today}T00:00:00Z");
+    line["newest"]["due"] = json!(due);
+    line["newest"]["answered"] = json!("2024-01-03T15:00:00+03:00");
+    line["newest"]["enough"] = json!({"lane":"blue","runs":2});
+    let api = StandIn::start(move |req, _| {
+        let body = match req.path.split('?').next().unwrap() {
+            "/v1/studies" => json!({"studies":[line]}),
+            "/v1/studies/speed" => json!({"line":line,"revisions":[line["newest"]]}),
+            "/v1/epochs/demo/runs" => {
+                let noon = 1_704_240_000 + 12 * 3600;
+                let mut runs = Vec::new();
+                for i in 0..8 {
+                    runs.push(run(i, "blue", "m", noon - 3600, 1.));
+                    runs.push(run(i + 8, "blue", "m", noon + 3600, 2.));
+                }
+                json!({"runs":runs,"by_stage":{},"by_model":{}})
+            }
+            p => panic!("{p}"),
+        };
+        (200, body.to_string())
+    });
+    for report in [
+        list(&rig, &api),
+        command(&rig, &api, &["show", "speed", "--lanes", LANES]),
+    ] {
+        assert!(
+            report.contains("$1.0000 to $2.0000") && report.contains(&format!("due {due}")),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn saved_keys_survive_header_edits_and_rule_moves() {
+    let rig = planning();
+    let work = rig.path("cards/work");
+    let table = fs::read_to_string(rig.path(LANES))
+        .unwrap()
+        .replace("[files]", "[files]\n\"rule/route\" = \"policy/boat.md\"")
+        .replace("rules = []", "rules = ['route']");
+    let old = commit(
+        &work,
+        &[("lanes.toml", &table), ("policy/boat.md", "one two")],
+        "Original",
+    );
+    let new = commit(
+        &work,
+        &[
+            ("lanes.toml", &table.replace("boat", "ferry")),
+            ("policy/ferry.md", "one three"),
+        ],
+        "Move",
+    );
+    fs::write(rig.path(LANES), table.replace("boat", "local")).unwrap();
+    let mut line = study("speed", 0.5);
+    for (side, effort, commit) in [("kept", "low", &old), ("current", "medium", &new)] {
+        line["newest"][side] =
+            json!({"steers":{"lane blue: effort":effort},"rests_on":{"rule/route":commit}});
+    }
+    let api = StandIn::start(move |req, _| {
+        let body = match req.path.split('?').next().unwrap() {
+            "/v1/studies" => json!({"studies":[line]}),
+            "/v1/studies/speed" => json!({"line":line,"revisions":[line["newest"]]}),
+            "/v1/epochs/demo/runs" => {
+                let mut runs = Vec::new();
+                for i in 0..16 {
+                    runs.push(run(i, "blue", "m", 1_704_239_999, 1.4));
+                    runs.push(run(i + 16, "blue", "m", 1_704_240_001, 1.));
+                }
+                json!({"runs":runs,"by_stage":{},"by_model":{}})
+            }
+            p => panic!("{p}"),
+        };
+        (200, body.to_string())
+    });
+    let show = command(&rig, &api, &["show", "speed", "--lanes", LANES]);
+    for report in [list(&rig, &api), show.clone()] {
+        for want in ["low to medium", "1/2 new words", "$1.4000 to $1.0000"] {
+            assert!(report.contains(want), "{want} in {report}");
+        }
+    }
+    assert!(
+        show.contains(&format!("rule/route kept {old}, current {new}")),
+        "{show}"
+    );
+    assert!(
+        show.contains("lane blue: effort kept low, current medium"),
+        "{show}"
+    );
+}
+
+#[test]
+fn a_redirected_push_cannot_send_a_wish_to_a_second_repository() {
+    let rig = planning();
+    let api = deferred(&rig);
+    sh(
+        &rig.path("cards/work"),
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            rig.path("origin.git").to_str().unwrap(),
+        ],
+    );
+    let out = rig
+        .cmd(&api)
+        .args([
+            "study",
+            "again",
+            "speed",
+            "--lanes",
+            LANES,
+            "--reason",
+            "changed route",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && text(&out).1.contains("shared fetch and push URL"));
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn malformed_wishes_do_not_hide_other_requests_or_force_unneeded_pages() {
+    let rig = planning();
+    let api = deferred(&rig);
+    commit(
+        &rig.path("cards/work"),
+        &[("store/factory/study-wishes/demo/wind.json", "{}")],
+        "Broken wish",
+    );
+    again(&rig, &api, "speed", &["north"]);
+    mark(&rig, "shipped");
+    mark(&rig, "enough");
+    let out = rig
+        .cmd(&api)
+        .args(["study", "list", "--lanes", LANES])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(
+        out.status.success() && stdout.contains("ready for the next standing pass"),
+        "{stdout} {stderr}"
+    );
+    assert!(
+        stderr.contains("wind.json") && stderr.contains("missing field"),
+        "{stderr}"
+    );
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(requests(&api, "/register").len(), 1);
+    assert_eq!(requests(&api, "/ended").len(), 2);
 }
