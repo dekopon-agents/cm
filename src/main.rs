@@ -146,6 +146,20 @@ enum Command {
         after_help = "Example: cm operator start desk --profile blue"
     )]
     Operator(run::operator::Command),
+    /// Print the accepted preamble for a subagent (read).
+    ///
+    /// Each call makes one read-only preview. By default the output is the bare text.
+    /// --json quotes it as a string for Codex. On failure cm writes only to stderr.
+    #[command(after_help = r#"Claude Code
+  agents=$(cm --epoch demo subagent --claude) && claude --agents "$agents"
+
+Codex
+  prompt=$(cm --epoch demo subagent --json) && codex -c "developer_instructions=$prompt""#)]
+    Subagent {
+        /// Print one general-purpose helper as JSON for Claude Code's --agents.
+        #[arg(long)]
+        claude: bool,
+    },
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -1137,6 +1151,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::ChatCases { file } => return chat_cases::run(&ctx, &file),
         Command::Operator(command) => run::operator::run(&ctx, command).await,
+        Command::Subagent { claude } => plan::subagent(&ctx, claude).await,
         Command::Quota(command) => quota::run(&ctx, command).await,
         Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,

@@ -18,7 +18,7 @@ pub use first::first;
 pub(crate) use header::{Header, misjudged, unfit};
 pub use moves::{Move, limbo};
 pub use packet::packet;
-pub use preview::preview;
+pub use preview::{preview, subagent};
 pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
 pub use why::why;
