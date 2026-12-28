@@ -848,12 +848,12 @@ fn a_terminal_interrupt_does_not_reach_a_run() {
     assert_eq!(out.stdout, b"uninterrupted");
 }
 
-#[tokio::test]
+#[test]
 #[allow(
     unsafe_code,
     reason = "queue an interrupt before the detached child's launch hook"
 )]
-async fn a_detached_worker_discards_only_the_launch_interrupt() {
+fn a_detached_worker_discards_only_the_launch_interrupt() {
     let mut command = shell("echo ready; kill -INT $$; exit 1").command();
     command.stdout(Stdio::piped());
     // SAFETY: Only async-signal-safe calls in the child. Queue the same signal
@@ -879,7 +879,7 @@ async fn a_detached_worker_discards_only_the_launch_interrupt() {
     };
     let child = spawn_detached(command).unwrap();
     check_unblocked();
-    let out = child.wait_with_output().await.unwrap();
+    let out = child.wait_with_output().unwrap();
     assert_eq!(out.stdout, b"ready\n", "{out:?}");
     assert_eq!(out.status.signal(), Some(libc::SIGINT));
 

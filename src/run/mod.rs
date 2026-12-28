@@ -137,7 +137,8 @@ pub struct RunArgs {
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
     #[expect(dead_code, reason = "every value is refused")]
     reload_from: Option<Infallible>,
-    /// Seconds between pass starts [default: 60].
+    /// Seconds between pass starts [default: 60]. An agent exit can start the next pass
+    /// early. Passes start at least 10 seconds apart, even with a smaller value.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
     /// Signing key file used for token renewal before each pass.
@@ -231,7 +232,8 @@ fn moved(_card: &str) -> Result<Infallible, &'static str> {
 /// What a loop reads and how often, by either command.
 #[derive(clap::Args)]
 pub(crate) struct LoopInputs {
-    /// Seconds between pass starts.
+    /// Seconds between pass starts. An agent exit can start the next pass early.
+    /// Passes start at least 10 seconds apart, even with a smaller value.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     every: u64,
     /// Signing key file used for token renewal before each pass.

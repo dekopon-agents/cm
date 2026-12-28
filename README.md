@@ -787,8 +787,10 @@ full, so its starts neither count nor break the row. A lane served only by such 
 therefore never paused for agents that die before they claim.
 
 Start the runner with
-`cm --epoch <epoch> run --loop --key <file>`. A pass starts every 60 seconds unless you give
-`--every <seconds>`. The lane table and the settings file are the ones [manual work](#manual-work)
+`cm --epoch <epoch> run --loop --key <file>`. Passes normally start 60 seconds apart.
+Set the interval with `--every <seconds>`. When an agent the loop started exits, the loop
+starts the next pass early. Passes always start at least ten seconds apart, even with a
+shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
 uses, or those you give with `--lanes <table>` and `--settings <file>`.
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
@@ -1433,16 +1435,19 @@ cm run: lane build, card card-1: its harness refused 2 commands, printed in /srv
 ### Releases every N cards
 
 Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and
-hyphens for the name. The loop reads the settings each pass and uses `gh` on `PATH`
-after starting agents. Each asset cuts independently when `every` cards have
+hyphens for the name. Each asset cuts independently when `every` cards have
 landed on its repository's `main` since its newest tag.
 
-To save GitHub requests, the loop skips the next two checks after counting zero
-merges on a row without a chart, `paths` or a deploy. This applies when the loop's
-`--every` is 60 seconds or less. It keeps the last report and checks again on the
-third pass, so a new merge or a manual preview can take two extra passes to show up.
-Editing the row or restarting the loop ends the wait. Releases in progress, holds,
-failures and webhook retries still get a turn every pass.
+Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
+GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
+that counted zero merges keeps its last report while its tip stays the same. A missing
+tip, an edit to the row or a restart prompts a full read. Rows with a chart, `paths` or
+a deploy, releases in progress, holds, failures and webhook retries still get a turn
+every pass.
+
+A preview or tag the maintainer makes by hand without moving `main` shows up at the
+next full read. The loop staggers those reads over a half hour, checking each row
+on the first pass at or after its turn.
 
 ```toml
 [release.dekopon]

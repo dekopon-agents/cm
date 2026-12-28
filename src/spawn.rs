@@ -185,8 +185,9 @@ impl Spec {
         self.command().exec()
     }
 
-    /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
-    pub(crate) fn detached(&self, out: File, err: File) -> io::Result<Option<u32>> {
+    /// The loop may exit while the worker runs. Leave its status for reap_detached:
+    /// dropping a Tokio child would let the runtime reap it before the loop sees the exit.
+    pub(crate) fn detached(&self, out: File, err: File) -> io::Result<u32> {
         let mut command = self.command();
         command.stdin(Stdio::null()).stdout(out).stderr(err);
         Ok(spawn_detached(command)?.id())
@@ -246,7 +247,7 @@ impl Spec {
     clippy::disallowed_methods,
     reason = "protect the detached worker until it leaves the loop's group"
 )]
-fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
+fn spawn_detached(mut command: Command) -> io::Result<Child> {
     // Block only on the spawning thread so the child inherits the block from
     // birth. The loop still receives its SIGINT, at latest when we restore.
     // SAFETY: Both sets have storage for a sigset_t. The child hook runs after
@@ -280,7 +281,7 @@ fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
             }
             restore()
         });
-        let child = tokio::process::Command::from(command).spawn();
+        let child = command.spawn();
         if let Err(cause) = restore() {
             // Never report a successful launch as a failed spawn.
             eprintln!("cm run: restoring the signal mask after agent launch: {cause}");
@@ -1136,24 +1137,39 @@ pub(crate) fn alive(pid: u32) -> bool {
     sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// After exec, Tokio has forgotten the previous loop's detached children.
-/// Only call between operations, when no tool or harness owns a child status. True while
-/// another child still runs.
-#[allow(unsafe_code, reason = "reap children inherited through exec")]
-pub(crate) fn reap_detached() -> io::Result<bool> {
+pub(crate) struct Workers {
+    pub(crate) running: bool,
+    pub(crate) ended: bool,
+}
+
+/// Only call between operations, when no tool or harness owns a child status.
+/// This includes workers inherited from an earlier version through exec.
+#[allow(unsafe_code, reason = "reap detached workers")]
+pub(crate) fn reap_detached() -> io::Result<Workers> {
+    let mut ended = false;
     loop {
         // SAFETY: waitpid accepts a null status pointer. WNOHANG leaves live workers alone.
         match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
-            0 => return Ok(true),
+            0 => {
+                return Ok(Workers {
+                    running: true,
+                    ended,
+                });
+            }
             -1 => {
                 let cause = io::Error::last_os_error();
                 match cause.raw_os_error() {
-                    Some(libc::ECHILD) => return Ok(false),
+                    Some(libc::ECHILD) => {
+                        return Ok(Workers {
+                            running: false,
+                            ended,
+                        });
+                    }
                     Some(libc::EINTR) => continue,
                     _ => return Err(cause),
                 }
             }
-            _ => {}
+            _ => ended = true,
         }
     }
 }

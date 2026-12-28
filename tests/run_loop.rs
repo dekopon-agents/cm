@@ -378,6 +378,12 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         settings: &str,
         extra: &[&str],
     ) -> Runner {
+        // Keep short test intervals on the debug clock, including whole-second deploy tests.
+        if let Ok(seconds @ 1..10) = every.parse::<u64>()
+            && !command.get_envs().any(|(key, _)| key == "CM_TEST_EVERY_MS")
+        {
+            command.env("CM_TEST_EVERY_MS", (seconds * 1000).to_string());
+        }
         // Named cards are a motorcade's.
         if extra.first() == Some(&"--card") {
             command.args(["motorcade", "--word", WORDS]);
