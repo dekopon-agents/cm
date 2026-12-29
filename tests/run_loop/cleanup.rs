@@ -457,6 +457,28 @@ fn only_the_direct_rebases_published_on_main_are_disposable() {
 }
 
 #[test]
+fn a_linked_rebase_record_cannot_excuse_a_private_commit() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    let claim = tree.join(".cm/claim.json");
+    let mut file: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    file["direct"] = json!(true);
+    fs::write(claim, file.to_string()).unwrap();
+    let onto = sh(&tree, &["rev-parse", "HEAD"]);
+    fs::write(tree.join("source"), "same change").unwrap();
+    sh(&tree, &["commit", "-qam", "private"]);
+    let private = sh(&tree, &["rev-parse", "HEAD"]);
+    let pushed = commit(&rig.path("work"), &[("source", "same change")], "public");
+    let record = json!({"before": [private], "onto": onto, "pushed": pushed});
+    fs::write(rig.path("elsewhere"), record.to_string()).unwrap();
+    symlink(rig.path("elsewhere"), tree.join(".cm/rebased.json")).unwrap();
+    let stderr = pass(&rig, &serve(service), 1);
+    assert!(tree.join(".git").is_dir(), "{stderr}");
+    assert!(stderr.contains("not on origin"), "{stderr}");
+}
+
+#[test]
 fn nested_checkouts_survive_both_steps_and_links_are_not_followed() {
     let rig = scene();
     let mut service = rig.basic(vec![]);
@@ -756,6 +778,91 @@ esac
         2,
         "{stderr}"
     );
+}
+
+#[test]
+fn inner_ignore_rules_spare_edits_tracked_by_ancestor_checkouts() {
+    let rig = scene();
+    commit(
+        &rig.path("work"),
+        &[
+            ("examples/sample", "published"),
+            ("examples/deep/out[1]/sample", "published"),
+        ],
+        "Track the fixtures",
+    );
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let examples = demo.join("examples");
+        for dir in [&examples, &examples.join("deep")] {
+            sh(dir, &["init", "-q"]);
+            fs::write(dir.join(".git/info/exclude"), "*\n").unwrap();
+        }
+        for dir in [&examples, &examples.join("deep/out[1]")] {
+            fs::write(dir.join("sample"), "edited").unwrap();
+            fs::write(dir.join("output"), "build").unwrap();
+        }
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        let examples = tree.join(".cm/scratch/demo/examples");
+        for dir in [&examples, &examples.join("deep/out[1]")] {
+            assert_eq!(fs::read(dir.join("sample")).unwrap(), b"edited");
+            assert!(!dir.join("output").exists(), "{stderr}");
+        }
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
+}
+
+fn published_records() -> Rig {
+    let rig = scene();
+    let work = rig.path("work");
+    create(&work.join("store/one/.cm"));
+    fs::write(work.join("store/one/.cm/state.txt"), "published").unwrap();
+    sh(&work, &["add", "-f", "store/one/.cm/state.txt"]);
+    commit(&work, &[], "Publish state");
+    rig
+}
+
+#[test]
+fn published_cm_files_let_clean_checkouts_go() {
+    let rig = published_records();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        clone_at(&rig, &tree.join(".cm/scratch/demo"));
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        assert!(!tree.join(".git").exists(), "{stderr}");
+        assert!(!tree.join(".cm/scratch/demo").exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn ignored_results_beside_published_cm_files_keep_the_group() {
+    let rig = published_records();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        fs::write(demo.join("store/one/.cm/result.json"), "unsent").unwrap();
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        let demo = tree.join(".cm/scratch/demo");
+        assert_eq!(
+            fs::read(demo.join("store/one/.cm/result.json")).unwrap(),
+            b"unsent"
+        );
+        assert!(!demo.join("cache").exists(), "{stderr}");
+        assert!(demo.join(".git").is_dir(), "{stderr}");
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
 }
 
 #[test]

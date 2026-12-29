@@ -516,9 +516,28 @@ pub(crate) fn record_rebases(dir: &Path, before: Vec<Oid>, onto: Oid, pushed: &O
 /// Excluding a tip from rev-list excludes its whole ancestry. Account for every
 /// commit outside main, in order, including attempts superseded by a push retry.
 pub(crate) fn rebased(dir: &Path, main: &Oid) -> Result<Vec<Oid>, Error> {
-    let Some((_, record)) = crate::setup::read::<Rebased>(&dir.join(REBASED))? else {
-        return Ok(Vec::new());
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Only a regular file in this checkout can vouch for a rebase. Opening
+    // a pipe must not block the loop before we can check its type.
+    let path = dir.join(REBASED);
+    let io = |e| Error::io(&path, e);
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(io(e)),
     };
+    if !file.metadata().map_err(io)?.is_file() {
+        return Ok(Vec::new());
+    }
+    let record: Rebased = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
     if !crate::git::ancestor(dir, &record.pushed, main)? {
         return Ok(Vec::new());
     }

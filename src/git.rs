@@ -572,6 +572,33 @@ pub fn literal(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     bytes(dir, &all)
 }
 
+/// Query all the folders in one index walk. Without --exclude-standard,
+/// --others includes ignored files, even below an ignored directory.
+pub(crate) fn files_below(
+    dir: &Path,
+    selection: &str,
+    folders: &[PathBuf],
+) -> Result<Vec<PathBuf>, Error> {
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["ls-files", "-z", selection, "--"];
+    for folder in folders {
+        args.push(
+            folder
+                .strip_prefix(dir)
+                .map_err(|e| Error::Input(e.to_string()))?
+                .to_str()
+                .ok_or_else(|| Error::Input(format!("{} is not UTF-8", folder.display())))?,
+        );
+    }
+    Ok(literal(dir, &args)?
+        .split(|byte| *byte == 0)
+        .filter(|file| !file.is_empty())
+        .map(|file| dir.join(OsStr::from_bytes(file)))
+        .collect())
+}
+
 /// A single -f protects a whole untracked checkout, but Git still visits
 /// its contents if the outer index tracks a file there. Negate the checkout
 /// and everything below it, including checkouts with a broken .git pointer.
@@ -582,12 +609,19 @@ pub(crate) fn clean_ignored(
     nested: &[PathBuf],
     records: &[PathBuf],
     rules: &[PathBuf],
+    tracked: &BTreeSet<PathBuf>,
 ) -> Result<(), Error> {
     let mut paths = std::collections::BTreeSet::new();
     // Leave the top-level .cm open for ignored scratch files.
     let top = dir.join(".cm");
     let records = records.iter().filter(|path| **path != top);
-    let trees = nested.iter().chain(records).map(|dir| (dir, true));
+    // A scratch checkout's index knows nothing about edits tracked above it.
+    let files = tracked.iter().filter(|file| file.starts_with(dir));
+    let trees = nested
+        .iter()
+        .chain(records)
+        .chain(files)
+        .map(|path| (path, true));
     let rules = rules.iter().map(|dir| (dir, false));
     for (kept, whole) in trees.chain(rules) {
         let relative = kept
@@ -610,7 +644,8 @@ pub(crate) fn clean_ignored(
             .replace('*', "\\*")
             .replace('?', "\\?")
             .replace('[', "\\[");
-        patterns.push(format!("!/{literal}/"));
+        // A trailing slash would leave ancestor-tracked files unprotected.
+        patterns.push(format!("!/{literal}"));
         if whole {
             patterns.push(format!("!/{literal}/**"));
         } else if !path

@@ -1386,7 +1386,8 @@ script stops polling without sending a verdict or removing an existing queue ent
 
 After an agent exits, the standing loop removes Git-ignored scratch files from its
 clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
-That includes logs under an ignored `target/`. Ignored `.gitignore` files stay, also
+Files tracked by an enclosing checkout stay even if the inner checkout ignores them.
+Cleanup includes logs under an ignored `target/`. Ignored `.gitignore` files stay, also
 inside ignored folders, because they can be all that makes untracked work visible. Keep
 work you want to recover in tracked or unignored files.
 
@@ -1396,7 +1397,8 @@ untracked files, saved submodule repositories or commits it cannot verify on its
 A linked worktree or a nested checkout outside its immediate parent's `.cm/` also
 keeps the clone. The loop preserves a nested run's `.cm/` even after its checkout
 is gone. It clears ignored builds beside those records and keeps the group if
-removing any checkout would erase them.
+removing any checkout would erase untracked or ignored records. A nested `.cm/`
+containing only clean, published files lets the checkout go.
 The loop checks origin's current branches, tags and pull request heads, so a squash
 merge can leave proof of publication even after the branch is deleted. Remote-tracking
 refs alone prove nothing. For direct pushes, cm records the commits it rebased and

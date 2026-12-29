@@ -218,13 +218,17 @@ impl Sweep<'_> {
         }
         if self.step == Step::Scratch {
             let mut todo = vec![dir.to_owned()];
+            let mut tracked = BTreeSet::new();
             while let Some(path) = todo.pop() {
                 git::top(&path)?;
                 let kept = kept(&path)?;
                 if self.interrupt.wait(Duration::ZERO).await || !owned()? {
                     return Ok(());
                 }
-                git::clean_ignored(&path, &kept.checkouts, &kept.records, &kept.rules)?;
+                git::clean_ignored(&path, &kept.checkouts, &kept.records, &kept.rules, &tracked)?;
+                // Keep paths from every enclosing index, even across a checkout
+                // that tracks none of them itself.
+                let first = todo.len();
                 for child in kept.checkouts {
                     if below_records(dir, &child)
                         && metadata(&child.join(".git"))?.is_some_and(|m| m.is_dir() || m.is_file())
@@ -232,6 +236,7 @@ impl Sweep<'_> {
                         todo.push(child);
                     }
                 }
+                tracked.extend(git::files_below(&path, "--cached", &todo[first..])?);
             }
             let stages = &mut self.progress.stages;
             stages.insert(dir.to_owned(), Stage::WaitingForCard);
@@ -314,9 +319,12 @@ fn checkouts(dir: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         }
         // remove_clone spares only its own .cm. A previous pass may have
         // removed a nested checkout already, leaving just its records.
-        let kept = kept(&path)?;
+        let mut kept = kept(&path)?;
         let safe = path.join(".cm");
-        if let Some(records) = kept.records.iter().find(|dir| !dir.starts_with(&safe)) {
+        // Published source can also live in a .cm directory. check_changes
+        // and the origin checks cover all tracked files there.
+        kept.records.retain(|dir| !dir.starts_with(&safe));
+        if let Some(records) = git::files_below(&path, "--others", &kept.records)?.first() {
             return Err(Error::Input(format!(
                 "removing {} would erase records in {}",
                 path.display(),
