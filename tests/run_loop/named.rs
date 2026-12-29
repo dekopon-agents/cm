@@ -618,6 +618,10 @@ card_prefix = "card/"
     });
     let out = named(&rig, &api).finish();
     assert_eq!(requests(&api, "/asks").len(), 1, "{:?}", text(&out));
+    assert_eq!(
+        requests(&api, EVENTS)[1].path,
+        format!("{EVENTS}?after=4&lineage=l-1")
+    );
     assert_ne!(fs::read(token).unwrap(), before);
     assert!(!rig.path("home/gh-called").exists());
     let sent = requests(&api, "/runs");
@@ -630,15 +634,11 @@ card_prefix = "card/"
         assert!(
             matches!(
                 req.path.as_str(),
-                "/health"
-                    | BOARD
-                    | DEMAND
-                    | EVENTS
-                    | "/v1/epochs/demo/cards/A"
-                    | "/v1/epochs/demo/cards/B"
-            ) || ["/build/starts", "/build/claims", "/asks"]
-                .iter()
-                .any(|s| req.path.ends_with(s)),
+                "/health" | BOARD | DEMAND | "/v1/epochs/demo/cards/A" | "/v1/epochs/demo/cards/B"
+            ) || events_read(&req)
+                || ["/build/starts", "/build/claims", "/asks"]
+                    .iter()
+                    .any(|s| req.path.ends_with(s)),
             "unexpected request {}",
             req.path
         );

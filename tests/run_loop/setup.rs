@@ -53,7 +53,7 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
         if req.path.ends_with("/starts") {
             record_start(&starts, req, seconds());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&starts);
         }
         if req.path.ends_with("/claims") {
@@ -154,7 +154,7 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
                 .to_string(),
             );
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&starts);
         }
         // Each worker clones for the base the API asks for, and can't.
@@ -252,7 +252,7 @@ fn a_commit_its_origin_lacks_gives_the_claim_back_once_and_faults_the_lane() {
         if req.path.ends_with("/starts") {
             record_start(&events, req, seconds());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&events);
         }
         if req.path.ends_with("/claims") {
@@ -321,7 +321,7 @@ fn a_fetch_cut_short_is_set_up_again_and_reviewed_without_a_fault() {
         if req.path.ends_with("/starts") {
             record_start(&events, req, seconds());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&events);
         }
         if req.path.ends_with("/claims") {
@@ -594,7 +594,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
                 json!({"lanes":[lane("build", &["bug", "waiting"], 2, 0)]}).to_string(),
             );
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&starts);
         }
         if req.path.ends_with("/claims") {
@@ -787,7 +787,10 @@ fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
         let unblock = rig.path("home/fail-clone");
         let logs = rig.path("logs/build");
         let api = StandIn::start(move |req, _| {
-            if req.path == outage && events.borrow().len() > 10 && !board_read.get() {
+            if req.path.split('?').next() == Some(outage)
+                && events.borrow().len() > 10
+                && !board_read.get()
+            {
                 if outage == DEMAND {
                     let events = events.borrow();
                     let launch = events.last().unwrap()["launch"].as_str().unwrap();
@@ -797,7 +800,7 @@ fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
                 }
                 return (503, problem("no_path", "fixture read outage"));
             }
-            if req.path == EVENTS {
+            if events_read(req) {
                 return event_page(&events);
             }
             if req.path.ends_with("/starts") {
@@ -896,7 +899,7 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
                     json!({"lanes":[lane("build", &["bug"], 1, pending)]}).to_string(),
                 );
             }
-            if req.path == EVENTS {
+            if events_read(req) {
                 return event_page(&events);
             }
             if req.path.ends_with("/claims") {
@@ -996,7 +999,7 @@ fn aged_setup_failure_does_not_erase_another_starts_pending_reservation() {
                 json!({"lanes":[lane("build", &["card"], 1, 1)]}).to_string(),
             );
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&events);
         }
         state.answer(req)
@@ -1017,7 +1020,7 @@ fn a_one_off_watchdog_uses_the_loops_setup_records() {
         if req.path == DEMAND {
             return (200, json!({"lanes":[lane("build", &[], 1, 0)]}).to_string());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return (
                 200,
                 json!({"lineage":"l-1","page":"all","entries":events}).to_string(),
@@ -1062,7 +1065,7 @@ fn concurrent_starts_claim_in_order_through_no_base_and_refill_one_slot() {
             let row = lane("build", &cards[claimed..], room as u32, pending as u32);
             return (200, json!({"lanes":[row]}).to_string());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&events);
         }
         if req.path.ends_with("/starts") {
@@ -1196,7 +1199,7 @@ fn nothing_claimable_frees_the_card_and_budget_on_the_next_pass() {
             let row = lane("build", &["one", "two"], 1, pending);
             return (200, json!({"lanes":[row]}).to_string());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&events);
         }
         if req.path.ends_with("/starts") {
@@ -1277,7 +1280,7 @@ fi
                 json!({"lanes":[lane("build", cards, 1, 0)]}).to_string(),
             );
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             return event_page(&entries);
         }
         if req.path.ends_with("/starts") {
