@@ -16,6 +16,7 @@ fn row(seq: u64, pull: u64) -> Value {
         "card":format!("item-{pull}"), "line":"item", "version":0,
         "gate":"create", "number":0, "seq":seq, "at":123,
         "file":{"reference":"file","hash":"abc"}, "features":{"size":1.25}, "cost_usd":0.0,
+        "predictions":[],
         "outcome":{"finished":true, "built":true, "owns_pull":true, "forced":false,
             "pull":format!("https://example.org/team/project/pull/{pull}"),
             "input_tokens":8, "cached_input_tokens":3, "output_tokens":4, "round1_refused":false}

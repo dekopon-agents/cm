@@ -1980,9 +1980,44 @@
         "title": "DatasetOutcome",
         "type": "object"
       },
+      "DatasetPrediction": {
+        "additionalProperties": false,
+        "description": "The outcome model revision in effect at the gate, scoring time in Unix\nseconds, lineage when scored and one score per target@gate head.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "scores": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "commit",
+          "hash",
+          "at",
+          "lineage",
+          "scores"
+        ],
+        "title": "DatasetPrediction",
+        "type": "object"
+      },
       "DatasetRow": {
         "additionalProperties": false,
-        "description": "The registration file and facts through this gate. The row's line and\nzero-based version follow explicit predecessors. The feature version counts\nregistrations from one by name without a final -N in this epoch.\nline_refusals counts every earlier member's preflight and review fixes\nthrough this gate. Only capped builds since a restart count toward stopping.\nRound numbers are submission numbers, with gaps for submissions without reviews.\nEvery gate of a version shares its outcome through as_of. cost_usd sums\nrecorded run prices for this exact card in the epoch at read time,\nexcluding separate gate and bug cards. It is omitted without a\nrecorded price and can change at fixed as_of.",
+        "description": "The registration file and facts through this gate. The row's line and\nzero-based version follow explicit predecessors. The feature version counts\nregistrations from one by name without a final -N in this epoch.\nline_refusals counts every earlier member's preflight and review fixes\nthrough this gate. Only capped builds since a restart count toward stopping.\nRound numbers are submission numbers, with gaps for submissions without reviews.\nEvery gate of a version shares its outcome through as_of. cost_usd sums\nrecorded run prices for this exact card in the epoch at read time,\nexcluding separate gate and bug cards. It is omitted without a\nrecorded price and can change at fixed as_of.\nPredictions are empty before the first accepted model or while scoring is pending.\nThey can arrive after this cutoff without advancing the event sequence.",
         "properties": {
           "at": {
             "format": "uint64",
@@ -2018,6 +2053,12 @@
           "outcome": {
             "$ref": "#/components/schemas/DatasetOutcome"
           },
+          "predictions": {
+            "items": {
+              "$ref": "#/components/schemas/DatasetPrediction"
+            },
+            "type": "array"
+          },
           "seq": {
             "format": "uint64",
             "type": "integer"
@@ -2037,7 +2078,8 @@
           "at",
           "file",
           "features",
-          "outcome"
+          "outcome",
+          "predictions"
         ],
         "title": "DatasetRow",
         "type": "object"
@@ -3974,7 +4016,7 @@
       },
       "GatePage": {
         "additionalProperties": false,
-        "description": "Gate features for training. Schema and feature version start at 1.\nThe fixed names are followed by category prefixes ending in `:`.\nPresent categories have value 1. Unknown readings are omitted.\nSend `next` as `after` with this page's `lineage` and `as_of`.",
+        "description": "Gate features for training. Schema 2 keeps feature version 1.\nThe fixed names are followed by category prefixes ending in `:`.\nPresent categories have value 1. Unknown readings are omitted.\nSend `next` as `after` with this page's `lineage` and `as_of`.",
         "properties": {
           "as_of": {
             "format": "uint64",
@@ -6441,6 +6483,7 @@
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_idea": "#/components/schemas/Problem_Plain",
             "bad_lanes": "#/components/schemas/Problem_Plain",
+            "bad_model": "#/components/schemas/Problem_Plain",
             "bad_name": "#/components/schemas/Problem_Plain",
             "bad_request": "#/components/schemas/Problem_Plain",
             "bad_rubric": "#/components/schemas/Problem_Plain",
@@ -6737,6 +6780,7 @@
               "bad_request",
               "store",
               "bad_template",
+              "bad_model",
               "bad_rubric",
               "bad_study",
               "bad_idea",
