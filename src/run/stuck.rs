@@ -47,6 +47,7 @@ pub(crate) struct Stuck {
 }
 
 /// An attempt that ended failed.
+#[derive(Clone)]
 pub(super) struct Failed {
     pub version: String,
     pub what: String,
@@ -55,6 +56,7 @@ pub(super) struct Failed {
 }
 
 /// What a release or deploy waits for a person to do.
+#[derive(Clone)]
 pub(super) struct Waits {
     pub what: String,
     /// Seconds since 1970.
@@ -62,6 +64,7 @@ pub(super) struct Waits {
 }
 
 /// Where a pass left a release or a deploy.
+#[derive(Clone)]
 pub(super) enum Stood {
     /// Nothing to do: it counts merges, waits for a newer commit after a failure or for a
     /// person ([`Report::waits`]), or is done. With its words, when those say more than the
@@ -69,6 +72,8 @@ pub(super) enum Stood {
     Idle(Option<String>),
     /// At a step. Two passes stood at the same one when `key` is the same.
     Step { key: String, what: String },
+    /// A ship that has not landed counts from release readiness, across retries.
+    Behind { since: u64, what: String },
     /// On an error, which says nothing about the step it was at. Errors of one `key` are the
     /// same one, though the forge words them differently each time.
     Error { key: &'static str, what: String },
@@ -77,6 +82,7 @@ pub(super) enum Stood {
 }
 
 /// What a pass says of one part of a row.
+#[derive(Clone)]
 pub(super) struct Report {
     /// More than one when a deploy and a raise of the oldest accepted client both ended failed.
     pub failed: Vec<Failed>,
@@ -87,6 +93,7 @@ pub(super) struct Report {
 }
 
 /// Both parts of a row; the deploy's only while the row has one enabled.
+#[derive(Clone)]
 pub(super) struct Row {
     pub release: Report,
     pub deploy: Option<Report>,
@@ -156,6 +163,13 @@ impl Clock {
         match stood {
             Stood::Idle(_) => *self = Self::default(),
             Stood::Stopping => {}
+            Stood::Behind { since, what } => {
+                let mut step =
+                    Standing::go_on(self.step.take(), "ship", version, one_line(&what), now);
+                step.since = since;
+                self.step = Some(step);
+                self.error = None;
+            }
             Stood::Step { key, what } => {
                 self.step = Some(Standing::go_on(
                     self.step.take(),
@@ -265,7 +279,8 @@ impl Releases {
             };
             let version = report.version.as_deref().unwrap_or(UNKNOWN);
             if let Some(Waits { what, since }) = report.waits {
-                let what = one_line(&what);
+                // A review can include a command with significant spaces in a pin line.
+                let what = what.replace(['\r', '\n'], " ");
                 self.stuck
                     .push(stuck(State::Waiting, version, &what, since));
             }

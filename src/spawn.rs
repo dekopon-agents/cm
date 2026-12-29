@@ -70,6 +70,7 @@ pub(crate) struct Spec {
     base: BaseEnv,
     env: Vec<(OsString, Option<OsString>)>,
     dir: Option<PathBuf>,
+    quiet_stderr: bool,
 }
 
 #[allow(
@@ -88,6 +89,7 @@ impl Spec {
             base,
             env: Vec::new(),
             dir: None,
+            quiet_stderr: false,
         }
     }
 
@@ -123,9 +125,16 @@ impl Spec {
         self
     }
 
+    pub(crate) fn silence_stderr(&mut self) {
+        self.quiet_stderr = true;
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
+        if self.quiet_stderr {
+            command.stderr(Stdio::null());
+        }
         if let Some(dir) = &self.dir {
             command.current_dir(dir);
         }

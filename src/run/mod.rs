@@ -175,6 +175,9 @@ pub struct RunArgs {
     /// reader for each yield; [run] adjudicate_tries (default: 2) stalls before
     /// the loop escalates the yield itself.
     ///
+    /// Set [preceptor] with prompt, harness, model, effort, lanes and per_day to
+    /// start one paid reader at a time after other starts. See cm forecast list.
+    ///
     /// Each ship clones its gate's repository.
     /// The ship lane judges a lane's check gate too, before its reviews: accept once the required
     /// checks pass, fix naming those that fail again after one re-run. It merges nothing. A
@@ -581,6 +584,9 @@ async fn pass(
         // After every start of the pass, which old clones must not hold up, and here because
         // `work` can return early.
         if let Ok(events) = &events {
+            if let Err(error) = pass.precept(epoch, events).await {
+                tracing::info!("cm run: preceptor: {error}");
+            }
             pass.clear_clones(epoch, events).await;
             if let Err(error) = pass.register(epoch, events).await {
                 fail("register cards", error);

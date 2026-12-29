@@ -481,7 +481,7 @@ impl Budget {
         self.expiries.push(now.saturating_add(HOUR));
     }
 
-    pub(super) fn hold(mut self) -> Option<(NonZeroUsize, u64)> {
+    pub(super) fn hold(&mut self) -> Option<(NonZeroUsize, u64)> {
         // A lower limit can leave several starts over budget. Count down
         // to the first expiry that actually leaves a slot free.
         let index = self.expiries.len().checked_sub(self.limit.get())?;

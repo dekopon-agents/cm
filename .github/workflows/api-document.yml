@@ -3,7 +3,7 @@ name: API document
 # Keeps openapi/cm-api.json at the newest API release. When that release's document differs from
 # main's in more than its version, `propose` opens one pull request from the branch
 # api-document/next, or moves the open one, and `queue` puts it in the merge queue once CI passed
-# on it: as CI finishes, or in the next scheduled run when that was missed. When CI fails it stays
+# on it, as CI finishes or on the next dispatch if that was missed. When CI fails it stays
 # open: the document needs code, which lands in a pull request that also brings the document, and
 # the next run then closes this one.
 #
@@ -17,8 +17,6 @@ name: API document
 # for that.
 
 on:
-  schedule:
-    - cron: "3-59/10 * * * *" # off the hour, when GitHub starts schedules late
   workflow_dispatch:
   workflow_run:
     workflows: [CI]

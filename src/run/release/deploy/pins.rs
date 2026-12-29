@@ -1,4 +1,4 @@
-//! One read of each shared pin file per pass. The deploy opens against the very head
+//! One read of each shared pin file per pass. The deploy ships against the very head
 //! that showed the installation, even when other rows have run in between.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::time::Instant;
 use super::super::{Class, Gh, Release, each::NAME};
 use super::{HOLES, Problem, Settings, Version, is_digest, unfill, unfill_with};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) enum Installation {
     #[default]
     Written,
@@ -101,17 +101,15 @@ impl PinFiles {
             }
             for (generated, s) in writers {
                 uncovered.retain(|line, _| !s.lines.iter().any(|t| matches_pin(t.trim(), line)));
-                if generated {
-                    s.installation = if s
-                        .lines
+                s.installation = if !generated
+                    || s.lines
                         .iter()
                         .all(|t| pins.text.lines().any(|l| matches_pin(t.trim(), l.trim())))
-                    {
-                        Installation::Installed(pins.clone())
-                    } else {
-                        Installation::Absent
-                    };
-                }
+                {
+                    Installation::Installed(pins.clone())
+                } else {
+                    Installation::Absent
+                };
             }
             for name in uncovered.into_values() {
                 warnings.insert(

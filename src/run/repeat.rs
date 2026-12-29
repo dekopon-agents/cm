@@ -2,6 +2,7 @@
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
 mod adjudicate;
+use adjudicate::preceptor;
 mod admission;
 pub(super) use admission::Provider;
 use admission::{Decision, Permission, Stop};
@@ -30,6 +31,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::future::{Either, join_all};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 
 use tracing::Instrument;
@@ -246,13 +249,18 @@ pub(super) async fn run(
             break;
         }
         let config = table.and_then(|table| Config::read((lanes, table), settings, runner?));
-        let adjudicator = config
-            .as_ref()
-            .ok()
-            .and_then(|c| c.runner.adjudicate.as_ref())
-            .and_then(|table| table.kit(epoch))
-            .map(|_| (epoch, key));
-        let retry = crate::spend::retry(adjudicator).await;
+        let signer = config.as_ref().ok().map(|c| crate::spend::Signer {
+            epoch,
+            key,
+            adjudicate: c
+                .runner
+                .adjudicate
+                .as_ref()
+                .and_then(|table| table.kit(epoch))
+                .is_some(),
+            preceptor: c.runner.preceptor.is_some(),
+        });
+        let retry = crate::spend::retry(signer).await;
         // The limit's read below already announces an unreadable file and holds starts.
         if let Err(error) = &retry
             && !outbox_unreadable
@@ -382,6 +390,7 @@ pub(super) async fn run(
                     word.keep_with_pins(&settings, warnings, tokens::now());
                 }
                 let dir = Path::new(".");
+                let mut reports = BTreeMap::new();
                 let mut reads = release::Reads::new(&settings);
                 while let Some(read) = reads.next(&files, &mut settled, dir, &mut interrupt).await {
                     // A signal during the read wins. Keep joining outstanding reads on stop.
@@ -396,23 +405,37 @@ pub(super) async fn run(
                     let passed = releasers
                         .entry(release.name.clone())
                         .or_default()
-                        .pass(
-                            tick,
-                            &mut interrupt,
-                            epoch,
-                            read,
-                            &settings,
-                            dir,
-                            &mut files,
-                        )
+                        .pass(&mut interrupt, epoch, read, dir, &mut files)
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
-                    let now = tokens::now();
-                    if let Some(head) = passed.counted_zero {
-                        settled.counted_zero(&release.name, head, &mut release_table.rows, elapsed);
+                    if let Some(head) = &passed.counted_zero {
+                        settled.counted_zero(
+                            &release.name,
+                            head.clone(),
+                            &mut release_table.rows,
+                            elapsed,
+                        );
                     }
-                    let stands = (notices.status.releases).observe(&release.name, passed.row, now);
-                    word.passed(&release.name, stands, passed.newest, passed.live, now);
+                    reports.insert(release.name.clone(), passed);
+                }
+                if !interrupt.stopped() {
+                    release::deploy(
+                        tick,
+                        &mut interrupt,
+                        epoch,
+                        &settings,
+                        &mut files,
+                        &mut releasers,
+                        &mut reports,
+                    )
+                    .await;
+                    // A partial release pass has no deploy observations. Keep the
+                    // last complete report, including reviews and their clocks.
+                    for (name, passed) in reports {
+                        let now = tokens::now();
+                        let stands = notices.status.releases.observe(&name, passed.row, now);
+                        word.passed(&name, stands, passed.newest, passed.live, now);
+                    }
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);
@@ -672,6 +695,11 @@ impl Config {
             .as_ref()
             .and_then(|t| t.kit(epoch))
             .is_some_and(|(_, kit)| kit.harness == "claude-print")
+            || self
+                .runner
+                .preceptor
+                .as_ref()
+                .is_some_and(|t| t.harness == "claude-print")
     }
 
     /// Why each lane the settings do not pause, and the adjudicators, could start nothing.
@@ -697,6 +725,11 @@ impl Config {
             }
         }
         problems.extend(adjudicate::refused(self, epoch));
+        if let Some(table) = &self.runner.preceptor
+            && let Err(why) = table.duty(self)
+        {
+            problems.push(format!("preceptor: {why}"));
+        }
         problems
     }
 
@@ -753,13 +786,12 @@ impl Config {
     }
 }
 
-struct PlannedLane<'a, 'c> {
+struct PlannedLane<'a> {
     row: &'a types::LaneDemand,
     /// Every card that may start. A model lane passes over some as it fills its free slots.
-    cards: Vec<&'a str>,
+    cards: std::vec::IntoIter<&'a str>,
     room: usize,
     unknown_target: bool,
-    ready: Ready<'c>,
     budget: Budget,
 }
 
@@ -1029,6 +1061,22 @@ impl<'p> Pass<'p> {
         }
     }
 
+    fn account_hold(&mut self, lane: &str, card: &str, unknown_target: bool, stop: Stop) {
+        self.account_holds.insert(lane.to_owned());
+        let blocker = match stop {
+            Stop::Held { detail, ceiling } => {
+                let reason = ceiling.then(|| format!("held by {detail}"));
+                self.notices.accounts_hold(lane, detail);
+                reason
+            }
+            Stop::Missing(why) => Some(why),
+            Stop::Unavailable => None,
+        };
+        if !unknown_target && let Some(reason) = blocker {
+            self.block_cards(lane, std::iter::once(card), reason);
+        }
+    }
+
     async fn hand_merge(
         &mut self,
         ctx: &Ctx,
@@ -1090,18 +1138,12 @@ impl<'p> Pass<'p> {
         let resume = async {
             let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
             let start = tracing::info_span!("start", lane, card = bug, %launch);
-            let authorize = async || (!self.spend_held() && !self.halted().await).then(tokens::now);
-            if budget.slots() > 0
-                && confirm_start(
-                    epoch,
-                    lane,
-                    &launch,
-                    |at| budget.reserve(at),
-                    authorize,
-                    &start,
-                )
-                .await?
-            {
+            if budget.slots() > 0 {
+                let run = with(epoch, "run")?;
+                if self.halted().await || self.spend_held() {
+                    return Ok(());
+                }
+                confirm_start(epoch, lane, &launch, |at| budget.reserve(at), run, &start).await?;
                 crate::work::resume_merge(ctx, lane, bug, merge, launch).await?;
             }
             Ok::<_, Error>(())
@@ -1262,105 +1304,92 @@ impl<'p> Pass<'p> {
                     tracing::debug!(lane, pending, "starts already pending");
                 }
             }
-            planned.push(PlannedLane {
+            let plan = PlannedLane {
                 row,
-                cards,
+                cards: cards.into_iter(),
                 room,
                 unknown_target,
-                ready,
                 budget,
-            });
+            };
+            planned.push((plan, ready));
         }
         let Ok(config) = self.config else {
             return in_flight;
         };
         let mut landing =
             step_over::Landing::new(epoch, config, board, &events.entries, demand.received);
-        let mut full = Vec::new();
-        'lanes: for mut plan in planned {
-            if plan.row.capacity_left == Some(0) {
-                if let Ready::Model(model) = plan.ready {
-                    full.push((&plan.row.lane, model.engines));
-                }
-                continue;
-            }
-            let lane = plan.row.lane.as_str();
-            let ready = &plan.ready;
-            for &card in &plan.cards {
+        // A round takes at most one card per lane. Only the API waits overlap.
+        while !self.halted().await && !self.spend_held() {
+            let mut reads = Vec::new();
+            for (plan, ready) in &mut planned {
                 if plan.room == 0 {
-                    break;
+                    continue;
                 }
-                if plan.budget.slots() == 0 {
-                    if let Some((limit, release)) = plan.budget.hold() {
-                        self.notices.ceiling(lane, limit, release);
-                    }
-                    continue 'lanes;
+                let Some(card) = plan.cards.next() else {
+                    continue;
+                };
+                let lane = plan.row.lane.as_str();
+                if let Some((limit, release)) = plan.budget.hold() {
+                    self.notices.ceiling(lane, limit, release);
+                    plan.room = 0;
+                    continue;
                 }
-                if self.halted().await {
-                    return in_flight;
+                if matches!(self.refresh_starts(lane), Starts::Hold) {
+                    plan.room = 0;
+                    continue;
                 }
-                let mut setup = self.refresh_starts(lane);
-                if matches!(setup, Starts::Hold) {
-                    break;
-                }
-                let grant;
-                let (worker, permission) = match ready {
-                    Ready::Ship(ship) => (Worker::Ship(ship), None),
-                    Ready::Model(model) => {
-                        let index = if model.engines.len() > 1 {
-                            let read = tracing::info_span!("model", lane, card);
-                            match history::standing(epoch, card).instrument(read).await {
-                                Ok(view) => model.engine_of(lane, &view),
-                                Err(error) => {
-                                    tracing::info!(
-                                        lane,
-                                        card,
-                                        "cm run: cannot read the model {card} names, so it waits for the next pass: {error}"
-                                    );
-                                    continue;
-                                }
-                            }
-                        } else {
-                            0
-                        };
-                        if self.standing()
-                            && same(lane, MERGE)
-                            && self.stepped_over.steps_over(card, &mut landing)
-                        {
+                reads.push(async move {
+                    let worker = match ready {
+                        Ready::Model(model) => {
+                            Worker::Model(model, model.select(epoch, lane, card).await?, ())
+                        }
+                        Ready::Ship(ship) => Worker::Ship(ship),
+                    };
+                    Some((plan, card, worker))
+                });
+            }
+            if reads.is_empty() || self.halted().await {
+                break;
+            }
+            let reads = join_all(reads).await;
+            if self.halted().await {
+                break;
+            }
+            let round: Vec<_> = reads
+                .into_iter()
+                .flatten()
+                .filter(|(plan, card, _)| {
+                    !(self.standing()
+                        && same(&plan.row.lane, MERGE)
+                        && self.stepped_over.steps_over(card, &mut landing))
+                })
+                .collect();
+            let providers = round.iter().filter_map(|(.., worker)| worker.provider());
+            let local = self.observations(epoch, providers).await;
+            if self.halted().await {
+                break;
+            }
+            let replies =
+                join_all(round.iter().map(|(.., worker)| async {
+                    self.admit(epoch, worker.provider()?, &local).await
+                }))
+                .await;
+            let mut sent = FuturesUnordered::new();
+            for ((plan, card, worker), reply) in round.into_iter().zip(replies) {
+                let lane = plan.row.lane.as_str();
+                let worker = match worker {
+                    Worker::Ship(ship) => Worker::Ship(ship),
+                    Worker::Model(model, engine, ()) => match self.decision(engine.provider, reply)
+                    {
+                        Ok(grant) => Worker::Model(model, engine, grant),
+                        Err(stop) => {
+                            self.account_hold(lane, card, plan.unknown_target, stop);
                             continue;
                         }
-                        let engine = &model.engines[index];
-                        if self.halted().await {
-                            return in_flight;
-                        }
-                        match self.pick(epoch, engine.provider).await {
-                            Ok(start) => {
-                                grant = start;
-                                (Worker::Model(model, engine, &grant.login), Some(&grant))
-                            }
-                            Err(stop) => {
-                                self.account_holds.insert(lane.to_owned());
-                                let blocker = match stop {
-                                    Stop::Held { detail, ceiling } => {
-                                        let reason = ceiling.then(|| format!("held by {detail}"));
-                                        self.notices.accounts_hold(lane, detail);
-                                        reason
-                                    }
-                                    Stop::Missing(why) => Some(why),
-                                    Stop::Unavailable => None,
-                                };
-                                if !plan.unknown_target
-                                    && let Some(reason) = blocker
-                                {
-                                    self.block_cards(lane, std::iter::once(card), reason);
-                                }
-                                continue;
-                            }
-                        }
-                    }
+                    },
                 };
                 plan.room -= 1;
-                let account_name = permission.as_ref().map(|p| p.login.account().to_string());
+                let account_name = worker.permission().map(Permission::account);
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
@@ -1370,70 +1399,91 @@ impl<'p> Pass<'p> {
                             account = account_name.as_deref(),
                             "cm run: starts: {lane}: no launch randomness: {error}"
                         );
-                        break;
+                        plan.room = 0;
+                        continue;
                     }
                 };
                 let trace = telemetry::Reserved::new();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
-                let started = async {
-                    History::save_target(ready.logs(), &launch, card)?;
-                    let authorize = async || {
-                        if self.spend_held() || self.halted().await {
-                            return None;
-                        }
-                        setup = self.refresh_starts(lane);
-                        if matches!(setup, Starts::Hold) {
-                            return None;
-                        }
-                        if let Some(permission) = &permission
-                            && let Err(error) = permission.current(self.refusals)
-                        {
-                            self.account_holds.insert(lane.to_owned());
-                            tracing::info!(lane, card, "cm run: {error}");
-                            return None;
-                        }
-                        Some(tokens::now())
-                    };
-                    let mut reserved_at = None;
-                    let reserve = |at| reserved_at = Some(at);
-                    let confirmed = trace
-                        .scope(confirm_start(
-                            epoch, lane, &launch, reserve, authorize, &start,
-                        ))
-                        .await;
-                    if let Some(at) = reserved_at {
-                        plan.budget.reserve(at);
-                        self.targets.remember(&launch, lane, card, at);
+                let run = match History::save_target(worker.logs(), &launch, card)
+                    .and_then(|()| with(epoch, "run"))
+                {
+                    Ok(run) => run,
+                    Err(error) => {
+                        start.in_scope(|| {
+                            tracing::info!(
+                                "cm run: starts: {lane} launch={launch} card={card}: {error}"
+                            )
+                        });
+                        continue;
                     }
-                    if !confirmed? {
-                        return Ok(None);
-                    }
-                    let _start = start.enter();
+                };
+                if self.halted().await || self.spend_held() {
+                    break;
+                }
+                let setup = self.refresh_starts(lane);
+                if matches!(setup, Starts::Hold) {
+                    plan.room = 0;
+                    continue;
+                }
+                if let Some(permission) = worker.permission()
+                    && let Err(error) = permission.current(self.refusals)
+                {
+                    self.account_holds.insert(lane.to_owned());
+                    tracing::info!(lane, card, "cm run: {error}");
+                    plan.room = 0;
+                    continue;
+                }
+                let pending = PendingStart {
+                    plan,
+                    card,
+                    worker,
+                    launch,
+                    start,
+                    trace,
+                    setup,
+                };
+                sent.push(begin(pending.record(epoch, run)).await);
+            }
+            // Even a stop must drain every send, including retries of the same launch.
+            while let Some((pending, reserved_at, confirmed)) = sent.next().await {
+                let PendingStart {
+                    plan,
+                    card,
+                    worker,
+                    launch,
+                    start,
+                    trace,
+                    setup,
+                } = pending;
+                let lane = plan.row.lane.as_str();
+                if let Some(at) = reserved_at {
+                    plan.budget.reserve(at);
+                    self.targets.remember(&launch, lane, card, at);
+                }
+                let _start = start.enter();
+                let started = confirmed.and_then(|()| {
                     self.targets.confirm(&launch);
                     in_flight.insert(card);
-                    self.history.confirm(lane, &launch, ready.logs(), card);
+                    self.history.confirm(lane, &launch, worker.logs(), card);
                     let _timing = telemetry::Start::finished(&trace).attach();
                     launch_worker(
                         ctx,
                         (epoch, self.cm),
                         (lane, card),
-                        worker,
+                        &worker,
                         (&launch, self.refusals),
                         (&events.entries, self.history),
                     )
-                    .map(Some)
-                }
-                .await;
-                let _start = start.enter();
+                });
                 match started {
-                    Ok(None) => break,
-                    Ok(Some(())) => {
-                        if let Some(permission) = &permission {
+                    Ok(()) => {
+                        if let Some(permission) = worker.permission() {
                             self.started_on(permission);
                         }
                         self.notices.started(lane);
                         if matches!(setup, Starts::Retry) {
-                            break;
+                            plan.room = 0;
                         }
                     }
                     Err(error) => {
@@ -1446,12 +1496,15 @@ impl<'p> Pass<'p> {
         }
         // A lane without capacity made no request. A hold observed elsewhere
         // still explains its wait if it covers every one of its engines.
-        for (lane, engines) in full {
-            if engines
-                .iter()
-                .all(|engine| self.stopped.contains_key(&engine.provider))
+        for (plan, ready) in planned {
+            if plan.row.capacity_left == Some(0)
+                && let Ready::Model(model) = ready
+                && model
+                    .engines
+                    .iter()
+                    .all(|engine| self.stopped.contains_key(&engine.provider))
             {
-                self.account_holds.insert(lane.clone());
+                self.account_holds.insert(plan.row.lane.clone());
             }
         }
         in_flight
@@ -1476,6 +1529,7 @@ pub(super) struct Settings {
     gauge_override: Option<toml::Value>,
     reserve: Option<toml::Value>,
     adjudicate: Option<adjudicate::Table>,
+    preceptor: Option<preceptor::Table>,
     /// Read by `cm clobber`, not by the loop: [`clobbers`].
     #[serde(default)]
     clobber: crate::clobber::Settings,
@@ -2532,20 +2586,64 @@ enum Ready<'a> {
     Ship(Ship<'a>),
 }
 
-impl Ready<'_> {
+/// A selected engine needs one permission before it can launch. Ship needs none.
+enum Worker<'a, P = Permission> {
+    Model(&'a Model<'a>, &'a Engine, P),
+    Ship(&'a Ship<'a>),
+}
+
+impl Worker<'_, ()> {
+    fn provider(&self) -> Option<Provider> {
+        match self {
+            Self::Model(_, engine, ()) => Some(engine.provider),
+            Self::Ship(_) => None,
+        }
+    }
+}
+
+impl Worker<'_> {
+    fn permission(&self) -> Option<&Permission> {
+        match self {
+            Self::Model(_, _, permission) => Some(permission),
+            Self::Ship(_) => None,
+        }
+    }
+
     fn logs(&self) -> &Path {
         match self {
-            Self::Model(model) => &model.logs,
+            Self::Model(model, ..) => &model.logs,
             Self::Ship(ship) => &ship.logs,
         }
     }
 }
 
-/// What one start launches: an engine's worker on the account picked for it, or ship's.
-#[derive(Clone, Copy)]
-enum Worker<'a> {
-    Model(&'a Model<'a>, &'a Engine, &'a Login),
-    Ship(&'a Ship<'a>),
+struct PendingStart<'a, 's> {
+    plan: &'s mut PlannedLane<'a>,
+    card: &'a str,
+    worker: Worker<'s>,
+    launch: Id,
+    start: tracing::Span,
+    trace: telemetry::Reserved,
+    setup: Starts,
+}
+
+impl PendingStart<'_, '_> {
+    async fn record(self, epoch: &Id, run: api::Client) -> (Self, Option<u64>, Result<(), Error>) {
+        let mut reserved_at = None;
+        let reserve = |at| reserved_at = Some(at);
+        let confirmed = self
+            .trace
+            .scope(confirm_start(
+                epoch,
+                &self.plan.row.lane,
+                &self.launch,
+                reserve,
+                run,
+                &self.start,
+            ))
+            .await;
+        (self, reserved_at, confirmed)
+    }
 }
 
 struct Model<'a> {
@@ -2661,6 +2759,24 @@ impl<'a> Model<'a> {
                 let engines = engines.err().unwrap_or_default();
                 let said = [engines.commands, engines.accounts, unpriced];
                 Err(Error::Input(said.concat().join(", ")))
+            }
+        }
+    }
+
+    async fn select(&self, epoch: &Id, lane: &str, card: &str) -> Option<&Engine> {
+        if self.engines.len() == 1 {
+            return self.engines.first();
+        }
+        let read = tracing::info_span!("model", lane, card);
+        match history::standing(epoch, card).instrument(read).await {
+            Ok(view) => Some(&self.engines[self.engine_of(lane, &view)]),
+            Err(error) => {
+                tracing::info!(
+                    lane,
+                    card,
+                    "cm run: cannot read the model {card} names, so it waits for the next pass: {error}"
+                );
+                None
             }
         }
     }
@@ -2846,56 +2962,52 @@ fn fill(arg: &str, model: &str, effort: &str) -> String {
     filled
 }
 
+/// Poll through the first send while its checks are fresh. Queuing an unpolled
+/// future would let setup of another lane intervene between the checks and send.
+async fn begin<T>(request: impl Future<Output = T>) -> impl Future<Output = T> {
+    let mut request = Box::pin(request);
+    match futures_util::poll!(&mut request) {
+        std::task::Poll::Ready(reply) => Either::Left(std::future::ready(reply)),
+        std::task::Poll::Pending => Either::Right(request),
+    }
+}
+
 async fn confirm_start(
     epoch: &Id,
     lane: &str,
     launch: &Id,
     reserve: impl FnOnce(u64),
-    authorize: impl AsyncFnOnce() -> Option<u64>,
+    run: api::Client,
     start: &tracing::Span,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let mut sent_at = None;
+    let sent_at = tokens::now();
     let mut retried = false;
-    let mut authorize = Some(async || {
-        sent_at = authorize().await;
-        sent_at.is_some()
-    });
+    let mut first = Some(run);
     let attempt = || {
-        let run = with(epoch, "run")?;
+        let run = match first.take() {
+            Some(run) => run,
+            None => with(epoch, "run")?,
+        };
         let body = &body;
-        let authorize = authorize.take();
-        Ok(async move {
-            // Recheck setup, spend and the gauge after client setup, just before
-            // the first send. A later failure holds the next start while this
-            // launch keeps its retries.
-            if let Some(authorize) = authorize
-                && !authorize().await
-            {
-                return Ok(None);
-            }
-            async { call!(run, record_start, epoch.as_str(), lane, body) }
-                .instrument(start.clone())
-                .await
-                .map(Some)
-        })
+        Ok(
+            async move { call!(run, record_start, epoch.as_str(), lane, body) }
+                .instrument(start.clone()),
+        )
     };
     let reply = api::retrying(attempt, || retried = true, start).await;
     // A refusal on a retry cannot rule out an earlier write under this launch.
-    if let Some(at) = sent_at
-        && (retried
-            || !matches!(
-                &reply,
-                Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
-            ))
+    if retried
+        || !matches!(
+            &reply,
+            Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
+        )
     {
-        reserve(at);
+        reserve(sent_at);
     }
-    let Some(started) = reply? else {
-        return Ok(false);
-    };
+    let started = reply?;
     if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
         return Err(Error::BadReply {
             operation: "record_start",
@@ -2905,14 +3017,14 @@ async fn confirm_start(
             ),
         });
     }
-    Ok(true)
+    Ok(())
 }
 
 fn launch_worker(
     ctx: &Ctx,
     (epoch, cm): (&Id, &Path),
     (lane, card): (&str, &str),
-    worker: Worker<'_>,
+    worker: &Worker<'_>,
     (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
 ) -> Result<(), Error> {
@@ -2944,7 +3056,7 @@ fn launch_worker(
             }
             return Ok(());
         }
-        Worker::Model(model, engine, login) => (model, engine, login),
+        Worker::Model(model, engine, permission) => (model, engine, &permission.login),
     };
     let clone = model.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;

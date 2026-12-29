@@ -112,6 +112,23 @@ fn one_pass(rig: &Rig, api: &StandIn, workers: usize) -> (Vec<String>, String) {
 }
 
 #[test]
+fn lanes_read_their_cards_engines_together() {
+    let rig = Rig::new();
+    let state = starts::three(&rig, 1);
+    rig.two_engines();
+    let api = serve(state);
+    let first = api.hold(1, |r| read_of(r).is_some());
+    let runner = rig.run(&api, "60");
+    for card in ["a", "c", "e"] {
+        calls(&api, &format!("/cards/{card}"), 1);
+    }
+    drop(first);
+    calls(&api, "/asks", 3);
+    runner.stop();
+    assert_eq!(requests(&api, "/starts").len(), 3);
+}
+
+#[test]
 fn a_card_runs_on_the_engine_it_names_and_its_records_say_so() {
     let rig = Rig::new();
     rig.two_engines();

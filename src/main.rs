@@ -31,6 +31,7 @@ mod connector;
 mod dataset;
 mod error;
 mod floor;
+mod forecast;
 mod git;
 mod harness;
 mod id;
@@ -425,6 +426,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[arg(long, requires = "lane")]
         claim: Option<String>,
     },
+    /// Read sealed forecast receipts and finished cards' predictions (read token).
+    #[command(subcommand)]
+    Forecast(forecast::Command),
     /// The cards waiting on a decision, oldest first (read token).
     Yields,
     /// A yield's moves that would go through now, and those refused (read token).
@@ -1324,6 +1328,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             ..
         } => adjudicate::packet(&ctx, &card).await,
         Command::Clobber(command) => command.run(&ctx).await,
+        Command::Forecast(forecast::Command::List) => forecast::list(&ctx).await,
         Command::Yields => adjudicate::yields(&ctx).await,
         Command::Moves { card } => adjudicate::moves(&ctx, &card).await,
         Command::Queue { lane } => adjudicate::queue(&ctx, &lane).await,

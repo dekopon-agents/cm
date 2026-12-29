@@ -999,6 +999,7 @@ its name in lower case:
 | `trees.noindex/<lane>` | the lane's clones, one for each launch |
 | `logs/<lane>` | the lane's launch logs and setup records |
 | `adjudicate/sessions`, `adjudicate/logs` | [adjudication](#adjudication) sessions and their logs |
+| `preceptor/sessions`, `preceptor/logs` | private [forecast](#sealed-forecasts) checkouts and pending answers, and the readers’ logs |
 
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
@@ -1603,9 +1604,9 @@ old rows before restarting.
 Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
 GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
 that counted zero merges keeps its last report while its tip stays the same. A missing
-tip, an edit to the row or a restart prompts a full read. Rows with a chart, `paths` or
-a deploy, releases in progress, holds, failures and webhook retries still get a turn
-every pass.
+tip, an edit to the row or a restart prompts a full read. Releases in progress, holds, failures and
+webhook retries still get a turn every pass. The loop compares ready releases with the
+app's pins even when every release tip is quiet.
 
 A publish run or tag the maintainer makes by hand without moving `main` shows up at the
 next full read. The loop staggers those reads over a half hour, checking each row
@@ -1752,18 +1753,21 @@ and since when. [`cm watch`](#watch-for-operator-actions) ends with each once. A
   does not read, or a `deploy.json` when a row has a deploy. Any other error in the settings, such
   as a file that is not TOML, and a lanes file that does not read are only logged: they do not
   start the two hours. A row still counting cards has nothing to do;
-- as `waiting`, at once, while its deploy waits for a person to merge the pull request
+- as `waiting`, at once, while its deploy waits for a person to review and send its settings
   ([below](#config-a-release-needs)).
 
 All are kept across a restart and a handoff to a newer cm.
 
 #### Deploying each release
 
-With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
-ready, as soon as it is, with no one approving it, unless it carries
-[config a person must merge](#config-a-release-needs) or the deploy before it failed live and
-`past` does not name that one yet. It says the release is deployed once its live checks pass.
-On failure it names the step that failed and what it saw.
+With `[release.<name>.deploy]` and `enabled = true`, the loop compares the newest ready
+release with the pin lines on the deploy repository's `main`. Rows with the same deploy
+`repository` and last entry of `argo_apps` ship together. Each sends all its lines. A row
+waiting for a client or a [settings review](#config-a-release-needs) sits out. A release
+with settings ships alone. The oldest ready release goes first.
+
+One live check covers the app. A release that becomes ready during the check goes in the
+next deploy. Other apps can ship meanwhile, even when they share the pin file.
 
 ```toml
 [release.dekopon.deploy]
@@ -1771,9 +1775,7 @@ enabled = true
 repository = "example-org/example-deploy"
 workflow = "deploy.yml"
 file = "apps/example/pins.yaml"
-branch = "pins/example-{core}"
 lines = ["appVersion: {core}", "chartVersion: {chart}", "image: {digest}"]
-render_check = "render"
 image = "ghcr.io/example-org/example-app:v{core}"
 argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
@@ -1787,8 +1789,8 @@ config_free = ["apps/example/policy/"]   # optional: config here merges without 
 row = "example-client"             # another [release.<name>] in these settings
 document = "openapi/api.json"      # the API document that client is built from, in its repository
 serves = "api/openapi.json"        # the API document this release serves, in its own
-line = "minClient: {client}"       # optional, with branch: raise the oldest accepted client
-branch = "pins/min-client-{client}"
+workflow = "api-document.yml"      # optional, fetch the document in the client's repository
+line = "minClient: {client}"       # optional: raise the oldest accepted client
 
 [[release.dekopon.deploy.after]]   # the live checks after Argo CD's, in order; there may be none
 kind = "http"
@@ -1822,9 +1824,7 @@ enabled = true
 repository = "example-org/example-deploy"
 workflow = "deploy.yml"
 file = "apps/example/pins.yaml"
-branch = "pins/weather-{core}"
 lines = ["weather: ghcr.io/example-org/weather:v{core}@{digest}"]
-render_check = "render"
 image = "ghcr.io/example-org/weather:v{core}"
 no_pod = true
 argo_url = "https://argo.example.net"
@@ -1841,10 +1841,8 @@ enabled = true
 repository = "acme/deploy"
 workflow = "deploy.yml"
 file = "config/plugins.yaml"
-branch = "deploy/plugin-{name}-{core}"
 lines = ["- source: registry.example/acme/plugin-{name}@{digest} # {core}"]
 image = "registry.example/acme/plugin-{name}:{core}"
-render_check = "render"
 no_pod = true
 argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
@@ -1854,31 +1852,37 @@ argo_apps = ["parent", "plugins"]
 The installation and coverage checks share one read of each file per pass. A generated
 row whose pin lines are absent still releases. Its deploy says `not installed`, shows
 no live version and opens nothing. Add the lines on the deploy repository's `main` and
-the next pass deploys the newest ready release if it hasn't already tried that tag.
+the next pass deploys the newest ready release if its pins differ.
 A failed read holds new deploys from the pattern until the file can be read again.
 
 `--check` and the progress page name pins that match the pattern's lines but have no
 enabled deploy row writing that line in that file. A workflow outside cm may still
 move them.
 
-Rows can pin different lines in the same file. Give each its own branch and line templates.
-The loop requests one merge at a time for that file and updates the next branch when `main` moves.
+Upgrade the workflow to support `ship` before upgrading the loop. The loop ignores
+`branch` (including in `client`) and `render_check`. Remove them once the new loop is
+running. It finishes outstanding merge runs and live checks, sends unmerged rollbacks
+through `ship`, and leaves other old pull requests alone.
 
 The keys `probe_workflow`, `check_url`, `check_secret_file` and `check_text` are refused at startup:
 each is now a key of a `probe` or `turn` check in `after`. A cm older than `after` refuses the new
 form too, so take the whole `deploy` table out before moving a loop from one to the other, and put
 it back in the new form once the loop runs the new cm.
 
-The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
-or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and, for
-[config](#config-a-release-needs), `config` or `revert`. It names
-its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
-head. If `main` moved since `open` or `update`, the loop dispatches `update` only if the pull
-request's head lacks the latest commit on `main`. It waits for `render_check` to pass on the pull
-request's head, then dispatches `merge` at that head. A run of the same dispatch already made, or
-any run queued or running for the branch, is followed instead of dispatching. A failed render check (a
-release that needs a config change no card named) stops the deploy there. When a person merges the
-pull request first, at any head, the loop goes on to the live check of that merge.
+The workflow takes `action=ship`, `pins` (a JSON object from file to list of complete
+lines), `branch` (app name and a short digest of the inputs) and `expected_head` (the
+commit on `main`). It titles the run `deploy <branch> ship <expected_head>`. After the
+run ends, even in failure, the loop looks for a squash on `main` with a line
+`Deploy run: <run id>`. The pins it changed from its first parent belong to this deploy.
+A row left out by the workflow links to the run and waits for another row to ship or
+a newer release of its own.
+
+Without a merge, a failed run waits for a new head or digest, a successful run for a
+new digest. A manual rerun is followed too. The wait counts from release readiness.
+A release already pinned gets a live check at the commit that put the pins on
+`main` if it hasn't passed one yet. The loop never
+reverts somebody else's commit. If a person puts a release back after the loop saw it
+live, the row waits for its next release.
 
 With a `client` table, a deploy opens nothing until a released client can read what it would serve.
 Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
@@ -1886,11 +1890,16 @@ at the tag it would deploy, and compares them as `cm api check` does: every rout
 is served, and it can read every answer. Until then it logs why and looks again next pass, and a
 newer release of either row is judged in its turn. While there is no such release, or a document
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
-rollback waits for no client. With `line` and `branch` too, the loop also
+rollback waits for no client. With `line` too, the loop also
 [raises the oldest client the app accepts](#raising-the-oldest-accepted-client).
 
-After the merge, the live check, within 30 minutes of looking from the pull request's
-`merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
+If the comparison finds a mismatch and `client.workflow` is set, the loop dispatches that
+workflow on `main` in the client's repository, with no inputs. It starts on the first pass
+with no runs, or when all runs have finished and the newest started more than ten minutes
+ago. Each pass checks GitHub again, counting every trigger even after a restart. A failed
+lookup or dispatch leaves the deploy on hold and the hold line says why.
+
+The live check has 30 minutes of looking from the merge. A step that does not hold yet, or cannot be read, is read again each pass; once the
 30 minutes are spent, the deploy fails, naming each step that does not hold with what it saw or
 why it could not read it. The loop reads the following steps in order, each once the one before it
 holds, then the `after` checks. It names only checks it has read. Holding too late does not
@@ -1916,13 +1925,14 @@ deployed, so its silence counts, and fails the deploy once the 30 minutes are sp
    its spec and its synced revision both at the release's chart version (its core version for a
    release without a chart), and `status.sync.comparedTo` must hold the sources the spec names
    now, values included.
-3. In the deployed app's resource tree, every pod image from the repository that `image` names is
+3. For each row with a pod, in the deployed app's resource tree every pod image from the repository that `image` names is
    the pinned digest, and at least one pod runs it. Images from other repositories, such as an
    init container's or a scheduled job's, are ignored. Repositories are compared as written.
    With `no_pod = true` the loop skips this step and logs that once per live check, including
    on rollback. Steps 1 and 2 still apply. Use `after` for any further check of the provider.
 
-Then the checks in `after`, numbered on from 4. Every `http` and `probe` check is read each pass,
+Then the checks in `after`, numbered on from 4. The loop fills each row’s values,
+runs each distinct check once and leaves turns until last. Every `http` and `probe` check is read each pass,
 whether or not the others hold. A rollback runs the same list, filled with the restored release's
 values. Each kind, what makes it `true`, and what else it can be:
 
@@ -1952,24 +1962,16 @@ deploy in flight, and the wait for a client is `client`. A read that fails is `u
 
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
-each write recorded before it is made, and which releases were deployed or failed: each is tried
-once. The outcome is one line in the log, posted to the release's webhook, unless the row's `tell`
-leaves it out.
+each write recorded before it is made. Each row's outcome goes to its webhook unless
+`tell` leaves it out.
 
-A failed live check puts the previous release back by itself, and the owner is told after: the
-release whose pin lines the deploy's merge replaced, read from the pin file at the merge's first
-parent. The loop dispatches `open` and then `merge` of it with `rollback = true`, on the branch
-its own pins name, and runs the same live check on the rollback's merge commit. When the failed
-deploy carried config, both dispatches have `revert` set to its merge commit, and nobody is waited
-for, whatever files that changes. It opens nothing:
+After a failed live check the loop sends one `ship` with `rollback=true`, `revert` set
+to the full squash commit and `pins` set to the complete lines its parent held. This
+puts the settings back too. The loop checks the rollback live. It skips rollback
 
-- when a successful `open` found no open pull request and the loop discovered an earlier merge.
-  The newest pull request on the branch must have merged, and both its merge commit and current
-  `main` must hold the release's pins, including the image digest. The loop checks that merge live
-  and checks the pins on `main` again before reporting success. If a check fails, the loop reports
-  the failure and leaves the deployment in place.
+- when somebody else landed the pins.
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
-  or a person did). The live check runs on `main`'s head and the release its pins name instead.
+  or a person did). The live check runs on the commit that put the current pins there.
 - when `store_schema` is set and the two releases declare different schemas in that file in the
   release repository at each core tag (a tag without the file, or with a blank one, declares
   none). A release refuses a newer store at start, so a rollback would stop both. The failed
@@ -1977,39 +1979,23 @@ for, whatever files that changes. It opens nothing:
   move. The line goes out at once; the card is filed after it, tried again each pass until it is.
   The next release waits for `past`, below, and not for the card.
 
-A rollback still open when `main` moves off the failed release's pin lines is left as it is, not
-updated: the live check runs on `main`'s head instead.
-
-A rollback that fails, before its merge or at its live check, is not tried again. A release that was
-rolled back is never deployed again. The one line posted names the failed release and step, the
-release put back, the rollback's live check result and both merge commits.
-
-The next release may have the same fault. So after a deploy that merged and then failed, whether it
-was rolled back, could not be, or its rollback failed, the row deploys nothing more until its deploy
-table names the failed version, without the tag's prefix:
+A rollback that fails needs the owner's attention. After a live failure the whole app
+waits until one of the rows in that deploy sets `enabled = false` or names its failed
+version without the tag prefix.
 
 ```toml
 [release.dekopon.deploy]
 past = "0.123.0"
 ```
 
-The line that tells the failure ends with that key and version. The status file lists the deploy as
-`failed` with that line until a later one passes, so `cm watch` tells it, and each pass logs the
-release it does not deploy. Releases go on being cut meanwhile, and the newest is the one deployed
-once `past` is set, on the next pass, without a restart. An older version left in `past` holds
-nothing back and lets nothing through: the next deploy that fails live needs its own.
-
-A deploy that failed before its merge, such as at a red render check, put nothing live and holds
-nothing: the next release is tried as soon as it is ready. Neither does a failed
-[raise](#raising-the-oldest-accepted-client), nor a failure that a cm older than `past` recorded.
-That cm refuses settings that have `past`, so upgrade the loop's cm before adding it.
+The version named in `past` stays out. The other rows can ship again on the next pass.
+Releases continue to be cut while the app waits. A failed raise does not hold the app.
 
 ##### Raising the oldest accepted client
 
-An app can refuse clients older than a version its pin file names. With `line` and `branch` in the
-`client` table, the loop raises that version in a deploy of its own, which changes that line alone.
-Both keys hold `{client}`, the version, and one without the other is refused at startup. A cm older
-than the two keys refuses settings that have them, so upgrade the loop's cm before adding them.
+An app can refuse clients older than a version its pin file names. With `line` in the
+`client` table, the loop sends the row's complete pins in a deploy of its own, changing
+only that line. Use `{client}` for the version.
 
 A release's own deploy never touches the line, so leave it out of `lines`. The loop is a client of
 the app too: raised before the loop runs that client, the line would have the app refuse the loop
@@ -2018,7 +2004,7 @@ itself. So this only means something when `row` releases the cm the loop runs.
 `{client}` is the oldest release of `row` that reads the deployed release's document, as does every
 release after it, compared as above. Every tag of the row that has a GitHub release counts, one cut
 by hand too. When the newest release cannot read the document there is no value, and nothing
-happens. The raise opens when all of these hold:
+happens. The raise ships when all of these hold:
 
 - no deploy of this row is in flight, its newest ready release was deployed, and the newest deploy
   passed its live check. `deploy.json` records that since cm has this raise: a release deployed by
@@ -2030,19 +2016,8 @@ happens. The raise opens when all of these hold:
   while the row has a `client` table. A restart or a handoff to a newer cm does not start it again,
   and time on a newer cm counts for an older one the loop goes back to.
 
-Until then each pass logs why not, and that wait is never a stalled deploy. The raise goes through
-the same workflow, render check, merge and live check, with the deployed release's own values in
-their holes. The app's version and image do not change: what shows the new line is live is Argo CD
-comparing the app with it (step 2). The deploy repository's workflow must take the branch, and a
-lower version in the line when `rollback` is set.
-
-The six hours are asked again before each update and the merge. When the loop went back to a cm
-older than `{client}` while the pull request was open, it stays open until they are over again, and
-a release that became ready waits behind it. That wait is a stalled deploy after two hours. To let
-the release go first, close the pull request: the raise then counts as failed. When `main` moved and
-no longer holds the release's pin lines, or holds `{client}` or newer, the raise is dropped with a
-line to the webhook and its pull request left open for a person to close. It did not fail, so it
-opens again if all it waits for holds again.
+Until then the wait for a raise never counts as a stalled deploy. A raise goes through
+the same workflow and live check. Argo CD must compare the app with its new settings.
 
 When its live check fails, the line its merge replaced goes back the same way, with `rollback =
 true`. When `main` no longer holds the raised line, nothing is put back. A raise that failed is not
@@ -2060,7 +2035,7 @@ with one line in its file's body, naming a branch of that repository:
 Deploy config: config/new-command
 ```
 
-Before it opens a deploy, the loop finds the cards that landed after the release the pin file on
+Before it sends a deploy, the loop finds the cards that landed after the release the pin file on
 `main` names, up to the release it deploys, reverted ones left out. So a release that was never
 deployed leaves no config behind. A merge that counts only by `also_counts` is no card's. The loop
 fetches the card files' repository and reads each card's file on its `main`: `<card>.md` in the folder beside `owner_cards` named as the epoch in the card's branch
@@ -2069,26 +2044,22 @@ that cannot be read, or a pin file with no one line that names a release holds t
 opened. The log line names each card it waits for, and the loop looks again next pass. After two hours
 the hold is a stalled deploy. Without `owner_cards` the loop reads no card, and logs that.
 
-The workflow takes two more inputs. Each is sent only when there is something in it, with all three
-actions of its deploy, so a workflow must declare them before a card names a branch:
+For every branch the loop reads its full commit and checks all paths changed since
+the branch split from `main`. A rename counts under both names. A change still counts
+if `main` now has the same content. Remove any change to an app pin file from the
+branch, even if `config_free` covers it.
 
-- `config`: a JSON list of branches, in the order their cards landed. `open` and `update` merge them
-  into the deploy branch beside the pin lines, and fail without pushing on a conflict. `merge` checks
-  that the pull request changes nothing but the pin lines and what these branches change.
-- `revert`: a commit, only with `rollback = true` and in place of `config`. `open` and `update` make
-  the deploy branch from the revert of that commit, which puts back the pins and the config together,
-  and fail without pushing on a conflict. `lines` are the pin lines the revert must leave. `merge`
-  checks that the pull request is that revert.
+If every path starts with a prefix in `config_free`, the loop sends `config` as a JSON
+list of those exact commits in card order. Otherwise, or if the file list may be
+incomplete, the row is `waiting` immediately. With no prefixes every change needs review.
+`cm watch` wakes the operator once with the files and the complete `gh workflow run`
+command. The owner's page shows the wait and its start time through deployment.
 
-The workflow must merge by squash: a plain revert refuses a merge commit, and config merged as one and
-reverted does not come along the next time its branch is merged.
-
-`config_free` lists path prefixes. When a deploy carries config and its pull request changes a file
-that is neither the pin file nor under one of them, the loop does not merge it. A renamed file counts
-under both names. The deploy waits with its render check green, listed as `waiting` with those files,
-until a person merges the pull request, also by squash. The loop then goes on to the live check. A
-person who closes it instead ends the deploy as failed. With no list, every config change waits. A cm
-older than `config_free` refuses settings that have it.
+Review the changes at those commits. If they change what an agent other than the
+operator's own may do, send the change and command to the owner for a decision
+through their review lane (for example, `owner-review`). Whoever approves runs the
+command as printed. The loop recognises its title and follows the merge, live check
+and any rollback as for an automatic ship.
 
 ### Spend
 
@@ -2734,6 +2705,47 @@ stalls (default 2), the loop escalates the yield itself, with a why naming the s
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
+
+## Sealed forecasts
+
+`cm forecast list` shows receipts for live cards so the people working on them cannot
+see the predictions. After a card ships, is cancelled or is replaced, the row includes
+the forecast and how the card ended. The command uses the read token and starts no agent.
+
+To sample new work cards, add this table to the loop settings. Leave it out to disable
+sampling. The model needs a price and the harness needs a command as for adjudication.
+
+```toml
+[preceptor]
+prompt = "forecast.md"
+harness = "claude-print"
+model = "claude-opus-5-6"
+effort = "high"
+lanes = ["example"]
+per_day = 2
+```
+
+After its other starts, the loop can start one paid reader on the oldest eligible card
+with no prior claim or forecast. Only one reader runs at a time. Each start counts
+towards `per_day` over the last 24 hours and the hourly `[run] ceiling` for this duty.
+A failure, refusal, timeout (one hour) or invalid answer spends the start. The loop
+remembers starts across restarts and never starts another reader for the same card.
+
+The reader gets the prompt file followed by the registered card file, in a detached
+checkout of main with no remote. It gets no cm token or preflight verdict. The prompt
+must tell the reader to write `.cm/result.json` (at most 32768 bytes) in one of these forms:
+
+```json
+{"kind":"forecast","forecast":"…","first_failure":"…","confidence":0.7,"falsifier":"…"}
+{"kind":"abstain"}
+```
+
+Use nonempty prose, confidence from 0 to 1 and an observation that would disprove
+the forecast. The worker saves a valid answer before sending the run. The loop retries
+an unacknowledged seal from that saved copy, even after a restart. Keep the session
+files private. Logs, traces and status carry accounting information only. The status
+file shows the current reader under `preceptor.active` and the last reader and its
+cost under `preceptor.last_completed` while the next session runs.
 
 ## Reviewing rewrites
 

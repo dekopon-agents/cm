@@ -46,14 +46,20 @@ impl CardFiles {
         })
     }
 
-    fn repository(&self, epoch: &Id, card: &Id, pin: &Pin) -> Result<String, Error> {
+    pub(crate) fn registered(
+        &self,
+        epoch: &Id,
+        card: &Id,
+        pin: &Pin,
+    ) -> Result<(String, String), Error> {
         git::fetch_pinned(&self.root, pin)?;
         let name = card_name(epoch, card.as_str());
         let file = git::pinned_card(&self.root, pin, &format!("{card}.md"), &name)?;
-        Header::read(&file.text)
+        let repo = Header::read(&file.text)
             .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
             .repo
-            .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))
+            .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))?;
+        Ok((repo, file.text))
     }
 }
 
@@ -68,6 +74,7 @@ pub(crate) fn repository(lanes: &Path, epoch: &Id, card: &Id, pin: &Pin) -> Resu
     let files = CardFiles::beside(lanes)
         .map_err(|why| unread(lanes.parent().unwrap_or(Path::new("")), why))?;
     files
-        .repository(epoch, card, pin)
+        .registered(epoch, card, pin)
+        .map(|(repo, _)| repo)
         .map_err(|why| unread(&files.root, why))
 }

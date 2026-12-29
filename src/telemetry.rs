@@ -1175,12 +1175,21 @@ impl Span {
         executable: Option<&str>,
         args: &[String],
         launch: Launch<'_>,
+        private: bool,
     ) -> Option<relay::Relay> {
-        if !strip_exporters(command) {
+        if !strip_exporters(command) && !private {
             command.args(args);
             return None;
         }
         disable_content_logging(command);
+        if private {
+            command
+                .env("OTEL_SDK_DISABLED", "true")
+                .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
+                .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0")
+                .env_remove(TRACEPARENT)
+                .env_remove(TRACESTATE);
+        }
         let codex = launch.account.or(executable) == Some("codex");
         let claude = launch.claude(executable);
         // Codex accepts options even after the stdin prompt (`-`). Read and
@@ -1191,7 +1200,8 @@ impl Span {
                 .unwrap_or(args.len()),
         );
         let mut relay = None;
-        if let Some(context) = &self.0
+        if !private
+            && let Some(context) = &self.0
             && let Some(tracing) = context.get::<Tracing>()
             && (codex || claude)
         {

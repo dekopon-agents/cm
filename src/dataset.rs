@@ -14,6 +14,7 @@ use crate::api::{
     types::{DatasetRow, GatePage, Problem, ProblemPlainCode},
 };
 use crate::plan::{call, with};
+use crate::run::logging::diagnostic;
 use crate::{Ctx, Error, Id, spend, strict};
 
 pub const HELP: &str = "cm --epoch demo dataset export --out gates.ndjson
@@ -104,7 +105,11 @@ fn reuse(path: &Path, sizes: &mut Sizes) -> Result<(), Error> {
     Ok(())
 }
 
-fn row_line(row: &DatasetRow, sizes: &mut Sizes) -> serde_json::Result<Vec<u8>> {
+fn row_line(
+    row: &DatasetRow,
+    sizes: &mut Sizes,
+    missing_sizes: &mut usize,
+) -> serde_json::Result<Vec<u8>> {
     let mut value = serde_json::to_value(row)?;
     if let Some(url) = owned(row) {
         let size = sizes
@@ -112,7 +117,12 @@ fn row_line(row: &DatasetRow, sizes: &mut Sizes) -> serde_json::Result<Vec<u8>> 
             .or_insert_with(|| match spend::pull_size(url) {
                 Ok((lines, _)) => Some(lines),
                 Err(error) => {
-                    tracing::warn!(%error, "pull size unavailable");
+                    *missing_sizes += 1;
+                    if *missing_sizes == 1 {
+                        diagnostic!("cm: pull size unavailable for {url}: {error}");
+                    } else {
+                        tracing::warn!(%error, "pull size unavailable");
+                    }
                     None
                 }
             });
@@ -172,6 +182,7 @@ impl Command {
         }
         let epoch = ctx.epoch()?;
         let mut pulls = Sizes::new();
+        let mut missing_sizes = 0;
         if let Some(path) = sizes {
             reuse(&path, &mut pulls)?;
         }
@@ -204,7 +215,8 @@ impl Command {
                 });
             }
             for row in &page.rows {
-                let line = row_line(row, &mut pulls).map_err(|e| io(e.into()))?;
+                let line =
+                    row_line(row, &mut pulls, &mut missing_sizes).map_err(|e| io(e.into()))?;
                 body.write_all(&line).map_err(io)?;
                 hash.update(&line);
                 header.rows += 1;
@@ -233,7 +245,6 @@ impl Command {
         file.as_file().sync_all().map_err(io)?;
         file.persist_noclobber(&out).map_err(|e| io(e.error))?;
 
-        let missing_sizes = pulls.values().filter(|size| size.is_none()).count();
         ctx.answer(&json!({
             "rows": header.rows, "as_of": header.as_of,
             "sha256": header.sha256, "missing_sizes": missing_sizes
