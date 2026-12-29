@@ -788,6 +788,7 @@ fn chart_label(chart: Option<Version>) -> String {
 /// Where the pass stopped.
 enum Step {
     First,
+    MissingRelease(Version),
     Counting {
         head: String,
         cards: usize,
@@ -852,6 +853,9 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::First => f.write_str("waiting for its first release"),
+            Self::MissingRelease(version) => {
+                write!(f, "waiting for the tags to show release {version} or newer")
+            }
             Self::Counting {
                 cards,
                 every,
@@ -1714,18 +1718,29 @@ impl Store<'_> {
             .map_err(|e| Problem::State(Box::new(e)))
     }
 
-    fn follow(&self, attempt: &Attempt, tagged: bool) -> bool {
-        // A stale listing must not replace the source we are waiting to move past.
-        if let Some(last) = &self.kept.untagged
-            && attempt.run.id <= last.run
-        {
-            return attempt.run.id == last.run && tagged;
+    fn follow(&mut self, attempt: &Attempt, tagged: bool) -> Result<bool, Problem> {
+        let retry = tagged
+            && self
+                .failed()
+                .is_some_and(|e| attempt.of(e.version, &e.source));
+        if let Some(last) = &mut self.kept.untagged {
+            // A stale listing must not replace the source we are waiting to move past.
+            if attempt.run.id <= last.run {
+                return Ok(attempt.run.id == last.run && tagged);
+            }
+            // A manual retry can supply the missing tags. Keep the requested
+            // chart and follow the newer run even across a restart between job reads.
+            if retry && last.source == attempt.source {
+                last.run = attempt.run.id;
+                self.save()?;
+                return Ok(true);
+            }
         }
         // A later source can have released the same version an empty run tried.
-        !self.kept.ended.iter().any(|e| {
+        Ok(!self.kept.ended.iter().any(|e| {
             e.version == attempt.version
                 && (e.source == attempt.source || e.ending == Ending::Released)
-        })
+        }))
     }
 
     /// Keep counting, but remember which publish can still acquire its tags.
@@ -2231,12 +2246,25 @@ impl Releaser {
             };
             // When rechecking, read runs and then tags again at this row’s turn.
             evidence = Evidence::Deferred;
+            let newest = core.keys().next_back().copied();
+            // Counting from an older tag (or the root) could dispatch a release twice.
+            if let Some(released) = store
+                .kept
+                .ended
+                .iter()
+                .filter(|e| e.ending == Ending::Released)
+                .map(|e| e.version)
+                .max()
+                && newest < Some(released)
+            {
+                self.newest = Some(released);
+                *version = Some(released);
+                return Ok(Step::MissingRelease(released));
+            }
+            self.newest = newest;
             let Some(runs) = runs else {
-                self.newest = None;
                 return Ok(Step::First);
             };
-            let newest = core.keys().next_back().copied();
-            self.newest = newest;
             let chart = match &s.chart_tag_prefix {
                 Some(prefix) => gh.tags(prefix)?,
                 None => BTreeMap::new(),
@@ -2282,7 +2310,7 @@ impl Releaser {
                     .max_by_key(|n| n.run.id),
             };
             if let Some(attempt) = attempt
-                && store.follow(attempt, core.contains_key(&attempt.version))
+                && store.follow(attempt, core.contains_key(&attempt.version))?
             {
                 *version = Some(attempt.version);
                 match progress(s, gh, store, attempt, &core, &chart)? {
@@ -2633,6 +2661,11 @@ fn reconcile(
     if shown {
         store.save()?;
     } else {
+        // A job retry already had its tags. Once it times out, the late-tag
+        // exception must not reopen it and send the same retry again.
+        if matches!(pending.write, Write::Rerun { .. }) {
+            store.kept.untagged = None;
+        }
         let failure = Failure::Unseen {
             write: pending.write,
             minutes: waited / 60,

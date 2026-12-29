@@ -1710,7 +1710,8 @@ fallback and why, or the settings' `bump`.
 - The release workflow accepts `workflow_dispatch` inputs `sha` (the source commit),
   `version`, `chart_version` only for a chart, and `publish_commit` set to `now`. Upgrade
   every workflow a row calls, including any pinned reusable workflow, before restarting
-  the loop with this version of cm.
+  the loop with this version of cm. Before rolling back, let publishes and job retries
+  finish.
 - The run's `run-name` contains the word `publish`, the version as its first `X.Y.Z`,
   and the full 40-character source SHA. For example,
   `Release ${{ inputs.version }} publish ${{ inputs.sha }}`.
@@ -1725,8 +1726,9 @@ fallback and why, or the settings' `bump`.
 A failed listed job is re-run, at most twice. Any other job that did
 not pass is named in the notice. A failed run without a tag, a missing or
 mismatched chart tag, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
-a listed job still failing ends the release as failed. If the missing tags appear later, the loop
-checks their jobs and can still mark that release ready. A new dispatch waits until `main` moves
+a listed job still failing ends the release as failed. If the missing tags appear later, even
+on a manual retry of the same version and source, the loop checks their jobs. It still requires
+the requested chart version at the core tag's commit. A new dispatch waits until `main` moves
 past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
 
 Each release makes at most one write per pass and logs a `cm run: release:` line saying
@@ -1735,7 +1737,8 @@ It records each write in `release.json` before making it. Until the forge shows 
 the loop waits on that release. A write still unconfirmed after 30 minutes fails the attempt.
 
 The loop follows the dispatch by its version and source until it ends. If a listing
-omits that run or shows an older attempt of a re-run, the pass waits. A finished or failed
+omits that run, shows an older attempt of a re-run or falls behind a release already
+recorded in `release.json`, the loop waits and checks again next pass. A finished or failed
 release is logged once and posted as one line to the webhook. `release.json` keeps the line until
 the webhook takes it, trying again each pass. With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is

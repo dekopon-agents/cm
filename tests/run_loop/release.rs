@@ -661,6 +661,18 @@ fn stale_tags_after_release(chart: bool) {
     forge.released(&sha(10));
     forge.history("", &sha(9), line(&merges(100, &SIX[..1]), &sha(10)), None);
     passes(&rig, &api, 1);
+    assert_eq!(writes(&rig).len(), 1);
+    // An empty listing must not make this look like a first release either.
+    forge.tags("v", &[]);
+    let mut root = line(&merges(100, &SIX[..1]), &sha(10));
+    root[0]["parents"]["nodes"] = json!([]);
+    forge.history("", &sha(9), root, None);
+    let log = passes(&rig, &api, 1);
+    has_line(&log, "waiting for the tags to show release 0.123.0");
+    assert_eq!(
+        word::said(&api).last().unwrap()["releases"][0]["newest"],
+        "0.123.0"
+    );
     tagged(&forge, &head, "success");
     let log = passes(&rig, &api, 2);
     assert_eq!(writes(&rig).len(), 1, "{log}");
@@ -688,12 +700,22 @@ fn manual_retry_after_failure(chart: bool) {
     let failed = format!(
         "{REPO}: the release of 0.123.0 from {head} failed: the publish run 801 ended failure"
     );
-    assert_eq!(told(&api), [failed.clone()]);
+    assert_eq!(told(&api), std::slice::from_ref(&failed));
 
     tagged(&forge, &head, "success");
+    if chart {
+        // A different chart on the right commit and the requested chart on a
+        // different commit are both insufficient, even with all jobs green.
+        forge.tags("chart-", &[("chart-1.4.2", &sha(30))]);
+        forge.tag_runs("chart-1.4.2", &[]);
+        passes(&rig, &api, 1);
+        forge.tags("chart-", &[("chart-1.4.1", &sha(31))]);
+        passes(&rig, &api, 1);
+        forge.tags("chart-", &[("chart-1.4.1", &sha(30))]);
+    }
     forge.jobs(900, &[("attest", None), ("publish-image", Some("success"))]);
     let waiting = passes(&rig, &api, 1);
-    assert_eq!(told(&api), [failed.clone()]);
+    assert_eq!(told(&api), std::slice::from_ref(&failed));
     assert_eq!(kept(&rig)["ended"].as_array().unwrap().len(), 1);
     tagged(&forge, &head, "success");
     let log = passes(&rig, &api, 3);
@@ -711,6 +733,31 @@ fn manual_retry_after_failure(chart: bool) {
     assert!(row["pending"].is_null() && row["flight"].is_null());
     assert!(stuck::told_stuck(&rig).is_empty());
     assert_eq!(writes(&rig).len(), 1);
+}
+
+#[test]
+fn a_manual_retry_does_not_repeat_an_unconfirmed_job_rerun() {
+    let (rig, forge, head, api) = one_publish(false);
+    forge.runs(&[publish_run(801, &head, Some("failure"))]);
+    passes(&rig, &api, 1);
+    tagged(&forge, &head, "success");
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("failure"), 1)]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    passes(&rig, &api, 1);
+    let made = writes(&rig);
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[1], format!("run rerun 900 -R {REPO} --failed"));
+    backdate(&rig, 31 * 60);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "the forge did not show it in 31 minutes");
+    assert_eq!(writes(&rig), made);
+    assert!(kept(&rig)["pending"].is_null());
 }
 
 #[test]
@@ -984,6 +1031,75 @@ fn upgrading_replaces_only_an_untagged_preview_and_keeps_a_sent_publish() {
             }
         }
         assert!(told(&api).iter().all(|line| !line.contains("failed")));
+    }
+}
+
+#[test]
+fn upgrading_keeps_a_pending_or_observed_job_retry_without_a_sent_publish() {
+    for pending in [true, false] {
+        let rig = Rig::new();
+        let (forge, source) = published(
+            &rig,
+            1,
+            &[
+                ("attest", Some("failure")),
+                ("publish-image", Some("success")),
+            ],
+        );
+        let mut row = json!({"repository":REPO,"ended":[],"flight":{
+            "version":"0.123.0","source":source,"chart":null,"sent":null
+        }});
+        if pending {
+            row["pending"] = json!({
+                "write":{"rerun":{"run":900,"attempt":1}},
+                "version":"0.123.0","source":source,"at":rig.now
+            });
+        } else {
+            row["flight"]["attempts"] = json!({"900":2});
+        }
+        let dir = rig.path("state/cm/demo");
+        create(&dir);
+        fs::write(
+            dir.join("release.json"),
+            json!({"releases":{"dekopon":row}}).to_string(),
+        )
+        .unwrap();
+        let api = serve(&rig, vec![]);
+        if pending {
+            has_line(
+                &passes(&rig, &api, 1),
+                "made the re-run of run 900 after attempt 1",
+            );
+            forge.answer(
+                &format!("repos/{REPO}/actions/runs/900"),
+                run(900, "Build", None, 2),
+            );
+        }
+        for _ in 0..2 {
+            has_line(
+                &passes(&rig, &api, 1),
+                "list run 900 at attempt 1, and its own read showed attempt 2",
+            );
+        }
+        assert!(told(&api).is_empty());
+        forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 2)]);
+        forge.jobs(
+            900,
+            &[
+                ("attest", Some("success")),
+                ("publish-image", Some("success")),
+            ],
+        );
+        passes(&rig, &api, 2);
+        assert_eq!(
+            told(&api),
+            [format!(
+                "{REPO}: released v0.123.0 and chart-1.4.1 from {source}"
+            )]
+        );
+        assert!(writes(&rig).is_empty());
+        let row = kept(&rig);
+        assert!(row["pending"].is_null() && row["flight"].is_null());
     }
 }
 
