@@ -1474,6 +1474,54 @@ fn an_earlier_merge_needs_the_pins_on_main_even_after_the_turn() {
 }
 
 #[test]
+fn a_merge_that_rebuilds_the_branch_checks_the_pull_requests_merge_after_restart() {
+    let rig = Rig::new();
+    let (forge, opened, merge) = ready(&rig);
+    opened
+        .after()
+        .deploy_runs(&[deploy_run(502, "merge", &sha(41), None)]);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    passes(&rig, &api, 3);
+    assert_eq!(
+        deploy_writes(&rig).last(),
+        Some(&dispatch("merge", &sha(41)))
+    );
+
+    forge.pull(&sha(44), Some(&merge));
+    forge.deploy_runs(&[deploy_run(502, "merge", &sha(41), Some("success"))]);
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        &format!("deployed v0.123.0 (chart 1.4.1, {}) at {merge}", new()),
+    );
+    assert_eq!(checks(&api), 1);
+}
+
+#[test]
+fn an_older_merge_at_the_dispatched_head_cannot_count_for_an_unmerged_pull() {
+    for state in ["open", "closed"] {
+        let rig = Rig::new();
+        let (_, opened, merge) = ready(&rig);
+        opened.after().answer(
+            &format!("repos/{DEPLOY}/pulls?head=example-org:{BRANCH}&state=all&per_page=10"),
+            json!([
+                {"number": 7, "state": state, "merged_at": null,
+                 "merge_commit_sha": sha(43), "head": {"sha": sha(41)}},
+                {"number": 6, "state": "closed", "merged_at": rfc3339(unix_now()),
+                 "merge_commit_sha": merge, "head": {"sha": sha(41)}}
+            ]),
+        );
+        let (api, _) = serve_deploy(&rig, live(&merge));
+        let log = passes(&rig, &api, 4);
+        has(
+            &log,
+            &format!("the merge run succeeded and no pull request from {BRANCH} is merged"),
+        );
+        assert_eq!(checks(&api), 0);
+    }
+}
+
+#[test]
 fn a_finished_open_and_a_running_merge_for_the_branch_follow_the_merge() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);
@@ -2504,6 +2552,11 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     let rig = Rig::new();
     let (api, scene, merge) = failing_step_3(&rig);
     let back = rollback(&rig, &merge);
+    // The rollback's merge run rebuilds pull request 8 after dispatch.
+    Forge(rig.path("home/gh"))
+        .after()
+        .after()
+        .pull_on(BACK, 8, &sha(47), Some(&back), unix_now());
     let log = passes(&rig, &api, 3);
     has(
         &log,
