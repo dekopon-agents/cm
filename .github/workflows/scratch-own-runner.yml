@@ -1,0 +1,30 @@
+name: Scratch test of our own runner
+# A throwaway test on a scratch branch. It never lands on main.
+on:
+  push:
+    branches: [scratch-own-runner-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ci-box
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The seal, from inside a job
+        run: |
+          test "$(id -un)" = ci-box
+          ! sudo -n true
+          test -z "$(ls -A /Users)"
+          ! curl -s -m 5 http://169.254.169.254/
+          touch "$HOME/left-behind" /tmp/left-behind
+          setsid sleep 3000 > /dev/null 2>&1 &
+      - name: Rust
+        run: |
+          curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - run: cargo test --locked --bin cm
