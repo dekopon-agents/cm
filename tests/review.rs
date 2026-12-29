@@ -94,6 +94,7 @@ case "$*" in "auth status"|"login status") exit 2 ;; esac
 test "$(git rev-parse HEAD)" = "$HEAD"
 test ! -e later
 test ! -e .cm/claim.json
+printf %s "$TMPDIR" > "$HOME/temp"
 test -s .cm/result.schema.json
 pwd >> "$HOME/dirs"
 echo "$*" > "$HOME/args"
@@ -300,6 +301,8 @@ fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
     let range = r.success("range", &["--range", "main~3..main~1"]);
     assert_eq!(range["range"], format!("{}..{}", r.base, r.head));
     assert_eq!(range["verdict"], "ACCEPT");
+    let tmp = r.read("temp");
+    assert!(!tmp.is_empty() && !std::path::Path::new(&tmp).try_exists().unwrap());
     assert_eq!(range["spend"]["lane"], "review-gpt");
     assert_eq!(range["spend"]["harness"], "codex-exec");
     assert_eq!(range["spend"]["usage"]["cached_input_tokens"], 4);

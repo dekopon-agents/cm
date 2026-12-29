@@ -1372,6 +1372,14 @@ claim, and says so in its own log. That applies to adjudication too. `cm` finds 
 `CM_HARNESS_RUN` in their environment, and while the harness runs by their parents and process groups.
 A service an agent is meant to leave behind has to be started by something else, such as `launchctl`.
 
+For each harness run with a launch, including retries, reviews and adjudication, `cm` sets
+`TMPDIR` to a new private folder inside its own temporary folder. Keep nothing there that you
+want to save. Once the harness and its leftover processes have ended, `cm` removes the folder
+and everything in it. If a shared daemon from that run is still using it, `cm` leaves the
+empty folder in place. If the worker was killed, the loop checks on its next pass. It can
+clean up only if it still knows the launch, uses the same temporary folder and can lock the
+local launch log.
+
 A builder with a finished result reads `main` and the pull request before it pushes a branch. If
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
 the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
