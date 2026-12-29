@@ -378,6 +378,7 @@ fn a_person_merging_while_an_update_is_queued_goes_on_to_the_live_check() {
     let merged = rig.path("merged");
     fs::rename(forge.0.join("after"), &merged).unwrap();
     forge.main_at(&sha(43));
+    forge.compare(&sha(43), &sha(41), "behind");
     let update = |ended| deploy_run(503, "update", &sha(41), ended);
     forge.after().deploy_runs(&[update(None)]);
     let log = passes(&rig, &api, 2);

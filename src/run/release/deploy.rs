@@ -1,7 +1,7 @@
 //! The deploy of the loop's newest release, once it is ready: no one approves it, and there is
 //! no window. The deploy repository's own workflow makes every write there: `open` a pull
-//! request pinning the release, `update` it when `main` moved, and `merge` it at its head once
-//! its render check passed. cm only dispatches it and reads the forge back.
+//! request pinning the release, `update` it when it lacks current `main`, and `merge` it at its
+//! head once its render check passed. cm only dispatches it and reads the forge back.
 //!
 //! The live check has [`DEADLINE`] from the pull request's merge, counting only the time the
 //! loop spent looking: not while it was stopped, nor while Argo CD or the forge gave no answer
@@ -67,10 +67,11 @@ use super::condition::{self, After, Condition, Kind, Read, headers, key, secret}
 use super::turn::{self, Heard};
 use super::{
     Answer, Failed, Gh, GitRef, Interrupt, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread,
-    Version, now, post, stuck,
+    Version, forge, now, post, stuck,
 };
 use crate::compat;
 use crate::error::Error;
+use crate::git::Oid;
 use crate::id::Id;
 
 mod config;
@@ -728,14 +729,15 @@ impl Back {
 #[serde(rename_all = "snake_case")]
 enum Stage {
     /// A dispatch of `action` with `head` as `expected_head`, recorded at `at` before it is
-    /// made, on a branch made from `main` at `base`.
+    /// made. `base` is the tip of `main` seen for the last open or update.
     Run {
         action: Action,
         head: String,
         base: String,
         at: u64,
     },
-    /// The pull request, its branch made from `main` at `base`, waits for its render check.
+    /// The pull request waits for its render check. Its branch may include a newer
+    /// `main` than the `base` seen at dispatch.
     Pull {
         base: String,
         since: u64,
@@ -1640,6 +1642,12 @@ impl Gh<'_> {
         Ok(self.api::<GitRef>(&path)?.object.sha)
     }
 
+    fn contains_main(&self, head: &str, main: &str) -> Result<bool, Failed> {
+        let head = Oid::parse(head).map_err(Failed::Other)?;
+        let main = Oid::parse(main).map_err(Failed::Other)?;
+        forge::holds(self.dir, self.repo, head.as_str(), &main)
+    }
+
     /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
     /// no such file there.
     fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
@@ -2477,18 +2485,21 @@ impl Deployer {
                                 .map(Some);
                             }
                         }
-                        return dispatch(
-                            release,
-                            s,
-                            &gh,
-                            store,
-                            flight,
-                            Action::Update,
-                            head,
-                            main,
-                        )
-                        .await
-                        .map(Some);
+                        // Open or update may have picked up the newer main while queued.
+                        if !gh.contains_main(&head, &main)? {
+                            return dispatch(
+                                release,
+                                s,
+                                &gh,
+                                store,
+                                flight,
+                                Action::Update,
+                                head,
+                                main,
+                            )
+                            .await
+                            .map(Some);
+                        }
                     }
                     let render = gh.check_run(&head, &s.render_check)?;
                     match render.as_ref().and_then(|r| {

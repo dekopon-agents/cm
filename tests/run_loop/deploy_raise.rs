@@ -360,14 +360,7 @@ fn an_open_raise_is_not_merged_by_a_loop_that_went_back_to_an_older_client() {
     let rig = Rig::new();
     let (forge, api, _) = deployed(&rig);
     ran(&rig, &[("0.32.0", 7 * HOUR)]);
-    Forge(forge.0.join("after")).answer(
-        &format!(
-            "repos/{DEPLOY}/commits/{}/check-runs?check_name=render&per_page=100",
-            head()
-        ),
-        json!({"total_count": 1, "check_runs": [{"id": 70, "name": "render",
-            "status": "in_progress", "conclusion": null}]}),
-    );
+    Forge(forge.0.join("after")).render_run(&head(), "in_progress", None);
     passes_as(&rig, &api, 3, "0.32.0");
     let mut writes = vec![raise("open", "0.31.0", &before(), false)];
     assert_eq!(deploy_writes(&rig), writes);
@@ -376,6 +369,7 @@ fn an_open_raise_is_not_merged_by_a_loop_that_went_back_to_an_older_client() {
     // by a newer one until its six hours are over again.
     let moved = sha(57);
     forge.pins_at(&moved, &pinned(false, "0.29.0"));
+    forge.compare(&moved, &head(), "diverged");
     forge.render(&head(), "success");
     for main in [before(), moved] {
         forge.main_at(&main);

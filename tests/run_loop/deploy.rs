@@ -382,6 +382,12 @@ impl Forge {
         );
     }
 
+    /// What gh prints for the comparison's `--jq .status`.
+    fn compare(&self, main: &str, head: &str, status: &str) {
+        let path = format!("repos/{DEPLOY}/compare/{main}...{head}");
+        fs::write(self.file(&path, "json"), status).unwrap();
+    }
+
     fn deploy_runs(&self, runs: &[Value]) {
         self.answer(
             &deploy_runs_path(),
@@ -455,10 +461,14 @@ impl Forge {
     }
 
     fn render(&self, head: &str, conclusion: &str) {
+        self.render_run(head, "completed", Some(conclusion));
+    }
+
+    fn render_run(&self, head: &str, status: &str, conclusion: Option<&str>) {
         self.answer(
             &format!("repos/{DEPLOY}/commits/{head}/check-runs?check_name=render&per_page=100"),
             json!({"total_count": 1, "check_runs": [{"id": 70, "name": "render",
-                "status": "completed", "conclusion": conclusion}]}),
+                "status": status, "conclusion": conclusion}]}),
         );
     }
 
@@ -735,6 +745,11 @@ fn a_ready_release_is_opened_merged_checked_live_and_deployed() {
     let (_, _, merge) = ready(&rig);
     let (api, _) = serve_deploy(&rig, live(&merge));
     let log = passes(&rig, &api, 5);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(
+        !calls.contains(&format!("repos/{DEPLOY}/compare/")),
+        "{calls}"
+    );
     assert_eq!(
         deploy_writes(&rig),
         vec![dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
@@ -1084,11 +1099,73 @@ fn a_deployed_app_at_a_changed_pin_waits_even_if_main_has_restored_it() {
     );
 }
 
+#[test]
+fn an_open_that_picked_up_newer_main_merges_without_an_update() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    opened.main_at(&sha(43));
+    opened.compare(&sha(43), &sha(41), "ahead");
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 5);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 1);
+}
+
+#[test]
+fn an_open_that_picked_up_newer_main_still_needs_a_green_render() {
+    let rig = Rig::new();
+    let (forge, opened, merge) = ready(&rig);
+    let head = sha(41);
+    opened.main_at(&sha(43));
+    opened.compare(&sha(43), &head, "ahead");
+    opened.render_run(&head, "in_progress", None);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("waiting for the render check on {head}"));
+    assert_eq!(deploy_writes(&rig), [dispatch("open", &sha(40))]);
+
+    forge.render(&head, "failure");
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("the render check on {head} ended failure"));
+    assert_eq!(deploy_writes(&rig), [dispatch("open", &sha(40))]);
+}
+
+#[test]
+fn an_unreadable_comparison_leaves_the_green_pull_open() {
+    let rig = Rig::new();
+    let (forge, opened, merge) = ready(&rig);
+    let (main, head) = (sha(43), sha(41));
+    opened.main_at(&main);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 2);
+    let line = has(&log, &format!("compare/{main}...{head}"));
+    assert!(line.contains("HTTP 404"), "{line}");
+    assert_eq!(deploy_writes(&rig), [dispatch("open", &sha(40))]);
+
+    forge.compare(&main, &head, "unknown");
+    let log = passes(&rig, &api, 1);
+    has(&log, "unexpected status \"unknown\"");
+    assert_eq!(deploy_writes(&rig), [dispatch("open", &sha(40))]);
+
+    forge.compare(&main, &head, "ahead");
+    let log = passes(&rig, &api, 4);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch("open", &sha(40)), dispatch("merge", &head)]
+    );
+}
+
 /// Main moves once the pull request of `ready` is open, so an update comes before the merge.
 /// Returns the head the update leaves.
 fn main_moves(rig: &Rig, opened: &Forge, merge: &str) -> String {
     let (moved, rebased) = (sha(43), sha(44));
     opened.main_at(&moved);
+    opened.compare(&moved, &sha(41), "diverged");
     // The merge comes after an update now.
     fs::rename(opened.0.join("after"), rig.path("merged")).unwrap();
     let updated = opened.after();
@@ -1124,6 +1201,30 @@ fn main_moving_between_open_and_merge_updates_once_then_merges_the_new_head() {
         ]
     );
     has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn an_update_that_picked_up_newer_main_waits_for_the_new_heads_render() {
+    let rig = Rig::new();
+    let (forge, opened, merge) = ready(&rig);
+    let head = main_moves(&rig, &opened, &merge);
+    let updated = Forge(opened.0.join("after"));
+    updated.main_at(&sha(45));
+    updated.compare(&sha(45), &head, "ahead");
+    // The old head is still green.
+    updated.render_run(&head, "in_progress", None);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 3);
+    has(&log, &format!("waiting for the render check on {head}"));
+    let mut writes = vec![dispatch("open", &sha(40)), dispatch("update", &sha(41))];
+    assert_eq!(deploy_writes(&rig), writes);
+
+    forge.render(&head, "success");
+    let log = passes(&rig, &api, 4);
+    writes.push(dispatch("merge", &head));
+    assert_eq!(deploy_writes(&rig), writes);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 1);
 }
 
 #[test]
@@ -3104,6 +3205,7 @@ fn two_providers_in_one_file_merge_in_turn_and_keep_both_lines() {
 
     fs::rename(rig.path("merged"), forge.0.join("after")).unwrap();
     advance(&forge);
+    forge.compare(&first, &head, "diverged");
     let done = |id, action, at| deploy_run_on(branch, id, action, at, Some("success"));
     let update = forge.after();
     update.deploy_runs(&[done(504, "update", &head)]);
