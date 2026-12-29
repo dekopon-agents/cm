@@ -110,37 +110,47 @@ impl Card {
     }
 
     fn pull(&mut self, url: &str) -> Result<(), Error> {
-        #[derive(Deserialize, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Pull {
-            additions: u64,
-            deletions: u64,
-            merged_at: Option<String>,
-        }
-        let text = worktree::gh(
-            Path::new("."),
-            Class::Local,
-            &["pr", "view", url, "--json", "additions,deletions,mergedAt"],
-        )?;
-        let invalid = |why| Error::Tool {
-            command: format!("gh pr view {url}"),
-            why,
-        };
-        let pull: Pull = strict::subset(text.as_bytes()).map_err(|e| invalid(e.to_string()))?;
-        self.numbers.lines_changed = Some(
-            pull.additions
-                .checked_add(pull.deletions)
-                .ok_or_else(|| invalid("line count overflow".into()))?,
-        );
-        if let (Some(first), Some(merged)) = (self.first, pull.merged_at) {
+        let (lines, merged_at) = pull_size(url)?;
+        self.numbers.lines_changed = Some(lines);
+        if let (Some(first), Some(merged)) = (self.first, merged_at) {
             let end = OffsetDateTime::parse(&merged, &Rfc3339)
-                .map_err(|e| invalid(format!("mergedAt: {e}")))?
+                .map_err(|e| invalid_pull(url, format!("mergedAt: {e}")))?
                 .unix_timestamp();
-            let end = u64::try_from(end).map_err(|e| invalid(format!("mergedAt: {e}")))?;
+            let end =
+                u64::try_from(end).map_err(|e| invalid_pull(url, format!("mergedAt: {e}")))?;
             self.numbers.elapsed_minutes = end.checked_sub(first).map(minutes);
         }
         Ok(())
     }
+}
+
+fn invalid_pull(url: &str, why: String) -> Error {
+    Error::Tool {
+        command: format!("gh pr view {url}"),
+        why,
+    }
+}
+
+pub(crate) fn pull_size(url: &str) -> Result<(u64, Option<String>), Error> {
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pull {
+        additions: u64,
+        deletions: u64,
+        merged_at: Option<String>,
+    }
+    let text = worktree::gh(
+        Path::new("."),
+        Class::Local,
+        &["pr", "view", url, "--json", "additions,deletions,mergedAt"],
+    )?;
+    let pull: Pull =
+        strict::subset(text.as_bytes()).map_err(|e| invalid_pull(url, e.to_string()))?;
+    let lines = pull
+        .additions
+        .checked_add(pull.deletions)
+        .ok_or_else(|| invalid_pull(url, "line count overflow".into()))?;
+    Ok((lines, pull.merged_at))
 }
 
 fn minutes(seconds: u64) -> f64 {

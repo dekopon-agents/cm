@@ -1893,6 +1893,155 @@
         ],
         "type": "string"
       },
+      "DatasetEnd": {
+        "enum": [
+          "shipped",
+          "replaced",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "DatasetGate": {
+        "enum": [
+          "create",
+          "preflight",
+          "round"
+        ],
+        "type": "string"
+      },
+      "DatasetOutcome": {
+        "additionalProperties": false,
+        "description": "Built means submitted. A recorded merge or forced ship of the work\nor its ship gate counts as landed. Ordinary direct submissions can\nship without a merge and have landed false.\nrounds counts completed reviews by submission. round1_refused is known\nonly for finished builds with a completed review of submission one.\nowns_pull requires exclusive use of the latest URL across all submissions.\nToken totals include reported event usage. meter_complete requires usage\non the matching close of every build and review claim.",
+        "properties": {
+          "built": {
+            "type": "boolean"
+          },
+          "cached_input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "end": {
+            "$ref": "#/components/schemas/DatasetEnd"
+          },
+          "end_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "end_seq": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "finished": {
+            "type": "boolean"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "landed": {
+            "type": "boolean"
+          },
+          "merge": {
+            "type": "string"
+          },
+          "meter_complete": {
+            "type": "boolean"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "owns_pull": {
+            "type": "boolean"
+          },
+          "pull": {
+            "type": "string"
+          },
+          "round1_refused": {
+            "type": "boolean"
+          },
+          "rounds": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "built",
+          "finished",
+          "forced",
+          "owns_pull",
+          "input_tokens",
+          "cached_input_tokens",
+          "output_tokens"
+        ],
+        "title": "DatasetOutcome",
+        "type": "object"
+      },
+      "DatasetRow": {
+        "additionalProperties": false,
+        "description": "The registration file and facts through this gate. The row's line and\nzero-based version follow explicit predecessors. The feature version counts\nregistrations from one by name without a final -N in this epoch.\nline_refusals counts every earlier member's preflight and review fixes\nthrough this gate. Only capped builds since a restart count toward stopping.\nRound numbers are submission numbers, with gaps for submissions without reviews.\nEvery gate of a version shares its outcome through as_of. cost_usd sums\nrecorded run prices for this exact card in the epoch at read time,\nexcluding separate gate and bug cards. It is omitted without a\nrecorded price and can change at fixed as_of.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "features": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "object"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "gate": {
+            "$ref": "#/components/schemas/DatasetGate"
+          },
+          "line": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/DatasetOutcome"
+          },
+          "seq": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "version": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "card",
+          "line",
+          "version",
+          "gate",
+          "number",
+          "seq",
+          "at",
+          "file",
+          "features",
+          "outcome"
+        ],
+        "title": "DatasetRow",
+        "type": "object"
+      },
       "Demand": {
         "additionalProperties": false,
         "properties": {
@@ -3821,6 +3970,52 @@
           "findings"
         ],
         "title": "GateCause",
+        "type": "object"
+      },
+      "GatePage": {
+        "additionalProperties": false,
+        "description": "Gate features for training. Schema and feature version start at 1.\nThe fixed names are followed by category prefixes ending in `:`.\nPresent categories have value 1. Unknown readings are omitted.\nSend `next` as `after` with this page's `lineage` and `as_of`.",
+        "properties": {
+          "as_of": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "feature_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "feature_version": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "next": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/DatasetRow"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema",
+          "lineage",
+          "as_of",
+          "feature_version",
+          "feature_names",
+          "rows"
+        ],
+        "title": "GatePage",
         "type": "object"
       },
       "GateRow": {
@@ -10522,7 +10717,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.8.0"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -13007,6 +13202,80 @@
         "summary": "Close the epoch once every card in it has shipped or been cancelled. It files no\ncard. Closed again, it answers with the time it closed.",
         "tags": [
           "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/dataset/gates": {
+      "get": {
+        "operationId": "list_dataset_gates",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "lineage",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatePage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Up to 200 retained work gates in seq order, create before its checked preflight.\nUse the latest store sequence or supply an inclusive `as_of`. A prune removes\nthe gates. Continue with `after` from `next` and the original `lineage` and\n`as_of`. A malformed or unknown cursor, missing or inconsistent parameters\nor a future cutoff returns 400 bad_request. A changed lineage returns\n409 history_unavailable. Start a new export in either case.",
+        "tags": [
+          "Read"
         ]
       }
     },

@@ -28,6 +28,7 @@ mod clobber;
 mod compat;
 mod config;
 mod connector;
+mod dataset;
 mod error;
 mod floor;
 mod git;
@@ -471,6 +472,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
+    /// Export training rows for one epoch (read token).
+    #[command(subcommand, after_help = dataset::HELP)]
+    Dataset(dataset::Command),
     /// The epoch's events after a lineage and sequence number (read token).
     Events {
         #[arg(long)]
@@ -1339,6 +1343,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             )
             .await
         }
+        Command::Dataset(command) => command.run(&ctx).await,
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
