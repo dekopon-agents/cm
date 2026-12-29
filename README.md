@@ -1489,6 +1489,48 @@ log, where Codex printed each as an item with the status `declined` and Claude i
 cm run: lane build, card card-1: its harness refused 2 commands, printed in /srv/loop/logs/build/launch-1.log. permissions.toml is the place to allow them
 ```
 
+#### Keeping instruction files current
+
+Set `machine = "desk"` at the top of the local `settings.toml`. In the cards repository,
+commit the texts and `instructions.toml` beside `permissions.toml`, one folder above the
+lane table's folder. For a lane table at the repository root, put the table there too.
+
+```toml
+[[files]]
+source = "guides/agent.md"
+destination = "~/.codex/AGENTS.md"
+machines = ["desk", "worker"]
+
+[[files]]
+source = "guides/chat.md"
+destination = "/srv/logins/blue/CLAUDE.md"
+machines = ["desk"]
+```
+
+Sources start at the repository root. Give each destination once per machine, as an
+absolute path or under `~/` in the home of the process running cm. Use a row for each
+login folder that needs a copy. The same source can serve several destinations.
+
+Each loop pass, including a motorcade's, fetches the table and texts from the same
+commit on `origin/main` before starting agents. `cm operator run` does this before
+each new or resumed chat. Set `lanes` in the service user's cm `config.toml` to the
+lane table in the cards checkout. With no machine selected or no table on main,
+automatic updates do nothing. If the read fails, cm logs why and starts with the
+files already there. This leaves each harness's choice of which files to read unchanged.
+
+On a machine without a loop, run `cm instructions`. It uses `lanes` and `settings`
+from cm's config, with the same defaults and overrides as `cm work`. Run
+`cm instructions --check` to fetch and compare without installing anything. It names
+each missing or different file and exits 1 if any differ. A clean check is silent.
+Both commands exit 1 if files still need attention. Installing files can fetch the
+rest of a shallow checkout's history. Checking leaves its depth alone.
+
+cm makes missing folders and files. It replaces an existing file only if its exact
+bytes occurred in the history of the fetched main, even at another path. A change
+of line endings alone counts as an edit. cm leaves unrecognized contents in place
+and names the file once in the log and on every check. Commit the edit to the source
+on main or move the local file aside, then run `cm instructions` again.
+
 ### Releases every N cards
 
 Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and

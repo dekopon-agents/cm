@@ -146,6 +146,14 @@ enum Command {
         after_help = "Example: cm operator start desk --profile blue"
     )]
     Operator(run::operator::Command),
+    /// Update this machine's instruction files from the cards repository (Git fetch, no API).
+    ///
+    /// Create missing files. Replace only copies whose exact bytes were on main.
+    /// Move local edits aside or commit them to main before running again.
+    #[command(
+        after_help = "Example: cm instructions --check --lanes epochs/demo.toml --settings settings.toml"
+    )]
+    Instructions(run::instructions::Args),
     /// Print the accepted preamble for a subagent (read).
     ///
     /// Each call makes one read-only preview. By default the output is the bare text.
@@ -1170,6 +1178,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::Auth(command) => auth::run(&ctx, command).await,
         Command::ChatCases { file } => return chat_cases::run(&ctx, &file),
+        Command::Instructions(args) => return args.run(&ctx),
         Command::Operator(command) => run::operator::run(&ctx, command).await,
         Command::Subagent { claude } => plan::subagent(&ctx, claude).await,
         Command::Quota(command) => quota::run(&ctx, command).await,

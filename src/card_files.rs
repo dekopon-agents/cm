@@ -12,6 +12,8 @@ use crate::run;
 
 pub(crate) struct CardFiles {
     pub(crate) root: PathBuf,
+    /// The lane table's path from the checkout root.
+    pub(crate) lanes: String,
     /// What a clone of the repository is made from.
     pub(crate) origin: String,
 }
@@ -20,7 +22,7 @@ impl CardFiles {
     /// The checkout the lane table `lanes` is in, which needs an origin.
     pub(crate) fn beside(lanes: &Path) -> Result<Self, Error> {
         let found = || {
-            let (root, _) = git::locate(lanes)?;
+            let (root, path) = git::locate(lanes)?;
             let origin = git::origin(&root)?;
             let refused = |why| Err(Error::Input(format!("{}: {why}", root.display())));
             match &origin {
@@ -34,6 +36,7 @@ impl CardFiles {
                 Some(url) => Ok(Self {
                     origin: url.clone(),
                     root,
+                    lanes: path,
                 }),
             }
         };

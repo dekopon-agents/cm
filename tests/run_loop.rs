@@ -23,6 +23,8 @@ mod exports;
 mod gauges;
 #[path = "run_loop/idle.rs"]
 mod idle;
+#[path = "run_loop/instructions.rs"]
+mod instructions;
 #[path = "run_loop/lanes.rs"]
 mod lanes;
 #[path = "run_loop/logging.rs"]
