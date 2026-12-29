@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::{Interrupt, Pass, SHIP, adjudicate, history};
 use crate::api::types::{Events, StateView};
 use crate::error::Error;
-use crate::git;
+use crate::git::{self, CleanError};
 use crate::id::{Id, same};
 use crate::worktree::{self, ClaimFile};
 
@@ -35,6 +35,8 @@ fn a_sweep_defaults_to_thirty_seconds() {
 }
 
 enum Stage {
+    /// One more scratch pass for the whole checkout, including all its children.
+    RetryScratch,
     WaitingForCard,
     /// Deleted, or kept and reported. Either way it is left alone until the loop starts again.
     Finished,
@@ -136,7 +138,7 @@ impl Sweep<'_> {
             Some(Stage::Finished) => true,
             Some(Stage::WaitingForCard) => self.step == Step::Scratch,
             // Scratch comes first: a clone it could not clear is not deleted either.
-            None => self.step == Step::Delete,
+            None | Some(Stage::RetryScratch) => self.step == Step::Delete,
         };
         done || self.progress.visited.contains(&(self.step, dir.to_owned()))
     }
@@ -179,17 +181,30 @@ impl Sweep<'_> {
         }
         self.progress.visited.insert((self.step, dir.to_owned()));
         if let Err(error) = self.clear(dir, card, owner).await {
-            // Trying again would log the same failure on every pass. A failed `Delete` may only
-            // have missed the card, and settles its own stage once it has read it.
+            let stages = &mut self.progress.stages;
+            let error = match error {
+                CleanError::Interrupted(error) if !stages.contains_key(dir) => {
+                    // Stay visited until the other clones have had their turn.
+                    stages.insert(dir.to_owned(), Stage::RetryScratch);
+                    tracing::info!(
+                        card,
+                        "cm run: will retry cleaning {}: {error}",
+                        dir.display()
+                    );
+                    return;
+                }
+                CleanError::Interrupted(error) | CleanError::Other(error) => error,
+            };
+            // A failed `Delete` may only have missed the card, and settles its
+            // own stage once it has read it.
             if self.step == Step::Scratch {
-                let stages = &mut self.progress.stages;
                 stages.insert(dir.to_owned(), Stage::Finished);
             }
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
         }
     }
 
-    async fn clear(&mut self, dir: &Path, card: &str, owner: Owner<'_>) -> Result<(), Error> {
+    async fn clear(&mut self, dir: &Path, card: &str, owner: Owner<'_>) -> Result<(), CleanError> {
         if !is_dir(dir)? || !is_dir(&dir.join(".git"))? {
             return Ok(());
         }
@@ -286,7 +301,7 @@ impl Sweep<'_> {
             return Ok(());
         }
         if checkouts(dir)? != paths {
-            return Err(Error::Input("nested checkouts changed".into()));
+            return Err(Error::Input("nested checkouts changed".into()).into());
         }
         for (path, lock) in &locks {
             let current = path.symlink_metadata().map_err(|e| Error::io(path, e))?;

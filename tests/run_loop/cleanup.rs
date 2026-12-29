@@ -642,6 +642,135 @@ fn finished_pair(rig: &Rig, service: &mut Api) -> [PathBuf; 2] {
     [claim_clone(rig, service, "build", "done"), session]
 }
 
+#[cfg(debug_assertions)]
+fn short_cleans(rig: &Rig, api: &StandIn, script: &str) -> Command {
+    let mut command = rig.git_wrapper(api, script);
+    command
+        .env("CM_TEST_SHORT_CLEAN", "1")
+        .env("CM_TEST_GRACE_MS", "10")
+        .env("CM_TEST_EVERY_MS", "200");
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_clean_waits_for_neighbours_and_the_launch_lock() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let [worker, neighbour] = finished_pair(&rig, &mut service);
+    let remainder = worker.join("cache/rest");
+    fs::write(&remainder, "scratch").unwrap();
+    let api = serve(service);
+    let mut command = short_cleans(
+        &rig,
+        &api,
+        r#"
+case " $* " in
+    *" clean -dfqX "*)
+        if [ -f "$2/cache/rest" ] && [ -f "$2/cache/output" ]; then
+            rm "$2/cache/output" || exit 1
+            exec sleep 15
+        fi ;;
+esac
+"#,
+    );
+    // The timeout takes the first sweep. The second must reach the session first.
+    command.env("CM_TEST_SWEEP_SECONDS", "1");
+    let resume = api.hold(2, |req| req.path == "/health");
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 2);
+    assert!(!worker.join("cache/output").exists());
+    assert!(!neighbour.join("cache/output").exists());
+    assert!(remainder.is_file());
+    let lock = fs::File::open(rig.path("logs/build/done.log")).unwrap();
+    lock.try_lock().unwrap();
+    resume.send(()).unwrap();
+    calls(&api, "/health", 3);
+    assert!(remainder.is_file());
+
+    // The retry must rediscover both the claim and records made since the timeout.
+    let claim = worker.join(".cm/claim.json");
+    let saved = worker.join(".cm/saved");
+    fs::rename(&claim, &saved).unwrap();
+    drop(lock);
+    calls(&api, "/health", 5);
+    assert!(remainder.is_file());
+    leave_result(&worker.join("cache/nested"));
+    fs::write(worker.join("source"), "edit").unwrap();
+    fs::rename(saved, claim).unwrap();
+    calls(&api, "/health", 7);
+    let stderr = text(&runner.stop()).1;
+    assert!(!remainder.exists(), "{stderr}");
+    assert_eq!(fs::read_to_string(worker.join("source")).unwrap(), "edit");
+    assert_eq!(
+        fs::read_to_string(worker.join("cache/nested/.cm/result.json")).unwrap(),
+        "unsent"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("trees.noindex/build/done") && line.contains("timed out")),
+        "{stderr}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_clean_retries_once_per_outer_checkout() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let [worker, session] = finished_pair(&rig, &mut service);
+    let stuck = claim_clone(&rig, &mut service, "build", "stuck");
+    let failed = claim_clone(&rig, &mut service, "build", "failed");
+    for child in ["one", "two"] {
+        clone_at(&rig, &worker.join(".cm").join(child));
+    }
+    clone_at(&rig, &session.join(".cm/inner"));
+    let api = serve(service);
+    let command = short_cleans(
+        &rig,
+        &api,
+        r#"
+case " $* " in
+    *" clean -dfqX "*)
+        echo "${2##*/}" >> "$HOME/cleans"
+        case "$2" in
+            */failed) echo 'timed out after 1s (Local)' >&2; exit 1 ;;
+            */stuck) exec sleep 15 ;;
+            */one|*/two|*/inner)
+                # Each child times out on its first clean, in either traversal order.
+                if [ -f "$2/cache/output" ]; then
+                    rm "$2/cache/output" || exit 1
+                    exec sleep 15
+                fi ;;
+        esac ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 4);
+    let stderr = text(&runner.stop()).1;
+    let cleans = fs::read_to_string(rig.path("home/cleans")).unwrap();
+    let attempts = |name| cleans.lines().filter(|line| *line == name).count();
+    assert_eq!(attempts("failed"), 1, "{cleans}: {stderr}");
+    assert_eq!(attempts("stuck"), 2, "{cleans}: {stderr}");
+    assert_eq!(attempts("done"), 2, "{cleans}: {stderr}");
+    for name in ["failed", "stuck", "done"] {
+        let kept = format!("keeping trees.noindex/build/{name}:");
+        let mut reports = stderr.lines().filter(|line| line.contains(&kept));
+        assert!(reports.next().unwrap().contains("timed out"), "{stderr}");
+        assert!(reports.next().is_none(), "{stderr}");
+    }
+    for child in ["one", "two"] {
+        assert!(!worker.join(".cm").join(child).join("cache/output").exists());
+    }
+    for tree in [failed, stuck, worker] {
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
+    assert_eq!(attempts("inner"), 2, "{cleans}: {stderr}");
+    assert!(!session.join(".git").exists(), "{stderr}");
+}
+
 #[test]
 fn nested_run_records_survive_cleanup_of_an_ignored_parent() {
     let rig = scene();

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
 use crate::error::Error;
-use crate::spawn::{Class, Mode, Spec};
+use crate::spawn::{Class, Failure, Mode, Spec};
 
 /// A full object id, 40 or 64 lowercase hex digits. Only parsing makes one, so no commit
 /// cm hands to Git can be read as an option, a range or a name.
@@ -599,6 +599,29 @@ pub(crate) fn files_below(
         .collect())
 }
 
+pub(crate) enum CleanError {
+    /// The final clean ran out of time and its process group was stopped.
+    Interrupted(Error),
+    Other(Error),
+}
+
+impl From<Error> for CleanError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<Failure> for CleanError {
+    fn from(error: Failure) -> Self {
+        match &error {
+            Failure::TimedOut { cleanup, .. } if cleanup.is_empty() => {
+                Self::Interrupted(error.into())
+            }
+            _ => Self::Other(error.into()),
+        }
+    }
+}
+
 /// A single -f protects a whole untracked checkout, but Git still visits
 /// its contents if the outer index tracks a file there. Negate the checkout
 /// and everything below it, including checkouts with a broken .git pointer.
@@ -610,7 +633,7 @@ pub(crate) fn clean_ignored(
     records: &[PathBuf],
     rules: &[PathBuf],
     tracked: &BTreeSet<PathBuf>,
-) -> Result<(), Error> {
+) -> Result<(), CleanError> {
     let mut paths = std::collections::BTreeSet::new();
     // Leave the top-level .cm open for ignored scratch files.
     let top = dir.join(".cm");
@@ -680,7 +703,25 @@ pub(crate) fn clean_ignored(
     // the next sweep and to a retry. Last, so no pattern above overrides it.
     // Below an ignored folder it needs the folder opened, as `rules` are above.
     args.extend(["-e", "!.gitignore"]);
-    bytes(dir, &args).map(drop)
+    let out = command(dir, Class::Local)?.args(&args).start(
+        &shown(dir, &args),
+        Mode::Run {
+            class: Class::Local,
+            shorter: clean_limit(),
+            stdin: None,
+        },
+    )?;
+    checked_bytes(dir, &args, out)?;
+    Ok(())
+}
+
+/// Only the debug build lets the cleanup tests shorten the final clean.
+fn clean_limit() -> Option<Duration> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CM_TEST_SHORT_CLEAN").is_some() {
+        return Some(Duration::from_secs(1));
+    }
+    None
 }
 
 /// Whether Git ignores a folder. `check-ignore` takes no
@@ -1803,6 +1844,26 @@ pub mod tests {
     use super::{
         Oid, commit, git, last_change, new_enough, registered, revision, stderr, unsigned, version,
     };
+
+    #[test]
+    fn a_clean_timeout_with_a_group_error_keeps_the_cause_and_stops() {
+        use crate::spawn::{Class, CleanupError, Failure, Limit};
+
+        let failure = Failure::TimedOut {
+            command: "git -C sample clean -dfqX".into(),
+            limit: Limit::Run {
+                class: Class::Local,
+                effective: std::time::Duration::from_secs(60),
+            },
+            status: None,
+            stderr: Vec::new(),
+            cleanup: vec![CleanupError::Reaping(std::io::Error::other("lost child"))],
+        };
+        let super::CleanError::Other(error) = failure.into() else {
+            panic!("a failed group shutdown must not be retried");
+        };
+        assert!(error.to_string().contains("reaping child: lost child"));
+    }
 
     #[test]
     fn git_stderr_strips_url_userinfo_and_keeps_paths_and_diagnostics() {

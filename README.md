@@ -1415,8 +1415,11 @@ The loop checks origin's current branches, tags and pull request heads, so a squ
 merge can leave proof of publication even after the branch is deleted. Remote-tracking
 refs alone prove nothing. For direct pushes, cm records the commits it rebased and
 checks that the pushed commits are still on main and carry the same changes.
-A clone whose scratch it cannot clear, such as one Git cannot read, also stays on disk.
-The loop logs either kind once, then leaves that clone alone until it starts again.
+If `git clean` times out and cm stops its process group without error, the loop gives
+the other clones their turn, then tries again in a later pass. A clone and all its
+checkouts under `.cm/` share one retry. A second timeout or any other failure to
+clear scratch leaves the clone on disk. The loop logs why it keeps a clone once,
+then leaves that clone alone until the loop restarts.
 
 The same cleanup applies to individual clones in an adjudication session. When the
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
