@@ -623,6 +623,91 @@ fn one_merge_dispatches_once_and_a_restart_follows_the_publish_title_to_ready_ta
 }
 
 #[test]
+fn stale_tags_after_release_with_chart() {
+    stale_tags_after_release(true);
+}
+
+#[test]
+fn stale_tags_after_release_without_chart() {
+    stale_tags_after_release(false);
+}
+
+fn one_publish(chart: bool) -> (Rig, Forge, String, StandIn) {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    if !chart {
+        let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        rig.settings(&text.replace("chart_tag_prefix = \"chart-\"", ""));
+    }
+    let api = serve(&rig, vec![]);
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig).len(), 1);
+    (rig, forge, head, api)
+}
+
+fn stale_tags_after_release(chart: bool) {
+    let (rig, forge, head, api) = one_publish(chart);
+    tagged(&forge, &head, "success");
+    passes(&rig, &api, 2);
+    let ready = kept(&rig)["ended"].clone();
+    assert_eq!(ready[0]["ending"], "released");
+
+    // The run is still listed, but the tag listing is a release behind.
+    forge.released(&sha(10));
+    forge.history("", &sha(9), line(&merges(100, &SIX[..1]), &sha(10)), None);
+    passes(&rig, &api, 1);
+    tagged(&forge, &head, "success");
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig).len(), 1, "{log}");
+    has_line(&log, "0 of 1 card merges since v0.123.0");
+    assert_eq!(told(&api).len(), 1);
+    let row = kept(&rig);
+    assert_eq!(row["ended"], ready);
+    assert!(row["pending"].is_null() && row["flight"].is_null());
+}
+
+#[test]
+fn manual_retry_after_failure_with_chart() {
+    manual_retry_after_failure(true);
+}
+
+#[test]
+fn manual_retry_after_failure_without_chart() {
+    manual_retry_after_failure(false);
+}
+
+fn manual_retry_after_failure(chart: bool) {
+    let (rig, forge, head, api) = one_publish(chart);
+    forge.runs(&[publish_run(801, &head, Some("failure"))]);
+    passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the publish run 801 ended failure"
+    );
+    assert_eq!(told(&api), [failed.clone()]);
+
+    tagged(&forge, &head, "success");
+    forge.jobs(900, &[("attest", None), ("publish-image", Some("success"))]);
+    let waiting = passes(&rig, &api, 1);
+    assert_eq!(told(&api), [failed.clone()]);
+    assert_eq!(kept(&rig)["ended"].as_array().unwrap().len(), 1);
+    tagged(&forge, &head, "success");
+    let log = passes(&rig, &api, 3);
+    let tags = if chart {
+        vec!["v0.123.0", "chart-1.4.1"]
+    } else {
+        vec!["v0.123.0"]
+    };
+    let released = format!("{REPO}: released {} from {head}", tags.join(" and "));
+    assert_eq!(told(&api), [failed, released], "{log}");
+    has_line(&waiting, "waiting for attest");
+    let row = kept(&rig);
+    assert_eq!(row["ended"][1]["ending"], "released");
+    assert_eq!(row["ended"][1]["tags"], json!(tags));
+    assert!(row["pending"].is_null() && row["flight"].is_null());
+    assert!(stuck::told_stuck(&rig).is_empty());
+    assert_eq!(writes(&rig).len(), 1);
+}
+
+#[test]
 fn a_green_run_without_a_tag_keeps_counting_until_the_next_merge() {
     let (rig, forge, head) = counted(1, &SIX[..1]);
     forge
