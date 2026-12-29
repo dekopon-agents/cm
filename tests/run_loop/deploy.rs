@@ -1575,6 +1575,33 @@ fn a_failing_render_check_stops_before_the_merge_and_says_so() {
 }
 
 #[test]
+fn a_render_check_still_running_after_thirty_minutes_fails_the_deploy_once() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    let head = sha(41);
+    opened.render_run(&head, "in_progress", None);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    tell_failures(&rig);
+    passes(&rig, &api, 2);
+
+    backdate(&rig, "since", 29 * 60);
+    let log = passes(&rig, &api, 1);
+    has(&log, &format!("waiting for the render check on {head}"));
+    assert!(told(&api).is_empty());
+
+    backdate(&rig, "since", 2 * 60);
+    let log = passes(&rig, &api, 1);
+    let failure = format!(
+        "{REPO}: the deploy of v0.123.0 failed: the render check on {head} \
+         did not finish in 30 minutes"
+    );
+    has(&log, &failure);
+    passes(&rig, &api, 1);
+    assert_eq!(told(&api), [failure]);
+    assert_eq!(deploy_writes(&rig), [dispatch("open", &sha(40))]);
+}
+
+#[test]
 fn a_parent_not_synced_after_a_minute_is_refreshed_once() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
