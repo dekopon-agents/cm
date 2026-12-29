@@ -1469,11 +1469,14 @@ cm: settings.toml asks for {permissions}, which come from permissions.toml in th
 For every configured `codex-exec` start, including retries and lines without `{permissions}`, cm
 gives the child a temporary `CODEX_HOME`. Codex reads the repository's `AGENTS.md` where present
 and skips your global `AGENTS.md` and `AGENTS.override.md`. Links keep the login, its renewal
-lock and the session journals in your usual Codex home. Unless you set `CODEX_SQLITE_HOME`,
-cm uses that same directory for the session index so each start can reuse it. Before removing
-the temporary home, cm updates journal paths through its link in Codex's `state_5.sqlite`
-to point to the same files in your usual home. Your skills, rules and configuration files
-remain available. Commands you supply by hand and operators keep their own environment.
+lock and the session journals in your usual Codex home. Your skills, rules and configuration
+files remain available. Commands you supply by hand and operators keep their own environment.
+
+cm defaults the child's `CODEX_SQLITE_HOME` to your usual Codex home so starts can reuse the
+session index. Before removing the temporary home, cm updates paths through its sessions link
+in `$CODEX_SQLITE_HOME/state_5.sqlite` so Codex can resume by ID. If you set `sqlite_home`
+in Codex or use `-C` with a relative database path, Codex can put the index elsewhere.
+Set `CODEX_SQLITE_HOME` to the same absolute directory so cm can find it.
 
 `cm run --loop --check` has each installed program read the settings: the argument of the line whose
 file name is `codex` or `claude`. If one doesn't take them, the check fails with the program, its

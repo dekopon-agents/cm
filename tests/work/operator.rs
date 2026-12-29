@@ -1124,15 +1124,16 @@ for file in auth.json auth.lock test.config.toml skills rules; do
     test "$CODEX_HOME/$file" -ef "$ORIGINAL_HOME/$file"
 done
 echo "$CODEX_HOME" >> "$HOME/homes"
-echo "${CODEX_SQLITE_HOME-}" >> "$HOME/databases"
-test "$CODEX_SQLITE_HOME" = "$EXPECTED_DATABASE"
+test "$CODEX_SQLITE_HOME" -ef "$EXPECTED_DATABASE"
 # Codex records the path through the private home, including on the initial scan.
 python3 - "$run" "$CODEX_SQLITE_HOME" "$CODEX_HOME" <<'PYTHON'
 import sqlite3, sys
 from pathlib import Path
 
-with sqlite3.connect(Path(sys.argv[2]) / 'state_5.sqlite') as db:
-    if sys.argv[1] == '1':
+database = Path(sys.argv[2])
+assert database.is_absolute()
+with sqlite3.connect(database / 'state_5.sqlite') as db:
+    if int(sys.argv[1]) == 1:
         journal = Path(sys.argv[3]).resolve() / 'sessions/rollout.jsonl'
         journal.write_text('history')
         db.execute('CREATE TABLE threads (rollout_path TEXT)')
@@ -1158,8 +1159,6 @@ else
 fi"#,
         &env,
     );
-    let databases = std::fs::read_to_string(op.path("databases")).unwrap();
-    assert_eq!(databases, format!("{}\n", expected.display()).repeat(2));
     assert_eq!(runs, 2);
     assert_eq!(report.json()["reason"], "done");
     let read = |file: &str| std::fs::read_to_string(home.join(file)).unwrap();

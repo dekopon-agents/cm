@@ -163,6 +163,7 @@ exit "${STATUS:-0}"
         cmd.current_dir(dir)
             .env("HOME", dir)
             .env("CODEX_HOME", dir.join("codex-home"))
+            .env_remove("CODEX_SQLITE_HOME")
             .env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
