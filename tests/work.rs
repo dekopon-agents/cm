@@ -1832,7 +1832,8 @@ fn a_malformed_direct_grant_gives_the_claim_back_before_checkout() {
 #[test]
 fn a_direct_grant_that_names_workflows_lets_a_worker_commit_to_main() {
     let dir = tempfile::tempdir().unwrap();
-    let grant = "repository = 'o/r'\nworkflows = ['CI']\n";
+    let grant =
+        "repository = 'o/r'\nworkflows = ['CI']\none_at_a_time = true\nby_hand = ['other']\n";
     let files = [FILES, &[(DIRECT_GRANT.0, grant)]].concat();
     let (work, tokens, base) = scene(dir.path(), "lane-a", &files);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
@@ -1850,6 +1851,7 @@ fn a_direct_grant_that_names_workflows_lets_a_worker_commit_to_main() {
     let pushed = origin_main(&work);
     assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), base);
     assert_eq!(results(&api)[0].json()["revision"]["commit"], pushed);
+    assert!(!dir.path().join("gh.log").exists());
 }
 
 fn refuse_direct_grant(grant: &str, why: &str) {
@@ -1879,6 +1881,10 @@ fn refuse_direct_grant(grant: &str, why: &str) {
 #[test]
 fn a_direct_grant_removed_or_reassigned_during_work_stops_the_push() {
     for (edit, why) in [
+        (
+            "echo \"by_hand = ['src.txt']\" >> ../other/.cm-direct.toml",
+            "src.txt",
+        ),
         ("git -C ../other rm -q .cm-direct.toml", "no file"),
         (
             "echo \"repository = 'elsewhere/repo'\" > ../other/.cm-direct.toml",

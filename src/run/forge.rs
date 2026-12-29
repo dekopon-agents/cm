@@ -459,7 +459,9 @@ impl Job {
     }
 }
 
-/// An Actions run of a commit, as `gh run list --json` gives it. `conclusion` is empty until
+const RUN_LIMIT: usize = 100;
+
+/// An Actions run, as `gh run list --json` gives it. `conclusion` is empty until
 /// the run completes.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -809,24 +811,54 @@ impl Forge<'_> {
         .map(drop)
     }
 
-    /// Every Actions run of `commit`, newest first.
+    /// Runs on the given commit.
     pub fn runs(&self, commit: &Oid) -> Result<Vec<Listed>, Failed> {
-        let text = self.gh(
-            Class::Local,
-            &[
-                "run",
-                "list",
-                "-R",
-                &self.repo,
-                "--commit",
-                commit.as_str(),
-                "--limit",
-                "100",
-                "--json",
-                "databaseId,workflowName,status,conclusion",
-            ],
-        )?;
+        self.list_runs(&["--commit", commit.as_str()])
+    }
+
+    /// Recent Actions runs, newest first.
+    fn list_runs(&self, filters: &[&str]) -> Result<Vec<Listed>, Failed> {
+        let limit = RUN_LIMIT.to_string();
+        let mut args = vec!["run", "list", "-R", self.repo.as_str()];
+        args.extend_from_slice(filters);
+        args.extend([
+            "--limit",
+            &limit,
+            "--json",
+            "databaseId,workflowName,status,conclusion",
+        ]);
+        let text = self.gh(Class::Local, &args)?;
         read(&text, "gh run list")
+    }
+
+    /// A full page of recent runs can hide an older one. In that case
+    /// look through the active statuses before declaring the branch idle.
+    pub fn blocking_run(
+        &self,
+        branch: &str,
+        workflows: &[String],
+    ) -> Result<Option<Listed>, Failed> {
+        let active =
+            |run: &Listed| run.status != "completed" && workflows.contains(&run.workflow_name);
+        let runs = self.list_runs(&["--branch", branch])?;
+        let full = runs.len() == RUN_LIMIT;
+        let found = runs.into_iter().find(active);
+        if found.is_some() || !full {
+            return Ok(found);
+        }
+        for status in ["requested", "waiting", "pending", "queued", "in_progress"] {
+            let runs = self.list_runs(&["--branch", branch, "--status", status])?;
+            let full = runs.len() == RUN_LIMIT;
+            if let Some(run) = runs.into_iter().find(active) {
+                return Ok(Some(run));
+            }
+            if full {
+                return Err(Failed::Other(format!(
+                    "at least {RUN_LIMIT} runs on {branch} are {status}. Check for older runs before retrying the landing."
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// Only a completed comparison can show that a branch lacks a commit.

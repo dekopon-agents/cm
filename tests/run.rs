@@ -4687,6 +4687,8 @@ fn a_later_entry_gh_s_account_made_after_an_armed_note_is_not_the_scripts() {
 
 /// A direct landing's read of the runs on the commit it landed, whose id no test knows ahead.
 const RUNS: &str = "run list -R o/r --commit *";
+const MAIN_RUNS: &str =
+    "run list -R o/r --branch main --limit 100 --json databaseId,workflowName,status,conclusion";
 const CLOSE: &str = "pr close 7 -R o/r --comment *";
 /// The forge's read of whether its own main holds the landed commit.
 const HOLDS: &str = "api repos/o/r/compare/*";
@@ -4844,6 +4846,151 @@ fn hand_merge(text: &str) -> (World, PathBuf, String) {
     let merge = on_main(&w, &before, "a.txt", text);
     sh(&origin, &["update-ref", "refs/heads/main", &merge]);
     (w, origin, merge)
+}
+
+#[test]
+fn one_at_a_time_waits_for_older_runs_on_main_whatever_their_result() {
+    for conclusion in ["success", "failure", "cancelled"] {
+        let (w, origin, before) = granting(&format!("{GRANT}one_at_a_time = true\n"));
+        let mut calls = landing_calls(&w.r);
+        let busy = |status| {
+            listed(&[
+                (9, "cm API", "completed", "success"),
+                (8, "cm API", status, ""),
+            ])
+        };
+        let done = listed(&[
+            (10, "unrelated", "in_progress", ""),
+            (8, "cm API", "completed", conclusion),
+        ]);
+        let unchanged = format!(
+            "test \"$(git -C '{}' rev-parse main)\" = {before}",
+            origin.display()
+        );
+        calls.push((
+            MAIN_RUNS,
+            vec![
+                refused(1, "HTTP 502"),
+                busy("pending"),
+                busy("queued"),
+                busy("in_progress"),
+                after(unchanged, done),
+            ],
+        ));
+        let s = direct(&w, &[], &calls, |_| {});
+        let landed = main_of(&origin);
+        s.accepted(&landed);
+        proves(&origin, &landed, &before, &w.r);
+        assert_eq!(w.count(MAIN_RUNS), 5);
+        assert_eq!(
+            s.notes[0],
+            "waiting for run 8 of cm API on main before landing"
+        );
+        assert_eq!(w.count(&runs_on(&landed)), 1);
+    }
+}
+
+#[test]
+fn one_at_a_time_rechecks_the_head_after_a_run_beyond_the_first_page() {
+    let (w, origin, before) = granting(&format!("{GRANT}one_at_a_time = true\n"));
+    let full = listed(&[(9, "unrelated", "completed", "success"); 100]);
+    let calls = [
+        (READ, vec![ok(pr(&w.r)), ok(pr(&w.other))]),
+        (MAIN_RUNS, vec![full, green()]),
+        (
+            "run list -R o/r --branch main --status pending *",
+            vec![listed(&[(8, "cm API", "pending", "")])],
+        ),
+        (
+            "run list -R o/r --branch main --status *",
+            vec![listed(&[])],
+        ),
+    ];
+    let s = direct(&w, &[], &calls, |_| {});
+    s.fixed("the branch changed after review");
+    s.marks(&[]);
+    assert_eq!(main_of(&origin), before);
+    assert_eq!(
+        s.notes,
+        ["waiting for run 8 of cm API on main before landing"]
+    );
+}
+
+#[test]
+fn one_at_a_time_bounds_the_wait_before_a_retry_pushes() {
+    let (w, origin, before) = direct_world();
+    let moved = grant_on(&w, &before, &format!("{GRANT}one_at_a_time = true\n"));
+    sh(&origin, &["update-ref", "refs/heads/main", &before]);
+    let mut calls = landing_calls(&w.r);
+    calls.push((
+        MAIN_RUNS,
+        vec![listed(&[(12, "cm API model", "waiting", "")])],
+    ));
+    let s = direct(&w, &[], &calls, |api| {
+        api.moves = Some((origin.clone(), moved.clone()))
+    });
+    s.asked("run 12 of cm API model on main did not finish in 10 minutes");
+    assert_eq!(main_of(&origin), moved);
+    s.marks(&["set"]);
+    assert!(s.notes[0].starts_with("landing "));
+}
+
+#[test]
+fn a_by_hand_file_on_a_fresh_tip_asks_before_any_push() {
+    let (w, origin, _) = direct_world();
+    let grant = format!("{GRANT}by_hand = ['a.txt']\none_at_a_time = true\n");
+    let read = after(regrant(&origin, Some(&grant)), ok(pr(&w.r)));
+    let s = direct(&w, &[], &[(READ, vec![read])], |_| {});
+    s.asked("to be merged by hand");
+    s.asked("a.txt");
+    s.marks(&[]);
+    assert!(s.notes.is_empty());
+    assert_eq!(sh(&origin, &["show", "main:a.txt"]), "a");
+}
+
+#[test]
+fn a_by_hand_file_that_conflicts_goes_to_the_merge_worker() {
+    let (w, origin, before) = granting(&format!("{GRANT}by_hand = ['a.txt']\n"));
+    let clash = on_main(&w, &before, "a.txt", "a, otherwise\n");
+    sh(&origin, &["update-ref", "refs/heads/main", &clash]);
+    let pull = set(no_queue(pr(&w.r)), "mergeable", json!("CONFLICTING"));
+    let s = direct(&w, &[], &[(READ, vec![ok(pull)])], |_| {});
+    s.finding("conflict", "conflicts with the base");
+    s.marks(&[]);
+    assert!(s.notes.is_empty());
+    assert_eq!(main_of(&origin), clash);
+}
+
+#[test]
+fn by_hand_counts_both_names_of_a_rename_out_of_a_folder() {
+    let (mut w, origin, _) = granting(&format!("{GRANT}by_hand = ['private/', 'new name']\n"));
+    let c = &w.checkout;
+    sh(c, &["config", "user.email", "t@example.invalid"]);
+    sh(c, &["config", "user.name", "t"]);
+    let before = commit(c, &[("private/sub/old name", "contents")], "original");
+    sh(c, &["mv", "private/sub/old name", "new name"]);
+    sh(c, &["commit", "-qm", "rename"]);
+    w.r = sh(c, &["rev-parse", "HEAD"]);
+    sh(c, &["push", "-q", "origin", "+HEAD:refs/pull/7/head"]);
+    let s = direct(&w, &[], &[(READ, vec![ok(pr(&w.r))])], |_| {});
+    s.asked("to be merged by hand");
+    s.asked("private/sub/old name");
+    s.asked("new name");
+    assert_eq!(main_of(&origin), before);
+    s.marks(&[]);
+}
+
+#[test]
+fn by_hand_ignores_neighbors_patterns_and_changes_only_on_main() {
+    let (w, origin, before) =
+        granting(&format!("{GRANT}by_hand = ['a', 'a/', '*.txt', 'b.txt']\n"));
+    let mut calls = landing_calls(&w.r);
+    calls.push((MAIN_RUNS, vec![listed(&[(8, "cm API", "in_progress", "")])]));
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &before, &w.r);
+    assert_eq!(w.count(MAIN_RUNS), 0);
 }
 
 #[test]
@@ -5074,7 +5221,9 @@ fn a_red_run_lands_a_revert_and_is_a_conflict_naming_both() {
 
 #[test]
 fn a_pass_after_a_crash_past_the_push_finds_the_noted_commit_and_lands_nothing() {
-    let (w, origin, before) = direct_world();
+    let (w, origin, before) = granting(&format!(
+        "{GRANT}one_at_a_time = true\nby_hand = ['a.txt']\n"
+    ));
     let landed = landed_by_hand(&w, &origin, &before);
     let s = direct(
         &w,
@@ -5319,7 +5468,7 @@ fn a_pull_request_that_will_not_close_is_asked_about_not_accepted() {
 
 #[test]
 fn a_grant_that_names_no_workflows_waits_for_none() {
-    let (w, origin, before) = granting(DIRECT_GRANT.1);
+    let (w, origin, before) = granting(&format!("{}one_at_a_time = true\n", DIRECT_GRANT.1));
     let mut calls = landing_calls(&w.r);
     calls[1] = (RUNS, vec![refused(1, "HTTP 502: bad gateway")]);
     let s = direct(&w, &[], &calls, |_| {});
@@ -5441,6 +5590,10 @@ fn a_repository_whose_main_holds_no_grant_ships_through_the_queue() {
 #[test]
 fn a_grant_that_is_wrong_stops_the_ship_and_says_why() {
     for (grant, why) in [
+        (
+            "repository = 'o/r'\nby_hand = []\none_at_time = true\n",
+            "that cm cannot parse: unknown field `one_at_time`",
+        ),
         ("repository = 'o/other'\n", "that names \"o/other\""),
         ("repository = [\n", "that cm cannot parse: "),
         (
