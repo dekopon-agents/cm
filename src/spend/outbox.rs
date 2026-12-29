@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -71,7 +71,7 @@ fn entries(path: &Path) -> Result<BTreeMap<RunId, Entry>, Error> {
     match File::open(&journal) {
         Ok(log) => {
             log.lock_shared().map_err(|e| Error::io(&journal, e))?;
-            lines(&journal, log, |_, entry| {
+            lines(&journal, log, Position::default(), |_, entry| {
                 let (Entry::Sent { id, .. } | Entry::Import { id, .. }) = &entry;
                 entries.insert(id.clone(), entry);
                 Ok(())
@@ -173,20 +173,36 @@ impl Record {
     }
 }
 
+#[derive(Default)]
+struct Position {
+    offset: u64,
+    line: u64,
+}
+
 fn lines<T: serde::de::DeserializeOwned>(
     path: &Path,
     file: File,
+    mut position: Position,
     mut visit: impl FnMut(u64, T) -> Result<(), Error>,
-) -> Result<u64, Error> {
-    let mut offset = 0;
-    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
-        let line = line.map_err(|e| Error::io(path, e))?;
-        let parsed = serde_json::from_slice(&line)
-            .map_err(|e| Error::Input(format!("{}: line {}: {e}", path.display(), index + 1)))?;
-        visit(offset, parsed)?;
-        offset += line.len() as u64 + 1;
+) -> Result<Position, Error> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| Error::io(path, e))?;
+        if size == 0 {
+            return Ok(position);
+        }
+        position.line += 1;
+        let parsed =
+            serde_json::from_slice(line.strip_suffix(b"\n").unwrap_or(&line)).map_err(|e| {
+                Error::Input(format!("{}: line {}: {e}", path.display(), position.line))
+            })?;
+        visit(position.offset, parsed)?;
+        position.offset += size as u64;
     }
-    Ok(offset)
 }
 
 enum Scan<'a> {
@@ -200,6 +216,8 @@ enum Scan<'a> {
 struct Outbox {
     runs: Vec<Run>,
     since: Option<u64>,
+    // None only when the file did not exist.
+    end: Option<Position>,
 }
 
 fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
@@ -236,7 +254,7 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     .map_err(|e| Error::io(path, e))?;
     let journal = path.with_extension("delivery");
     let entries = entries(path)?;
-    let length = lines(path, file, |offset, row: Record| {
+    let end = lines(path, file, Position::default(), |offset, row: Record| {
         let old = row.delivery.is_none();
         let mut run = row.into_run(offset)?;
         // Even an acknowledged line can set the boundary for both sources.
@@ -291,6 +309,8 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
         outbox.runs.push(run);
         Ok(())
     })?;
+    let length = end.offset;
+    outbox.end = Some(end);
     if let Some(offset) = legacy
         && offset > length
     {
@@ -343,7 +363,7 @@ pub(super) fn captures(path: &Path) -> Result<Vec<Captured>, Error> {
     };
     file.lock_shared().map_err(|e| Error::io(path, e))?;
     let entries = entries(path)?;
-    lines(path, file, |offset, row: Record| {
+    lines(path, file, Position::default(), |offset, row: Record| {
         let run = row.into_run(offset)?;
         if captured(&run) {
             let settled = match entries.get(&run.id) {
@@ -638,15 +658,68 @@ impl Reader {
     }
 }
 
-/// Read pending runs before the API. A racing delivery or a lost receipt can
-/// then hold starts early, but cannot leave a run out of both totals.
-pub(crate) async fn current(token: &Id) -> Result<(u64, f64, Sources), Error> {
-    let Outbox { runs, since } = scan(&super::path()?, Scan::Counter)?;
-    let mut sources = Sources::default();
-    let mut amount = 0.;
+/// The spend limit's running total for one pass.
+pub(crate) struct Counter {
+    pub(crate) reset: u64,
+    pub(crate) amount: f64,
+    pub(crate) sources: Sources,
+    end: Option<Position>,
+}
+
+impl Counter {
+    fn add(&mut self, run: Run) {
+        if run.ended >= self.reset {
+            self.sources.outbox += 1;
+            self.amount += run.cost_usd.unwrap_or_default();
+        }
+    }
+
+    /// Count every new finish, even if it already has a receipt. The API may
+    /// have answered before the worker sent it.
+    pub(crate) fn update(mut self) -> Result<Self, Error> {
+        let path = super::path()?;
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound && self.end.is_none() => return Ok(self),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        file.lock_shared().map_err(|e| Error::io(&path, e))?;
+        let start = self.end.take().unwrap_or_default();
+        let length = file.metadata().map_err(|e| Error::io(&path, e))?.len();
+        if length == start.offset {
+            self.end = Some(start);
+            return Ok(self);
+        }
+        if length < start.offset {
+            return Err(Error::Input(format!(
+                "{}: shortened from {} to {length} bytes",
+                path.display(),
+                start.offset
+            )));
+        }
+        file.seek(SeekFrom::Start(start.offset))
+            .map_err(|e| Error::io(&path, e))?;
+        self.end = Some(lines(&path, file, start, |offset, row: Record| {
+            self.add(row.into_run(offset)?);
+            Ok(())
+        })?);
+        Ok(self)
+    }
+}
+
+/// Read pending runs and remember the end of the file before asking the API.
+/// A racing delivery or a lost receipt can then hold starts early, but cannot
+/// leave a run out of both totals.
+pub(crate) async fn current(token: &Id) -> Result<Counter, Error> {
+    let Outbox { runs, since, end } = scan(&super::path()?, Scan::Counter)?;
+    let mut counter = Counter {
+        reset: since.unwrap_or_default(),
+        amount: 0.,
+        sources: Sources::default(),
+        end,
+    };
     for run in runs {
-        sources.outbox += 1;
-        amount += run.cost_usd.unwrap_or_default();
+        counter.add(run);
     }
     if let Some(reader) = Reader::all(|| Ok(token))? {
         for epoch in &reader.epochs {
@@ -655,12 +728,12 @@ pub(crate) async fn current(token: &Id) -> Result<(u64, f64, Sources), Error> {
                 continue;
             };
             for stage in page.by_stage.values() {
-                sources.api += stage.runs;
-                amount += stage.cost_usd.unwrap_or_default();
+                counter.sources.api += stage.runs;
+                counter.amount += stage.cost_usd.unwrap_or_default();
             }
         }
     }
-    Ok((since.unwrap_or_default(), amount, sources))
+    Ok(counter)
 }
 
 /// Reports need individual runs and can eliminate duplicates by ID.
@@ -670,7 +743,7 @@ pub(super) async fn runs(
     counter: bool,
     mut visit: impl FnMut(Run, Source),
 ) -> Result<(), Error> {
-    let Outbox { runs, since } = scan(path, if counter { Scan::Counter } else { Scan::Read })?;
+    let Outbox { runs, since, .. } = scan(path, if counter { Scan::Counter } else { Scan::Read })?;
     let mut seen = BTreeSet::new();
     for (reader, epoch) in reader
         .into_iter()

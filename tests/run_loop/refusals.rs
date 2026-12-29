@@ -223,23 +223,17 @@ fn saved(rig: &Rig) -> bool {
 }
 
 #[test]
-fn a_refusal_saved_during_the_spend_read_before_a_start_holds_it() {
+fn a_refusal_saved_during_admission_holds_the_start() {
     let rig = Rig::new();
     spend::limit(&rig, "5000");
     event(&rig, CODEX);
     let api = rig
         .basic(vec![lane("build", &["one", "two"], 2, 0)])
         .serve();
-    // The pass, the first start, then the second.
-    let release = api.hold(3, spend::spend_read);
+    let release = api.hold(2, |r| r.path.ends_with("/quota/admit"));
     let runner = rig.run(&api, "60");
     until(|| saved(&rig).then_some(()));
-    let reads = api
-        .requests()
-        .iter()
-        .filter(|r| spend::spend_read(r))
-        .count();
-    assert_eq!(reads, 3);
+    assert_eq!(api.admissions().len(), 2);
     assert_eq!(requests(&api, "/starts").len(), 1);
     release.send(()).unwrap();
     calls(&api, "/health", 1);
@@ -353,7 +347,7 @@ fn signed_out_worker_wins_over_a_reading_while_a_start_waits_and_recovers_after_
     let api = rig
         .basic(vec![lane("build", &["one", "two"], 2, 0)])
         .serve();
-    let release = api.hold(3, spend::spend_read);
+    let release = api.hold(2, |r| r.path.ends_with("/quota/admit"));
     let runner = rig.run(&api, "1");
     until(|| saved(&rig).then_some(()));
     release.send(()).unwrap();

@@ -1296,6 +1296,28 @@ fn held_gate(state: &str, bug: &str) -> (u16, String) {
 }
 
 #[test]
+fn a_local_finish_holds_the_hand_merge_resume() {
+    let (rig, state, _) = hand_merge_ask();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!("[run]\nspend_limit_usd = 1\n{settings}"));
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    let path = rig.path("state/cm/spend.jsonl");
+    let api = StandIn::start(move |req, _| {
+        if board_read(req) {
+            spend::record(&path, Some(1.));
+            return held_gate("planned", BUG);
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["cm run: owner note:", "spent $1.00"]);
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(requests(&api, "/claims").is_empty(), "{log}");
+}
+
+#[test]
 fn the_loop_waits_for_a_hand_merge_then_resumes_once_and_ships() {
     resumes_and_ships(hand_merge_ask());
 }
