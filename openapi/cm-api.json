@@ -5034,7 +5034,7 @@
       },
       "LineView": {
         "additionalProperties": false,
-        "description": "Every version of a line and every answer on it, oldest first. `restart` is the\nnewest ship or answer, and is left out when there is none. `refusals_since` holds\nthe refusals after it, or every one without it.",
+        "description": "Every version of a line and every answer on it, oldest first. `restart` is the\nnewest ship or answer, and is left out when there is none. `refusals_since` holds\nonly builds that ran out of review rounds after the restart, or all such builds\nif there was no restart. Each card's `refusals` also includes preflight refusals.",
         "properties": {
           "answers": {
             "items": {
@@ -5102,6 +5102,10 @@
           "seq": {
             "format": "uint64",
             "type": "integer"
+          },
+          "session": {
+            "description": "The caller's unverified `cm-session` header, when supplied. It grants no permissions.",
+            "type": "string"
           },
           "table": {
             "description": "A preflights row names the table that opened the listed cards.",
@@ -10518,7 +10522,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.8.0"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -11591,7 +11595,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The line of a work card: every version of it, the refusals of each, the owner's\nanswers, and the refusals since the newest ship or answer. Any card of the line\nreads the same. An epoch whose events were pruned has none.",
+        "summary": "The line of a work card includes every version, its refusals and the owner's\nanswers. `refusals_since` lists only builds that ran out of review rounds since\nthe newest ship or answer. Any card of the line reads the same. An epoch whose\nevents were pruned has none.",
         "tags": [
           "Read"
         ]
