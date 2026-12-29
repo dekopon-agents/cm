@@ -41,10 +41,10 @@ pub struct StandIn {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
     quota: Arc<Mutex<Option<quota::Handler>>>,
-    held: Arc<Mutex<Option<Held>>>,
+    held: Arc<Mutex<Vec<Held>>>,
 }
 
-/// The one answer `StandIn::hold` keeps back.
+/// An answer `StandIn::hold` keeps back.
 struct Held {
     which: Box<dyn Fn(&Request) -> bool + Send>,
     /// How many requests `which` picks are answered first.
@@ -88,7 +88,7 @@ impl StandIn {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
-        let held = Arc::new(Mutex::new(None::<Held>));
+        let held = Arc::new(Mutex::new(Vec::<Held>::new()));
         let holding = held.clone();
         let quota = Arc::new(Mutex::new(None::<quota::Handler>));
         let handler = quota.clone();
@@ -167,18 +167,17 @@ impl StandIn {
                     let _ = stream.write_all(&body);
                 };
                 let mut holding = holding.lock().unwrap();
-                match holding.as_mut().filter(|held| (held.which)(&request)) {
-                    Some(held) if held.before > 0 => held.before -= 1,
-                    Some(_) => {
-                        // From a thread of its own, so the other requests are still answered.
-                        let release = holding.take().unwrap().release;
+                if let Some(i) = holding.iter().position(|held| (held.which)(&request)) {
+                    if holding[i].before == 0 {
+                        // Keep accepting requests while the test holds this reply.
+                        let release = holding.remove(i).release;
                         std::thread::spawn(move || {
                             let _ = release.recv_timeout(Duration::from_secs(50));
                             send();
                         });
                         continue;
                     }
-                    None => {}
+                    holding[i].before -= 1;
                 }
                 send();
             }
@@ -192,14 +191,14 @@ impl StandIn {
     }
 
     /// Keeps back the answer to the `nth` request, from 1, that `which` picks, until the
-    /// sender is used or dropped. Every other request is answered meanwhile.
+    /// sender is used or dropped. The first matching hold takes each request.
     pub fn hold(
         &self,
         nth: usize,
         which: impl Fn(&Request) -> bool + Send + 'static,
     ) -> mpsc::Sender<()> {
         let (sender, release) = mpsc::channel();
-        *self.held.lock().unwrap() = Some(Held {
+        self.held.lock().unwrap().push(Held {
             which: Box::new(which),
             before: nth - 1,
             release,

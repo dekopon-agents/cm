@@ -3062,6 +3062,105 @@ fn a_deploy_waits_for_a_client_release_that_reads_what_it_serves() {
     has(&log, &format!("{REPO}: deployed v0.123.0"));
 }
 
+fn document_workflow(rig: &Rig) -> String {
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(
+        "[release.dekopon.deploy.client]",
+        "[release.dekopon.deploy.client]\nworkflow = \"fetch.yml\"",
+    ));
+    format!("repos/{OTHER}/actions/workflows/fetch.yml/runs?per_page=50")
+}
+
+#[test]
+fn a_client_mismatch_dispatches_the_document_workflow_again_after_ten_minutes() {
+    let rig = Rig::new();
+    let (forge, after, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    wait_for_client(&rig, &forge);
+    client_released(&rig, &forge, "0.4.0", &["/v1/gone"]);
+    // With no workflow configured, the same mismatch starts nothing.
+    passes(&rig, &api, 1);
+    assert!(writes(&rig).is_empty());
+    let path = document_workflow(&rig);
+    let fetch = format!("workflow run fetch.yml -R {OTHER} --ref main");
+    let listed = |status, age, event| {
+        let created = rfc3339(unix_now() - age);
+        json!({"status": status, "created_at": created, "event": event})
+    };
+    forge.answer(&path, json!({"workflow_runs": []}));
+    let recent = json!({"workflow_runs": [listed("completed", 0, "workflow_dispatch")]});
+    // Fetching the document leaves the deploy repository unchanged.
+    after.main_at(&sha(40));
+    after.deploy_runs(&[]);
+    after.answer(&path, recent.clone());
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), [fetch.as_str()]);
+
+    // The first run left an earlier document in the queue. Restart while still held.
+    passes(&rig, &api, 2);
+    forge.answer(
+        &path,
+        json!({"workflow_runs": [listed("completed", 570, "workflow_run")]}),
+    );
+    passes(&rig, &api, 1);
+    let old = listed("completed", 601, "workflow_run");
+    forge.answer(
+        &path,
+        json!({"workflow_runs": [old, listed("in_progress", 900, "workflow_dispatch")]}),
+    );
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), [fetch.as_str()]);
+
+    forge.answer(&path, json!({"workflow_runs": [old]}));
+    forge.after().answer(&path, recent);
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), [fetch.clone(), fetch]);
+}
+
+#[test]
+fn the_document_workflow_needs_a_mismatch_and_a_refusal_keeps_the_hold() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    wait_for_client(&rig, &forge);
+    let path = document_workflow(&rig);
+    forge.answer(&path, json!({"workflow_runs": []}));
+    passes(&rig, &api, 1);
+    client_ready(&rig, "0.4.0");
+    passes(&rig, &api, 1);
+    assert!(writes(&rig).is_empty());
+
+    client_released(&rig, &forge, "0.4.0", &["/v1/gone"]);
+    let hold = forge.hold(&path);
+    let runner = start(&rig, &api);
+    hold.terminate(&runner);
+    runner.finish();
+    assert!(writes(&rig).is_empty());
+
+    forge.answer(
+        &path,
+        json!({"workflow_runs": [{"status": "completed", "created_at": "bad"}]}),
+    );
+    let log = passes(&rig, &api, 1);
+    assert!(has(&log, "holding the deploy").contains("invalid created_at"));
+    assert!(writes(&rig).is_empty());
+
+    forge.answer(&path, json!({"workflow_runs": []}));
+    let error = forge.0.join("write-error");
+    fs::write(&error, "workflow disabled (HTTP 422)").unwrap();
+    let log = passes(&rig, &api, 1);
+    let line = has(&log, "holding the deploy of v0.123.0");
+    assert!(line.contains("cannot read v0.123.0"), "{line}");
+    assert!(line.contains("workflow disabled (HTTP 422)"), "{line}");
+    assert_eq!(hold_stands(&rig)[0], "false");
+    assert!(deploy_writes(&rig).is_empty());
+    fs::remove_file(error).unwrap();
+    client_released(&rig, &forge, "0.5.0", &["/v1/old"]);
+    let before = writes(&rig).len();
+    passes(&rig, &api, 1);
+    assert_eq!(&writes(&rig)[before..], [dispatch(&sha(40))]);
+}
+
 #[test]
 fn a_client_that_needs_routes_the_release_lacks_holds_the_deploy() {
     let rig = Rig::new();

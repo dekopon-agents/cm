@@ -1,7 +1,9 @@
 //! One ship per app, from a shared view of main and the ready release journals.
 //! Only the pins changed by the run's own squash belong to its live check
 //! and rollback. A pin already on main gets a check without a rollback.
-//! Each write is recorded before it is made. See also config and raise.
+//! Each deploy write is recorded before it is made. See also config and raise.
+//! On a mismatch, the optional client workflow fetches the document.
+//! Only GitHub tracks the document runs.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
@@ -127,6 +129,8 @@ struct Client {
     document: String,
     /// The API document this release serves, a path in its own repository.
     serves: String,
+    /// Fetches the newest document in the client's repository on a confirmed mismatch.
+    workflow: Option<String>,
     line: Option<String>,
     #[serde(rename = "branch")]
     _branch: Option<String>,
@@ -1421,7 +1425,46 @@ struct Parent {
     sha: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct DocumentRun {
+    status: String,
+    created_at: String,
+}
+
+impl DocumentRun {
+    fn blocks_dispatch(&self, now: i64) -> Result<bool, Failed> {
+        let created = OffsetDateTime::parse(&self.created_at, &Rfc3339)
+            .map_err(|e| Failed::Other(format!("invalid created_at {:?}: {e}", self.created_at)))?;
+        Ok(self.status != "completed" || now - created.unix_timestamp() <= 10 * 60)
+    }
+}
+
 impl Gh<'_> {
+    /// Count every trigger, including a run after CI. GitHub keeps the clock across restarts.
+    async fn fetch_document(
+        &self,
+        workflow: &str,
+        interrupt: &mut Interrupt,
+    ) -> Result<(), Failed> {
+        let name = utf8_percent_encode(workflow, PART);
+        let path = format!(
+            "repos/{}/actions/workflows/{name}/runs?per_page={}",
+            self.repo,
+            super::RUNS
+        );
+        let runs: Runs<DocumentRun> = self.api(&path)?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for run in runs.workflow_runs {
+            if run.blocks_dispatch(now)? {
+                return Ok(());
+            }
+        }
+        if !interrupt.halted().await {
+            self.dispatch(workflow, &[])?;
+        }
+        Ok(())
+    }
+
     /// The body of the GitHub release of `tag`.
     fn published(&self, tag: &str) -> Result<String, Unread> {
         let release: Published = self.api(&self.release_path(tag))?;
@@ -2001,7 +2044,7 @@ impl Deployer {
     /// Why the release `core` waits for its client, kept with its status; none when it does not:
     /// `client`, the newest ready release of the row the settings name, reads every answer in
     /// the document `core` serves, or they name none.
-    fn held(
+    async fn held(
         &mut self,
         s: &Settings,
         source: &Gh<'_>,
@@ -2013,10 +2056,23 @@ impl Deployer {
             store.kept.client = None;
             return Ok(None);
         };
-        let read = match client {
-            Some(client) => self.reads(settings, source, core, &client),
+        let mut read = match &client {
+            Some(client) => self.reads(settings, source, core, client),
             None => Read::Unread(format!("{} has no ready release yet", settings.row)),
         };
+        if let (Read::Unmet(why), Some(workflow), Some(client)) =
+            (&mut read, &settings.workflow, client)
+        {
+            let gh = Gh {
+                dir: source.dir,
+                repo: client.repository,
+            };
+            if let Err(failed) = gh.fetch_document(workflow, store.interrupt).await {
+                why.push_str(&format!(
+                    "; fetching the document with {workflow}: {failed}"
+                ));
+            }
+        }
         let name = format!("a client that reads {core}");
         let stands = Some(Condition::new(store.kept.client.as_ref(), name, &read));
         let incompatible = matches!(read, Read::Unmet(_)) && store.kept.review.take().is_some();
@@ -2649,6 +2705,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_document_run_blocks_dispatch_through_ten_minutes() {
+        let run = DocumentRun {
+            status: "completed".into(),
+            created_at: "1970-01-01T00:01:00Z".into(),
+        };
+        assert!(matches!(run.blocks_dispatch(660), Ok(true)));
+        assert!(matches!(run.blocks_dispatch(661), Ok(false)));
+    }
 
     #[test]
     fn schema_cards_escape_tag_paths_without_colliding_with_flat_tags() {

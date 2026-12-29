@@ -187,41 +187,35 @@ fn six_starts_read_spend_once_per_folder_in_one_pass() {
         }
         state.answer(req)
     });
+    let build = api.hold(1, |r| r.path.ends_with("/build/starts"));
     let runner = rig.run(&api, "60");
+    calls(&api, "/ship/starts", 1);
+    drop(build);
     calls(&api, "/health", 1);
     let claims = calls(&api, "/claims", 6);
     let log = text(&runner.stop()).1;
-    let requests = api.requests();
-    let steps: Vec<_> = requests
-        .iter()
-        .filter_map(|req| {
-            if req.path.ends_with("/quota/admit") {
-                Some("admit")
-            } else {
-                req.path.strip_suffix("/starts")?.rsplit('/').next()
-            }
-        })
-        .collect();
-    assert_eq!(
-        steps,
-        [
-            "admit", "build", "admit", "build", "admit", "build", "ship", "ship", "ship"
-        ],
-        "{log}"
-    );
+    assert_eq!(api.admissions().len(), 3, "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 6, "{log}");
+    assert_eq!(claims.len(), 6, "{log}");
     let mut launches = BTreeSet::new();
-    let starts = requests.iter().filter(|r| r.path.ends_with("/starts"));
-    for (req, card) in starts.zip(["one", "two", "three", "four", "five", "six"]) {
-        let start = req.json();
-        let launch = start["launch"].as_str().unwrap();
-        assert!(launches.insert(launch.to_owned()));
-        assert!(
-            claims.iter().any(|claim| {
-                let body = claim.json();
-                body["launch"] == launch && body["card"] == card
-            }),
-            "{card}: {log}"
-        );
+    for (lane, cards) in [
+        ("build", ["one", "two", "three"]),
+        ("ship", ["four", "five", "six"]),
+    ] {
+        let starts = requests(&api, &format!("/{lane}/starts"));
+        assert_eq!(starts.len(), 3, "{log}");
+        for (req, card) in starts.iter().zip(cards) {
+            let start = req.json();
+            let launch = start["launch"].as_str().unwrap();
+            assert!(launches.insert(launch.to_owned()));
+            assert!(
+                claims.iter().any(|claim| {
+                    let body = claim.json();
+                    body["launch"] == launch && body["card"] == card
+                }),
+                "{card}: {log}"
+            );
+        }
     }
     let reads = spend_reads(&api);
     assert_eq!(reads.len(), 3);
@@ -236,40 +230,66 @@ fn six_starts_read_spend_once_per_folder_in_one_pass() {
 }
 
 #[test]
-fn spend_crossing_allows_the_in_flight_retry_and_worker_only() {
+fn spend_crossing_during_client_setup_stops_the_whole_round() {
     let rig = Rig::new();
+    let state = starts::three(&rig, 1);
+    limit(&rig, "1.5");
+    let api = state.serve();
+    let first = api.hold(1, |r| r.path.ends_with("/quota/admit"));
+    let runner = rig.run(&api, "60");
+    calls(&api, "/quota/admit", 3);
+    gauges::during_client_setup(&rig, first, || {
+        record(&rig.path("state/cm/spend.jsonl"), Some(1.51));
+    });
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    logging::has(&log, &["cm run: owner note:", "$1.51", "$1.50"]);
+}
+
+#[test]
+fn spend_crossing_allows_only_the_three_sent_starts_and_their_retries() {
+    let rig = Rig::new();
+    let mut state = starts::three(&rig, 2);
     limit(&rig, "1.5");
     let path = rig.path("state/cm/spend.jsonl");
     record(&path, Some(1.49));
     record(&path, None);
-    let mut state = rig.basic(vec![
-        lane("build", &["one", "two"], 2, 0),
-        lane("ship", &["three"], 1, 0),
-    ]);
     state.events[0]["at"] = json!(rig.now - 2 * 86400);
     let first = Cell::new(true);
     let api = StandIn::start(move |req, _| {
-        if req.path.ends_with("/starts") && first.replace(false) {
-            record(&path, Some(0.02));
+        if req.path.ends_with("/build/starts") && first.replace(false) {
             return (503, problem("store", "try again"));
         }
         state.answer(req)
     });
+    let held = starts::hold_starts(&api);
     let runner = rig.run(&api, "60");
+    starts::first_round(&api);
+    record(&path, Some(0.02));
+    drop(held);
     calls(&api, "/health", 1);
-    let claims = calls(&api, "/claims", 1);
-    calls(&api, "/asks", 1);
+    calls(&api, "/asks", 3);
     let log = text(&runner.stop()).1;
-    let starts = requests(&api, "/starts");
-    assert_eq!(starts.len(), 2, "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 4, "{log}");
+    let starts = requests(&api, "/build/starts");
     assert_eq!(starts[0].json(), starts[1].json());
-    assert_eq!(claims[0].json()["launch"], starts[0].json()["launch"]);
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 3);
+    for name in ["build", "check", "review"] {
+        let sent = requests(&api, &format!("/{name}/starts"))[0].json();
+        assert!(
+            claims
+                .iter()
+                .any(|claim| claim.json()["launch"] == sent["launch"])
+        );
+    }
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
     logging::has(&log, &["cm run: owner note:", "$1.51", "$1.50"]);
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 2);
     let log = text(&runner.stop()).1;
-    assert_eq!(requests(&api, "/starts").len(), 2, "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 4, "{log}");
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
     assert_eq!(log.matches("cm run: owner note:").count(), 1);
 }

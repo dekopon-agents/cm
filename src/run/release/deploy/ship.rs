@@ -348,7 +348,7 @@ impl Pass<'_> {
         let mut ordinary = Vec::new();
         let mut earlier = Vec::new();
         for t in enabled() {
-            match self.candidate(t, &files) {
+            match self.candidate(t, &files).await {
                 Ok(Choice::Earlier(c)) => earlier.push(c),
                 Ok(Choice::Ship(c)) if c.pin.raise.is_none() && c.config.is_empty() => {
                     ordinary.push(c)
@@ -469,7 +469,7 @@ impl Pass<'_> {
         Ok(holds(&self.snapshot(t.s)?.text, &lines).then_some(version))
     }
 
-    fn candidate<'a>(
+    async fn candidate<'a>(
         &mut self,
         t: Target<'a>,
         files: &BTreeSet<&str>,
@@ -565,7 +565,7 @@ impl Pass<'_> {
                 hold,
             }))
         };
-        if let Some(why) = worker.held(s, &source, &mut store, core, client)? {
+        if let Some(why) = worker.held(s, &source, &mut store, core, client).await? {
             return held(Hold::Client(why));
         }
         let config = match config::collect(
