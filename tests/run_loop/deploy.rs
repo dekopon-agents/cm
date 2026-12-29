@@ -2518,13 +2518,17 @@ fn rollback(rig: &Rig, merge: &str) -> String {
     stage_rollback(&Forge(rig.path("home/gh")), merge)
 }
 
-fn stage_rollback(forge: &Forge, merge: &str) -> String {
-    let (head, back) = (sha(45), sha(46));
+fn opened_rollback(forge: &Forge, merge: &str) -> Forge {
     let opened = forge.after();
     opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", merge, Some("success"))]);
-    opened.pull_on(BACK, 8, &head, None, unix_now());
-    opened.render(&head, "success");
-    let merged = opened.after();
+    opened.pull_on(BACK, 8, &sha(45), None, unix_now());
+    opened.render(&sha(45), "success");
+    opened
+}
+
+fn stage_rollback(forge: &Forge, merge: &str) -> String {
+    let (head, back) = (sha(45), sha(46));
+    let merged = opened_rollback(forge, merge).after();
     merged.deploy_runs(&[
         deploy_run_on(BACK, 512, "merge", &head, Some("success")),
         deploy_run_on(BACK, 511, "open", merge, Some("success")),
@@ -2598,6 +2602,155 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     let named = ["part", "state", "version"].map(|key| stuck[0][key].as_str().unwrap());
     assert_eq!(named, ["deploy", "failed", "0.123.0"]);
     assert!(stuck[0]["what"].as_str().unwrap().contains("Rolled back"));
+}
+
+#[test]
+fn a_failed_rollback_merge_checks_the_new_release_on_main() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let forge = Forge(rig.path("home/gh"));
+    let failed = opened_rollback(&forge, &merge).after();
+    let main = sha(48);
+    let image = digest(0xee);
+    failed.deploy_runs(&[deploy_run_on(BACK, 512, "merge", &sha(45), Some("failure"))]);
+    failed.main_at(&main);
+    failed.pins_at(
+        &main,
+        &format!("appVersion: 0.124.0\nchartVersion: 1.4.2\nimage: {image}\n"),
+    );
+    failed.probe(&main, "success");
+    // Keep the result of the merge dispatch out of sight until the restart.
+    fs::write(failed.file(&deploy_runs_path(), "error"), "HTTP 503").unwrap();
+    passes(&rig, &api, 3);
+    assert_eq!(
+        deploy_writes(&rig).last(),
+        Some(&dispatch_back("merge", &sha(45)))
+    );
+    fs::remove_file(forge.file(&deploy_runs_path(), "error")).unwrap();
+    *scene.argo.lock().unwrap() = Argo {
+        app: app_on("1.4.2", "Synced", &main, "Healthy", "Succeeded", "1.4.2"),
+        tree: tree(&image, &image),
+        ..live(&main)
+    };
+    let log = passes(&rig, &api, 5);
+    assert_eq!(checks(&api), 1, "{log}");
+    next_released(&rig);
+    has(&passes(&rig, &api, 2), &holds_the_next());
+    assert_eq!(checks(&api), 1);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].ends_with(&format!(
+            "main had already gone back to v0.124.0, at {main}: its live check passed. {UNTIL}"
+        )),
+        "{told:?}"
+    );
+    let kept = &journal(&rig, "deploy")["dekopon"];
+    assert_eq!(kept["flight"], Value::Null);
+    assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
+    assert_eq!(
+        deploy_writes(&rig),
+        [
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+            dispatch_back("merge", &sha(45)),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_rollback_merge_waits_for_main_then_reports_unchanged_pins_once() {
+    let rig = Rig::new();
+    let (api, _, merge) = failing_step_3(&rig);
+    let forge = Forge(rig.path("home/gh"));
+    let failed = opened_rollback(&forge, &merge).after();
+    failed.deploy_runs(&[deploy_run_on(BACK, 512, "merge", &sha(45), Some("failure"))]);
+    failed.main_at(&sha(48));
+    failed.pins_at(&sha(48), &pins(false));
+    let path = format!("repos/{DEPLOY}/git/ref/heads/main");
+    fs::write(failed.file(&path, "error"), "HTTP 503").unwrap();
+    has(&passes(&rig, &api, 5), "HTTP 503");
+    assert!(deploy_told(&api).is_empty());
+    assert_eq!(deploy_writes(&rig).len(), 4);
+
+    fs::remove_file(forge.file(&path, "error")).unwrap();
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        "The rollback to v0.122.0 failed: the merge run 512 ended failure",
+    );
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].ends_with(&format!("v0.123.0 stays up and needs the owner. {UNTIL}")));
+    assert_eq!(checks(&api), 0);
+    assert_eq!(deploy_writes(&rig).len(), 4);
+}
+
+#[test]
+fn a_failed_rollback_update_retries_the_pin_read_and_checks_main() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let forge = Forge(rig.path("home/gh"));
+    let opened = opened_rollback(&forge, &merge);
+    opened.main_at(&sha(47));
+    opened.pins_at(&sha(47), &pins(false));
+    opened.compare(&sha(47), &sha(45), "behind");
+    let failed = opened.after();
+    failed.deploy_runs(&[deploy_run_on(
+        BACK,
+        512,
+        "update",
+        &sha(45),
+        Some("failure"),
+    )]);
+    let main = sha(48);
+    failed.main_at(&main);
+    failed.pins_at(&main, &pins(true));
+    failed.probe(&main, "failure");
+    let path = format!("repos/{DEPLOY}/contents/apps/example/pins.yaml?ref={main}");
+    fs::write(failed.file(&path, "error"), "HTTP 503").unwrap();
+    has(&passes(&rig, &api, 5), "HTTP 503");
+    assert!(deploy_told(&api).is_empty());
+    assert_eq!(
+        deploy_writes(&rig).last(),
+        Some(&dispatch_back("update", &sha(45)))
+    );
+
+    fs::remove_file(forge.file(&path, "error")).unwrap();
+    *scene.argo.lock().unwrap() = put_back(&main);
+    let log = passes(&rig, &api, 5);
+    has(
+        &log,
+        &format!(
+            "main had already gone back to v0.122.0, at {main}: its live check failed at step 4 \
+             (the probe)"
+        ),
+    );
+    assert_eq!(deploy_told(&api).len(), 1);
+    assert_eq!(deploy_writes(&rig).len(), 4);
+}
+
+#[test]
+fn a_failed_rollback_open_reports_unreadable_pins_on_main() {
+    let rig = Rig::new();
+    let (api, _, merge) = failing_step_3(&rig);
+    let failed = Forge(rig.path("home/gh")).after();
+    failed.deploy_runs(&[deploy_run_on(BACK, 511, "open", &merge, Some("failure"))]);
+    let main = sha(48);
+    failed.main_at(&main);
+    failed.pins_at(&main, "replicas: 2\n");
+    let log = passes(&rig, &api, 5);
+    has(
+        &log,
+        &format!(
+            "main at {main} no longer pins it, and what it pins does not read as a release: \
+             nothing was checked, and the app needs the owner. {UNTIL}"
+        ),
+    );
+    assert_eq!(deploy_told(&api).len(), 1);
+    assert_eq!(checks(&api), 0);
+    assert_eq!(deploy_writes(&rig).len(), 3);
 }
 
 #[test]
@@ -3026,10 +3179,7 @@ fn main_moving_off_the_failed_release_while_the_rollback_is_open_is_checked_not_
     let (api, scene, merge) = failing_step_3(&rig);
     // The rollback's pull request opens; before it merges, a person puts v0.122.0 back on main.
     let reverted = sha(48);
-    let opened = Forge(rig.path("home/gh")).after();
-    opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", &merge, Some("success"))]);
-    opened.pull_on(BACK, 8, &sha(45), None, unix_now());
-    opened.render(&sha(45), "success");
+    let opened = opened_rollback(&Forge(rig.path("home/gh")), &merge);
     opened.main_at(&reverted);
     opened.pins_at(&reverted, &pins(true));
     opened.probe(&reverted, "success");
