@@ -691,11 +691,22 @@ struct Back {
 enum How {
     /// cm opened and merged a rollback.
     Rollback,
-    /// `main` no longer pinned the failed release: what it pins is checked, nothing opened.
+    /// `main` no longer pinned the failed release: what it pins is checked instead.
     Found,
 }
 
 impl Back {
+    /// The pin file at `main` if it no longer holds the failed deploy's lines.
+    fn changed_pins(
+        &self,
+        gh: &Gh<'_>,
+        s: &Settings,
+        main: &str,
+    ) -> Result<Option<String>, Unread> {
+        let pinned = gh.file(&s.file, main)?.unwrap_or_default();
+        Ok((!holds(&pinned, &self.lines)).then_some(pinned))
+    }
+
     /// The one line the owner is told: what failed, a release's deploy or its raise to `raise`,
     /// then `outcome`.
     fn told(&self, repo: &str, raise: Option<Version>, outcome: &str) -> String {
@@ -2389,6 +2400,18 @@ impl Deployer {
                             None => None,
                         };
                         let Some((merge, merged_at)) = merged else {
+                            if let (Some(back), None) = (flight.back, flight.raise) {
+                                let main = gh.main()?;
+                                if let Some(pinned) = back.changed_pins(&gh, s, &main)? {
+                                    tracing::info!(
+                                        "cm run: deploy: {}: {failure}, and main moved off {}",
+                                        release.repository,
+                                        back.core
+                                    );
+                                    return found(release, s, &gh, store, main, &pinned, back)
+                                        .map(Some);
+                                }
+                            }
                             return store.fail(release, &tag, failure).map(Some);
                         };
                         tracing::info!(
@@ -2466,8 +2489,7 @@ impl Deployer {
                         // A rollback is brought up to `main` only while `main` still runs the
                         // failed release: else someone was first, and what it pins is checked.
                         if let Some(back) = flight.back.clone() {
-                            let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
-                            if !holds(&pinned, &back.lines) {
+                            if let Some(pinned) = back.changed_pins(&gh, s, &main)? {
                                 if flight.raise.is_some() {
                                     return raise::gone(release, store, &flight, &back, &main)
                                         .map(Some);
@@ -3240,8 +3262,7 @@ async fn roll_back(
 ) -> Result<Step, Problem> {
     let repo = &release.repository;
     let main = gh.main()?;
-    let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
-    if !holds(&pinned, &flight.lines) {
+    if let Some(pinned) = back.changed_pins(gh, s, &main)? {
         return found(release, s, gh, store, main, &pinned, back);
     }
     let before = gh.parent(&back.merge)?;
