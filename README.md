@@ -1353,8 +1353,10 @@ An agent that is killed, or that ends with its report unsent, leaves its claim o
 pass the loop looks at the open claims of the launches it started, ships included. If the
 launch's log is on this machine and no process holds its lock, the agent has ended: the loop
 sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
-the loop releases the claim with the reason, which spends an attempt, and the card can start
-again on the next pass. If the API doesn't answer, the claim and the report stay for the next
+the loop releases the claim, which spends an attempt, and the card can start again on the next
+pass. A final refusal, whether the worker or the loop received it, goes in the release reason
+with the operation, API code and explanation. The loop retries only the release after that.
+If the API doesn't answer, the claim and the report stay for the next
 pass. A launch with no log here is left alone, since another machine may be running it. So is a
 model lane's launch whose log is not in this loop's own `logs/<lane>`: the loop that started it,
 with settings in another folder, knows where its clone is. The loop also leaves a claim, and says

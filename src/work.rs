@@ -266,6 +266,22 @@ impl Report {
         }
     }
 
+    /// Submissions, verdicts and bug results share a route. Name the answer the API refused.
+    fn refusal(&self, problem: &types::Problem) -> String {
+        let operation = match self {
+            Self::SubmitResult { body, .. } => match body {
+                types::ResultBody::Submission(_) => "submission".to_owned(),
+                types::ResultBody::VerdictBody(body) => format!("verdict {}", body.verdict),
+                types::ResultBody::BugResult(body) => match body.result {
+                    Some(word) => format!("bug result {word}"),
+                    None => "bug result".to_owned(),
+                },
+            },
+            Self::Release { .. } | Self::Ask { .. } => self.route().to_owned(),
+        };
+        format!("the agent reported {operation}, and the API refused it: {problem}")
+    }
+
     fn send<'a>(
         &'a self,
         held: &'a Held,
@@ -541,7 +557,7 @@ pub(crate) async fn deliver(
     signer: Signer,
     report: Report,
 ) -> Result<types::Written, Error> {
-    delivered(held, signer, report, Error::retried).await
+    delivered(held, signer, report, Delivery::Hand).await
 }
 
 pub(crate) async fn deliver_ship(
@@ -574,13 +590,19 @@ async fn bare(
     answered(held, signer, report, launch, &trace, api::patience()).await
 }
 
-/// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
-/// did not land says what it leaves.
+/// Workers keep reports through token and version errors too. A loop worker also
+/// has a setup record beside which it can leave a final refusal.
+enum Delivery<'a> {
+    Hand,
+    Worker(Option<&'a Path>),
+}
+
+/// [`deliver`], keeping a report according to who sends it.
 async fn delivered(
     held: &Held,
     signer: Signer,
     report: Report,
-    kept: fn(&Error) -> bool,
+    delivery: Delivery<'_>,
 ) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
         return bare(held, signer, &report, None).await;
@@ -590,7 +612,7 @@ async fn delivered(
         launch: &file.launch,
         card: &file.card,
     };
-    delivered_in(held, signer, report, kept, site).await
+    delivered_in(held, signer, report, delivery, site).await
 }
 
 /// A launch can keep its release after cloning, even before checkout or packet layout.
@@ -604,7 +626,7 @@ async fn delivered_in(
     held: &Held,
     signer: Signer,
     report: Report,
-    kept: fn(&Error) -> bool,
+    delivery: Delivery<'_>,
     site: ReportSite<'_>,
 ) -> Result<types::Written, Error> {
     let account = telemetry::account();
@@ -624,7 +646,17 @@ async fn delivered_in(
     // A forge call while checking a replacement can fail before the API
     // has a final answer. Preserve the completed result for the next pass.
     let check_failed = report.replaces() && matches!(error, Error::Tool { .. });
-    if !kept(&error) && !check_failed {
+    let keep = match (delivery, &error) {
+        (Delivery::Worker(Some(status)), Error::Refused(problem)) => {
+            if let Err(why) = setup::write(&setup::refusal(status), &report.refusal(problem)) {
+                eprintln!("cm work: could not record the report refusal: {why}");
+            }
+            return Err(error);
+        }
+        (Delivery::Hand, _) => error.retried(),
+        (Delivery::Worker(_), _) => error.unfinal(),
+    };
+    if !keep && !check_failed {
         return Err(error);
     }
     let route = report.route();
@@ -1692,12 +1724,12 @@ async fn take(
                 dir: dir.clone(),
                 file: Box::new(file),
             };
-            let kept: fn(&Error) -> bool = if worker {
-                Error::unfinal
+            let delivery = if worker {
+                Delivery::Worker(None)
             } else {
-                Error::retried
+                Delivery::Hand
             };
-            delivered(&held, Signer::Lane, report, kept).await?;
+            delivered(&held, Signer::Lane, report, delivery).await?;
             return Err(Halt::GivenBack {
                 card: claimed.card.clone(),
                 why: error,
@@ -2224,17 +2256,17 @@ fn submission(
     })
 }
 
-/// Sends a prepared submission, keeping it on each failure `kept` names. A failure after a
+/// Sends a prepared submission, keeping it according to who sends it. A failure after a
 /// direct push, but for a final refusal or one kept unsent, says what finishes it.
 async fn sent(
     held: &Held,
     (body, files, pushed): Ready,
     args: &SubmitArgs,
-    kept: fn(&Error) -> bool,
+    delivery: Delivery<'_>,
 ) -> Result<types::Written, Error> {
     let report = Report::SubmitResult { body, files };
     match (
-        delivered(held, Signer::Lane, report, kept).await,
+        delivered(held, Signer::Lane, report, delivery).await,
         held,
         pushed,
     ) {
@@ -2254,7 +2286,7 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
         return Err(Error::MergeNeedsLoop);
     }
     match prepared(&held, &args, usage, Bounds::default()).await {
-        Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
+        Ok(ready) => ctx.answer(&sent(&held, ready, &args, Delivery::Hand).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
         Err(Pushing::Cancelled) => Err(Error::Input(
             "the card was cancelled: nothing was pushed".to_owned(),
@@ -3094,11 +3126,12 @@ async fn one(
     };
     let left_alone =
         || eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+    let delivery = Delivery::Worker(worker.setup_status.as_deref());
     let tried;
     if merging {
         match merge::tried(&held, bounds, worker.setup_status.as_deref()).await {
             Ok(merge::Tried::Submits(ready, args, line)) => {
-                let written = sent(&held, *ready, &args, Error::unfinal).await?;
+                let written = sent(&held, *ready, &args, delivery).await?;
                 if let Held::Worktree { file, .. } = &held {
                     merge::logged(&file.card, worker.setup_status.as_deref(), &line);
                 }
@@ -3313,7 +3346,7 @@ async fn one(
             });
         let result = trace
             .in_scope(report_worker(
-                (&held, &card),
+                (&held, &card, delivery),
                 run.status,
                 usage,
                 outcome,
@@ -3398,7 +3431,7 @@ fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
 type WorkerReport = Result<Option<(types::Written, Said)>, (Failure, Halt)>;
 
 async fn report_worker(
-    (held, card): (&Held, &str),
+    (held, card, delivery): (&Held, &str, Delivery<'_>),
     ran: Ran,
     usage: Option<types::Usage>,
     outcome: Outcome,
@@ -3432,7 +3465,7 @@ async fn report_worker(
         }
         Outcome::Ask(ask) => Ok((Report::Ask { body: closing(ask) }, Said::Ask)),
         Outcome::Submit { summary, adopt } => {
-            return submitted((held, card), summary, adopt, usage, bounds).await;
+            return submitted((held, card, delivery), summary, adopt, usage, bounds).await;
         }
         Outcome::Blocked(why) => {
             let reason = format!("the reader could not check the subject: {why}");
@@ -3453,7 +3486,7 @@ async fn report_worker(
         }
     };
     match report {
-        Ok((report, said)) => match delivered(held, Signer::Lane, report, Error::unfinal).await {
+        Ok((report, said)) => match delivered(held, Signer::Lane, report, delivery).await {
             Ok(written) => Ok(Some((written, said))),
             Err(stop @ Error::Landing(_)) => stopped((held, card), stop, Stop::Work(usage))
                 .await
@@ -3469,7 +3502,7 @@ async fn report_worker(
 /// Step 7 for a work card: commit, push and submit as `cm submit` does. Where the direct push
 /// may have landed, cm runs the `--commit` submit that line names itself (ruling 160).
 async fn submitted(
-    (held, card): (&Held, &str),
+    (held, card, delivery): (&Held, &str, Delivery<'_>),
     summary: String,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
@@ -3496,7 +3529,7 @@ async fn submitted(
         ready => ready,
     };
     match ready {
-        Ok(ready) => sent(held, ready, &args, Error::unfinal)
+        Ok(ready) => sent(held, ready, &args, delivery)
             .await
             .map(|written| Some((written, Said::Submission)))
             .map_err(|error| (Failure::Report, error.into())),
@@ -3521,9 +3554,10 @@ async fn stopped<T>((held, card): (&Held, &str), stop: Error, phase: Stop<'_>) -
         Stop::Setup(site) => (Report::setup_release(reason, None), Some(site)),
         Stop::Work(usage) => (Report::release(types::Closing { reason, usage }), None),
     };
+    let delivery = Delivery::Worker(None);
     match site {
-        Some(site) => delivered_in(held, Signer::Lane, report, Error::unfinal, site).await?,
-        None => delivered(held, Signer::Lane, report, Error::unfinal).await?,
+        Some(site) => delivered_in(held, Signer::Lane, report, delivery, site).await?,
+        None => delivered(held, Signer::Lane, report, delivery).await?,
     };
     eprintln!(
         "cm: claim {} is given back with what stopped it",

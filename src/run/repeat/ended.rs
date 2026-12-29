@@ -10,7 +10,8 @@ use super::{Config, History, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::run::setup;
+use crate::run::setup::log_path;
+use crate::setup;
 use crate::spawn::leftovers;
 use crate::work::Held;
 use crate::work::ended::{self, Closed};
@@ -135,12 +136,13 @@ async fn close(
     let claim = open
         .claim
         .ok_or_else(|| Error::Input("the API did not give the claim's id".to_owned()))?;
-    let dir = if same(lane, SHIP) {
+    let files = if same(lane, SHIP) {
         None
     } else {
         // Without the folder there may be a report nobody has looked for.
         let config = config.map_err(|error| Error::Input(error.to_string()))?;
-        let log = setup::log_path(&config.folders.logs(lane), launch);
+        let logs = config.folders.logs(lane);
+        let log = log_path(&logs, launch);
         if !log.try_exists().map_err(|error| Error::io(&log, error))? {
             tracing::debug!(
                 "cm run: another loop started this agent: no {}",
@@ -148,7 +150,10 @@ async fn close(
             );
             return Ok(None);
         }
-        Some(config.folders.worktrees(lane).join(launch.as_str()))
+        Some(ended::Files {
+            dir: config.folders.worktrees(lane).join(launch.as_str()),
+            refusal: setup::refusal(&setup::path(&logs, launch)),
+        })
     };
     let held = Held::Bare {
         epoch: epoch.clone(),
@@ -157,5 +162,5 @@ async fn close(
         launch: Some(launch.clone()),
         card_kind: None,
     };
-    ended::close(&held, dir.as_deref()).await.map(Some)
+    ended::close(&held, files).await.map(Some)
 }
