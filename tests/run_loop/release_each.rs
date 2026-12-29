@@ -176,13 +176,10 @@ fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
         }
     });
     let writes = deploy_writes(&rig);
-    assert_eq!(writes.len(), 3, "{log}");
-    for (write, name) in writes.iter().zip(["rain", "snow", "wind"]) {
+    assert_eq!(writes.len(), 1, "{log}");
+    let write = &writes[0];
+    for name in ["rain", "snow", "wind"] {
         has_line(&log, &format!("acme/plugin-{name}: released v0.123.0"));
-        assert!(
-            write.contains(&format!("branch=pins/plugin-{name}-0.123.0")),
-            "{write}"
-        );
         assert!(
             write.contains(&format!("plugin-{name}@{} # 0.123.0", new())),
             "{write}"
@@ -224,7 +221,7 @@ fn a_written_exception_wins_by_repository_and_a_completely_uncovered_pin_is_name
         journal(&rig, "release")["held"]["ended"][0]["tags"],
         json!(["v0.123.0"])
     );
-    assert_eq!(deploy_writes(&rig).len(), 2);
+    assert_eq!(deploy_writes(&rig).len(), 1);
     assert!(
         deploy_writes(&rig)
             .iter()
@@ -259,7 +256,7 @@ fn an_absent_pin_leaves_the_newest_release_for_the_pass_that_finds_it() {
             assert_eq!(rows.len(), 1);
             let writes = deploy_writes(&rig);
             assert_eq!(writes.len(), 1);
-            assert!(writes[0].contains("branch=pins/plugin-wind-0.123.0"));
+            assert!(writes[0].contains("plugin-wind@"));
             assert!(writes[0].contains(&format!("expected_head={}", sha(41))));
         }
     });
@@ -411,7 +408,7 @@ fn a_hyphenated_pin_neither_installs_its_prefix_nor_hides_the_warning() {
     passes(&rig, &api, 1);
     let writes = deploy_writes(&rig);
     assert_eq!(writes.len(), 1);
-    assert!(writes[0].contains("branch=pins/plugin-wind-speed-0.123.0"));
+    assert!(writes[0].contains("plugin:wind-speed-0.123.0@"));
 }
 
 fn deployed_wind(rig: &Rig, tag: &str) {
@@ -428,7 +425,12 @@ fn removing_a_pin_after_deploy_hides_live_on_restart_and_keeps_the_ended_tag() {
     let forge = plugins(&rig, &["wind"]);
     deployed_wind(&rig, "v0.123.0");
     let before = journal(&rig, "deploy");
-    forge.pins_at(&sha(40), &pin("wind"));
+    forge.pins_at(
+        &sha(40),
+        &pin("wind")
+            .replace("0.122.0", "0.123.0")
+            .replace(&old(), &new()),
+    );
     let api = serve(&rig, vec![]);
     one_pass(&rig, &api);
     assert_eq!(word::said(&api)[0]["releases"][0]["live"], "0.123.0");

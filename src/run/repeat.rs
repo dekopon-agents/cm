@@ -384,6 +384,7 @@ pub(super) async fn run(
                     word.keep_with_pins(&settings, warnings, tokens::now());
                 }
                 let dir = Path::new(".");
+                let mut reports = BTreeMap::new();
                 let mut reads = release::Reads::new(&settings);
                 while let Some(read) = reads.next(&files, &mut settled, dir, &mut interrupt).await {
                     // A signal during the read wins. Keep joining outstanding reads on stop.
@@ -398,23 +399,37 @@ pub(super) async fn run(
                     let passed = releasers
                         .entry(release.name.clone())
                         .or_default()
-                        .pass(
-                            tick,
-                            &mut interrupt,
-                            epoch,
-                            read,
-                            &settings,
-                            dir,
-                            &mut files,
-                        )
+                        .pass(&mut interrupt, epoch, read, dir, &mut files)
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
-                    let now = tokens::now();
-                    if let Some(head) = passed.counted_zero {
-                        settled.counted_zero(&release.name, head, &mut release_table.rows, elapsed);
+                    if let Some(head) = &passed.counted_zero {
+                        settled.counted_zero(
+                            &release.name,
+                            head.clone(),
+                            &mut release_table.rows,
+                            elapsed,
+                        );
                     }
-                    let stands = (notices.status.releases).observe(&release.name, passed.row, now);
-                    word.passed(&release.name, stands, passed.newest, passed.live, now);
+                    reports.insert(release.name.clone(), passed);
+                }
+                if !interrupt.stopped() {
+                    release::deploy(
+                        tick,
+                        &mut interrupt,
+                        epoch,
+                        &settings,
+                        &mut files,
+                        &mut releasers,
+                        &mut reports,
+                    )
+                    .await;
+                    // A partial release pass has no deploy observations. Keep the
+                    // last complete report, including reviews and their clocks.
+                    for (name, passed) in reports {
+                        let now = tokens::now();
+                        let stands = notices.status.releases.observe(&name, passed.row, now);
+                        word.passed(&name, stands, passed.newest, passed.live, now);
+                    }
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);

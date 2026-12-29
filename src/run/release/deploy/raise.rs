@@ -11,10 +11,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::super::{Failed, Gh, Release, Version, now, state};
-use super::config::Carried;
 use super::{
-    Action, Back, Client, Deployer, ENDED, Ending, Flight, Kept, Pins, Problem, Settings, Stage,
-    Step, Store, Tagged, Unusable, dispatch, holds, subject,
+    Client, Deployer, ENDED, Kept, Pin, Problem, Settings, Step, Store, Tagged, Unusable, holds,
+    pins::Snapshot,
 };
 use crate::error::Error;
 
@@ -100,117 +99,75 @@ fn fill(template: &str, client: Version) -> String {
 impl Client {
     /// What no raise for the release `name` could run with.
     pub(super) fn problems(&self, name: &str) -> Vec<String> {
-        let keys = [("line", &self.line), ("branch", &self.branch)];
         let mut problems = Vec::new();
-        if let [(has, Some(_)), (lacks, None)] | [(lacks, None), (has, Some(_))] = keys {
+        if self.line.as_ref().is_some_and(|text| !text.contains(HOLE)) {
             problems.push(format!(
-                "[release.{name}.deploy.client]: {has} needs {lacks} beside it: set both to raise \
-                 the oldest accepted client, or neither"
+                "[release.{name}.deploy.client]: line must hold {HOLE}, the client's version"
             ));
-        }
-        for (key, template) in keys {
-            if template.as_ref().is_some_and(|text| !text.contains(HOLE)) {
-                problems.push(format!(
-                    "[release.{name}.deploy.client]: {key} must hold {HOLE}, the client's version"
-                ));
-            }
         }
         problems
     }
 }
 
-/// The client table with the templates of its line and branch, when it has them.
-fn templates(s: &Settings) -> Option<(&Client, &str, &str)> {
-    let client = s.client.as_ref()?;
-    Some((client, client.line.as_deref()?, client.branch.as_deref()?))
-}
-
-/// Whether the pin file `text` still pins `pins` and holds an older client than `client` in the
-/// line.
-pub(super) fn raises(s: &Settings, text: &str, pins: &Pins<'_>, client: Version) -> bool {
-    pinned(s, text, pins)
-        && templates(s)
-            .and_then(|(_, line, _)| read(line, text))
-            .is_some_and(|was| was < client)
-}
-
-/// Whether the pin file `text` holds the release's own lines, filled with `pins`.
-fn pinned(s: &Settings, text: &str, pins: &Pins<'_>) -> bool {
-    let lines: Vec<String> = s.lines.iter().map(|line| pins.fill(line)).collect();
-    holds(text, &lines)
-}
-
-/// Ends the raise `flight` to `client` with nothing written: `main`, now at `main`, has a line it
-/// does not raise, or pins another release. It did not fail, so it opens again if what it waits
-/// for holds again.
-pub(super) fn overtaken(
-    release: &Release,
-    store: &mut Store<'_>,
-    flight: &Flight,
-    client: Version,
-    pull: u64,
-    main: &str,
-) -> Result<Step, Problem> {
-    let line = format!(
-        "{}: {} is dropped: main at {main} no longer pins {} with an older client in that line; \
-         pull request {pull} is left as it is",
-        release.repository,
-        subject(&flight.core, Some(client)),
-        flight.core
-    );
-    store.end(release, &flight.core, Ending::Dropped, line)
+pub(super) fn previous(s: &Settings, text: &str) -> Option<String> {
+    let line = s.client.as_ref()?.line.as_ref()?;
+    Some(fill(line, read(line, text)?))
 }
 
 impl Deployer {
-    /// Opens the raise when all it waits for holds, with no deploy in flight and no release left
-    /// to deploy; else says what it waits for. Nothing without `line` and `branch`, or before
-    /// the first deploy. The reads that cost most come last.
-    pub(super) async fn raise(
+    pub(super) fn raise(
         &mut self,
         release: &Release,
         s: &Settings,
         source: &Gh<'_>,
-        gh: &Gh<'_>,
-        store: &mut Store<'_>,
-        row: Option<&Release>,
-    ) -> Result<Option<Step>, Problem> {
-        let (Some((settings, line, branch)), Some(row)) = (templates(s), row) else {
+        snapshot: &Snapshot,
+        store: &Store<'_>,
+    ) -> Result<Option<Result<Pin, Step>>, Problem> {
+        let Some(settings) = &s.client else {
+            return Ok(None);
+        };
+        let (Some(line), Some(row)) = (&settings.line, release.client(store.rows)) else {
             return Ok(None);
         };
         let Some(last) = store.kept.ended.last().cloned() else {
             return Ok(None);
         };
         let tag = last.tag;
-        let unraised = |why: String| Ok(Some(Step::Unraised(why)));
+        let unraised = |why: String| Ok(Some(Err(Step::Unraised(why))));
         let Some(runs) = last.passed else {
             return unraised(format!(
                 "{tag}, the newest release deployed, is not known to have passed its live check"
             ));
         };
-        let main = gh.main()?;
-        let text = gh.file(&s.file, &main)?.unwrap_or_default();
-        let Some(was) = read(line, &text) else {
+        let Snapshot { head: main, text } = snapshot;
+        let Some(was) = read(line, text) else {
             return unraised(format!(
                 "{} on {} at {main} has no one line that reads as {line:?}",
                 s.file, s.repository
             ));
         };
-        let Some(settled) = store.settled().filter(|settled| *settled > was) else {
+        let Some(settled) =
+            settled(&store.kept.ran, store.running, now()).filter(|settled| *settled > was)
+        else {
             return unraised(format!(
                 "it is {was}, and this loop has not run a newer cm for {SETTLED_HOURS} hours"
             ));
         };
-        let pins = Pins {
-            core: tag.strip_prefix(&release.tag_prefix).unwrap_or(&tag),
-            chart: runs.chart_version.as_deref(),
-            digest: &runs.digest,
-        };
-        if !pinned(s, &text, &pins) {
+        let mut lines = runs.lines(s, release.bare(&tag));
+        if !holds(text, &lines) {
             return unraised(format!(
                 "main at {main} no longer pins {tag}, the newest release deployed"
             ));
         }
-        let client = match self.oldest(settings, source, &tag, row, was)? {
+        let minimum = match &self.minimum {
+            Some((core, pinned, oldest)) if core == &tag && *pinned == was => oldest.clone(),
+            _ => {
+                let oldest = self.oldest(settings, source, &tag, row, was)?;
+                self.minimum = Some((tag.clone(), was, oldest.clone()));
+                oldest
+            }
+        };
+        let client = match minimum {
             Ok(client) if client > was => client,
             Ok(_) => {
                 return unraised(format!("it is {was}, and every release since reads {tag}"));
@@ -229,23 +186,17 @@ impl Deployer {
                 "the raise to {client} failed, and is not tried again for that version"
             ));
         }
-        let flight = Flight {
+        lines.push(fill(line, client));
+        Ok(Some(Ok(Pin {
+            name: release.name.clone(),
+            file: s.file.clone(),
             raise: Some(client),
             chart_version: runs.chart_version,
             digest: runs.digest,
-            branch: fill(branch, client),
-            lines: vec![fill(line, client)],
-            stage: opened(&main),
+            lines,
             back: None,
-            carried: Carried::Nothing,
-            pull: None,
-            waits: None,
             core: tag,
-        };
-        let base = main.clone();
-        dispatch(release, s, gh, store, flight, Action::Open, main, base)
-            .await
-            .map(Some)
+        })))
     }
 
     /// The oldest release of `row` that reads the document the release `core` serves, as does
@@ -303,80 +254,6 @@ impl Deployer {
         }
         Ok(oldest)
     }
-}
-
-fn opened(main: &str) -> Stage {
-    Stage::Run {
-        action: Action::Open,
-        head: main.to_owned(),
-        base: main.to_owned(),
-        at: now(),
-    }
-}
-
-/// After the live check of the raise `flight` failed as `back` says: puts back the line its
-/// merge replaced, through the same workflow with `rollback` set. Opens nothing when `main` no
-/// longer holds the raised line, or the one it replaced does not read.
-pub(super) async fn lower(
-    release: &Release,
-    s: &Settings,
-    gh: &Gh<'_>,
-    store: &mut Store<'_>,
-    flight: Flight,
-    back: Back,
-) -> Result<Step, Problem> {
-    let main = gh.main()?;
-    let text = gh.file(&s.file, &main)?.unwrap_or_default();
-    if !holds(&text, &flight.lines) {
-        return gone(release, store, &flight, &back, &main);
-    }
-    let before = gh.parent(&back.merge)?;
-    let replaced = gh.file(&s.file, &before)?.unwrap_or_default();
-    let put = templates(s).and_then(|(_, line, branch)| {
-        let was = read(line, &replaced)?;
-        Some((fill(line, was), fill(branch, was)))
-    });
-    let Some((line, branch)) = put else {
-        let outcome = format!(
-            "No rollback: the line its merge replaced, at {before}, does not read through the \
-             settings' `line`. {} stays up and needs the owner.",
-            back.stays(flight.raise)
-        );
-        let told = back.told(&release.repository, flight.raise, &outcome);
-        return store.end(release, &flight.core, Ending::Failed, told);
-    };
-    tracing::info!(
-        "cm run: deploy: {}: putting back `{line}` after {}",
-        release.repository,
-        back.stays(flight.raise)
-    );
-    let rollback = Flight {
-        branch,
-        lines: vec![line],
-        stage: opened(&main),
-        back: Some(back),
-        pull: None,
-        ..flight
-    };
-    let base = main.clone();
-    dispatch(release, s, gh, store, rollback, Action::Open, main, base).await
-}
-
-/// Ends the raise that failed as `back` says, `main` at `main` no longer holding its line: a
-/// person or the probe put something else there, and it stays.
-pub(super) fn gone(
-    release: &Release,
-    store: &mut Store<'_>,
-    flight: &Flight,
-    back: &Back,
-    main: &str,
-) -> Result<Step, Problem> {
-    let outcome = format!(
-        "main at {main} no longer holds {}: nothing was put back.",
-        back.stays(flight.raise)
-    );
-    let line = back.told(&release.repository, flight.raise, &outcome);
-    store.end(release, &flight.core, Ending::Failed, line)
 }
 
 #[cfg(test)]

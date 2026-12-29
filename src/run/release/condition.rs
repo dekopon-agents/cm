@@ -20,7 +20,7 @@ const ANSWER: Duration = Duration::from_secs(10);
 const QUOTED: usize = 200;
 
 /// One check of a deploy's `after` list.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum After {
     Http(Http),
@@ -29,7 +29,7 @@ pub(super) enum After {
 }
 
 /// Whether a JSON answer holds a value.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Http {
     /// Asked with GET; a template, as the pin lines are.
@@ -44,14 +44,14 @@ pub(super) struct Http {
 }
 
 /// Whether a workflow's push run for the merge commit succeeded.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Probe {
     pub(super) workflow: String,
 }
 
 /// Whether the gateway answers one signed turn.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
     /// The gateway's check transport, ending in `/webhooks/check`.

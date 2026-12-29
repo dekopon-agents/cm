@@ -9,58 +9,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::super::{Failed, Gh, GitRef, Node, Problem as Unwalked, Release, Reverted, paths};
-use super::super::{Unread, status};
-use super::{PART, Problem, Settings, pinned};
+use super::pins::Snapshot;
+use super::{Hold, PART, Problem, Settings, pinned};
 use crate::error::Error;
 use crate::git::{self, Oid};
 
 /// The start of the line that names a card's config.
 const LINE: &str = "Deploy config:";
 
-/// What a deploy's branch takes beside its pin lines.
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Carried {
-    #[default]
-    Nothing,
-    /// The config branches of the release's cards, in the order the cards landed.
-    Config(Vec<String>),
-    /// A rollback's: the merge commit of the deploy that carried config. Its revert puts back
-    /// the pins and the config.
-    Revert(String),
-}
-
-impl Carried {
-    /// The workflow's input for it; none when there is nothing.
-    pub fn input(&self) -> Option<(&'static str, String)> {
-        match self {
-            Self::Nothing => None,
-            Self::Config(branches) => Some((
-                "config",
-                serde_json::Value::from(branches.clone()).to_string(),
-            )),
-            Self::Revert(merge) => Some(("revert", merge.clone())),
-        }
-    }
-
-    /// What the rollback of a deploy that carried this and merged as `merge` carries.
-    pub fn back(&self, merge: &str) -> Self {
-        match self {
-            Self::Config(_) => Self::Revert(merge.to_owned()),
-            Self::Nothing | Self::Revert(_) => Self::Nothing,
-        }
-    }
-}
-
-/// How a run that carried it is told; empty when there is nothing.
-impl fmt::Display for Carried {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Nothing => Ok(()),
-            Self::Config(branches) => write!(f, ", with the config of {}", branches.join(", ")),
-            Self::Revert(merge) => write!(f, ", with the revert of {merge}"),
-        }
-    }
+/// Full commits, in landing order, and any paths the operator must review.
+#[derive(Default)]
+pub(super) struct Config {
+    pub commits: Vec<String>,
+    pub review: BTreeSet<String>,
 }
 
 /// A card that landed on the release repository's `main`.
@@ -171,7 +132,9 @@ pub(super) fn collect(
     source: &Gh<'_>,
     gh: &Gh<'_>,
     core: &str,
-) -> Result<Result<Carried, String>, Problem> {
+    snapshot: &Snapshot,
+    pins: &BTreeSet<&str>,
+) -> Result<Result<Config, Hold>, Problem> {
     let repo = &release.repository;
     let Some(folder) = &release.owner_cards else {
         tracing::info!(
@@ -179,27 +142,20 @@ pub(super) fn collect(
              {core} was read for the config it needs",
             release.name
         );
-        return Ok(Ok(Carried::Nothing));
+        return Ok(Ok(Config::default()));
     };
-    let (main, text);
-    let (main, text) = if let super::Installation::Installed(pins) = &s.installation {
-        (&pins.head, &pins.text)
-    } else {
-        main = gh.main()?;
-        text = gh.file(&s.file, &main)?.unwrap_or_default();
-        (&main, &text)
-    };
+    let Snapshot { head: main, text } = snapshot;
     // The core version alone: another line that reads two ways does not matter here.
     let cores: Vec<String> = (s.lines.iter())
         .filter(|line| line.contains("{core}"))
         .cloned()
         .collect();
     let Some([Some(was), ..]) = pinned(&cores, text, None) else {
-        return Ok(Err(format!(
+        return Ok(Err(Hold::Config(format!(
             "{} on {} at {main} has no one line that names the release it pins, so the cards \
              since then are not known",
             s.file, s.repository
-        )));
+        ))));
     };
     let was = format!("{}{was}", release.tag_prefix);
     let (from, to) = (source.tagged(&was)?, source.tagged(core)?);
@@ -208,10 +164,10 @@ pub(super) fn collect(
         Ok(line) => line,
         Err(Unwalked::Forge(failed)) => return Err(failed.into()),
         Err(why) => {
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the cards since {was}, the release {} pins, are not known: {why}",
                 s.file
-            )));
+            ))));
         }
     };
     // The release is cut from its tag's commit, or from the parent of that.
@@ -225,11 +181,11 @@ pub(super) fn collect(
         Some(at) => &line.commits[at..],
         None if ends.contains(&line.source.as_str()) => &[],
         None => {
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the cards since {was}, the release {} pins, are not known: {core} is not above \
                  it on main's first-parent line",
                 s.file
-            )));
+            ))));
         }
     };
     let cards = landed(
@@ -237,19 +193,19 @@ pub(super) fn collect(
         &release.card_prefix,
     );
     if cards.is_empty() {
-        return Ok(Ok(Carried::Nothing));
+        return Ok(Ok(Config::default()));
     }
     let files = match Files::fetch(folder) {
         Ok(files) => files,
         Err(why) => {
             let cards: Vec<String> = cards.iter().map(Landed::to_string).collect();
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the files of the cards {} cannot be read: {why}",
                 cards.join(", ")
-            )));
+            ))));
         }
     };
-    let (mut branches, mut waits) = (Vec::<String>::new(), Vec::new());
+    let (mut branches, mut waits) = (Vec::<(String, Oid)>::new(), Vec::new());
     for card in &cards {
         let text = match files.read(card) {
             Ok(text) => text,
@@ -263,54 +219,57 @@ pub(super) fn collect(
                 waits.push(format!(
                     "the card {card} has a \"{LINE}\" line with no branch"
                 ));
-            } else if !gh.has_branch(branch)? {
-                waits.push(format!(
-                    "the card {card} names the config branch {branch}, and {} has none",
-                    s.repository
-                ));
-            } else if !branches.iter().any(|had| had == branch) {
-                branches.push(branch.to_owned());
+            } else if !branches.iter().any(|(had, _)| had == branch) {
+                let name = percent_encoding::utf8_percent_encode(branch, PART);
+                let path = format!("repos/{}/git/ref/heads/{name}", gh.repo);
+                if let Some(reference) = gh.find::<GitRef>(&path)? {
+                    let sha = Oid::parse(&reference.object.sha).map_err(Failed::Other)?;
+                    branches.push((branch.to_owned(), sha));
+                } else {
+                    waits.push(format!(
+                        "the card {card} names the config branch {branch}, and {} has none",
+                        s.repository
+                    ));
+                }
             }
         }
     }
-    if !waits.is_empty() {
-        return Ok(Err(waits.join("; ")));
-    }
-    if branches.is_empty() {
-        return Ok(Ok(Carried::Nothing));
-    }
-    Ok(Ok(Carried::Config(branches)))
-}
-
-impl Gh<'_> {
-    /// Whether the repository has the branch `name`.
-    fn has_branch(&self, name: &str) -> Result<bool, Unread> {
-        let name = percent_encoding::utf8_percent_encode(name, PART);
-        let path = format!("repos/{}/git/ref/heads/{name}", self.repo);
-        match self.api::<GitRef>(&path) {
-            Ok(_) => Ok(true),
-            Err(Unread::Failed(Failed::Other(why))) if status(&why) == Some(404) => Ok(false),
-            Err(unread) => Err(unread),
+    let mut config = Config::default();
+    let mut forbidden = Vec::new();
+    for (branch, sha) in branches {
+        // GitHub's three-dot comparison starts at the merge base. A rename
+        // changes both paths, even when main now has the very same content.
+        #[derive(Deserialize, Serialize)]
+        struct Compared {
+            files: Vec<paths::File>,
         }
+        let sha = sha.as_str();
+        let path = format!("repos/{}/compare/{main}...{sha}", gh.repo);
+        let compared: Compared = gh.api(&path)?;
+        if compared.files.len() >= 300 {
+            config
+                .review
+                .insert("the file list may be incomplete (300 files)".into());
+        }
+        for file in compared.files.iter().flat_map(paths::File::names) {
+            if pins.contains(file) {
+                forbidden.push(format!(
+                    "remove the change to pin file {file} from the config branch {branch}"
+                ));
+            } else if !s.config_free.iter().any(|prefix| file.starts_with(prefix)) {
+                config.review.insert(file.to_owned());
+            }
+        }
+        config.commits.push(sha.to_owned());
     }
-
-    /// The files the pull request `number` changes that `free` does not have, but for the pin
-    /// file `pins`. A renamed file counts under both names.
-    pub(super) fn outside(
-        &self,
-        number: u64,
-        pins: &str,
-        free: &[String],
-    ) -> Result<Vec<String>, Failed> {
-        let path = format!("repos/{}/pulls/{number}/files?per_page=100", self.repo);
-        let changed: Vec<paths::File> = self.pages(&path)?;
-        let outside: BTreeSet<&str> = changed
-            .iter()
-            .flat_map(paths::File::names)
-            .filter(|name| *name != pins && !free.iter().any(|prefix| name.starts_with(prefix)))
-            .collect();
-        Ok(outside.into_iter().map(str::to_owned).collect())
-    }
+    Ok(if !forbidden.is_empty() {
+        waits.extend(forbidden);
+        Err(Hold::Pin(waits.join("; ")))
+    } else if waits.is_empty() {
+        Ok(config)
+    } else {
+        Err(Hold::Config(waits.join("; ")))
+    })
 }
 
 #[cfg(test)]
