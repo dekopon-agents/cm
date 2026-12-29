@@ -429,10 +429,9 @@ impl<'p> Pass<'p> {
                 }
                 continue;
             }
-            if self.spend_held().await {
+            if self.spend_held() {
                 break;
             }
-            // The spend read can wait on the network, so look for a stop again.
             if self.halted().await {
                 return;
             }
@@ -458,7 +457,7 @@ impl<'p> Pass<'p> {
                 }
                 Err(Stop::Missing(_) | Stop::Unavailable) => break,
             };
-            if self.spend_held().await || self.halted().await {
+            if self.spend_held() || self.halted().await {
                 return;
             }
             let now = tokens::now();

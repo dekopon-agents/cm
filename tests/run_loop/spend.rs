@@ -7,7 +7,11 @@ pub(super) fn limit(rig: &Rig, value: &str) {
     rig.settings(&format!("[run]\nspend_limit_usd = {value}\n{settings}"));
 }
 
-fn record(path: &Path, amount: Option<f64>) {
+pub(super) fn record(path: &Path, amount: Option<f64>) {
+    record_at(path, 42, amount);
+}
+
+fn record_at(path: &Path, ended: u64, amount: Option<f64>) {
     create(path.parent().unwrap());
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -15,7 +19,7 @@ fn record(path: &Path, amount: Option<f64>) {
         .open(path)
         .unwrap();
     let row = json!({"epoch":"other","card":"item","lane":"review","launch":"one",
-                     "ended_at":42,"cost_usd":amount});
+                     "ended_at":ended,"cost_usd":amount});
     writeln!(file, "{row}").unwrap();
 }
 
@@ -154,6 +158,81 @@ fn spend_reset_refuses_pipes_wrong_answers_and_eof() {
         );
     }
     assert_eq!(total(&rig)["cost_usd"], 2.);
+}
+
+#[test]
+fn six_starts_read_spend_once_per_folder_in_one_pass() {
+    let rig = Rig::new();
+    limit(&rig, "100");
+    let table = fs::read_to_string(rig.path(LANES)).unwrap();
+    fs::write(
+        rig.path(LANES),
+        table.replace("capacity = 1,", "capacity = 3,"),
+    )
+    .unwrap();
+    token(&rig.path("tokens"), "demo", "work", Some("ship"));
+    for epoch in ["first", "second"] {
+        token(&rig.path("tokens"), epoch, "read", None);
+    }
+    let state = rig.basic(vec![
+        lane("build", &["one", "two", "three"], 3, 0),
+        lane("ship", &["four", "five", "six"], 3, 0),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        if spend_read(req) {
+            return state.runs.answer(req);
+        }
+        if req.path.ends_with("/claims") {
+            return (409, problem("nothing_claimable", "taken"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let claims = calls(&api, "/claims", 6);
+    let log = text(&runner.stop()).1;
+    let requests = api.requests();
+    let steps: Vec<_> = requests
+        .iter()
+        .filter_map(|req| {
+            if req.path.ends_with("/quota/admit") {
+                Some("admit")
+            } else {
+                req.path.strip_suffix("/starts")?.rsplit('/').next()
+            }
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "admit", "build", "admit", "build", "admit", "build", "ship", "ship", "ship"
+        ],
+        "{log}"
+    );
+    let mut launches = BTreeSet::new();
+    let starts = requests.iter().filter(|r| r.path.ends_with("/starts"));
+    for (req, card) in starts.zip(["one", "two", "three", "four", "five", "six"]) {
+        let start = req.json();
+        let launch = start["launch"].as_str().unwrap();
+        assert!(launches.insert(launch.to_owned()));
+        assert!(
+            claims.iter().any(|claim| {
+                let body = claim.json();
+                body["launch"] == launch && body["card"] == card
+            }),
+            "{card}: {log}"
+        );
+    }
+    let reads = spend_reads(&api);
+    assert_eq!(reads.len(), 3);
+    assert_eq!(
+        reads,
+        [
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/first/runs",
+            "/v1/epochs/second/runs"
+        ]
+    );
 }
 
 #[test]
@@ -691,50 +770,166 @@ fn a_sum_that_rounds_under_the_limit_holds_wherever_its_runs_are() {
 }
 
 /// Whether `req` reads runs, as the spend limit does.
-pub(super) fn spend_read(req: &Request) -> bool {
+fn spend_read(req: &Request) -> bool {
     req.method == "GET" && req.path.contains("/runs")
 }
 
-/// Interrupts the loop while its `nth` read of the spend waits for an answer, then lets the
-/// answer through and waits for the loop to stop. Stopping reads the spend no further.
-pub(super) fn interrupt_during_read(rig: &Rig, api: &StandIn, nth: usize) -> String {
-    let release = api.hold(nth, spend_read);
-    let runner = rig.run(api, "60");
-    let reads = || api.requests().iter().filter(|r| spend_read(r)).count();
-    until(|| (reads() == nth).then_some(()));
+pub(super) fn spend_reads(api: &StandIn) -> Vec<String> {
+    api.requests()
+        .into_iter()
+        .filter(spend_read)
+        .map(|r| r.path)
+        .collect()
+}
+
+#[test]
+fn an_interrupt_during_the_pass_spend_read_prevents_starts_and_stalls() {
+    let rig = Rig::new();
+    limit(&rig, "5000");
+    let mut state = rig.basic(vec![lane("build", &["one", "two"], 1, 0)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let api = state.serve();
+    let release = api.hold(1, spend_read);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/runs", 1);
     runner.interrupt();
     release.send(()).unwrap();
     let log = text(&runner.finish()).1;
-    assert_eq!(reads(), nth, "{log}");
-    log
-}
-
-#[test]
-fn an_interrupt_during_the_spend_read_before_a_start_starts_nothing() {
-    let rig = Rig::new();
-    limit(&rig, "5000");
-    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
-    // The pass reads the spend first, then the start does.
-    let log = interrupt_during_read(&rig, &api, 2);
+    assert_eq!(requests(&api, "/runs").len(), 1, "{log}");
     assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
 }
 
 #[test]
-fn an_interrupt_during_the_spend_read_before_stalls_reports_none() {
+fn a_finish_during_the_api_read_counts_even_with_a_receipt() {
     let rig = Rig::new();
-    limit(&rig, "5000");
-    let mut state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
-    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    limit(&rig, "1");
+    let path = rig.path("state/cm/spend.jsonl");
+    record(&path, Some(0.25));
+    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+    let release = api.hold(1, spend_read);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/runs", 1);
+    // The API has already prepared its empty answer. A worker can append
+    // and finish delivery before the loop gets it.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.try_lock().unwrap();
+    file.write_all(pending("demo", 1, 0.75).as_bytes()).unwrap();
+    drop(file);
+    fs::write(
+        path.with_extension("delivery"),
+        format!("{}\n", json!({"Sent":{"id":format!("{:032x}", 1)}})),
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    logging::has(&log, &["spent $1.00", "2 from outbox"]);
+}
+
+#[test]
+fn remote_spend_holds_from_the_next_pass() {
+    let rig = Rig::new();
+    limit(&rig, "1");
+    let state = rig.basic(vec![lane("build", &["one", "two", "three"], 2, 0)]);
+    let first = Cell::new(true);
     let api = StandIn::start(move |req, _| {
-        if req.path.ends_with("/starts") {
+        if spend_read(req) && !first.replace(false) {
+            return (
+                200,
+                json!({"runs":[],"by_model":{},"by_stage":{"build":{"runs":1,"cost_usd":2.}}})
+                    .to_string(),
+            );
+        }
+        if req.path.ends_with("/claims") {
             return (409, problem("nothing_claimable", "taken"));
         }
         state.answer(req)
     });
-    // The pass, the refused start, then the stalls.
-    let log = interrupt_during_read(&rig, &api, 3);
-    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
-    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    assert!(!rig.path("state/cm/spend.jsonl").exists());
+    let steps: Vec<_> = api
+        .requests()
+        .iter()
+        .filter_map(|r| {
+            if spend_read(r) {
+                Some("read")
+            } else {
+                r.path.ends_with("/starts").then_some("start")
+            }
+        })
+        .collect();
+    assert_eq!(steps, ["read", "start", "start", "read"], "{log}");
+    logging::has(&log, &["spent $2.00", "1 from API"]);
+}
+
+#[test]
+fn a_new_outbox_counts_from_its_first_line_with_the_pass_reset() {
+    let rig = Rig::new();
+    limit(&rig, "1");
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    fs::write(path.with_extension("reset"), r#"{"since":42}"#).unwrap();
+    let state = rig.basic(vec![lane("build", &["one", "two", "three"], 3, 0)]);
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            if first.replace(false) {
+                record(&path, Some(0.5));
+                record_at(&path, 41, Some(5.));
+                fs::write(path.with_extension("reset"), r#"{"since":43}"#).unwrap();
+            } else {
+                record(&path, Some(0.5));
+            }
+            return (409, problem("nothing_claimable", "taken"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 2, "{log}");
+    assert_eq!(rig.status()["held_since_reset"], 42);
+    logging::has(&log, &["spent $1.00", "2 from outbox"]);
+}
+
+#[test]
+fn a_broken_line_or_a_shorter_or_missing_outbox_holds_the_next_start() {
+    for damage in ["broken", "shorter", "missing"] {
+        let rig = Rig::new();
+        limit(&rig, "1");
+        let path = rig.path("state/cm/spend.jsonl");
+        record(&path, Some(0.25));
+        let state = rig.basic(vec![lane("build", &["one", "two"], 2, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                match damage {
+                    "broken" => writeln!(
+                        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                        "{{"
+                    )
+                    .unwrap(),
+                    "shorter" => fs::write(&path, "").unwrap(),
+                    _ => fs::remove_file(&path).unwrap(),
+                }
+                return (409, problem("nothing_claimable", "taken"));
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert_eq!(requests(&api, "/starts").len(), 1, "{damage}: {log}");
+        let cause = match damage {
+            "broken" => "line 2",
+            "shorter" => "shortened",
+            _ => "No such file",
+        };
+        logging::has(&log, &["cm run: spend:", "spend.jsonl", cause]);
+    }
 }
 
 /// A captured run's outbox line has no launch. Only `cm spend push` and `cm capture` send it.

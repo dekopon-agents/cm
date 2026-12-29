@@ -59,7 +59,7 @@ use crate::permissions::{self, Line, Unfilled};
 use crate::plan::{call, with};
 use crate::setup;
 use crate::spawn::{self, Spec};
-use crate::spend::{Kit, Price};
+use crate::spend::{Counter, Kit, Price};
 use crate::telemetry;
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
@@ -268,10 +268,11 @@ pub(super) async fn run(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
+        let mut spend = None;
         // A temporary settings error, or a new log directory, does not make
         // previously observed clone failures eligible for the watchdog.
         if let Ok(config) = &config {
-            notices
+            spend = notices
                 .refresh_spend(config.runner.run.spend_limit_usd)
                 .await;
             for row in config.table.body.lanes.iter().filter(|row| runs(row)) {
@@ -307,6 +308,7 @@ pub(super) async fn run(
             scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
+            spend,
             idle: &mut idle,
             stepped_over: &mut stepped_over,
             account_holds: BTreeSet::new(),
@@ -556,6 +558,7 @@ pub(super) struct Pass<'a> {
     scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    spend: Option<(f64, Counter)>,
     idle: &'a mut Idle,
     stepped_over: &'a mut step_over::SteppedOver,
     account_holds: BTreeSet<String>,
@@ -919,8 +922,7 @@ impl<'p> Pass<'p> {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.
-        // Reading its spend can wait on the network, so look for a stop again.
-        if self.spend_held().await || self.halted().await {
+        if self.spend_held() || self.halted().await {
             return Ok(());
         }
         // A retry can succeed after this pass has already held the lane.
@@ -978,15 +980,9 @@ impl<'p> Pass<'p> {
         }
     }
 
-    async fn spend_held(&mut self) -> bool {
-        // Once a pass skips work, keep the exemption from stalls for that pass.
-        if self.notices.spend_held() {
-            return true;
-        }
-        if let Ok(config) = self.config {
-            self.notices
-                .refresh_spend(config.runner.run.spend_limit_usd)
-                .await;
+    fn spend_held(&mut self) -> bool {
+        if let Some((limit, counter)) = self.spend.take() {
+            self.spend = self.notices.check_spend(limit, counter.update());
         }
         self.notices.spend_held()
     }
@@ -1072,7 +1068,7 @@ impl<'p> Pass<'p> {
         let resume = async {
             let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
             let start = tracing::info_span!("start", lane, card = bug, %launch);
-            let authorize = async || (!self.halted().await).then(tokens::now);
+            let authorize = async || (!self.spend_held() && !self.halted().await).then(tokens::now);
             if budget.slots() > 0
                 && confirm_start(
                     epoch,
@@ -1360,9 +1356,7 @@ impl<'p> Pass<'p> {
                 let started = async {
                     History::save_target(ready.logs(), &launch, card)?;
                     let authorize = async || {
-                        // The spend read can wait on the network. A stop or another worker's
-                        // refusal can arrive meanwhile, so nothing after it may wait.
-                        if self.spend_held().await || self.halted().await {
+                        if self.spend_held() || self.halted().await {
                             return None;
                         }
                         setup = self.refresh_starts(lane);

@@ -1,7 +1,7 @@
 //! One observation per harness execution. The local outbox precedes every send.
 
 mod outbox;
-pub(crate) use outbox::{current, push, retry};
+pub(crate) use outbox::{Counter, current, push, retry};
 
 pub(crate) mod capture;
 

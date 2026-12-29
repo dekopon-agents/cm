@@ -16,7 +16,7 @@ use super::stuck::Releases;
 use crate::api::types;
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::{setup, tokens};
+use crate::{setup, spend, tokens};
 
 #[derive(PartialEq, Eq)]
 enum Reason {
@@ -206,22 +206,38 @@ impl Notices {
         }
     }
 
-    pub(super) async fn refresh_spend(&mut self, limit: Option<f64>) {
+    pub(super) async fn refresh_spend(
+        &mut self,
+        limit: Option<f64>,
+    ) -> Option<(f64, spend::Counter)> {
         self.spend_limit = None;
         let Some(limit) = limit else {
             self.status.held_since_reset = None;
             self.failed.remove(&Read::Spend);
-            return;
+            return None;
         };
-        let reading = crate::spend::current(&self.status.epoch).await;
+        let reading = spend::current(&self.status.epoch).await;
+        self.check_spend(limit, reading)
+    }
+
+    /// Keep a counter only while the pass may still start work.
+    pub(super) fn check_spend(
+        &mut self,
+        limit: f64,
+        reading: Result<spend::Counter, Error>,
+    ) -> Option<(f64, spend::Counter)> {
         self.read(Read::Spend, &reading);
-        let Ok((reset, amount, sources)) = reading else {
-            return;
-        };
+        let counter = reading.ok()?;
+        let spend::Counter {
+            reset,
+            amount,
+            ref sources,
+            ..
+        } = counter;
         tracing::debug!("cm run: spent ${amount:.2} ({sources})");
         if limit - amount > ROUNDING {
             self.status.held_since_reset = None;
-            return;
+            return Some((limit, counter));
         }
         self.spend_limit = Some((amount, limit));
         if self.status.held_since_reset != Some(reset) {
@@ -233,6 +249,7 @@ impl Notices {
                 );
             }
         }
+        None
     }
 
     pub(super) fn spend_held(&self) -> bool {

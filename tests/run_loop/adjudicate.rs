@@ -668,12 +668,38 @@ fn spend_recorded_during_the_gauge_read_holds_the_start() {
 }
 
 #[test]
-fn an_interrupt_during_the_last_spend_read_starts_no_session() {
+fn a_local_finish_before_stalls_holds_stalls_and_adjudication() {
+    let rig = Rig::new();
+    rig.adjudicating("spend_limit_usd = 1");
+    let mut state = rig.basic(vec![lane("build", &["one"], 0, 0)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let (api, _) = serve_with_workers(state, vec![yield_line(YIELD, 41)]);
+    let release = api.hold(1, board_read);
+    let runner = rig.run(&api, "60");
+    calls(&api, BOARD, 1);
+    spend::record(&rig.path("state/cm/spend.jsonl"), Some(1.));
+    release.send(()).unwrap();
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["cm run: owner note:", "spent $1.00"]);
+    assert_eq!(spend::spend_reads(&api).len(), 1);
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    assert!(api.admissions().is_empty(), "{log}");
+    assert!(rig.sessions().is_empty(), "{log}");
+}
+
+#[test]
+fn an_interrupt_during_admission_starts_no_session() {
     let rig = Rig::new();
     rig.adjudicating("spend_limit_usd = 5000");
     let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
-    // The pass, the yield before its gauge read, then the yield after it.
-    let log = spend::interrupt_during_read(&rig, &api, 3);
+    let release = api.hold(1, |r| r.path.ends_with("/quota/admit"));
+    let runner = rig.run(&api, "60");
+    calls(&api, "/quota/admit", 1);
+    runner.interrupt();
+    release.send(()).unwrap();
+    let log = text(&runner.finish()).1;
+    assert_eq!(spend::spend_reads(&api).len(), 1);
     assert!(rig.path("home/gauge-calls").exists(), "{log}");
     assert!(rig.sessions().is_empty(), "{log}");
 }

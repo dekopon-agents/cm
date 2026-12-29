@@ -2022,11 +2022,13 @@ the epoch.
 
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
-and accepts any finite non-negative dollar amount. The loop checks before each
-new start. It reads unsent runs first, then adds the stage totals from one request
-for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover
-every page. If the API has stored a run but cm lacks its receipt, the limit can count it
-twice until a retry succeeds.
+and accepts any finite non-negative dollar amount. At the start of each pass the
+loop reads unsent runs, then adds the stage totals from one request for each epoch
+`cm spend` reads, with the loop's own `read` token. Those totals cover every page.
+Before each start and before filing stalls, the loop adds any new lines in the local
+outbox to the total. Runs from other machines and resets take effect next pass.
+A run sent during the API read can count twice until then. A lost receipt can also
+make a run count twice until a retry succeeds.
 In-flight starts and agents finish, so the recorded total can go over the limit.
 Unknown costs do not count. If a file or API read fails, the loop holds starts
 until it can read again. The loop skips stall filing during either hold.
