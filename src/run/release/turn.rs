@@ -187,6 +187,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_turn_has_a_ten_minute_limit() {
+        assert_eq!(LIMIT, Duration::from_secs(600));
+    }
+
+    #[test]
     fn the_hmac_matches_rfc_4231() {
         let short = hmac(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
@@ -200,6 +205,12 @@ mod tests {
         assert_eq!(
             crate::hex(&long),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Exactly one block, checked with Python's hmac.digest(b"a" * 64, b"ping", "sha256").
+        let block = hmac(&[b'a'; 64], b"ping");
+        assert_eq!(
+            crate::hex(&block),
+            "62b80bf4a12f3b1c356052b86e3f03f162ce3e879361da2182d24aee8ba163d6"
         );
     }
 

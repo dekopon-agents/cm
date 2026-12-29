@@ -137,19 +137,26 @@ fn a_failed_release_is_told_in_the_same_pass_until_a_later_one_succeeds() {
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
 }
 
+/// A person tags the same source after the preview failed. The loop has nothing new to cut.
+fn newer_tag_after_failure(rig: &Rig, forge: &Forge, source: &str) -> (StandIn, Vec<Value>) {
+    forge.runs(&[preview_run(801, source, Some("failure"))]);
+    let api = serve(rig, vec![]);
+    passes(rig, &api, 1);
+    let failed = told_stuck(rig);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["state"], "failed");
+    forge.tags("v", &[("v0.123.1", source)]);
+    forge.tags("chart-", &[("chart-1.4.1", source)]);
+    forge.tag_runs("v0.123.1", &[]);
+    forge.tag_runs("chart-1.4.1", &[]);
+    (api, failed)
+}
+
 #[test]
 fn a_newer_tag_made_by_hand_clears_a_failed_release_once_its_jobs_passed() {
     let rig = Rig::new();
     let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, Some("failure"))]);
-    let api = serve(&rig, vec![]);
-    passes(&rig, &api, 1);
-    let failed = told_stuck(&rig);
-    assert_eq!(failed.len(), 1);
-    forge.tags("v", &[("v0.123.1", &source)]);
-    forge.tags("chart-", &[("chart-1.4.1", &source)]);
-    forge.tag_runs("v0.123.1", &[]);
-    forge.tag_runs("chart-1.4.1", &[]);
+    let (api, failed) = newer_tag_after_failure(&rig, &forge, &source);
     // The tag alone, then its runs with a job going, failed or missing, are no release.
     let attest = ("attest", Some("success"));
     let image = |conclusion| ("publish-image", conclusion);
@@ -170,6 +177,47 @@ fn a_newer_tag_made_by_hand_clears_a_failed_release_once_its_jobs_passed() {
     forge.jobs(901, &[image(Some("success"))]);
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
+}
+
+fn check_later_release_jobs(listed: &[&str]) {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace(
+        r#"jobs = ["attest", "publish-image"]"#,
+        &format!("jobs = {listed:?}"),
+    ));
+    let (api, failed) = newer_tag_after_failure(&rig, &forge, &source);
+    forge.tag_runs("v0.123.1", &[run(900, "Build", Some("failure"), 1)]);
+
+    let fail = |job: &str| {
+        let jobs: Vec<_> = listed
+            .iter()
+            .copied()
+            .chain(["macos"])
+            .map(|name| {
+                let result = if name == job { "failure" } else { "success" };
+                (name, Some(result))
+            })
+            .collect();
+        forge.jobs(900, &jobs);
+        passes(&rig, &api, 1);
+        assert!(writes(&rig).is_empty());
+    };
+    fail(listed[0]);
+    assert_eq!(told_stuck(&rig), failed);
+    fail("macos");
+    assert!(told_stuck(&rig).is_empty());
+}
+
+#[test]
+fn a_newer_tag_must_pass_the_one_listed_job_to_clear_a_failure() {
+    check_later_release_jobs(&["publish-image"]);
+}
+
+#[test]
+fn an_unlisted_failure_does_not_count_against_two_passing_listed_jobs() {
+    check_later_release_jobs(&["attest", "publish-image"]);
 }
 
 #[test]

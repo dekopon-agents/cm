@@ -298,6 +298,28 @@ fn push_card(ledger: &Path, file: &str, text: &str) {
 }
 
 #[test]
+fn a_release_from_a_side_branch_holds_the_deploy_when_its_cards_are_unknown() {
+    let rig = Rig::new();
+    let (forge, _, _, api, _) = carrying(&rig, &[(PINS, None), (POLICY, None)]);
+    // The release includes z at sha(20), but main went from the pinned release to another card.
+    forge.history(
+        &format!("-at-{}", sha(10)),
+        &sha(9),
+        line(&[(sha(21), "card/demo/later")], &sha(10)),
+        None,
+    );
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        &format!(
+            "the cards since v0.122.0, the release {PINS} pins, are not known: \
+             v0.123.0 is not above it on main's first-parent line"
+        ),
+    );
+    assert!(deploy_writes(&rig).is_empty());
+}
+
+#[test]
 fn pins_that_name_no_release_hold_the_deploy() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);

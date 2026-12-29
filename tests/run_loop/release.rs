@@ -1748,15 +1748,20 @@ fn a_refused_preview_is_told_and_holds_until_main_moves_even_across_a_restart() 
 }
 
 #[test]
-fn a_write_not_made_for_credentials_or_rate_is_made_again() {
-    let (rig, forge, head) = counted(6, &SIX);
-    fs::write(forge.0.join("write-error"), "HTTP 429: too many requests").unwrap();
-    let api = serve(&rig, vec![]);
-    passes(&rig, &api, 2);
-    let made = writes(&rig);
-    assert!(made.len() >= 2, "{made:?}");
-    assert!(made.iter().all(|w| *w == preview_dispatch(&head)));
-    assert_eq!(told(&api), Vec::<String>::new());
+fn a_rate_limited_write_is_retried_without_a_notice() {
+    for error in [
+        "HTTP 429: too many requests",
+        "HTTP 403: API rate limit exceeded",
+    ] {
+        let (rig, forge, head) = counted(6, &SIX);
+        fs::write(forge.0.join("write-error"), error).unwrap();
+        let api = serve(&rig, vec![]);
+        passes(&rig, &api, 2);
+        let made = writes(&rig);
+        assert!(made.len() >= 2, "{error}: {made:?}");
+        assert_eq!(made, vec![preview_dispatch(&head); made.len()], "{error}");
+        assert_eq!(told(&api), Vec::<String>::new(), "{error}");
+    }
 }
 
 /// `release.json`'s pending write, made `ago` seconds earlier.
