@@ -297,7 +297,7 @@ pub(super) enum Decision {
 async fn ask(
     epoch: &Id,
     provider: Provider,
-    local: Vec<Login>,
+    local: &[Login],
     history: &Logins,
     refusals: &BTreeMap<String, SystemTime>,
     records: &Path,
@@ -423,7 +423,7 @@ pub(super) async fn standalone(
             snapshot.refused(name, *at);
         }
     }
-    ask(epoch, provider, local, history, &snapshot.latest, &dir)
+    ask(epoch, provider, &local, history, &snapshot.latest, &dir)
         .await
         .map_err(|e| Error::Input(format!("quota admit: {e}")))
 }
@@ -453,33 +453,49 @@ impl Pass<'_> {
         epoch: &Id,
         provider: Provider,
     ) -> Result<Permission, Stop> {
-        if let Some(stop) = self.stopped.get(&provider) {
-            return Err(stop.clone());
+        let local = self.observations(epoch, [provider]).await;
+        if self.halted().await {
+            return Err(Stop::Unavailable);
         }
-        let stop = match self.try_pick(epoch, provider).await {
-            Some(Ok(Decision::Start(grant))) => return Ok(grant),
-            Some(Ok(Decision::Hold { detail, ceiling })) => Stop::Held { detail, ceiling },
-            Some(Err(Error::MissingQuotaLogin(why))) => Stop::Missing(why),
-            // try_pick has already reported the failed read.
-            Some(Err(_)) | None => Stop::Unavailable,
-        };
-        self.stopped.insert(provider, stop.clone());
-        Err(stop)
+        let reply = self.admit(epoch, provider, &local).await;
+        self.decision(provider, reply)
     }
 
-    async fn try_pick(
+    /// Probe each provider once for the round. Only the observations are shared.
+    pub(super) async fn observations(
         &mut self,
         epoch: &Id,
-        provider: Provider,
-    ) -> Option<Result<Decision, Error>> {
+        providers: impl IntoIterator<Item = Provider>,
+    ) -> BTreeMap<Provider, Vec<Login>> {
+        let mut local = BTreeMap::new();
+        for provider in providers {
+            if local.contains_key(&provider) || self.stopped.contains_key(&provider) {
+                continue;
+            }
+            if self.halted().await {
+                break;
+            }
+            match self.probe(epoch, provider).await {
+                Ok(logins) => {
+                    local.insert(provider, logins);
+                }
+                Err(stop) => {
+                    self.stopped.insert(provider, stop);
+                }
+            }
+        }
+        local
+    }
+
+    async fn probe(&mut self, epoch: &Id, provider: Provider) -> Result<Vec<Login>, Stop> {
         let registered = self
             .config
-            .ok()?
+            .map_err(|_| Stop::Unavailable)?
             .accounts
             .get_or_init(|| accounts(epoch))
             .await;
         self.notices.read(Read::Accounts, registered);
-        let registered = registered.as_ref().ok()?;
+        let registered = registered.as_ref().map_err(|_| Stop::Unavailable)?;
         let result = async {
             let local = provider.local(registered, None)?;
             observe(
@@ -490,24 +506,60 @@ impl Pass<'_> {
                 Some(self.interrupt),
             )
             .await?;
-            if self.interrupt.halted().await {
-                return Ok(None);
-            }
             self.refusals.refresh()?;
+            Ok(local)
+        }
+        .await;
+        result.map_err(|error| {
+            self.notices
+                .read::<(), _>(Read::Admit(provider), &Err(&error));
+            match error {
+                Error::MissingQuotaLogin(why) => Stop::Missing(why),
+                _ => Stop::Unavailable,
+            }
+        })
+    }
+
+    pub(super) async fn admit(
+        &self,
+        epoch: &Id,
+        provider: Provider,
+        local: &BTreeMap<Provider, Vec<Login>>,
+    ) -> Option<Result<Decision, Error>> {
+        Some(
             ask(
                 epoch,
                 provider,
-                local,
+                local.get(&provider)?,
                 &self.refusals.logins,
                 &self.refusals.latest,
                 &self.refusals.dir,
             )
-            .await
-            .map(Some)
-        }
-        .await;
-        self.notices.read(Read::Admit(provider), &result);
-        result.transpose()
+            .await,
+        )
+    }
+
+    pub(super) fn decision(
+        &mut self,
+        provider: Provider,
+        reply: Option<Result<Decision, Error>>,
+    ) -> Result<Permission, Stop> {
+        let Some(reply) = reply else {
+            return Err(self
+                .stopped
+                .get(&provider)
+                .cloned()
+                .unwrap_or(Stop::Unavailable));
+        };
+        // A hold applies to later requests. Every request already sent has its own answer.
+        self.notices.read(Read::Admit(provider), &reply);
+        let stop = match reply {
+            Ok(Decision::Start(grant)) => return Ok(grant),
+            Ok(Decision::Hold { detail, ceiling }) => Stop::Held { detail, ceiling },
+            Err(_) => Stop::Unavailable,
+        };
+        self.stopped.insert(provider, stop.clone());
+        Err(stop)
     }
 
     pub(super) fn started_on(&mut self, permission: &Permission) {
