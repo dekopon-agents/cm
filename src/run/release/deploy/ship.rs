@@ -5,6 +5,8 @@ use super::*;
 use pins::Snapshot;
 use std::sync::Arc;
 
+const HISTORY: usize = 300;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Review {
     flight: Flight,
@@ -31,7 +33,6 @@ struct Pass<'a> {
     steps: BTreeMap<String, Stood>,
     heads: BTreeMap<String, String>,
     snapshots: BTreeMap<(String, String), Arc<Snapshot>>,
-    removed: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +85,12 @@ pub(in crate::run) async fn deploy(
     let mut apps = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
         let Some(s) = &row.deploy else { continue };
+        if let Some(client) = s.client_row()
+            && (reports.contains_key(&row.name) || reports.contains_key(client))
+            && let Some(worker) = workers.get_mut(&row.name)
+        {
+            worker.deployer.minimum = None;
+        }
         let ready = files.releases.get(&row.name).and_then(|k| {
             k.ended
                 .iter()
@@ -104,7 +111,6 @@ pub(in crate::run) async fn deploy(
         steps: BTreeMap::new(),
         heads: BTreeMap::new(),
         snapshots: BTreeMap::new(),
-        removed: BTreeSet::new(),
     };
     for app in apps.values() {
         if let Err(problem) = pass.app(app).await {
@@ -120,8 +126,16 @@ pub(in crate::run) async fn deploy(
             {
                 reports.insert(name.clone(), quiet);
             }
-            let mut stood = pass.steps.remove(name).unwrap_or(Stood::Idle(None));
-            let installed = !target.s.absent() && !pass.removed.contains(name);
+            let mut stood = pass.steps.remove(name).unwrap_or(Stood::Stopping);
+            if let Some(report) = reports.get_mut(name) {
+                report.live = match pass.live(target) {
+                    Ok(version) => version,
+                    Err(problem) => {
+                        tracing::info!("cm run: deploy: {}: {problem}", row.repository);
+                        None
+                    }
+                };
+            }
             let mut store = target.store(&mut pass);
             tell(row, &mut store).await;
             file_cards(epoch, row, &mut store).await;
@@ -129,9 +143,6 @@ pub(in crate::run) async fn deploy(
                 continue;
             };
             let kept = &store.kept;
-            if installed {
-                report.live = kept.live().map(|tag| row.bare(tag).to_owned());
-            }
             let failed = [kept.ended.last(), kept.raised.last()]
                 .into_iter()
                 .flatten()
@@ -243,6 +254,7 @@ impl Pass<'_> {
         }
         for members in failed.into_values() {
             if !members.iter().any(|(t, tag)| !t.s.enabled || t.past(tag)) {
+                let resume = until(members.iter().map(|(t, tag)| (t.row, tag.as_str())));
                 for (t, tag) in members {
                     self.record(
                         t,
@@ -250,7 +262,7 @@ impl Pass<'_> {
                             tag: t
                                 .ready
                                 .map_or_else(|| tag.clone(), |(tags, _)| tags.core().into()),
-                            until: until(t.row, t.row.bare(&tag)),
+                            until: resume.clone(),
                             failed: tag,
                         }),
                     );
@@ -276,7 +288,9 @@ impl Pass<'_> {
     async fn app(&mut self, app: &[Target<'_>]) -> Result<(), Problem> {
         let enabled = || app.iter().copied().filter(|t| t.s.enabled);
         let mut busy = false;
-        for t in enabled() {
+        // Eligibility applies to the next dispatch. Its owner may have
+        // been switched off since the app started this one.
+        for &t in app {
             if let Some(flight) = self.file.get(&t.row.name).and_then(|k| k.flight.clone()) {
                 busy = true;
                 self.follow(t, flight).await;
@@ -298,7 +312,6 @@ impl Pass<'_> {
 
         // A person can dispatch the reviewed inputs or rerun a failed attempt.
         // Look before treating a matching pin on main as somebody else's.
-        let mut last = None;
         for t in enabled() {
             let Some(kept) = self.file.get(&t.row.name) else {
                 continue;
@@ -306,18 +319,24 @@ impl Pass<'_> {
             if kept.last.is_none() && kept.review.is_none() {
                 continue;
             }
-            let runs = forge(&t.s.repository).runs(&t.s.workflow)?;
-            last = kept.last.clone().or(last);
-            for (f, attempt) in kept
+            let gh = forge(&t.s.repository);
+            let runs = gh.runs(&t.s.workflow)?;
+            for (f, attempt, reviewed) in kept
                 .review
                 .iter()
-                .map(|r| (&r.flight, r.attempt))
-                .chain(kept.last.iter().map(|l| (&l.flight, l.attempt)))
+                .map(|r| (&r.flight, r.attempt, true))
+                .chain(kept.last.iter().map(|l| (&l.flight, l.attempt, false)))
             {
-                if let Some(run) = f.run(&runs)
-                    && attempt != Some((run.id, run.run_attempt))
+                if let Some(run) = f.run(&gh, &runs, reviewed, attempt.map(|(id, _)| id))?
+                    && attempt.is_none_or(|seen| (run.id, run.run_attempt) > seen)
                 {
-                    let flight = f.clone();
+                    let mut flight = f.clone();
+                    flight.run_id = Some(run.id);
+                    if let (Stage::Ship { head, .. }, Some((_, _, base))) =
+                        (&mut flight.stage, titled(&run))
+                    {
+                        *head = base.into();
+                    }
                     t.store(self).keep(flight.clone())?;
                     self.follow(t, flight).await;
                     return Ok(());
@@ -338,7 +357,7 @@ impl Pass<'_> {
                 Ok(Choice::Ship(_)) => (),
                 Ok(Choice::Wait(step)) => self.record(t, Ok(&step)),
                 Err(problem) => self.record(t, Err(&problem)),
-                Ok(Choice::Idle) => (),
+                Ok(Choice::Idle) => self.record(t, Ok(&Step::Ended)),
             }
         }
         if let Some(first) = earlier.first() {
@@ -350,7 +369,8 @@ impl Pass<'_> {
                 head.clone(),
                 &[],
             );
-            flight.stage = Stage::Earlier(Live::new(head, now(), Duration::ZERO));
+            let merge = flight.introduced(&forge(&t.s.repository), head)?;
+            flight.stage = Stage::Earlier(Live::new(merge, now(), Duration::ZERO));
             t.store(self).keep(flight.clone())?;
             self.follow(t, flight).await;
             return Ok(());
@@ -368,9 +388,17 @@ impl Pass<'_> {
                 first.head.clone(),
                 &first.config,
             );
-            if let Some(last) = &last
-                && last.flight.branch == flight.branch
-                && (last.green || last.flight.head() == flight.head())
+            // Settings, ordinary pins and raises can all wait independently.
+            // Compare with the last attempt for these inputs, even if a
+            // different group has been tried in the meantime.
+            if let Some(last) = app
+                .iter()
+                .filter_map(|t| self.file.get(&t.row.name)?.last.as_ref())
+                .find(|last| {
+                    last.flight.branch == flight.branch
+                        && (last.green || last.flight.head() == flight.head())
+                })
+                .cloned()
             {
                 for c in group {
                     self.record(
@@ -385,12 +413,6 @@ impl Pass<'_> {
             }
             if self.interrupt.halted().await {
                 return Ok(());
-            }
-            for other in enabled() {
-                let mut store = other.store(self);
-                if store.kept.last.take().is_some() {
-                    store.save()?;
-                }
             }
             let step = send(t, &mut t.store(self), flight, &first.config)?;
             for c in group {
@@ -423,6 +445,30 @@ impl Pass<'_> {
         .clone())
     }
 
+    // A newer release may be waiting or a sibling may own this pass.
+    // In either case a withdrawn release must stay off the owner's page.
+    fn live(&mut self, t: Target<'_>) -> Result<Option<String>, Problem> {
+        let Some(last) = self.file.get(&t.row.name).and_then(Kept::live) else {
+            return Ok(None);
+        };
+        if t.s.absent() {
+            return Ok(None);
+        }
+        let version = t.row.bare(&last.tag).to_owned();
+        let lines = match &last.passed {
+            Some(passed) => passed.lines(t.s, &version),
+            // Older journals kept only the version.
+            None => {
+                t.s.lines
+                    .iter()
+                    .filter(|l| l.contains("{core}"))
+                    .map(|l| l.replace("{core}", &version))
+                    .collect()
+            }
+        };
+        Ok(holds(&self.snapshot(t.s)?.text, &lines).then_some(version))
+    }
+
     fn candidate<'a>(
         &mut self,
         t: Target<'a>,
@@ -449,11 +495,25 @@ impl Pass<'_> {
         if kept.skipped.as_deref() == Some(core) || t.past(core) {
             return Ok(Choice::Idle);
         }
-        let known = kept
+        let worker = &mut self.workers.entry(row.name.clone()).or_default().deployer;
+        if kept
             .ended
             .iter()
-            .rev()
-            .find(|e| e.tag == core && e.failed.is_none());
+            .any(|e| e.tag == core && e.failed.is_none())
+        {
+            return Ok(match worker.raise(row, s, &source, &snapshot, &store)? {
+                None => Choice::Idle,
+                Some(Ok(pin)) => Choice::Ship(Candidate {
+                    target: t,
+                    pin,
+                    config: vec![],
+                    head: snapshot.head.clone(),
+                    since: u64::MAX,
+                    omitted: false,
+                }),
+                Some(Err(step)) => Choice::Wait(step),
+            });
+        }
         let chart = tags
             .names()
             .get(1)
@@ -464,13 +524,9 @@ impl Pass<'_> {
             chart,
             digest: "",
         };
-        let digest = if let Some(passed) = known.and_then(|e| e.passed.as_ref()) {
-            passed.digest.clone()
-        } else {
-            let image = pins.fill(&s.image);
-            digest(&source.published(core)?, &image)
-                .ok_or_else(|| Failed::Other(format!("{core} names no digest for {image}")))?
-        };
+        let image = pins.fill(&s.image);
+        let digest = digest(&source.published(core)?, &image)
+            .ok_or_else(|| Failed::Other(format!("{core} names no digest for {image}")))?;
         let pins = Pins {
             digest: &digest,
             ..pins
@@ -486,7 +542,6 @@ impl Pass<'_> {
             raise: None,
             back: None,
         };
-        let worker = &mut self.workers.entry(row.name.clone()).or_default().deployer;
         let mut candidate = Candidate {
             target: t,
             pin,
@@ -495,22 +550,7 @@ impl Pass<'_> {
             since,
             omitted: kept.omitted.as_ref().is_some_and(|(tag, _)| tag == core),
         };
-        let pinned = holds(&snapshot.text, &candidate.pin.lines);
-        if known.is_some() {
-            if !pinned {
-                self.removed.insert(row.name.clone());
-            }
-            return Ok(match worker.raise(row, s, &source, &snapshot, &store)? {
-                None => Choice::Idle,
-                Some(Ok(pin)) => Choice::Ship(Candidate {
-                    pin,
-                    since: u64::MAX,
-                    ..candidate
-                }),
-                Some(Err(step)) => Choice::Wait(step),
-            });
-        }
-        if pinned {
+        if holds(&snapshot.text, &candidate.pin.lines) {
             return Ok(Choice::Earlier(candidate));
         }
         let client = row.client(self.rows).and_then(|r| {
@@ -519,17 +559,14 @@ impl Pass<'_> {
                 tag: self.released.get(&r.name)?.ready()?.core(),
             })
         });
-        let held = |store: &mut Store<'_>, hold| {
-            if store.kept.review.take().is_some() {
-                store.save()?;
-            }
+        let held = |hold| {
             Ok(Choice::Wait(Step::Held {
                 tag: core.to_owned(),
                 hold,
             }))
         };
         if let Some(why) = worker.held(s, &source, &mut store, core, client)? {
-            return held(&mut store, Hold::Client(why));
+            return held(Hold::Client(why));
         }
         let config = match config::collect(
             row,
@@ -541,7 +578,13 @@ impl Pass<'_> {
             files,
         )? {
             Ok(config) => config,
-            Err(why) => return held(&mut store, Hold::Config(why)),
+            Err(hold) => {
+                // Inconclusive reads leave the original command and clock intact.
+                if matches!(hold, Hold::Pin(_)) && store.kept.review.take().is_some() {
+                    store.save()?;
+                }
+                return held(hold);
+            }
         };
         candidate.config = config.commits;
         if !config.review.is_empty() {
@@ -606,6 +649,7 @@ impl Flight {
             branch: String::new(),
             stage: Stage::Ship { head, at: now() },
             pull: None,
+            run_id: None,
         };
         let digest = Sha256::digest(
             serde_json::json!([flight.lines(), config, flight.revert()]).to_string(),
@@ -623,14 +667,34 @@ impl Flight {
     fn revert(&self) -> Option<&str> {
         self.pin.back.as_ref().map(|b| b.merge.as_str())
     }
-    fn run<'a>(&self, runs: &'a [Run]) -> Option<&'a Run> {
+    fn run(
+        &self,
+        gh: &Gh<'_>,
+        runs: &[Run],
+        reviewed: bool,
+        saved: Option<u64>,
+    ) -> Result<Option<Run>, Problem> {
         let action = match &self.stage {
             Stage::Run { action, .. } => action.as_str(),
             _ => "ship",
         };
-        runs.iter()
-            .filter(|r| titled(r) == Some((&self.branch, action, self.head())))
+        // A queued run or a manual rerun may have fallen off the workflow page.
+        let older = match saved {
+            Some(id) if !runs.iter().any(|r| r.id == id) => {
+                gh.find(&format!("repos/{}/actions/runs/{id}", gh.repo))?
+            }
+            _ => None,
+        };
+        Ok(runs
+            .iter()
+            .chain(older.iter())
+            .filter(|r| {
+                titled(r).is_some_and(|(branch, verb, head)| {
+                    branch == self.branch && verb == action && (reviewed || head == self.head())
+                })
+            })
             .max_by_key(|r| r.id)
+            .cloned())
     }
 
     fn inputs(&self, config: &[String]) -> Vec<(&'static str, String)> {
@@ -660,6 +724,25 @@ impl Flight {
             command.push_str(&format!(" -f {key}={}", quote(&value)));
         }
         command
+    }
+
+    // The probe runs on the change to the pins. Walk past unrelated
+    // pushes on main until the parent no longer has the complete set.
+    fn introduced(&self, gh: &Gh<'_>, mut at: String) -> Result<String, Problem> {
+        for _ in 0..HISTORY {
+            let commit: Commit = gh.api(&format!("repos/{}/commits/{at}", gh.repo))?;
+            let Some(parent) = commit.parents.first() else {
+                return Ok(at);
+            };
+            if !self.pinned_at(gh, &parent.sha)? {
+                return Ok(at);
+            }
+            at = parent.sha.clone();
+        }
+        Err(Problem::File(format!(
+            "could not trace the pins on {} to their commit in {HISTORY} commits",
+            gh.repo
+        )))
     }
 
     fn checks(&self, rows: &[Release]) -> Result<Settings, Problem> {
@@ -760,23 +843,39 @@ impl Deployer {
             store.keep(flight.clone())?;
         }
         match &flight.stage {
-            Stage::Run { action, .. } if action != "merge" => return upgrade(t, store, flight),
-            Stage::Abandoned {} => return upgrade(t, store, flight),
-            Stage::Ship { at, .. } | Stage::Run { at, .. } => {
-                let runs = gh.runs(&t.s.workflow)?;
-                let run = flight.run(&runs);
-                if let Some(run) = run
-                    && run.ended().is_none()
-                {
-                    return Ok(Step::Ship(format!("waiting for deploy run {}", run.id)));
-                }
-                if run.is_none() && now().saturating_sub(*at) < UNSEEN.as_secs() {
-                    return Ok(Step::Ship(format!(
-                        "waiting for the run of {}",
-                        flight.branch
-                    )));
-                }
-                let merged = if matches!(flight.stage, Stage::Run { .. }) {
+            Stage::Ship { .. } | Stage::Run { .. } | Stage::Abandoned {} => {
+                let sent = match &flight.stage {
+                    Stage::Ship { at, .. } => Some(*at),
+                    Stage::Run { action, at, .. } if action == "merge" => Some(*at),
+                    _ => None,
+                };
+                let run = if let Some(at) = sent {
+                    match flight.run(&gh, &gh.runs(&t.s.workflow)?, false, flight.run_id)? {
+                        Some(run) if run.ended().is_none() => {
+                            if flight.run_id != Some(run.id) {
+                                flight.run_id = Some(run.id);
+                                store.keep(flight.clone())?;
+                            }
+                            return Ok(Step::Ship(format!("waiting for deploy run {}", run.id)));
+                        }
+                        None if now().saturating_sub(at) < UNSEEN.as_secs() => {
+                            return Ok(Step::Ship(format!(
+                                "waiting for the run of {}",
+                                flight.branch
+                            )));
+                        }
+                        run => run,
+                    }
+                } else {
+                    None
+                };
+                let run = run.as_ref();
+                let merged = if matches!(flight.stage, Stage::Ship { .. }) {
+                    match run {
+                        Some(run) => landed(&gh, store, &mut flight, run)?,
+                        None => None,
+                    }
+                } else if flight.pull.is_some() || sent.is_some() {
                     gh.pulls(&flight.branch)?
                         .iter()
                         .find(|p| {
@@ -785,13 +884,11 @@ impl Deployer {
                                 .map_or(p.head.sha == flight.head(), |n| p.number == n)
                         })
                         .and_then(Pull::merged)
-                } else if let Some(run) = run {
-                    landed(&gh, store, &mut flight, run)?
                 } else {
                     None
                 };
                 let Some((merge, date)) = merged else {
-                    if matches!(flight.stage, Stage::Run { .. }) {
+                    if !matches!(flight.stage, Stage::Ship { .. }) {
                         return upgrade(t, store, flight);
                     }
                     let why = run.map_or_else(
@@ -834,7 +931,7 @@ fn landed(
     let main = gh.main()?;
     let mut at = main.clone();
     let marker = format!("Deploy run: {}", run.id);
-    for _ in 0..300 {
+    for _ in 0..HISTORY {
         if at == flight.head() {
             return Ok(None);
         }
@@ -884,7 +981,7 @@ fn landed(
         return Ok(Some((at, message.committer.date)));
     }
     Err(Problem::File(format!(
-        "could not trace main to {} in 300 commits",
+        "could not trace main to {} in {HISTORY} commits",
         flight.head()
     )))
 }
@@ -930,7 +1027,12 @@ fn rollback(
         };
         let text = gh.file(&pin.file, &before)?.unwrap_or_default();
         let merged = gh.file(&pin.file, merge)?.unwrap_or_default();
-        let Some(previous) = Pinned::read(row, s, &text, &merged) else {
+        let mut known = pin.lines.clone();
+        if pin.raise.is_some() {
+            // Old raises saved just the minimum, alongside the deployed versions.
+            known.extend(s.lines.iter().map(|line| pin.pins(row).fill(line)));
+        }
+        let Some(previous) = Pinned::read(row, s, &text, &merged, &known) else {
             let why = format!(
                 "No rollback: the pins at {before} do not read as a release. {} stays up and needs the owner.",
                 back.core
@@ -978,10 +1080,15 @@ fn rollback(
     }
     let mut rollback = Flight::new(pins, t.s, main.clone(), &[]);
     if found {
-        let tag = rollback.pin.core.clone();
-        rollback.stage = Stage::Live(Live::new(main.clone(), now(), Duration::ZERO));
+        let pins = rollback
+            .members()
+            .map(|p| format!("{} {}", p.name, p.restores()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let at = rollback.introduced(&gh, main.clone())?;
+        rollback.stage = Stage::Live(Live::new(at, now(), Duration::ZERO));
         store.keep(rollback)?;
-        return Ok(Step::Found { main, tag });
+        return Ok(Step::Found { main, pins });
     }
     if let Some(back) = &rollback.pin.back {
         tracing::info!(

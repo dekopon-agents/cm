@@ -352,7 +352,7 @@ struct Runs {
 }
 
 /// An Actions run as the forge lists it.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Run {
     id: u64,
     display_title: String,

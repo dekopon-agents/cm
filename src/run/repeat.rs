@@ -421,11 +421,13 @@ pub(super) async fn run(
                         &mut reports,
                     )
                     .await;
-                }
-                for (name, passed) in reports {
-                    let now = tokens::now();
-                    let stands = notices.status.releases.observe(&name, passed.row, now);
-                    word.passed(&name, stands, passed.newest, passed.live, now);
+                    // A partial release pass has no deploy observations. Keep the
+                    // last complete report, including reviews and their clocks.
+                    for (name, passed) in reports {
+                        let now = tokens::now();
+                        let stands = notices.status.releases.observe(&name, passed.row, now);
+                        word.passed(&name, stands, passed.newest, passed.live, now);
+                    }
                 }
             } else if no_release {
                 notices.status.releases.keep(&[]);

@@ -299,7 +299,7 @@ fn a_change_outside_the_free_files_waits_for_a_person_and_is_told_at_once() {
     );
     merged.deploy_runs(&[run(
         502,
-        &format!("deploy {branch} ship {}", sha(40)),
+        &format!("deploy {branch} ship {later}"),
         Some("success"),
         1,
     )]);
@@ -316,7 +316,10 @@ fn a_change_outside_the_free_files_waits_for_a_person_and_is_told_at_once() {
 #[test]
 fn config_cannot_touch_a_pin_even_when_free() {
     let rig = Rig::new();
-    let (_, _, _, api, _) = carrying(&rig, &[(POLICY, Some(PINS))]);
+    let (forge, _, _, api, _) = carrying(&rig, &[(SHARED, None)]);
+    passes(&rig, &api, 1);
+    assert_eq!(listed(&rig)["state"], "waiting");
+    forge.changes(&[(POLICY, Some(PINS))]);
     settle(&rig, |text| {
         text.replace("apps/example/policy/", "apps/example/")
     });
@@ -324,6 +327,7 @@ fn config_cannot_touch_a_pin_even_when_free() {
     has(&log, &format!("remove the change to pin file {PINS}"));
     assert!(deploy_writes(&rig).is_empty());
     assert!(!log.contains("gh workflow run"));
+    assert!(stuck::told_stuck(&rig).is_empty());
 }
 
 #[test]
@@ -433,4 +437,97 @@ fn older_plugins_ship_before_a_release_with_settings() {
         [expected(&sha(40), weather(BOTH, false), &[], None)],
         "{log}"
     );
+}
+
+#[test]
+fn separate_groups_do_not_retry_each_other_or_lose_a_rerun() {
+    for conclusion in ["failure", "success"] {
+        let rig = Rig::new();
+        let (forge, merged, merge, api, _) = carrying(&rig, &[(POLICY, None)]);
+        beside(&rig, &forge, BOTH);
+        let title = |write: String| {
+            let branch = write
+                .split_once("branch=")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            format!("deploy {branch} ship {}", sha(40))
+        };
+        let settings = title(with_config());
+        let plugins = title(expected(&sha(40), weather(BOTH, false), &[], None));
+        let first = run(502, &settings, Some(conclusion), 1);
+        merged.main_at(&sha(40));
+        merged.deploy_runs(std::slice::from_ref(&first));
+        merged
+            .after()
+            .deploy_runs(&[run(503, &plugins, Some("failure"), 1), first]);
+        passes(&rig, &api, 7);
+        passes(&rig, &api, 2);
+        assert_eq!(deploy_writes(&rig).len(), 2);
+        forge.main_at(&merge);
+        forge.probe(&merge, "failure");
+        // The settings run has fallen off the first page by the time it is rerun.
+        forge.deploy_runs(&[run(503, &plugins, Some("failure"), 1)]);
+        forge.answer(
+            &format!("repos/{DEPLOY}/actions/runs/502"),
+            run(502, &settings, Some("success"), 2),
+        );
+        passes(&rig, &api, 2);
+        assert_eq!(deploy_writes(&rig)[2], dispatch_back(&merge));
+    }
+}
+
+#[test]
+fn a_review_survives_an_unreadable_checkout_and_client() {
+    let rig = Rig::new();
+    let (forge, _, _, api, _) = carrying(&rig, &[(SHARED, None)]);
+    wait_for_client(&rig, &forge);
+    client_released(&rig, &forge, "0.32.0", &["/v1/old"]);
+    passes(&rig, &api, 1);
+    let review = || {
+        stuck::status(&rig)["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["state"] == "waiting")
+            .cloned()
+    };
+    let waiting = review().unwrap();
+    let refused = forge.file(
+        &format!("repos/{OTHER}/contents/{DOCUMENT}?ref=client-0.32.0"),
+        "error",
+    );
+    fs::write(&refused, "HTTP 503: busy").unwrap();
+    has(&passes(&rig, &api, 1), "HTTP 503");
+    assert_eq!(review().as_ref(), Some(&waiting));
+    fs::remove_file(refused).unwrap();
+    fs::rename(rig.path("ledger"), rig.path("unavailable")).unwrap();
+    has(&passes(&rig, &api, 1), "cannot be read");
+    assert_eq!(review().as_ref(), Some(&waiting));
+    fs::rename(rig.path("unavailable"), rig.path("ledger")).unwrap();
+    passes(&rig, &api, 1);
+    assert_eq!(review(), Some(waiting));
+}
+
+#[test]
+fn stopping_during_another_release_read_keeps_the_review() {
+    let rig = Rig::new();
+    let (forge, _, _, api, _) = carrying(&rig, &[(SHARED, None)]);
+    passes(&rig, &api, 1);
+    let waiting = stuck::status(&rig)["releases"].clone();
+    assert_eq!(listed(&rig)["state"], "waiting");
+    settle(&rig, |text| {
+        format!(
+            "{text}\n[release.weather]\nrepository = \"{REPO}\"\nevery = 1\nworkflow = \"weather.yml\"\nfloor = \"weather-floor\"\ntag_prefix = \"weather-\"\njobs = [\"build\"]\ncard_prefix = \"weather/\"\n"
+        )
+    });
+    let hold = forge.hold(&runs_path(REPO).replace("release.yml", "weather.yml"));
+    let runner = start(&rig, &api);
+    hold.entered();
+    runner.interrupt();
+    hold.release();
+    runner.finish();
+    assert_eq!(stuck::status(&rig)["releases"], waiting);
 }

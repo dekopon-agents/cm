@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{Failed, Gh, Release, Version, now, state};
 use super::{
-    Client, Deployer, ENDED, Kept, Pin, Pins, Problem, Settings, Step, Store, Tagged, Unusable,
-    holds, pins::Snapshot,
+    Client, Deployer, ENDED, Kept, Pin, Problem, Settings, Step, Store, Tagged, Unusable, holds,
+    pins::Snapshot,
 };
 use crate::error::Error;
 
@@ -153,18 +153,21 @@ impl Deployer {
                 "it is {was}, and this loop has not run a newer cm for {SETTLED_HOURS} hours"
             ));
         };
-        let pins = Pins {
-            core: tag.strip_prefix(&release.tag_prefix).unwrap_or(&tag),
-            chart: runs.chart_version.as_deref(),
-            digest: &runs.digest,
-        };
-        let mut lines: Vec<_> = s.lines.iter().map(|line| pins.fill(line)).collect();
+        let mut lines = runs.lines(s, release.bare(&tag));
         if !holds(text, &lines) {
             return unraised(format!(
                 "main at {main} no longer pins {tag}, the newest release deployed"
             ));
         }
-        let client = match self.oldest(settings, source, &tag, row, was)? {
+        let minimum = match &self.minimum {
+            Some((core, pinned, oldest)) if core == &tag && *pinned == was => oldest.clone(),
+            _ => {
+                let oldest = self.oldest(settings, source, &tag, row, was)?;
+                self.minimum = Some((tag.clone(), was, oldest.clone()));
+                oldest
+            }
+        };
+        let client = match minimum {
             Ok(client) if client > was => client,
             Ok(_) => {
                 return unraised(format!("it is {was}, and every release since reads {tag}"));

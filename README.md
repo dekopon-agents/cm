@@ -1876,7 +1876,8 @@ a newer release of its own.
 
 Without a merge, a failed run waits for a new head or digest, a successful run for a
 new digest. A manual rerun is followed too. The wait counts from release readiness.
-A release already pinned gets a live check if it hasn't passed one yet. The loop never
+A release already pinned gets a live check at the commit that put the pins on
+`main` if it hasn't passed one yet. The loop never
 reverts somebody else's commit. If a person puts a release back after the loop saw it
 live, the row waits for its next release.
 
@@ -1961,7 +1962,7 @@ puts the settings back too. The loop checks the rollback live. It skips rollback
 
 - when somebody else landed the pins.
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
-  or a person did). The live check runs on `main`'s head and the release its pins name instead.
+  or a person did). The live check runs on the commit that put the current pins there.
 - when `store_schema` is set and the two releases declare different schemas in that file in the
   release repository at each core tag (a tag without the file, or with a blank one, declares
   none). A release refuses a newer store at start, so a rollback would stop both. The failed
@@ -2046,9 +2047,10 @@ incomplete, the row is `waiting` immediately. With no prefixes every change need
 command. The owner's page shows the wait and its start time through deployment.
 
 Review the changes at those commits. If they change what an agent other than the
-operator's own may do, put the change and command on the owner's `mac` lane for the
-owner to decide. Whoever approves runs the command as printed. The loop recognises
-its title and follows the merge, live check and any rollback as for an automatic ship.
+operator's own may do, send the change and command to the owner for a decision
+through their review lane (for example, `owner-review`). Whoever approves runs the
+command as printed. The loop recognises its title and follows the merge, live check
+and any rollback as for an automatic ship.
 
 ### Spend
 

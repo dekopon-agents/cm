@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{Failed, Gh, GitRef, Node, Problem as Unwalked, Release, Reverted, paths};
 use super::pins::Snapshot;
-use super::{PART, Problem, Settings, pinned};
+use super::{Hold, PART, Problem, Settings, pinned};
 use crate::error::Error;
 use crate::git::{self, Oid};
 
@@ -134,7 +134,7 @@ pub(super) fn collect(
     core: &str,
     snapshot: &Snapshot,
     pins: &BTreeSet<&str>,
-) -> Result<Result<Config, String>, Problem> {
+) -> Result<Result<Config, Hold>, Problem> {
     let repo = &release.repository;
     let Some(folder) = &release.owner_cards else {
         tracing::info!(
@@ -151,11 +151,11 @@ pub(super) fn collect(
         .cloned()
         .collect();
     let Some([Some(was), ..]) = pinned(&cores, text, None) else {
-        return Ok(Err(format!(
+        return Ok(Err(Hold::Config(format!(
             "{} on {} at {main} has no one line that names the release it pins, so the cards \
              since then are not known",
             s.file, s.repository
-        )));
+        ))));
     };
     let was = format!("{}{was}", release.tag_prefix);
     let (from, to) = (source.tagged(&was)?, source.tagged(core)?);
@@ -164,10 +164,10 @@ pub(super) fn collect(
         Ok(line) => line,
         Err(Unwalked::Forge(failed)) => return Err(failed.into()),
         Err(why) => {
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the cards since {was}, the release {} pins, are not known: {why}",
                 s.file
-            )));
+            ))));
         }
     };
     // The release is cut from its tag's commit, or from the parent of that.
@@ -181,11 +181,11 @@ pub(super) fn collect(
         Some(at) => &line.commits[at..],
         None if ends.contains(&line.source.as_str()) => &[],
         None => {
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the cards since {was}, the release {} pins, are not known: {core} is not above \
                  it on main's first-parent line",
                 s.file
-            )));
+            ))));
         }
     };
     let cards = landed(
@@ -199,10 +199,10 @@ pub(super) fn collect(
         Ok(files) => files,
         Err(why) => {
             let cards: Vec<String> = cards.iter().map(Landed::to_string).collect();
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Config(format!(
                 "the files of the cards {} cannot be read: {why}",
                 cards.join(", ")
-            )));
+            ))));
         }
     };
     let (mut branches, mut waits) = (Vec::<(String, Oid)>::new(), Vec::new());
@@ -235,6 +235,7 @@ pub(super) fn collect(
         }
     }
     let mut config = Config::default();
+    let mut forbidden = Vec::new();
     for (branch, sha) in branches {
         // GitHub's three-dot comparison starts at the merge base. A rename
         // changes both paths, even when main now has the very same content.
@@ -252,7 +253,7 @@ pub(super) fn collect(
         }
         for file in compared.files.iter().flat_map(paths::File::names) {
             if pins.contains(file) {
-                waits.push(format!(
+                forbidden.push(format!(
                     "remove the change to pin file {file} from the config branch {branch}"
                 ));
             } else if !s.config_free.iter().any(|prefix| file.starts_with(prefix)) {
@@ -261,10 +262,13 @@ pub(super) fn collect(
         }
         config.commits.push(sha.to_owned());
     }
-    Ok(if waits.is_empty() {
+    Ok(if !forbidden.is_empty() {
+        waits.extend(forbidden);
+        Err(Hold::Pin(waits.join("; ")))
+    } else if waits.is_empty() {
         Ok(config)
     } else {
-        Err(waits.join("; "))
+        Err(Hold::Config(waits.join("; ")))
     })
 }
 

@@ -574,3 +574,57 @@ fn boot_refuses_a_client_line_without_its_hole() {
     let why = refused(line, "line = \"minClient: 0.31.0\"\n");
     assert!(why.contains("line must hold {client}"), "{why}");
 }
+
+#[test]
+fn a_raise_restores_an_unchanged_chart_beside_a_git_revision() {
+    let rig = Rig::new();
+    let (forge, api, _) = deployed(&rig);
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    let replace = |text: String| text.replace("chartVersion:", "targetRevision:");
+    rig.settings(&replace(
+        fs::read_to_string(rig.path("settings.toml")).unwrap(),
+    ));
+    for (f, at, client) in [
+        (&forge, before(), "0.29.0"),
+        (&forge.after(), merge(), "0.31.0"),
+    ] {
+        f.pins_at(
+            &at,
+            &format!("targetRevision: main\n{}", replace(pinned(false, client))),
+        );
+    }
+    forge.after().probe(&merge(), "failure");
+    let log = passes_as(&rig, &api, 4, "0.32.0");
+    let mut pins: Vec<_> = lines(false).into_iter().map(replace).collect();
+    pins.push("minClient: 0.29.0".into());
+    assert_eq!(
+        deploy_writes(&rig).last(),
+        Some(&expected(&merge(), pins, &[], Some(&merge()))),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_settled_client_needs_no_tag_read_on_a_quiet_pass() {
+    let rig = Rig::new();
+    let (forge, _api, _) = deployed(&rig);
+    let mut releases = journal(&rig, "release");
+    releases["client"]["ended"].as_array_mut().unwrap().pop();
+    write_journal(&rig, "release", &json!({"releases":releases}));
+    forge.answer(&runs_path(OTHER), json!({"workflow_runs":[]}));
+    forge.history_for(
+        OTHER,
+        "",
+        &sha(69),
+        line(&[(sha(70), "release")], &sha(69)),
+        None,
+    );
+    forge.answer("tips", tips(&[20, 70]));
+    forge.pins_at(&before(), &pinned(false, "0.31.0"));
+    ran(&rig, &[("0.32.0", 7 * HOUR)]);
+    minute_passes_as(&rig, 4, "0.32.0", |pass, _, calls| {
+        if pass == 4 {
+            assert_eq!(calls.lines().count(), 3, "{calls}");
+        }
+    });
+}

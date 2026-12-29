@@ -831,6 +831,7 @@ fn a_drain_keeps_the_answer_when_the_final_pin_read_is_refused() {
         let (forge, _, _) = ready(&rig);
         let merge = sha(43);
         forge.main_at(&merge);
+        forge.parent_of(&merge, &sha(40));
         forge.pins_at(&merge, &pins(false));
         forge.probe(&merge, "success");
         let (api, _) = serve_deploy(&rig, live(&merge));
@@ -960,7 +961,7 @@ fn a_later_merge_that_moves_the_pins_times_out_and_checks_what_main_pins() {
         &log,
         "the deploy of v0.123.0 failed at step 1 (the parent app)",
     );
-    has(&log, "checking the release it pins, v0.122.0");
+    has(&log, "Checking dekopon v0.122.0");
     assert_eq!(checks(&api), 0);
     *scene.argo.lock().unwrap() = put_back(&later);
     let log = passes(&rig, &api, 3);
@@ -2066,7 +2067,10 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     // The probe failed and reverted the pins on main as `sha(47)`, whose own probe passed.
     let reverted = sha(47);
     merged.probe(&merge, "failure");
-    merged.main_at(&reverted);
+    let tip = sha(48);
+    merged.main_at(&tip);
+    merged.parent_of(&tip, &reverted);
+    merged.pins_at(&tip, &pins(true));
     merged.parent_of(&reverted, &merge);
     merged.pins_at(&reverted, &pins(true));
     merged.probe(&reverted, "success");
@@ -2079,8 +2083,7 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     has(
         &log,
         &format!(
-            "main at {reverted} no longer pins the failed release; checking the release it pins, \
-             v0.122.0"
+            "pins changed on main at {tip} after the failed deploy. Checking dekopon v0.122.0"
         ),
     );
     *scene.argo.lock().unwrap() = put_back(&reverted);
@@ -3385,7 +3388,9 @@ fn a_persons_pin_is_checked_once_and_never_rolled_back_or_resent() {
     for probe in ["success", "failure"] {
         let rig = Rig::new();
         let (forge, _, merge) = ready(&rig);
-        forge.main_at(&merge);
+        forge.main_at(&sha(44));
+        forge.parent_of(&sha(44), &merge);
+        forge.pins_at(&sha(44), &pins(false));
         forge.probe(&merge, probe);
         let (api, _) = serve_deploy(&rig, live(&merge));
         passes(&rig, &api, 5);
@@ -3464,18 +3469,24 @@ fn one_revert_restores_only_the_rows_changed_by_the_squash() {
 
 #[test]
 fn upgrade_waits_for_an_old_merge_and_finishes_live_or_reships_a_rollback() {
-    for stage in ["open", "merge", "live", "rollback"] {
+    for stage in ["open", "merge", "live", "rollback", "review"] {
         let rig = Rig::new();
         let (forge, _, merge) = ready(&rig);
         let (api, _) = serve_deploy(&rig, live(&merge));
         let mut flight = json!({"core":"v0.123.0","chart_version":"1.4.1","digest":new(),"lines":lines(false),"branch":BRANCH,"pull":7,
             "stage":{"run":{"action":stage,"head":sha(41),"base":sha(40),"at":unix_now()}}});
+        forge.pull_on(BRANCH, 7, &sha(41), None, unix_now());
         let title = format!("deploy {BRANCH} merge {}", sha(41));
         match stage {
             "live" => {
                 flight["stage"] = json!({"live":{"merge":merge,"since":unix_now(),"refreshed":false,"terminated":false}})
             }
             "merge" => forge.deploy_runs(&[run(502, &title, None, 1)]),
+            "review" => {
+                flight["stage"] = json!({"pull":{"base":sha(40),"since":unix_now()}});
+                flight["waits"] = json!({"pull":7,"files":["example.yml"],"since":unix_now()});
+                forge.pull_on(BRANCH, 7, &sha(41), Some(&merge), unix_now());
+            }
             "rollback" => {
                 flight["stage"] =
                     json!({"pull":{"base":sha(40),"since":unix_now(),"after":"open"}});
@@ -3499,7 +3510,15 @@ fn upgrade_waits_for_an_old_merge_and_finishes_live_or_reships_a_rollback() {
             forge.deploy_runs(&[run(502, &title, Some("success"), 1)]);
             forge.pull_on(BRANCH, 7, &sha(44), Some(&merge), unix_now());
         }
-        if stage == "rollback" {
+        if stage == "review" {
+            let mut log = passes(&rig, &api, 1);
+            next_released(&rig);
+            log.push_str(&passes(&rig, &api, 3));
+            has(
+                &log,
+                &format!("deployed v0.123.0 (chart 1.4.1, {}) at {merge}", new()),
+            );
+        } else if stage == "rollback" {
             passes(&rig, &api, 1);
             assert_eq!(deploy_writes(&rig), [dispatch_back(&merge)]);
         } else {
@@ -3613,7 +3632,13 @@ fn a_schema_move_on_another_row_stops_the_whole_revert_and_names_that_row() {
     forge.pins_at(&merge, &together(&["rain"], false).join("\n"));
     merged.probe(&merge, "failure");
     let log = passes(&rig, &api, 5);
-    has(&log, "No rollback");
+    let notice = has(&log, "No rollback");
+    assert!(
+        notice.contains("[release.rain.deploy]")
+            && notice.contains("[release.dekopon.deploy]")
+            && notice.contains("enabled = false"),
+        "{notice}"
+    );
     assert_eq!(deploy_writes(&rig).len(), 1);
     assert_eq!(
         journal(&rig, "deploy")["rain"]["cards"]
@@ -3621,5 +3646,106 @@ fn a_schema_move_on_another_row_stops_the_whole_revert_and_names_that_row() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn disabling_the_first_row_keeps_the_shared_run_and_rollback() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    beside(&rig, &forge, BOTH);
+    forge.pins_at(&sha(40), &together(BOTH, true).join("\n"));
+    forge.pins_at(&merge, &together(BOTH, false).join("\n"));
+    merged.main_at(&sha(40));
+    merged.deploy_runs(&[ship_run(502, &sha(40), None)]);
+    passes(&rig, &api, 1);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replacen("enabled = true", "enabled = false", 1));
+    passes(&rig, &api, 2);
+    assert_eq!(deploy_writes(&rig).len(), 1);
+    forge.main_at(&merge);
+    forge.deploy_runs(&[ship_run(502, &sha(40), Some("success"))]);
+    forge.probe(&merge, "failure");
+    passes(&rig, &api, 2);
+    assert_eq!(
+        deploy_writes(&rig)[1],
+        expected(&merge, together(BOTH, true), &[], Some(&merge))
+    );
+}
+
+#[test]
+fn a_persons_put_back_during_the_check_survives_past_on_a_sibling() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    beside(&rig, &forge, BOTH);
+    forge.pins_at(&merge, &together(BOTH, false).join("\n"));
+    merged.probe(&merge, "failure");
+    let back = sha(43);
+    merged.main_at(&back);
+    merged.parent_of(&back, &merge);
+    merged.pins_at(&back, &together(BOTH, true).join("\n"));
+    merged.probe(&back, "success");
+    passes(&rig, &api, 3);
+    *scene.argo.lock().unwrap() = put_back(&back);
+    passes(&rig, &api, 4);
+    assert_eq!(checks(&api), 1);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replacen("enabled = true", "enabled = true\npast = \"0.123.0\"", 1));
+    passes(&rig, &api, 2);
+    assert_eq!(deploy_writes(&rig).len(), 1);
+}
+
+#[test]
+fn a_withdrawn_release_stays_off_the_page_while_others_wait() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    forge.main_at(&merge);
+    forge.probe(&merge, "success");
+    passes(&rig, &api, 4);
+    assert_eq!(checks(&api), 1);
+    forge.main_at(&sha(40));
+    passes(&rig, &api, 1);
+    beside(&rig, &forge, &["rain"]);
+    merged.main_at(&sha(40));
+    merged.deploy_runs(&[ship_run(502, &sha(40), None)]);
+    passes(&rig, &api, 2);
+    assert!(
+        word::said(&api).last().unwrap()["releases"][0]
+            .get("live")
+            .is_none()
+    );
+    next_released(&rig);
+    forge.deploy_runs(&[ship_run(502, &sha(40), Some("failure"))]);
+    wait_for_client(&rig, &forge);
+    let log = passes(&rig, &api, 3);
+    has(&log, "holding the deploy of v0.124.0");
+    assert!(
+        word::said(&api).last().unwrap()["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("live").is_none())
+    );
+}
+
+#[test]
+fn a_client_hold_keeps_its_clock_while_a_sibling_deploys() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    beside(&rig, &forge, BOTH);
+    wait_for_client(&rig, &forge);
+    merged.deploy_runs(&[ship_run(502, &sha(40), None)]);
+    passes(&rig, &api, 1);
+    stuck::two_hours_on(&rig, 1, "step");
+    passes(&rig, &api, 2);
+    assert!(
+        stuck::told_stuck(&rig)
+            .iter()
+            .any(|e| e["state"] == "stalled"
+                && e["what"].as_str().unwrap().contains("a released client"))
     );
 }

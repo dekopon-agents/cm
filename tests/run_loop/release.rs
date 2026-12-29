@@ -764,7 +764,16 @@ fn one_pass(rig: &Rig, api: &StandIn) -> String {
 
 /// Scale a minute down and hold each end-of-pass report until the test has
 /// inspected the reads and set up what the next pass will find.
-fn minute_passes(rig: &Rig, n: usize, mut after: impl FnMut(usize, Value, &str)) -> String {
+fn minute_passes(rig: &Rig, n: usize, after: impl FnMut(usize, Value, &str)) -> String {
+    minute_passes_as(rig, n, env!("CARGO_PKG_VERSION"), after)
+}
+
+fn minute_passes_as(
+    rig: &Rig,
+    n: usize,
+    version: &str,
+    mut after: impl FnMut(usize, Value, &str),
+) -> String {
     let state = rig.basic(vec![]);
     let (send, reports) = mpsc::channel();
     let api = StandIn::start(move |req, _| {
@@ -778,7 +787,8 @@ fn minute_passes(rig: &Rig, n: usize, mut after: impl FnMut(usize, Value, &str))
     let mut command = rig.cmd(&api);
     command
         .env("CM_TEST_EVERY_MS", "50")
-        .env("CM_TEST_AGAIN_SECONDS", "0");
+        .env("CM_TEST_AGAIN_SECONDS", "0")
+        .env("CM_RUN_VERSION", version);
     let runner = rig.run_with(command, "60");
     let mut offset = 0;
     for pass in 1..=n {

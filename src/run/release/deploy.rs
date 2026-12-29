@@ -310,12 +310,13 @@ struct Pinned {
 /// The holes the pin file `text` fills through `templates`, in [`HOLES`] order: each template
 /// matches one of its lines, trimmed, and every hole reads the same wherever it is. A template
 /// that reads two ways takes the lines absent from the other release's file, when given.
+/// If neither file changed those lines, use the known pins of this row.
 /// Reading a file alone, only a version can fill a chart pin. None when a template matches
 /// no line or the pins still read two ways. A missing hole stays empty.
 fn pinned(
     templates: &[String],
     text: &str,
-    unchanged: Option<&str>,
+    unchanged: Option<(&str, &[String])>,
 ) -> Option<[Option<String>; 3]> {
     let mut holes: [Option<String>; 3] = Default::default();
     for template in templates {
@@ -330,9 +331,20 @@ fn pinned(
             read
         };
         let mut read = matches(None);
-        if let Some(other) = unchanged {
+        if let Some((other, known)) = unchanged {
             if read.len() > 1 {
-                read = matches(Some(other));
+                let changed = matches(Some(other));
+                if changed.is_empty() {
+                    // A raise or core-only ship can leave multiple matching lines
+                    // untouched. Only the deployed row's own line identifies it.
+                    read.retain(|fields| {
+                        known.iter().any(|line| {
+                            unfill(template.trim(), line.trim()).as_ref() == Some(fields)
+                        })
+                    });
+                } else {
+                    read = changed;
+                }
             }
         } else {
             // Argo's targetRevision also names Git branches. Keep every competing
@@ -355,8 +367,15 @@ fn pinned(
 
 impl Pinned {
     /// The release the pin file `text` pins, as [`pinned`] reads it.
-    fn read(release: &super::Release, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
-        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, Some(unchanged))? else {
+    fn read(
+        release: &super::Release,
+        s: &Settings,
+        text: &str,
+        unchanged: &str,
+        known: &[String],
+    ) -> Option<Self> {
+        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, Some((unchanged, known)))?
+        else {
             return None;
         };
         if chart.is_some() != release.chart_tag_prefix.is_some() {
@@ -494,6 +513,7 @@ struct Flight {
     stage: Stage,
     branch: String,
     pull: Option<u64>,
+    run_id: Option<u64>,
 }
 
 impl Flight {
@@ -575,6 +595,7 @@ impl Back {
     fn put(&self, restored: &str, merge: &str) -> String {
         match self.how {
             How::Rollback => format!("Rolled back to {restored}, merged as {merge}"),
+            How::Found if restored == self.core => format!("main still pins {restored} at {merge}"),
             How::Found => format!("main had already gone back to {restored}, at {merge}"),
         }
     }
@@ -797,6 +818,8 @@ enum Hold {
     Client(String),
     /// The config the release's cards name is not all there.
     Config(String),
+    /// A known pin edit invalidates any earlier review command.
+    Pin(String),
 }
 
 /// Where a pass stopped.
@@ -844,10 +867,10 @@ enum Step {
         subject: String,
         failed: String,
     },
-    /// `main` no longer pins the failed release: the release it pins is checked instead.
+    /// Someone changed at least one of the failed deploy's pins.
     Found {
         main: String,
-        tag: String,
+        pins: String,
     },
     /// Nothing is in flight, and a loop told to stop begins nothing.
     Stopping,
@@ -860,13 +883,13 @@ impl fmt::Display for Step {
         match self {
             Self::NotInstalled(file) => write!(f, "not installed in {file}"),
             Self::Held { tag, hold } => {
-                write!(
-                    f,
-                    "holding the deploy of {tag}, with nothing opened, until "
-                )?;
+                write!(f, "holding the deploy of {tag}, with nothing opened")?;
                 match hold {
-                    Hold::Client(why) => write!(f, "a released client can read it: {why}"),
-                    Hold::Config(why) => write!(f, "the config its cards need is known: {why}"),
+                    Hold::Client(why) => write!(f, ", until a released client can read it: {why}"),
+                    Hold::Pin(why) => write!(f, ": {why}"),
+                    Hold::Config(why) => {
+                        write!(f, ", until the config its cards need is known: {why}")
+                    }
                 }
             }
             Self::Stopped { tag, failed, until } => write!(
@@ -907,10 +930,9 @@ impl fmt::Display for Step {
                 )
             }
             Self::Failing { subject, failed } => write!(f, "{subject} failed {failed}"),
-            Self::Found { main, tag } => write!(
+            Self::Found { main, pins } => write!(
                 f,
-                "main at {main} no longer pins the failed release; checking the release it pins, \
-                 {tag}"
+                "pins changed on main at {main} after the failed deploy. Checking {pins}"
             ),
             Self::Ended => f.write_str("the deploy ended"),
         }
@@ -958,7 +980,7 @@ impl Step {
             Self::Held { hold, .. } => Stood::Step {
                 key: match hold {
                     Hold::Client(_) => "held",
-                    Hold::Config(_) => "config",
+                    Hold::Config(_) | Hold::Pin(_) => "config",
                 }
                 .to_owned(),
                 what,
@@ -1068,11 +1090,8 @@ impl Kept {
             .is_some_and(|f| matches!(f.stage, Stage::Ship { .. } | Stage::Run { .. }))
     }
 
-    /// The core tag of the newest deploy that did not fail. It runs unless a later one failed
-    /// after its merge and could not be rolled back.
-    pub(super) fn live(&self) -> Option<&str> {
-        let deployed = self.ended.iter().rev().find(|e| e.failed.is_none())?;
-        Some(&deployed.tag)
+    fn live(&self) -> Option<&Ended> {
+        self.ended.iter().rev().find(|e| e.failed.is_none())
     }
 
     /// The core tag of the newest deploy when it merged and then failed. Nothing is deployed
@@ -1084,11 +1103,21 @@ impl Kept {
     }
 }
 
-/// How the row goes on after the deploy of `version` merged and failed.
-fn until(release: &super::Release, version: &str) -> String {
+/// Any one member can unblock the whole deploy.
+fn until<'a>(members: impl Iterator<Item = (&'a Release, &'a str)>) -> String {
+    let choices: Vec<_> = members
+        .map(|(row, tag)| (format!("[release.{}.deploy]", row.name), row.bare(tag)))
+        .collect();
+    if let [(row, version)] = choices.as_slice() {
+        return format!("Nothing more is deployed until {row} says past = \"{version}\".");
+    }
+    let settings = choices
+        .into_iter()
+        .map(|(row, version)| format!("{row} past = \"{version}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "Nothing more is deployed until [release.{}.deploy] says past = \"{version}\".",
-        release.name
+        "For this shared deploy, set one of {settings} or set enabled = false on any of those rows."
     )
 }
 
@@ -1119,6 +1148,17 @@ struct Ended {
 struct Passed {
     chart_version: Option<String>,
     digest: String,
+}
+
+impl Passed {
+    fn lines(&self, s: &Settings, core: &str) -> Vec<String> {
+        let pins = Pins {
+            core,
+            chart: self.chart_version.as_deref(),
+            digest: &self.digest,
+        };
+        s.lines.iter().map(|line| pins.fill(line)).collect()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1205,8 +1245,14 @@ impl<'a> Store<'a> {
                 .cards
                 .push(card);
         }
-        for pin in flight.members() {
-            let row = pin.row(self.rows)?;
+        let members = flight
+            .members()
+            .map(|pin| Ok((pin.row(self.rows)?, pin)))
+            .collect::<Result<Vec<_>, Problem>>()?;
+        let failed = failure.is_some() || flight.pin.back.is_some();
+        let resume = (failed && flight.pin.raise.is_none())
+            .then(|| until(members.iter().map(|(row, pin)| (*row, pin.tag()))));
+        for (row, pin) in members {
             let repo = &row.repository;
             let tag = pin.tag();
             let kept = changes
@@ -1215,6 +1261,14 @@ impl<'a> Store<'a> {
             kept.review = None;
             kept.omitted = None;
             kept.last = None;
+            if pin.raise.is_none()
+                && (matches!(flight.stage, Stage::Earlier(_)) && failure.is_some()
+                    || pin.back.as_ref().is_some_and(|back| {
+                        matches!(back.how, How::Found) && back.lines != pin.lines
+                    }))
+            {
+                kept.skipped = Some(tag.to_owned());
+            }
             let mut line = match (&failure, &pin.back, pin.raise, &pin.chart_version) {
                 (Some(why), _, _, _) => why.clone(),
                 (_, Some(back), _, _) => {
@@ -1230,9 +1284,8 @@ impl<'a> Store<'a> {
                 ),
                 _ => format!("{repo}: deployed {tag} ({}) at {merge}", pin.digest),
             };
-            let failed = failure.is_some() || pin.back.is_some();
-            if failed && pin.raise.is_none() {
-                line = format!("{line} {}", until(row, row.bare(tag)));
+            if let Some(resume) = &resume {
+                line = format!("{line} {resume}");
             }
             tracing::info!("cm run: deploy: {line}");
             let (tag, ended) = match pin.raise {
@@ -1927,6 +1980,8 @@ pub(super) struct Deployer {
     judged: BTreeMap<Pair, Vec<String>>,
     /// The repository and tag of each client's release seen on the forge.
     published: BTreeSet<[String; 2]>,
+    /// The client floor for (release, current minimum) until either row is read again.
+    minimum: Option<(String, Version, Result<Version, String>)>,
 }
 
 /// The repository, tag and path of a client's document, then of a release's.
@@ -1964,7 +2019,8 @@ impl Deployer {
         };
         let name = format!("a client that reads {core}");
         let stands = Some(Condition::new(store.kept.client.as_ref(), name, &read));
-        if store.kept.client != stands {
+        let incompatible = matches!(read, Read::Unmet(_)) && store.kept.review.take().is_some();
+        if incompatible || store.kept.client != stands {
             store.kept.client = stands;
             store.save()?;
         }
@@ -2835,20 +2891,25 @@ mod tests {
             Some([core, chart, digest].map(|v| Some(v.to_owned())))
         };
         assert_eq!(
-            pinned(&templates, &old, Some(&new)),
+            pinned(&templates, &old, Some((&new, &[]))),
             read("0.122.0", "1.4.0", "sha256:01")
         );
         assert_eq!(
-            pinned(&templates, &new, Some(&old)),
+            pinned(&templates, &new, Some((&old, &[]))),
             read("0.123.0", "1.4.1", "sha256:02")
         );
         // Read against nothing, or a file that leaves both, it reads two ways: no release.
         assert_eq!(pinned(&templates, &old, None), None);
-        assert_eq!(pinned(&templates, &old, Some(&old)), None);
+        assert_eq!(pinned(&templates, &old, Some((&old, &[]))), None);
+        let known = ["image: sha256:01".to_owned()];
+        assert_eq!(
+            pinned(&templates, &old, Some((&old, &known))),
+            read("0.122.0", "1.4.0", "sha256:01")
+        );
         // A pin both releases share, the one line it matches, still reads.
         let same = file("0.123.0", "1.4.0", "sha256:02");
         assert_eq!(
-            pinned(&templates, &same, Some(&old)),
+            pinned(&templates, &same, Some((&old, &[]))),
             read("0.123.0", "1.4.0", "sha256:02")
         );
     }
@@ -2897,7 +2958,7 @@ mod tests {
             let raised = json!([{"tag": "9.9.9", "untold": null}]);
             let kept = json!({"flight": null, "ended": ended, "raised": raised});
             let kept: Kept = serde_json::from_value(kept).unwrap();
-            kept.live().map(str::to_owned)
+            kept.live().map(|e| e.tag.clone())
         };
         assert_eq!(live(vec![]), None);
         assert_eq!(live(vec![ended("v0.1.0", true)]), None);
