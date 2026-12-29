@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "deploy_config.rs"]
 mod config;
+#[path = "release_each.rs"]
+mod each;
 #[path = "deploy_raise.rs"]
 mod raise;
 

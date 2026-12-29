@@ -199,19 +199,17 @@ pub(super) async fn run(
         // edit after startup must not stop token renewal or unrelated workers.
         let mut runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
-        let mut release_table = runner
-            .as_mut()
-            .ok()
-            .and_then(|runner| runner.release.take());
-        let no_release = runner.is_ok() && release_table.is_none();
-        let named: Vec<String> = (release_table.iter().flatten())
-            .filter(|(_, row)| row.is_table())
-            .map(|(name, _)| name.clone())
-            .collect();
+        let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
+        let mut release_table = release::Table::default();
+        let mut configured = false;
+        if let Ok(runner) = &mut runner {
+            configured = runner.release.is_some() || runner.release_each.is_some();
+            release_table = runner.releases(table.as_ref().ok());
+        }
+        let no_release = runner.is_ok() && !configured;
         let mut unprepared = None;
-        let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
-        {
-            match release::prepare(&dir, release_table.clone()) {
+        let releases = if matches!(scope, Scope::Standing) && (starting || configured) {
+            match release::prepare(&dir, &release_table) {
                 Ok((settings, mut files)) => {
                     release::ran(&settings, &mut files, running);
                     Some((settings, files))
@@ -226,7 +224,6 @@ pub(super) async fn run(
         } else {
             None
         };
-        let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
         if let Err(error) = renew(key, epoch, rows) {
@@ -335,9 +332,7 @@ pub(super) async fn run(
         let rows = releases
             .as_ref()
             .map_or(&[][..], |(rows, _)| rows.as_slice());
-        let table = release_table
-            .as_ref()
-            .filter(|_| config.is_ok() && !draining);
+        let table = (config.is_ok() && !draining).then_some(&release_table.rows);
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
             telemetry::unattributed(super::pass(ctx, epoch, &mut events, Mode::Loop(pass))),
@@ -377,10 +372,15 @@ pub(super) async fn run(
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
         if matches!(scope, Scope::Standing) && config.is_ok() {
-            if let Some((settings, mut files)) = releases {
+            if let Some((mut settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
-                word.keep(&names);
+                if release_table.pins.is_empty() {
+                    word.keep(&names);
+                } else if !interrupt.halted().await {
+                    let warnings = release_table.pins.inspect(&mut settings, None);
+                    word.keep_with_pins(&settings, warnings, tokens::now());
+                }
                 let dir = Path::new(".");
                 let mut reads = release::Reads::new(&settings);
                 while let Some(read) = reads.next(&files, &mut settled, dir, &mut interrupt).await {
@@ -408,10 +408,8 @@ pub(super) async fn run(
                         .instrument(tracing::info_span!("release", name = %release.name))
                         .await;
                     let now = tokens::now();
-                    if let Some(head) = passed.counted_zero
-                        && let Some(table) = &mut release_table
-                    {
-                        settled.counted_zero(&release.name, head, table, elapsed);
+                    if let Some(head) = passed.counted_zero {
+                        settled.counted_zero(&release.name, head, &mut release_table.rows, elapsed);
                     }
                     let stands = (notices.status.releases).observe(&release.name, passed.row, now);
                     word.passed(&release.name, stands, passed.newest, passed.live, now);
@@ -421,6 +419,12 @@ pub(super) async fn run(
                 word.keep(&[]);
             } else if let Some(why) = unprepared {
                 let now = tokens::now();
+                let named = release_table
+                    .rows
+                    .into_iter()
+                    .filter(|(_, row)| row.is_table())
+                    .map(|(name, _)| name)
+                    .collect();
                 let rows = notices.status.releases.unprepared(named, &why, now);
                 word.unprepared(rows, now);
             }
@@ -477,6 +481,9 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
         settings,
         ..
     } = inputs;
+    // The upgrade probe allows ten seconds for the whole command.
+    let until = Instant::now() + Duration::from_secs(4);
+    let mut expanded = None;
     let mut problems = Vec::new();
     if let Err(error) = tokens::read_key(key) {
         problems.push(format!("key: {error}"));
@@ -496,9 +503,14 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
             if let Err(error) = telemetry(settings) {
                 problems.push(error.to_string());
             }
-            let releases = release::prepare(&setup::state_dir(epoch)?, runner.release.take());
-            if let Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) = releases {
-                problems.push(format!("release: {error}"));
+            let patterns = runner.release_each.is_some();
+            let releases = runner.releases(table.as_ref());
+            match release::prepare(&setup::state_dir(epoch)?, &releases) {
+                Ok((rows, _)) if patterns => expanded = Some((rows, releases.pins)),
+                Ok(_) => {}
+                Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
+                    problems.push(format!("release: {error}"));
+                }
             }
             match table.map(|table| Config::read((lanes, table), settings, runner)) {
                 Some(Ok(config)) => {
@@ -517,9 +529,18 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
     if !problems.is_empty() {
         return Err(Error::Input(problems.join(". ")));
     }
-    ctx.show(&serde_json::json!({"accepted": true}), || {
-        "this cm can start the loop with these arguments, settings and lanes".to_owned()
-    })
+    let mut answer = serde_json::json!({"accepted": true});
+    let mut lines =
+        vec!["this cm can start the loop with these arguments, settings and lanes".to_owned()];
+    if let Some((mut rows, pins)) = expanded {
+        let warnings: Vec<_> = pins.inspect(&mut rows, Some(until)).into_values().collect();
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        lines.push(format!("release rows: {}", names.join(", ")));
+        lines.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        answer["releases"] = serde_json::json!(names);
+        answer["warnings"] = serde_json::json!(warnings);
+    }
+    ctx.show(&answer, || lines.join("\n"))
 }
 
 fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
@@ -1465,6 +1486,8 @@ pub(super) struct Settings {
     #[serde(default)]
     references: BTreeMap<String, toml::Value>,
     release: Option<release::Settings>,
+    #[serde(rename = "release-each")]
+    release_each: Option<toml::Value>,
     /// Read once, as the loop starts: [`telemetry`].
     telemetry: Option<crate::telemetry::Settings>,
     #[serde(skip)]
@@ -1520,6 +1543,10 @@ fn note(lines: &mut Vec<String>, table: &str, key: &str, value: &Option<toml::Va
 }
 
 impl Settings {
+    fn releases(&mut self, lanes: Option<&lanes::Lanes>) -> release::Table {
+        release::Table::expand(self.release.take(), self.release_each.take(), lanes)
+    }
+
     fn kit(&self, harness: &str, model: &str, effort: &str) -> Kit {
         Kit {
             harness: harness.to_owned(),

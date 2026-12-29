@@ -75,7 +75,11 @@ use crate::git::Oid;
 use crate::id::Id;
 
 mod config;
+mod pins;
 mod raise;
+
+use pins::Installation;
+pub(in crate::run) use pins::PinFiles;
 
 pub(super) use raise::ran;
 
@@ -104,6 +108,8 @@ const RETIRED: [(&str, &str, &str); 4] = [
 pub(super) struct Settings {
     #[serde(default)]
     pub(super) enabled: bool,
+    #[serde(skip)]
+    installation: Installation,
     /// The deploy repository, `owner/name`.
     pub(super) repository: String,
     /// Its deploy workflow, which takes `action`, `file`, `branch`, `lines`, `expected_head`,
@@ -115,7 +121,7 @@ pub(super) struct Settings {
     /// The branch, and each new pin line: templates filled with `{core}`, `{chart}` and
     /// `{digest}`.
     branch: String,
-    lines: Vec<String>,
+    pub(super) lines: Vec<String>,
     /// The name of the check that renders the pull request's head.
     render_check: String,
     /// The image tag whose digest the release names under "Container images", a template
@@ -311,9 +317,14 @@ const HOLES: [&str; 3] = ["{core}", "{chart}", "{digest}"];
 /// the template's end.
 /// None when the line is another, or two holes touch and cannot be told apart.
 fn unfill(template: &str, line: &str) -> Option<Vec<(usize, String)>> {
+    unfill_with(template, line, None)
+}
+
+fn unfill_with(template: &str, line: &str, extra: Option<&str>) -> Option<Vec<(usize, String)>> {
     let next = |text: &str| {
         HOLES
-            .iter()
+            .into_iter()
+            .chain(extra)
             .enumerate()
             .filter_map(|(i, hole)| Some((text.find(hole)?, i, hole.len())))
             .min()
@@ -1019,6 +1030,7 @@ enum Hold {
 
 /// Where a pass stopped.
 enum Step {
+    NotInstalled(String),
     Held {
         tag: String,
         hold: Hold,
@@ -1102,6 +1114,7 @@ enum Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotInstalled(file) => write!(f, "not installed in {file}"),
             Self::Held { tag, hold } => {
                 write!(
                     f,
@@ -1245,7 +1258,7 @@ impl Step {
             // A raise can wait for hours, or for a later release: nothing stands still.
             Self::Unraised(_) => Stood::Idle(None),
             // The next loop goes on with it.
-            Self::Unasked => Stood::Idle(Some(what)),
+            Self::Unasked | Self::NotInstalled(_) => Stood::Idle(Some(what)),
             Self::Stopping => Stood::Stopping,
             // The seconds since it was sent are for the log: the step is the same one.
             Self::Answering { .. } => {
@@ -1654,8 +1667,12 @@ impl Gh<'_> {
     }
 
     fn main(&self) -> Result<String, Unread> {
+        self.main_with(super::Class::Local)
+    }
+
+    fn main_with(&self, class: super::Class) -> Result<String, Unread> {
         let path = format!("repos/{}/git/ref/heads/{}", self.repo, super::MAIN);
-        Ok(self.api::<GitRef>(&path)?.object.sha)
+        Ok(self.api_with::<GitRef>(&path, class)?.object.sha)
     }
 
     fn contains_main(&self, head: &str, main: &str) -> Result<bool, Failed> {
@@ -1667,18 +1684,25 @@ impl Gh<'_> {
     /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
     /// no such file there.
     fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
+        let path = self.contents_path(path, at);
+        self.find::<Contents>(&path)?
+            .map(|c| Self::decode(c, &path))
+            .transpose()
+    }
+
+    fn contents_path(&self, path: &str, at: &str) -> String {
         let at = utf8_percent_encode(at, PART);
-        let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
-        let Some(contents) = self.find::<Contents>(&path)? else {
-            return Ok(None);
-        };
+        format!("repos/{}/contents/{path}?ref={at}", self.repo)
+    }
+
+    fn decode(contents: Contents, path: &str) -> Result<String, Unread> {
         let unread = |why: &dyn fmt::Display| Unread::from(Failed::Other(format!("{path}: {why}")));
         if contents.encoding != "base64" {
             return Err(unread(&format!("encoded {}", contents.encoding)));
         }
         let packed: String = contents.content.split_whitespace().collect();
         let bytes = STANDARD.decode(packed).map_err(|e| unread(&e))?;
-        String::from_utf8(bytes).map(Some).map_err(|e| unread(&e))
+        String::from_utf8(bytes).map_err(|e| unread(&e))
     }
 
     /// The commit the tag `tag` comes to.
@@ -2334,6 +2358,11 @@ impl Deployer {
                     return raise.await;
                 }
             };
+            match &s.installation {
+                Installation::Absent => return Ok(Some(Step::NotInstalled(s.file.clone()))),
+                Installation::Unread(why) => return Err(Problem::File(why.clone())),
+                Installation::Installed(_) | Installation::Written => {}
+            }
             if let Some(failed) = store.kept.fallen() {
                 let version = release.bare(failed);
                 if s.past.is_none_or(|past| past.to_string() != version) {
@@ -3212,7 +3241,10 @@ async fn start(
         digest: &digest,
         ..pins
     };
-    let head = gh.main()?;
+    let head = match &s.installation {
+        Installation::Installed(pins) => pins.head.clone(),
+        _ => gh.main()?,
+    };
     let flight = Flight {
         core: core.to_owned(),
         raise: None,

@@ -37,12 +37,14 @@ use crate::spawn::Class;
 mod above;
 mod condition;
 mod deploy;
+mod each;
 mod paths;
 mod state;
 mod tips;
 mod turn;
 
 use above::{Above, Seen};
+pub(super) use each::Table;
 use paths::{Paths, Touched};
 pub(super) use state::{PrepareError, prepare};
 pub(super) use tips::Settled;
@@ -89,6 +91,8 @@ pub(super) type Settings = BTreeMap<String, toml::Value>;
 pub(super) struct Release {
     #[serde(skip)]
     pub(super) name: String,
+    #[serde(skip)]
+    generated: bool,
     /// The CI artifact with the bump a release needs, [`FLOOR`] when left out.
     floor: Option<String>,
     /// The bump of every release, in place of a floor.
@@ -169,11 +173,9 @@ fn default_floor() -> String {
     FLOOR.to_owned()
 }
 
-fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
-    if table.is_empty() || table.values().any(|v| !v.is_table()) {
-        problems.push("Move the bare [release] table under [release.<name>].".to_owned());
-        return Vec::new();
-    }
+fn settings(table: &Table, problems: &mut Vec<String>) -> Vec<Release> {
+    let generated = &table.generated;
+    let table = table.rows.clone();
     let rows: BTreeSet<String> = table.keys().cloned().collect();
     let mut entries: Vec<Release> = Vec::new();
     for (name, mut value) in table {
@@ -236,6 +238,7 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
                 conflict("tag_prefix and chart_tag_prefix");
             }
         }
+        s.generated = generated.contains(&name);
         s.name = name;
         entries.push(s);
     }
@@ -935,6 +938,7 @@ fn chart_label(chart: Option<Version>) -> String {
 
 /// Where the pass stopped.
 enum Step {
+    First,
     Counting {
         head: String,
         cards: usize,
@@ -1010,6 +1014,7 @@ enum Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::First => f.write_str("waiting for its first release"),
             Self::Counting {
                 cards,
                 every,
@@ -1131,7 +1136,7 @@ impl Step {
     /// Where the release stands, for the status file.
     fn stood(&self) -> Stood {
         let key = match self {
-            Self::Counting { .. } | Self::Blocked { .. } => {
+            Self::First | Self::Counting { .. } | Self::Blocked { .. } => {
                 return Stood::Idle(Some(self.to_string()));
             }
             Self::Stopping => return Stood::Stopping,
@@ -1397,11 +1402,18 @@ impl From<Unread> for Problem {
 
 impl Gh<'_> {
     fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Unread> {
-        let text =
-            forge::call(self.dir, Class::Local, &["api", path]).map_err(|failed| match failed {
-                Failed::Other(why) if status(&why).is_none() => Unread::Silent(why),
-                failed => Unread::Failed(failed),
-            })?;
+        self.api_with(path, Class::Local)
+    }
+
+    fn api_with<T: for<'de> Deserialize<'de> + Serialize>(
+        &self,
+        path: &str,
+        class: Class,
+    ) -> Result<T, Unread> {
+        let text = forge::call(self.dir, class, &["api", path]).map_err(|failed| match failed {
+            Failed::Other(why) if status(&why).is_none() => Unread::Silent(why),
+            failed => Unread::Failed(failed),
+        })?;
         Ok(forge::read(&text, path)?)
     }
 
@@ -2362,6 +2374,10 @@ impl Releaser {
             // through, read runs and then tags just as for a deferred row.
             evidence = Evidence::Deferred;
             let Some((&newest, newest_tag)) = core.last_key_value() else {
+                if s.generated && !store.kept.in_flight() && store.kept.ended.is_empty() {
+                    self.newest = None;
+                    return Ok(Step::First);
+                }
                 return Err(Problem::NoTag(s.tag_prefix.clone()));
             };
             self.newest = Some(newest);

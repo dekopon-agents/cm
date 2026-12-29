@@ -20,6 +20,8 @@ pub(crate) enum Class {
     Local,
     Network,
     Probe,
+    /// Several reads share the time left in one probe.
+    Until(Instant),
     Gauge,
 }
 
@@ -29,6 +31,7 @@ impl Class {
             Self::Local => 60,
             Self::Network => 600,
             Self::Probe => 10,
+            Self::Until(end) => return end.saturating_duration_since(Instant::now()),
             #[cfg(debug_assertions)]
             Self::Gauge if std::env::var_os("CM_TEST_SHORT_GAUGE").is_some() => 2,
             Self::Gauge => 30,
