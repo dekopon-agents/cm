@@ -91,11 +91,11 @@ impl Record {
         append(path, self)
     }
 
-    pub(super) async fn enqueue(self) -> Result<Self, Error> {
+    pub(crate) async fn enqueue(self, signer: Option<Signer<'_>>) -> Result<Self, Error> {
         let path = super::path()?;
         self.append(&path)?;
         let run = self.clone().into_run(0)?;
-        if let Err(error) = post(&path, &run, None).await {
+        if let Err(error) = post(&path, &run, signer).await {
             diagnostic!("cm: run {} kept in outbox: {error}", run.id.as_str());
         }
         Ok(self)
@@ -411,7 +411,16 @@ pub(super) async fn deliver(
     Ok(answers)
 }
 
-async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Result<Posted, Error> {
+/// A loop may sign a single run request for either configured reader.
+#[derive(Clone, Copy)]
+pub(crate) struct Signer<'a> {
+    pub epoch: &'a Id,
+    pub key: &'a Path,
+    pub adjudicate: bool,
+    pub preceptor: bool,
+}
+
+async fn post(path: &Path, run: &Run, signer: Option<Signer<'_>>) -> Result<Posted, Error> {
     let epoch: Id = run.epoch.parse().map_err(Error::Input)?;
     let folder = tokens::folder(&epoch)?;
     if !folder.try_exists().map_err(|e| Error::io(&folder, e))? {
@@ -420,11 +429,19 @@ async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Resu
     let lane: Id = run.stage.parse().map_err(Error::Input)?;
     let client = match with(&epoch, lane.as_str()) {
         Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => {
-            if let Some((active, key)) = adjudicator
-                && *active == epoch
-                && lane.as_str() == "adjudicate"
+            if let Some(signer) = signer.filter(|s| *s.epoch == epoch)
+                && let Some(grant) = match lane.as_str() {
+                    "adjudicate" if signer.adjudicate => Some(tokens::Grant::Adjudicate {
+                        epoch: epoch.clone(),
+                    }),
+                    "preceptor" if signer.preceptor => Some(tokens::Grant::Work {
+                        epoch: epoch.clone(),
+                        lane,
+                    }),
+                    _ => None,
+                }
             {
-                api::client(Some(&tokens::Token::adjudication_retry(active, key)?))?
+                api::client(Some(&tokens::Token::for_run(&grant, signer.key)?))?
             } else {
                 with(&epoch, "run")?
             }
@@ -516,7 +533,7 @@ impl Pushed {
     }
 }
 
-async fn send(path: &Path, pending: Vec<Run>, adjudicator: Option<(&Id, &Path)>) -> Pushed {
+async fn send(path: &Path, pending: Vec<Run>, signer: Option<Signer<'_>>) -> Pushed {
     let mut result = Pushed::default();
     let mut said = false;
     let mut waiting = BTreeSet::new();
@@ -533,7 +550,7 @@ async fn send(path: &Path, pending: Vec<Run>, adjudicator: Option<(&Id, &Path)>)
                 }
             })
         } else {
-            (post(path, &run, adjudicator).await).map(|posted| match posted {
+            (post(path, &run, signer).await).map(|posted| match posted {
                 Posted::Stored => Some(Answer::Stored),
                 Posted::NoFolder => None,
             })
@@ -560,9 +577,9 @@ async fn send(path: &Path, pending: Vec<Run>, adjudicator: Option<(&Id, &Path)>)
     result
 }
 
-pub(crate) async fn retry(adjudicator: Option<(&Id, &Path)>) -> Result<(), Error> {
+pub(crate) async fn retry(signer: Option<Signer<'_>>) -> Result<(), Error> {
     let path = super::path()?;
-    send(&path, scan(&path, Scan::Retry)?.runs, adjudicator).await;
+    send(&path, scan(&path, Scan::Retry)?.runs, signer).await;
     Ok(())
 }
 

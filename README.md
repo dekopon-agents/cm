@@ -999,6 +999,7 @@ its name in lower case:
 | `trees.noindex/<lane>` | the lane's clones, one for each launch |
 | `logs/<lane>` | the lane's launch logs and setup records |
 | `adjudicate/sessions`, `adjudicate/logs` | [adjudication](#adjudication) sessions and their logs |
+| `preceptor/sessions`, `preceptor/logs` | private [forecast](#sealed-forecasts) checkouts and pending answers, and the readers’ logs |
 
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
@@ -2703,6 +2704,47 @@ stalls (default 2), the loop escalates the yield itself, with a why naming the s
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
+
+## Sealed forecasts
+
+`cm forecast list` shows receipts for live cards so the people working on them cannot
+see the predictions. After a card ships, is cancelled or is replaced, the row includes
+the forecast and how the card ended. The command uses the read token and starts no agent.
+
+To sample new work cards, add this table to the loop settings. Leave it out to disable
+sampling. The model needs a price and the harness needs a command as for adjudication.
+
+```toml
+[preceptor]
+prompt = "forecast.md"
+harness = "claude-print"
+model = "claude-opus-5-6"
+effort = "high"
+lanes = ["example"]
+per_day = 2
+```
+
+After its other starts, the loop can start one paid reader on the oldest eligible card
+with no prior claim or forecast. Only one reader runs at a time. Each start counts
+towards `per_day` over the last 24 hours and the hourly `[run] ceiling` for this duty.
+A failure, refusal, timeout (one hour) or invalid answer spends the start. The loop
+remembers starts across restarts and never starts another reader for the same card.
+
+The reader gets the prompt file followed by the registered card file, in a detached
+checkout of main with no remote. It gets no cm token or preflight verdict. The prompt
+must tell the reader to write `.cm/result.json` (at most 32768 bytes) in one of these forms:
+
+```json
+{"kind":"forecast","forecast":"…","first_failure":"…","confidence":0.7,"falsifier":"…"}
+{"kind":"abstain"}
+```
+
+Use nonempty prose, confidence from 0 to 1 and an observation that would disprove
+the forecast. The worker saves a valid answer before sending the run. The loop retries
+an unacknowledged seal from that saved copy, even after a restart. Keep the session
+files private. Logs, traces and status carry accounting information only. The status
+file shows the current reader under `preceptor.active` and the last reader and its
+cost under `preceptor.last_completed` while the next session runs.
 
 ## Reviewing rewrites
 

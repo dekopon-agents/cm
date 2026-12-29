@@ -2,6 +2,7 @@
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
 mod adjudicate;
+use adjudicate::preceptor;
 mod admission;
 pub(super) use admission::Provider;
 use admission::{Decision, Permission, Stop};
@@ -248,13 +249,18 @@ pub(super) async fn run(
             break;
         }
         let config = table.and_then(|table| Config::read((lanes, table), settings, runner?));
-        let adjudicator = config
-            .as_ref()
-            .ok()
-            .and_then(|c| c.runner.adjudicate.as_ref())
-            .and_then(|table| table.kit(epoch))
-            .map(|_| (epoch, key));
-        let retry = crate::spend::retry(adjudicator).await;
+        let signer = config.as_ref().ok().map(|c| crate::spend::Signer {
+            epoch,
+            key,
+            adjudicate: c
+                .runner
+                .adjudicate
+                .as_ref()
+                .and_then(|table| table.kit(epoch))
+                .is_some(),
+            preceptor: c.runner.preceptor.is_some(),
+        });
+        let retry = crate::spend::retry(signer).await;
         // The limit's read below already announces an unreadable file and holds starts.
         if let Err(error) = &retry
             && !outbox_unreadable
@@ -689,6 +695,11 @@ impl Config {
             .as_ref()
             .and_then(|t| t.kit(epoch))
             .is_some_and(|(_, kit)| kit.harness == "claude-print")
+            || self
+                .runner
+                .preceptor
+                .as_ref()
+                .is_some_and(|t| t.harness == "claude-print")
     }
 
     /// Why each lane the settings do not pause, and the adjudicators, could start nothing.
@@ -714,6 +725,11 @@ impl Config {
             }
         }
         problems.extend(adjudicate::refused(self, epoch));
+        if let Some(table) = &self.runner.preceptor
+            && let Err(why) = table.duty(self)
+        {
+            problems.push(format!("preceptor: {why}"));
+        }
         problems
     }
 
@@ -1513,6 +1529,7 @@ pub(super) struct Settings {
     gauge_override: Option<toml::Value>,
     reserve: Option<toml::Value>,
     adjudicate: Option<adjudicate::Table>,
+    preceptor: Option<preceptor::Table>,
     /// Read by `cm clobber`, not by the loop: [`clobbers`].
     #[serde(default)]
     clobber: crate::clobber::Settings,
