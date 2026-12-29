@@ -21,8 +21,9 @@ The first job runs format, clippy, the smaller tests, the binary check and the
 `x86_64-unknown-linux-musl` build (needs `musl-gcc`). It measures the release floor on
 `main` and in the merge queue. The other three jobs each take one of `work`, `run` and
 `chat_cases` plus part of `run_loop`. See `.github/scripts/test-group.sh` for the split.
-New integration targets and modules run automatically. Only the merge queue skips tests,
-including the first job's tests. Pull requests, pushes to `main` and release tags run all four.
+New integration targets and modules run automatically. The merge queue skips tests, including
+the first job's tests. Pull requests, pushes to `main` and `cm-ci` release tags run all four jobs.
+A `cm` release reuses a passing run on `main` when it can. Otherwise it runs all four.
 
 `.github/workflows/mac.yml` (job "macOS tests") runs the tests of the code only a Mac runs, on pull
 requests and on `main`: `cargo test --locked --bin cm --test work`.
@@ -81,8 +82,14 @@ preview of the newest release's version, its next patch or its next minor, and p
 however few cards have landed: while that loop runs, preview only what may be released. The preview
 refuses a version below `Cargo.toml`'s at that commit. The second makes the same commit again,
 refuses if it differs, and pushes the tag `cm-X.Y.Z`. `release.yml` then checks that the tag is on
-`main`, or on a commit that changes only `Cargo.toml` and `Cargo.lock` on top of one that is,
-builds, publishes and updates the Homebrew tap. The tap follows the newest release.
+`main` or on a commit that changes only `Cargo.toml` and `Cargo.lock` on top of one that is.
+
+`cm-ci release-ci` uses the tagged commit on `main`, or its parent when the tag's tree is exactly
+what `version-commit` would make. It waits up to 15 minutes for the newest `ci.yml` push run on
+`main` at that source. If its latest attempt passed, the builds start. Otherwise, including when
+the tree differs or GitHub gives no answer, CI must pass on the tag first. After all builds pass,
+the workflow publishes and updates the Homebrew tap. The tap follows the newest release.
+Neither release workflow saves Rust caches on tags.
 
 `cm-ci-X.Y.Z` tags on `main` release `cm-ci` through `release-cm-ci.yml`, at the version
 `cm-ci/Cargo.toml` says there. The 0.19 line, which wrote campaign

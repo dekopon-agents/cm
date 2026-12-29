@@ -2749,9 +2749,11 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
-private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
-workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+private-package`. cm's own release workflows run `cm-ci version-commit` from the checkout to make
+the commit a `cm-X.Y.Z` tag goes on. Then `cm-ci release-ci` runs the same checks as `cm-ci check-tag`
+and asks whether the release can reuse CI from `main`. It waits up to 15 minutes for a run in
+progress. When it cannot confirm a passing run for the source, the workflow runs CI on the tag.
+The workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
 reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
 standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching

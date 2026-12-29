@@ -80,6 +80,7 @@ jobs:
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}-${{ matrix.target }}
+          save-if: false
       # The TLS stack's C code needs a musl C compiler.
       - run: |
           sudo apt-get install -y --no-install-recommends musl-tools
