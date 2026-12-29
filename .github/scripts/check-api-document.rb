@@ -313,7 +313,7 @@ class TestApiDocument < Minitest::Test
     assert_equal [{ "cron" => "3-59/10 * * * *" }], on["schedule"]
     assert on.key?("workflow_dispatch")
     assert_equal({ "workflows" => ["CI"], "types" => ["completed"], "branches" => ["api-document/next"] }, on["workflow_run"])
-    assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml")["name"]
+    assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml", aliases: true)["name"]
     assert_equal({ "contents" => "read", "pull-requests" => "read", "actions" => "read" }, @workflow["permissions"])
     assert_equal({ "group" => "api-document", "cancel-in-progress" => false }, @workflow["concurrency"])
 

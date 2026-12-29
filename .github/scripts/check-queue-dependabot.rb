@@ -34,7 +34,7 @@ class TestQueueDependabot < Minitest::Test
   def test_it_acts_on_a_green_pull_request_run_of_dependabots_and_reads_only
     assert_equal({ "workflow_run" => { "workflows" => ["CI"], "types" => ["completed"] } },
                  @workflow["on"] || @workflow[true])
-    assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml")["name"]
+    assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml", aliases: true)["name"]
     assert_equal({ "contents" => "read", "pull-requests" => "read" }, @workflow["permissions"])
     refute @job.key?("permissions")
     run = "github.event.workflow_run"
