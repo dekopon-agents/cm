@@ -77,11 +77,12 @@ pub enum Refusal {
         commit: String,
         parents: Vec<String>,
     },
-    /// A commit on top of `main` changes more than the version.
+    /// A commit on top of `main` changes another file.
     Changes {
         commit: String,
         files: Vec<String>,
     },
+    DifferentTree(String),
 }
 
 impl fmt::Display for Refusal {
@@ -114,6 +115,10 @@ impl fmt::Display for Refusal {
                 f,
                 "{commit} is not on {MAIN} and changes more than the version: {}",
                 files.join(", ")
+            ),
+            Self::DifferentTree(parent) => write!(
+                f,
+                "the tag's tree differs from the version-only change to {parent}"
             ),
         }
     }
@@ -210,15 +215,9 @@ pub fn commit(
     if !git.on(source, MAIN)? {
         return Err(Refusal::OffMain(source.to_owned()));
     }
-    let (declared, said) = read(git, source, MANIFEST, manifest, Some(version))?;
-    if version < declared {
-        return Err(Refusal::Below { version, declared });
-    }
-    let made = if version == declared {
-        source.to_owned()
-    } else {
-        let (_, locked) = read(git, source, LOCK, lock, Some(version))?;
-        on_top(git, source, version, [(MANIFEST, said), (LOCK, locked)])?
+    let made = match version_tree(git, source, version)? {
+        None => source.to_owned(),
+        Some(tree) => on_top(git, source, version, &tree)?,
     };
     match expected {
         Some(expected) if expected != made => Err(Refusal::Another {
@@ -229,13 +228,17 @@ pub fn commit(
     }
 }
 
-/// One commit on `source` that puts `files`, all at the top of the tree, in place.
-fn on_top(
-    git: &Git,
-    source: &str,
-    version: Version,
-    files: [(&str, String); 2],
-) -> Result<String, Refusal> {
+/// The tree a version commit would have, or no new tree when the version already matches.
+fn version_tree(git: &Git, source: &str, version: Version) -> Result<Option<String>, Refusal> {
+    let (declared, said) = read(git, source, MANIFEST, manifest, Some(version))?;
+    if version < declared {
+        return Err(Refusal::Below { version, declared });
+    }
+    if version == declared {
+        return Ok(None);
+    }
+    let (_, locked) = read(git, source, LOCK, lock, Some(version))?;
+    let files = [(MANIFEST, said), (LOCK, locked)];
     let mut tree = String::new();
     for entry in git.text(&["ls-tree", "-z", source])?.split_terminator('\0') {
         let (kind, name) = entry.split_once('\t').unwrap_or((entry, ""));
@@ -248,7 +251,10 @@ fn on_top(
             None => tree.push_str(&format!("{entry}\0")),
         }
     }
-    let tree = git.write(&["mktree", "-z"], &[], &tree)?;
+    Ok(Some(git.write(&["mktree", "-z"], &[], &tree)?))
+}
+
+fn on_top(git: &Git, source: &str, version: Version, tree: &str) -> Result<String, Refusal> {
     let who = git.text(&[
         "show",
         "--no-patch",
@@ -276,15 +282,46 @@ fn on_top(
         "-c",
         "i18n.commitEncoding=UTF-8",
         "commit-tree",
-        &tree,
+        tree,
         "-p",
         source,
     ];
     Ok(git.write(&args, &env, &message)?)
 }
 
-/// The version `tag` at `commit` releases. Every reason against it, when there is one.
-pub fn check(git: &Git, tag: &str, commit: &str) -> Result<Version, Vec<Refusal>> {
+pub struct Tag<'a> {
+    pub version: Version,
+    commit: &'a str,
+    placement: Placement,
+}
+
+enum Placement {
+    Main,
+    Above(String),
+}
+
+impl Tag<'_> {
+    /// Passing the tag check allows edits anywhere in the two Cargo files. Only the exact
+    /// tree version-commit would make can borrow the parent's checks.
+    pub fn source(&self, git: &Git) -> Result<&str, Refusal> {
+        let Placement::Above(parent) = &self.placement else {
+            sha(self.commit)?;
+            return Ok(self.commit);
+        };
+        let tree = |at: &str| git.text(&["rev-parse", &format!("{at}^{{tree}}")]);
+        let expected = match version_tree(git, parent, self.version)? {
+            Some(tree) => tree,
+            None => tree(parent)?.trim().to_owned(),
+        };
+        if tree(self.commit)?.trim() != expected {
+            return Err(Refusal::DifferentTree(parent.clone()));
+        }
+        Ok(parent)
+    }
+}
+
+/// The version and placement of a release tag, or every reason against it.
+pub fn check<'a>(git: &Git, tag: &str, commit: &'a str) -> Result<Tag<'a>, Vec<Refusal>> {
     let tagged: Option<Version> = tag.strip_prefix(TAG).and_then(|text| text.parse().ok());
     let mut refused = Vec::new();
     match (tagged, read(git, commit, MANIFEST, manifest, None)) {
@@ -298,19 +335,23 @@ pub fn check(git: &Git, tag: &str, commit: &str) -> Result<Version, Vec<Refusal>
         }
         (Some(_), Ok(_)) => {}
     }
-    if let Err(refusal) = placed(git, commit) {
-        refused.push(refusal);
-    }
-    match tagged {
-        Some(version) if refused.is_empty() => Ok(version),
-        _ => Err(refused),
+    match (tagged, placed(git, commit)) {
+        (Some(version), Ok(placement)) if refused.is_empty() => Ok(Tag {
+            version,
+            commit,
+            placement,
+        }),
+        (_, placement) => {
+            refused.extend(placement.err());
+            Err(refused)
+        }
     }
 }
 
-/// Whether `commit` is on `main`, or changes only the version on top of a commit that is.
-fn placed(git: &Git, commit: &str) -> Result<(), Refusal> {
+/// Whether `commit` is on `main`, or changes only the two Cargo files on top of one that is.
+fn placed(git: &Git, commit: &str) -> Result<Placement, Refusal> {
     if git.on(commit, MAIN)? {
-        return Ok(());
+        return Ok(Placement::Main);
     }
     let line = git.text(&["rev-list", "--parents", "--max-count=1", commit])?;
     let parents: Vec<&str> = line.split_whitespace().skip(1).collect();
@@ -338,7 +379,7 @@ fn placed(git: &Git, commit: &str) -> Result<(), Refusal> {
         .map(str::to_owned)
         .collect();
     if files.is_empty() {
-        Ok(())
+        Ok(Placement::Above(parent.to_owned()))
     } else {
         Err(Refusal::Changes {
             commit: commit.to_owned(),

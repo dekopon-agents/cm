@@ -1,5 +1,8 @@
-//! `cm-ci version-commit` and `check-tag` in a scratch repository, offline.
+//! `cm-ci version-commit`, `check-tag` and `release-ci` in a scratch repository, offline.
 #![allow(clippy::disallowed_methods)]
+
+#[path = "version/release_ci.rs"]
+mod release_ci;
 
 use std::fs;
 use std::path::Path;

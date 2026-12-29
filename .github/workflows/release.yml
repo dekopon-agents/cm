@@ -1,8 +1,9 @@
 name: Release
 
 # Pushing a cm-X.Y.Z tag releases it. The tag must match Cargo.toml's version and point at a commit
-# on main, or at one that only puts that version on top of a commit on main, as dispatch-release.yml
-# makes it. A release created with GITHUB_TOKEN fires no workflow, so this run also starts homebrew-tap.yml.
+# on main, or at one that changes only the two Cargo files on top of a commit on main. Only the
+# exact tree dispatch-release.yml makes can reuse the parent's CI. A release created with
+# GITHUB_TOKEN fires no workflow, so this run also starts homebrew-tap.yml.
 
 on:
   push:
@@ -20,15 +21,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
-
   version:
     name: check the tag
-    needs: ci
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      reuse: ${{ steps.version.outputs.reuse }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,15 +45,25 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(cargo run --locked --quiet -p cm-ci -- check-tag "$TAG" "$GITHUB_SHA")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cargo run --locked --quiet -p cm-ci -- release-ci "$TAG" "$GITHUB_SHA" "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
           echo "::notice::releasing $TAG from $GITHUB_SHA"
 
+  ci:
+    needs: version
+    if: needs.version.result == 'success' && needs.version.outputs.reuse != 'yes'
+    uses: ./.github/workflows/ci.yml
+
+  # A skipped ci would skip every downstream job by default. Check each dependency explicitly.
   build:
     name: build ${{ matrix.target }}
-    needs: version
+    needs: [version, ci]
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success' &&
+      (needs.ci.result == 'success' ||
+       (needs.version.outputs.reuse == 'yes' && needs.ci.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -78,6 +89,7 @@ jobs:
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}-${{ matrix.target }}
+          save-if: false
       # The TLS stack's C code needs a musl C compiler for the Linux targets.
       - if: contains(matrix.target, 'linux-musl')
         run: |
@@ -111,6 +123,7 @@ jobs:
   release:
     name: publish cm-${{ needs.version.outputs.version }}
     needs: [version, build]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -141,6 +154,7 @@ jobs:
   tap:
     name: update the Homebrew tap
     needs: [version, release]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.release.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       actions: write

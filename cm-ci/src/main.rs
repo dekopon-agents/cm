@@ -1,5 +1,6 @@
 //! `cm-ci`: checks and reports for CI and release workflows.
 
+mod ci;
 mod crates;
 mod dependabot;
 mod git;
@@ -47,6 +48,24 @@ enum Command {
     /// there says it, and the commit is on origin/main or changes no file but Cargo.toml and
     /// Cargo.lock on top of one that is.
     CheckTag { tag: String, commit: String },
+    /// Checks the tag as check-tag does, then asks GitHub with GH_TOKEN whether main's CI
+    /// passed for its source. Prints version and reuse=yes or reuse=no for GITHUB_OUTPUT.
+    /// A refused tag fails. A missing or unreadable run means the release runs CI itself.
+    #[command(
+        after_help = "Example: cm-ci release-ci \"$GITHUB_REF_NAME\" \"$GITHUB_SHA\" \"$GITHUB_REPOSITORY\""
+    )]
+    ReleaseCi {
+        tag: String,
+        commit: String,
+        #[arg(value_name = "OWNER/REPO")]
+        repository: String,
+        /// GitHub REST API base URL.
+        #[arg(long, default_value = "https://api.github.com")]
+        api: Url,
+        /// How long to wait for main's run, polling at most 90 times.
+        #[arg(long, default_value_t = ci::LIMIT, value_parser = clap::value_parser!(u64).range(1..=ci::LIMIT))]
+        wait_seconds: u64,
+    },
     /// Checks that crates.io has every crate a release publishes, before the release is tagged:
     /// Trusted Publishing can't create one.
     ///
@@ -214,7 +233,26 @@ fn main() -> ExitCode {
         }
         Command::CheckTag { tag, commit } => {
             let checked = version::check(&Git::new("."), &tag, &commit);
-            return answered(checked.map(|version| version.to_string()));
+            return answered(checked.map(|tag| tag.version.to_string()));
+        }
+        Command::ReleaseCi {
+            tag,
+            commit,
+            repository,
+            api,
+            wait_seconds,
+        } => {
+            let git = Git::new(".");
+            return answered(version::check(&git, &tag, &commit).map(|tag| {
+                let reuse = ci::reuse(
+                    &git,
+                    &tag,
+                    &api,
+                    &repository,
+                    Duration::from_secs(wait_seconds),
+                );
+                format!("version={}\nreuse={reuse}", tag.version)
+            }));
         }
         Command::CrateNames(args) => return crate_names(&args),
         Command::DependabotPatch => return dependabot_patch(),
