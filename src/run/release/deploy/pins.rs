@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::super::{Class, Gh, Release, each::NAME};
-use super::{HOLES, Problem, Settings, unfill, unfill_with};
+use super::{HOLES, Problem, Settings, Version, is_digest, unfill, unfill_with};
 
 #[derive(Default)]
 pub(super) enum Installation {
@@ -100,14 +100,13 @@ impl PinFiles {
                 }
             }
             for (generated, s) in writers {
-                let matches = |line: &str| s.lines.iter().any(|t| unfill(t.trim(), line).is_some());
-                uncovered.retain(|line, _| !matches(line));
+                uncovered.retain(|line, _| !s.lines.iter().any(|t| matches_pin(t.trim(), line)));
                 if generated {
-                    s.installation = if s.lines.iter().all(|t| {
-                        pins.text
-                            .lines()
-                            .any(|l| unfill(t.trim(), l.trim()).is_some())
-                    }) {
+                    s.installation = if s
+                        .lines
+                        .iter()
+                        .all(|t| pins.text.lines().any(|l| matches_pin(t.trim(), l.trim())))
+                    {
                         Installation::Installed(pins.clone())
                     } else {
                         Installation::Absent
@@ -125,10 +124,27 @@ impl PinFiles {
     }
 }
 
+/// A literal prefix alone does not identify a pin. For example, in
+/// `wind-speed-1.0.0`, `speed-1.0.0` cannot be the version of `wind`.
+fn matches_pin(template: &str, line: &str) -> bool {
+    unfill(template, line).is_some_and(|fields| {
+        fields.iter().all(|(i, value)| match HOLES[*i] {
+            "{core}" | "{chart}" => Version::parse(value).is_some(),
+            "{digest}" => is_digest(value),
+            _ => false,
+        })
+    })
+}
+
 fn pin_name(template: &str, line: &str) -> Option<String> {
-    let mut fields = unfill_with(template, line, Some(NAME))?
-        .into_iter()
-        .filter_map(|(i, value)| (i == HOLES.len()).then_some(value));
-    let name = fields.next()?;
-    fields.all(|other| other == name).then_some(name)
+    // Read up to the first name, then try each possible end of it. The
+    // separator may occur in the name itself. Substitute every occurrence
+    // and use the same test as an expanded row, including for repeated names.
+    let end = template.find(NAME)? + NAME.len();
+    let (_, rest) = unfill_with(&template[..end], line, Some(NAME))?.pop()?;
+    let separator = template[end..].split('{').next()?;
+    rest.rmatch_indices(separator)
+        .map(|(at, _)| &rest[..at])
+        .find(|name| !name.is_empty() && matches_pin(&template.replace(NAME, name), line))
+        .map(str::to_owned)
 }

@@ -375,3 +375,122 @@ fn startup_and_check_name_all_bad_patterns_and_collisions_together() {
         }
     }
 }
+
+#[test]
+fn a_hyphenated_pin_neither_installs_its_prefix_nor_hides_the_warning() {
+    let rig = Rig::new();
+    let forge = plugins(&rig, &["wind", "wind-speed"]);
+    list(&rig, &["wind"]);
+    settings(
+        &rig,
+        &EACH.replace(
+            "- source: registry.example/acme/plugin-{name}@{digest} # {core}",
+            "image: reg.example/plugin:{name}-{core}@{digest}",
+        ),
+    );
+    forge.pins_at(
+        &sha(40),
+        &format!("image: reg.example/plugin:wind-speed-1.0.0@{}\n", old()),
+    );
+    let api = serve(&rig, vec![]);
+    let warning = "pins wind-speed but no cm deploy row covers it";
+    let checked = check(&rig, &api);
+    one_pass(&rig, &api);
+    let reports = word::said(&api);
+    let rows = &reports[0]["releases"];
+    assert_eq!(rows[0]["stands"], "not installed in apps/example/pins.yaml");
+    assert!(deploy_writes(&rig).is_empty());
+    assert!(checked.contains(warning), "{checked}");
+    assert!(
+        rows[1]["stands"].as_str().unwrap().contains(warning),
+        "{rows}"
+    );
+
+    list(&rig, &["wind", "wind-speed"]);
+    assert!(!check(&rig, &api).contains("warning"));
+    passes(&rig, &api, 1);
+    let writes = deploy_writes(&rig);
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].contains("branch=pins/plugin-wind-speed-0.123.0"));
+}
+
+fn deployed_wind(rig: &Rig, tag: &str) {
+    fs::create_dir_all(rig.path("state/cm/demo")).unwrap();
+    let kept = json!({"releases": {"wind": {"flight": null, "ended": [
+        {"tag": tag, "untold": null, "passed": {"digest": new()}}
+    ]}}});
+    fs::write(rig.path("state/cm/demo/deploy.json"), kept.to_string()).unwrap();
+}
+
+#[test]
+fn removing_a_pin_after_deploy_hides_live_on_restart_and_keeps_the_ended_tag() {
+    let rig = Rig::new();
+    let forge = plugins(&rig, &["wind"]);
+    deployed_wind(&rig, "v0.123.0");
+    let before = journal(&rig, "deploy");
+    forge.pins_at(&sha(40), &pin("wind"));
+    let api = serve(&rig, vec![]);
+    one_pass(&rig, &api);
+    assert_eq!(word::said(&api)[0]["releases"][0]["live"], "0.123.0");
+
+    forge.main_at(&sha(41));
+    forge.pins_at(&sha(41), "other: sunny\n");
+    let restarted = serve(&rig, vec![]);
+    one_pass(&rig, &restarted);
+    let reports = word::said(&restarted);
+    let row = &reports[0]["releases"][0];
+    assert_eq!(row["stands"], "not installed in apps/example/pins.yaml");
+    assert_eq!(row["needs_somebody"], false);
+    assert_eq!(row.get("live"), None);
+
+    forge.main_at(&sha(42));
+    forge.pins_at(&sha(42), &pin("wind"));
+    passes(&rig, &restarted, 1);
+    assert!(deploy_writes(&rig).is_empty());
+    assert_eq!(journal(&rig, "deploy"), before);
+}
+
+#[test]
+fn an_absent_pin_with_a_new_release_does_not_report_the_old_deploy_as_live() {
+    let rig = Rig::new();
+    let forge = plugins(&rig, &["wind"]);
+    deployed_wind(&rig, "v0.122.0");
+    forge.pins_at(&sha(40), "other: sunny\n");
+    let api = serve(&rig, vec![]);
+    one_pass(&rig, &api);
+    let reports = word::said(&api);
+    let row = &reports[0]["releases"][0];
+    assert_eq!(row["newest"], "0.123.0");
+    assert_eq!(row["stands"], "not installed in apps/example/pins.yaml");
+    assert_eq!(row.get("live"), None);
+    assert!(deploy_writes(&rig).is_empty());
+}
+
+#[test]
+fn a_missing_workflow_waits_only_while_the_repository_has_no_tag() {
+    let rig = Rig::new();
+    let forge = plugins(&rig, &["wind"]);
+    forge.pins_at(&sha(40), &pin("wind"));
+    let repo = "acme/plugin-wind";
+    fs::write(
+        forge.file(&runs_path(repo), "error"),
+        "gh: Not Found (HTTP 404)",
+    )
+    .unwrap();
+    let tags = format!("repos/{repo}/git/matching-refs/tags/v");
+    forge.answer(&tags, json!([[]]));
+    minute_passes(&rig, 2, |pass, report, _| {
+        let row = &report["releases"][0];
+        let stands = row["stands"].as_str().unwrap();
+        if pass == 1 {
+            assert_eq!(stands, "waiting for its first release");
+            forge.answer(
+                &tags,
+                json!([[{"ref":"refs/tags/v1.0.0", "object": {"sha":sha(20), "type":"commit"}}]]),
+            );
+        } else {
+            assert!(stands.contains("HTTP 404"), "{stands}");
+        }
+        assert!(writes(&rig).is_empty());
+    });
+}

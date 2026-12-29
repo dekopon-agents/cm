@@ -1588,8 +1588,9 @@ its row waits while other releases go on.
 A handwritten row for the same repository takes its place in full, even under another
 name. To hold back a deploy, give that repository its own release table and leave out
 its deploy. When replacing copied rows, keep the same names to keep their journals.
-Run `cm run --loop --check` with the loop's usual arguments and compare the names with
-the old rows before restarting.
+Upgrade the loop before adding `release-each`. Older versions refuse the key. Run
+`cm run --loop --check` with the loop's usual arguments and compare the names with the
+old rows before restarting.
 
 Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
 GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
@@ -1841,9 +1842,10 @@ argo_token_file = "argo-token"
 argo_apps = ["parent", "plugins"]
 ```
 
-The loop reads each shared file once per pass. A generated row whose pin lines are
-absent still releases. Its deploy says `not installed` and opens nothing. Add the lines
-on the deploy repository's `main` and the next pass deploys the newest ready release.
+The installation and coverage checks share one read of each file per pass. A generated
+row whose pin lines are absent still releases. Its deploy says `not installed`, shows
+no live version and opens nothing. Add the lines on the deploy repository's `main` and
+the next pass deploys the newest ready release if it hasn't already tried that tag.
 A failed read holds new deploys from the pattern until the file can be read again.
 
 `--check` and the progress page name pins that match the pattern's lines but have no

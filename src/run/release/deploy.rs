@@ -198,6 +198,10 @@ pub(super) fn retired(name: &str, deploy: &mut toml::Table) -> Vec<String> {
 }
 
 impl Settings {
+    pub(super) fn absent(&self) -> bool {
+        matches!(self.installation, Installation::Absent)
+    }
+
     /// What no deploy of the release `name` could run with, `rows` being every row's name.
     pub(super) fn problems(&self, name: &str, rows: &BTreeSet<String>) -> Vec<String> {
         let mut problems = Vec::new();
@@ -458,15 +462,16 @@ fn holds(text: &str, lines: &[String]) -> bool {
         .all(|line| text.lines().any(|had| had.trim() == line.trim()))
 }
 
+fn is_digest(word: &str) -> bool {
+    word.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The digest the release names for `image` under its "Container images" heading: on the line
 /// with a word that is exactly `image`, the `sha256:` digest written after it or beside it. A
 /// tag that only starts with `image` is another image.
 fn digest(body: &str, image: &str) -> Option<String> {
-    let is_digest = |word: &str| {
-        word.strip_prefix("sha256:").is_some_and(|hex| {
-            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-    };
     body.lines()
         .skip_while(|line| !line.contains("Container images"))
         .skip(1)
@@ -2349,6 +2354,11 @@ impl Deployer {
             if store.interrupt.halted().await {
                 return Ok(Some(Step::Stopping));
             }
+            // A missing pin is visible even after the deploy ended. Before the
+            // first release, leave the release's own wait on the progress page.
+            if s.absent() && (newest.released.is_some() || !store.kept.ended.is_empty()) {
+                return Ok(Some(Step::NotInstalled(s.file.clone())));
+            }
             let ended = |tags: &super::Tags| store.kept.ended.iter().any(|e| e.tag == tags.core());
             let (core, chart) = match newest.released.filter(|tags| !ended(tags)) {
                 Some(super::Tags::Core([core])) => (core, None),
@@ -2358,10 +2368,8 @@ impl Deployer {
                     return raise.await;
                 }
             };
-            match &s.installation {
-                Installation::Absent => return Ok(Some(Step::NotInstalled(s.file.clone()))),
-                Installation::Unread(why) => return Err(Problem::File(why.clone())),
-                Installation::Installed(_) | Installation::Written => {}
+            if let Installation::Unread(why) = &s.installation {
+                return Err(Problem::File(why.clone()));
             }
             if let Some(failed) = store.kept.fallen() {
                 let version = release.bare(failed);
