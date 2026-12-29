@@ -1482,6 +1482,12 @@ and skips your global `AGENTS.md` and `AGENTS.override.md`. Links keep the login
 lock and the session journals in your usual Codex home. Your skills, rules and configuration
 files remain available. Commands you supply by hand and operators keep their own environment.
 
+cm defaults the child's `CODEX_SQLITE_HOME` to your usual Codex home so starts can reuse the
+session index. Before removing the temporary home, cm updates paths through its sessions link
+in `$CODEX_SQLITE_HOME/state_5.sqlite` so Codex can resume by ID. If you set `sqlite_home`
+in Codex or use `-C` with a relative database path, Codex can put the index elsewhere.
+Set `CODEX_SQLITE_HOME` to the same absolute directory so cm can find it.
+
 `cm run --loop --check` has each installed program read the settings: the argument of the line whose
 file name is `codex` or `claude`. If one doesn't take them, the check fails with the program, its
 version and what it said:

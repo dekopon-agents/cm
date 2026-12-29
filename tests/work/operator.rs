@@ -190,6 +190,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
         cmd.current_dir(self.dir.path())
             .env("HOME", self.dir.path())
             .env_remove("CODEX_HOME")
+            .env_remove("CODEX_SQLITE_HOME")
             .env("XDG_STATE_HOME", self.tokens.join("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CM_API", &api.url)
@@ -1031,6 +1032,14 @@ const REFUSAL: &str = r#"{ "type":"turn.failed", "error":{"message":"Invalid pro
 
 /// Run a configured Codex stand-in, checking the command and packet on every invocation.
 fn codex_runs(op: &Operator, script: &str) -> (PathBuf, Request, usize) {
+    codex_runs_with_env(op, script, &[])
+}
+
+fn codex_runs_with_env(
+    op: &Operator,
+    script: &str,
+    env: &[(&str, &Path)],
+) -> (PathBuf, Request, usize) {
     op.settings(r#"["codex","exec","--json","--model","{model}","-"]"#);
     tool(
         &op.path("bin"),
@@ -1048,7 +1057,7 @@ exit 1"#
         ),
     );
     let api = work_api(op.claim());
-    let out = op.work(&api).output().unwrap();
+    let out = op.work(&api).envs(env.iter().copied()).output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     let [start, claim, report]: [Request; 3] = api.workflow().try_into().unwrap();
     assert!(start.path.ends_with("/starts"));
@@ -1073,8 +1082,25 @@ exit 1"#
 
 #[test]
 fn configured_codex_retries_with_the_same_login_and_only_project_instructions() {
+    for (user, explicit) in [(".codex", false), (".codex", true), ("other", false)] {
+        check_codex_retry(user, explicit);
+    }
+}
+
+fn check_codex_retry(user: &str, explicit: bool) {
     let op = Operator::new(false, &[("AGENTS.md", "project")]);
-    let home = op.path(".codex");
+    let home = op.path(user);
+    let mut env = vec![("ORIGINAL_HOME", home.as_path())];
+    if user != ".codex" {
+        env.push(("CODEX_HOME", Path::new(user)));
+    }
+    let database = op.path("database");
+    if explicit {
+        std::fs::create_dir(&database).unwrap();
+        env.push(("CODEX_SQLITE_HOME", &database));
+    }
+    let expected = if explicit { &database } else { &home };
+    env.push(("EXPECTED_DATABASE", expected));
     std::fs::create_dir(&home).unwrap();
     for file in [
         "AGENTS.md",
@@ -1088,34 +1114,60 @@ fn configured_codex_retries_with_the_same_login_and_only_project_instructions() 
     for dir in ["skills", "rules"] {
         std::fs::create_dir(home.join(dir)).unwrap();
     }
-    let (_, report, runs) = codex_runs(
+    let (_, report, runs) = codex_runs_with_env(
         &op,
         r#"
 test "$(cat AGENTS.md)" = project
 test ! -e "$CODEX_HOME/AGENTS.md"
 test ! -e "$CODEX_HOME/AGENTS.override.md"
 for file in auth.json auth.lock test.config.toml skills rules; do
-    test "$CODEX_HOME/$file" -ef "$HOME/.codex/$file"
+    test "$CODEX_HOME/$file" -ef "$ORIGINAL_HOME/$file"
 done
 echo "$CODEX_HOME" >> "$HOME/homes"
+test "$CODEX_SQLITE_HOME" -ef "$EXPECTED_DATABASE"
+# Codex records the path through the private home, including on the initial scan.
+python3 - "$run" "$CODEX_SQLITE_HOME" "$CODEX_HOME" <<'PYTHON'
+import sqlite3, sys
+from pathlib import Path
+
+database = Path(sys.argv[2])
+assert database.is_absolute()
+with sqlite3.connect(database / 'state_5.sqlite') as db:
+    if int(sys.argv[1]) == 1:
+        journal = Path(sys.argv[3]).resolve() / 'sessions/rollout.jsonl'
+        journal.write_text('history')
+        db.execute('CREATE TABLE threads (rollout_path TEXT)')
+        db.execute('INSERT INTO threads VALUES (?), (?)', (str(journal), 'another/launch'))
+    else:
+        paths = db.execute('SELECT rollout_path FROM threads ORDER BY rowid').fetchall()
+        assert Path(paths[0][0]).read_text() == 'history'
+        assert paths[1][0] == 'another/launch'
+PYTHON
 if test "$run" -eq 1; then
+    echo indexed > "$CODEX_SQLITE_HOME/marker"
     # Codex replaces the resolved file on refresh.
     echo renewed > "$HOME/replacement"
     mv "$HOME/replacement" "$(readlink "$CODEX_HOME/auth.json")"
     echo retry > "$CODEX_HOME/AGENTS.md"
     echo "$refusal"
 else
+    test "$(cat "$CODEX_SQLITE_HOME/marker")" = indexed
+    test ! -e "$(head -n 1 "$HOME/homes")"
     test "$(cat "$CODEX_HOME/auth.json")" = renewed
     echo '{"ask":"done"}' > .cm/result.json
     exit 0
 fi"#,
+        &env,
     );
     assert_eq!(runs, 2);
     assert_eq!(report.json()["reason"], "done");
     let read = |file: &str| std::fs::read_to_string(home.join(file)).unwrap();
     assert_eq!(read("AGENTS.md"), "original");
     assert_eq!(read("auth.json"), "renewed\n");
-    for path in std::fs::read_to_string(op.path("homes")).unwrap().lines() {
+    let homes = std::fs::read_to_string(op.path("homes")).unwrap();
+    let homes: [&str; 2] = homes.lines().collect::<Vec<_>>().try_into().unwrap();
+    assert_ne!(homes[0], homes[1]);
+    for path in homes {
         assert!(!Path::new(path).exists());
     }
 }
@@ -1301,6 +1353,7 @@ fn a_configured_retry_gauges_once_across_claim_retries_and_runs_direct() {
 test -z "$(git branch --show-current)"
 echo ran >> "$HOME/harness-calls"
 test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-testing"
+test -z "${CODEX_SQLITE_HOME+x}"
 printf 'A rule\n' > recipe.md
 printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
 "#,
@@ -1487,6 +1540,7 @@ fn a_given_command_keeps_the_callers_profile_and_adopts_in_either_checkout() {
 set -eu
 test -z "$(git branch --show-current)"
 test "$CODEX_HOME" = "$HOME/caller"
+test -z "${CODEX_SQLITE_HOME+x}"
 printf '%s\n' "$CLAUDE_CONFIG_DIR" > .cm/profile
 printf 'A rule\n' > recipe.md
 printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json

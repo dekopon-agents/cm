@@ -265,12 +265,9 @@ pub fn ran(
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
     let mut command = Spec::new(program);
-    let codex_home = (ends.configured_harness() == Some("codex-exec"))
-        .then(codex::agent_home)
+    let _codex_home = (ends.configured_harness() == Some("codex-exec"))
+        .then(|| codex::agent_home(&mut command, dir))
         .transpose()?;
-    if let Some(home) = &codex_home {
-        command.env("CODEX_HOME", home.path());
-    }
     if let Some(profile) = profile {
         command.env("CLAUDE_CONFIG_DIR", profile);
     }
