@@ -753,7 +753,7 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// Step 3: puts the worktree where the claim's card kind says, and checks it. It runs only
 /// for a claim the folder's file does not name, so what the folder holds is an ended claim's.
 /// A scratch worktree is reset, whatever is there. Otherwise each Git operation left in
-/// progress gets its one ordinary ending, once, and changes not on the card's branch are
+/// progress gets its ordinary ending if safe, and changes not on the card's branch are
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
@@ -866,11 +866,55 @@ pub fn check_out(
     Ok(None)
 }
 
+/// A successful `git merge --abort` can erase even an unstaged resolution.
+/// Check both the working files and the index against Git's conflict snapshot.
+fn check_merge(dir: &Path) -> Result<(), Error> {
+    let refuse = |why: &str| {
+        Error::Input(format!(
+            "{why}. Finish or put aside the merge in {} before retrying",
+            dir.display()
+        ))
+    };
+    let failed = |error: Error| refuse(&format!("cannot compare with AUTO_MERGE: {error}"));
+    // A branch or tag named AUTO_MERGE cannot stand in for a missing snapshot.
+    git(dir, &["show-ref", "--exists", "AUTO_MERGE"]).map_err(failed)?;
+
+    // Unmerged paths have no stage zero to compare, so exclude them only
+    // from the index comparison. The first diff checks their working files.
+    for extra in [&[][..], &["--cached", "--diff-filter=u"]] {
+        let mut args = vec![
+            "--no-optional-locks",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ];
+        args.extend_from_slice(extra);
+        args.extend(["AUTO_MERGE", "--"]);
+        if !holds(dir, &args).map_err(failed)? {
+            return Err(refuse("changes since AUTO_MERGE"));
+        }
+    }
+    // Staging the survivor of a modify/delete conflict changes neither diff.
+    // Git records the conflict stages it replaced in the index's resolve-undo data.
+    if !crate::git::bytes(dir, &["ls-files", "--resolve-undo", "-z"])
+        .map_err(failed)?
+        .is_empty()
+    {
+        return Err(refuse("the index records a conflict resolution"));
+    }
+    Ok(())
+}
+
 /// End previous operations. Stash changes only when switching branches or detaching.
 /// A scratch checkout and a fresh merge clone never need this step.
 fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
-    for (mark, is_ref, _, end) in IN_PROGRESS {
-        if marked(dir, mark, *is_ref)?.is_some() {
+    for &(mark, is_ref, _, end) in IN_PROGRESS {
+        if marked(dir, mark, is_ref)?.is_some() {
+            if mark == "MERGE_HEAD" {
+                check_merge(dir)?;
+            }
             git(dir, &end.split(' ').collect::<Vec<_>>())?;
         }
     }

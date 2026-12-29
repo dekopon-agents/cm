@@ -5791,7 +5791,7 @@ fn an_ended_claims_changes_in_a_detached_folder_are_stashed_before_the_next_clai
 }
 
 /// Case table 23, S4 and S5 (designs B and B2), a pull-request card: a merge of main left
-/// conflicted on the card's branch is ended, and changes in a folder that is not on the card's
+/// conflicted and untouched is ended, and changes in a folder that is not on the card's
 /// branch are stashed, so the next claim is laid out on the branch, clean, and not given back.
 #[test]
 fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
@@ -6050,7 +6050,7 @@ fn git_in(work: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 /// What an ended claim can leave in its folder that Git will not settle with the ordinary
 /// command (R26c-1, Fable's three states), made in `work`, detached at a card commit holding
-/// `src.txt` and `rules/r.md`. Returns the mark Git leaves, if any, and Git's words when
+/// `src.txt` and `rules/r.md`. Returns the mark Git leaves, if any, and the reason when
 /// setup meets it.
 fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'static str) {
     match state {
@@ -6063,7 +6063,7 @@ fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'st
             (None, "a conflict is not resolved in src.txt")
         }
         // A merge that conflicts in one file and merges another cleanly, which is then
-        // edited and not staged: `git merge --abort` refuses.
+        // edited and not staged. Setup sees the edit before trying to abort.
         "merge" => {
             sh(work, &["checkout", "-q", "-b", "side"]);
             let side = [("src.txt", "side\n"), ("rules/r.md", "side's rule\n")];
@@ -6072,10 +6072,7 @@ fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'st
             local(work, &[("src.txt", "card one\n")], "card one");
             assert!(!git_in(work, &["merge", "-q", "side"]).status.success());
             std::fs::write(work.join("rules/r.md"), "edited, not staged\n").unwrap();
-            (
-                Some("MERGE_HEAD"),
-                "Entry 'rules/r.md' not uptodate. Cannot merge.",
-            )
+            (Some("MERGE_HEAD"), "changes since AUTO_MERGE")
         }
         // A bisect, and an edit to a file that differs where it started: `git bisect
         // reset` refuses.
@@ -6123,11 +6120,8 @@ fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
     }
 }
 
-/// R26c-1, ruling 156's check, a work or bug card's folder: setup tries an operation's one
-/// ordinary ending once, then stashes. When Git refuses, the claim is given back with Git's
-/// words, or the conflicted paths it names, and the folder is left for a person to clean:
-/// a conflicting `git stash pop`, a merge whose abort Git refuses, and a bisect whose reset
-/// it refuses.
+/// A work or bug card's folder is left for a person when setup finds a conflicting
+/// stash pop, an edit during a merge, or a bisect whose reset Git refuses.
 #[test]
 fn a_folder_git_will_not_settle_gives_the_claim_back_with_gits_words() {
     for state in ["stash pop", "merge", "bisect"] {
