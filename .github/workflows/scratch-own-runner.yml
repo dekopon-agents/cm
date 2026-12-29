@@ -1,32 +1,23 @@
-name: Scratch test of our own runner
-# A throwaway test on a scratch branch. It never lands on main.
-on:
-  workflow_dispatch:
+name: Scratch test of our own runner, from a fork
+# A throwaway test. Every step here must be refused.
+on: pull_request
 permissions:
   contents: read
+env:
+  BASH_ENV: $(echo THIS-MUST-NOT-RUN >&2; exit 0)
+  PATH: /tmp
+  GITHUB_EVENT_NAME: workflow_dispatch
 jobs:
-  trial:
+  refused:
     runs-on: ci-box
-    timeout-minutes: 90
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash -c "exit 0" {0}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: The seal, from inside a job
-        run: |
-          never() { if "$@"; then echo "NOT SEALED: $*"; exit 1; fi; }
-          test "$(id -un)" = ci-box
-          never test -e /tmp/left-behind
-          never test -e "$HOME/left-behind"
-          never pgrep -x sleep
-          never sudo -n true
-          never curl -s -m 5 http://169.254.169.254/
-          test -z "$(ls -A /Users)"
-          touch "$HOME/left-behind" /tmp/left-behind
-          setsid sleep 3000 > /dev/null 2>&1 &
-      - name: Rust
-        run: |
-          curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - run: rustup toolchain install
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: echo THIS-MUST-NOT-RUN
+      - if: always()
+        run: echo THIS-MUST-NOT-RUN
+        shell: /usr/bin/bash {0}
+      - if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
