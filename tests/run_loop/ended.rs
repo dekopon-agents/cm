@@ -230,6 +230,10 @@ fn a_killed_workers_unmarked_shared_daemon_keeps_its_temporary_folder() {
         r#"
 printf %s "$TMPDIR" > "$HOME/temp"
 touch "$TMPDIR/data"
+mkdir -p "$TMPDIR/build/cache"
+touch "$TMPDIR/build/cache/output"
+chmod 555 "$TMPDIR/build/cache"
+chmod 500 "$TMPDIR"
 echo 'echo $$ > "$HOME/daemon"; /bin/sleep 60 & wait' > fsmonitor--daemon
 perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!; delete $ENV{CM_HARNESS_RUN};
     exec {"/bin/sh"} "git", "fsmonitor--daemon", "run" or die $!' </dev/null >/dev/null 2>&1 &
@@ -242,10 +246,19 @@ sleep 2
     refuse(&rig, "starts", 409);
     let tmp = PathBuf::from(fs::read_to_string(rig.path("home/temp")).unwrap());
     assert!(tmp.join("data").is_file());
+    // A link in place of the shared root must neither be emptied nor count as success.
+    let saved = tmp.with_extension("saved");
+    fs::rename(&tmp, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &tmp).unwrap();
+    let refused = one_pass(&rig, &api);
+    let untouched = saved.join("data").is_file();
+    fs::remove_file(&tmp).unwrap();
+    fs::rename(saved, &tmp).unwrap();
     let log = one_pass(&rig, &api);
-    let empty = tmp
-        .read_dir()
-        .is_ok_and(|mut entries| entries.next().is_none());
+    let empty = tmp.metadata().unwrap().mode() & 0o777 == 0o700
+        && tmp
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none());
     let daemon_file = tmp.join("new");
     if empty {
         fs::write(&daemon_file, "in use").unwrap();
@@ -256,6 +269,7 @@ sleep 2
         .args(["-KILL", "--", &format!("-{}", pid.trim())])
         .status()
         .unwrap();
+    assert!(untouched && refused.contains("cleaning "), "{refused}");
     assert!(
         killed.success() && empty && daemon_file.is_file(),
         "{tmp:?}: {log}"
@@ -270,14 +284,22 @@ fn the_next_pass_cleans_only_the_dead_workers_temporary_folder() {
     drain::hold_workers(&rig);
     let script = r#"
 set -eu
-touch "$TMPDIR/data"
+mkdir -p "$TMPDIR/build/cache"
+echo data > "$TMPDIR/build/cache/output"
+touch "$TMPDIR/build/sibling"
 if mkdir "$HOME/first" 2>/dev/null; then
     printf %s "$TMPDIR" > "$HOME/dead"
     i=0
     while [ ! -s "$HOME/live" ] && [ "$i" -lt 600 ]; do sleep .05; i=$((i + 1)); done
+    live=$(cat "$HOME/live")/build/cache
+    ln -s "$live" "$TMPDIR/build/cache/link"
+    ln "$live/output" "$TMPDIR/build/cache/hardlink"
+    chmod 555 "$TMPDIR/build/cache"
     kill -KILL "$PPID"
     exit 0
 fi
+chmod 444 "$TMPDIR/build/cache/output"
+chmod 555 "$TMPDIR/build/cache"
 printf %s "$TMPDIR" > "$HOME/live"
 "#;
     tool(&rig.path("bin"), "harness", &format!("{script}{HARNESS}"));
@@ -290,13 +312,17 @@ printf %s "$TMPDIR" > "$HOME/live"
     drain::more_passes(&api, 2);
     let folder = |name| PathBuf::from(fs::read_to_string(rig.path(name)).unwrap());
     let (dead, live) = (folder("home/dead"), folder("home/live"));
-    let cleaned = !dead.try_exists().unwrap();
-    let kept = live.join("data").is_file();
+    let cleaned = !dead.parent().unwrap().try_exists().unwrap();
+    let cache = live.join("build/cache");
+    let kept = live.join("build/sibling").is_file()
+        && cache.metadata().unwrap().mode() & 0o777 == 0o555
+        && cache.join("output").metadata().unwrap().mode() & 0o777 == 0o444
+        && fs::read_to_string(cache.join("output")).unwrap() == "data\n";
     drain::let_go(&rig);
     calls(&api, "/asks", 1);
     let log = text(&runner.stop()).1;
     assert!(
-        cleaned && kept && !live.try_exists().unwrap(),
+        cleaned && kept && !live.parent().unwrap().try_exists().unwrap(),
         "{dead:?} {live:?}: {log}"
     );
 }
