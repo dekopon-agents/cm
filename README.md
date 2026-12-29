@@ -2734,6 +2734,44 @@ sent with an `adjudicate` token it mints in its own token folder. Starts count a
 `[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
 
+## Sealed forecasts
+
+`cm forecast list` shows receipts for live cards so the people working on them cannot
+see the predictions. After a card ships, is cancelled or is replaced, the row includes
+the forecast and how the card ended. The command uses the read token and starts no agent.
+
+To sample new work cards, add this table to the loop settings. Leave it out to disable
+sampling. The model needs a price and the harness needs a command as for adjudication.
+
+```toml
+[preceptor]
+prompt = "forecast.md"
+harness = "claude-print"
+model = "claude-opus-5-6"
+effort = "high"
+lanes = ["example"]
+per_day = 2
+```
+
+After its other starts, the loop can start one paid reader on the oldest eligible card
+with no prior claim or forecast. Only one reader runs at a time. Each start counts
+towards `per_day` over the last 24 hours and the hourly `[run] ceiling` for this duty.
+A failure, refusal, timeout (one hour) or invalid answer spends the start. The loop
+remembers starts across restarts and never starts another reader for the same card.
+
+The reader gets the prompt file followed by the registered card file, in a detached
+checkout of main with no remote. It gets no cm token or preflight verdict. The prompt
+must tell the reader to write `.cm/result.json` (at most 32768 bytes) in one of these forms:
+
+```json
+{"kind":"forecast","forecast":"…","first_failure":"…","confidence":0.7,"falsifier":"…"}
+{"kind":"abstain"}
+```
+
+Use nonempty prose, confidence from 0 to 1 and an observation that would disprove
+the forecast. The loop seals the answer and retries an unacknowledged write. Logs,
+traces and status carry accounting information only. Keep the loop's session files private.
+
 ## Reviewing rewrites
 
 `cm clobber scan --repo owner/project` finds landed work that a later commit rewrote. It

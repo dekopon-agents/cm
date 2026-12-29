@@ -1,7 +1,7 @@
 //! One observation per harness execution. The local outbox precedes every send.
 
 mod outbox;
-pub(crate) use outbox::{Counter, current, push, retry};
+pub(crate) use outbox::{Counter, Signer, current, push, retry};
 
 pub(crate) mod capture;
 
@@ -135,7 +135,7 @@ pub(crate) struct Record {
     session_id: Option<String>,
     ended_at: u64,
     usage: Option<Counts>,
-    cost_usd: Option<f64>,
+    pub(crate) cost_usd: Option<f64>,
     #[serde(default)]
     record: serde_json::Value,
     /// Absent on lines written before cm kept it. Its keys are read by whoever reads the runs.
@@ -243,8 +243,11 @@ pub(crate) async fn record(
     command: &[String],
     run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
+    signer: Option<Signer<'_>>,
 ) -> Result<Record, Error> {
-    ended(whose, kit, command, run, trace)?.enqueue().await
+    ended(whose, kit, command, run, trace)?
+        .enqueue(signer)
+        .await
 }
 
 /// The run's line, not yet appended.

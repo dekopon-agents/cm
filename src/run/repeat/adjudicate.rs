@@ -13,6 +13,8 @@
 //! two loops sharing the folder never both start a session for one yield, or both take the
 //! last start the hourly ceiling leaves.
 
+pub(super) mod preceptor;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -102,11 +104,10 @@ impl Table {
 }
 
 /// The duty as this pass's settings give it for the epoch.
-struct Duty<'a> {
+pub(super) struct Duty<'a> {
     skill: PathBuf,
     logs: PathBuf,
     sessions: PathBuf,
-    kit: &'a EpochKit,
     /// The kit with its price, as a spend record keeps it.
     priced: Kit,
     command: Line,
@@ -123,44 +124,56 @@ impl<'a> Duty<'a> {
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
         let (name, kit) = table.kit(epoch)?;
-        let skill = (table.skill.as_deref())
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| "no skill in [adjudicate]".to_owned())
-            .and_then(|skill| {
-                std::path::absolute(skill).map_err(|e| format!("skill {}: {e}", skill.display()))
-            });
+        Some(Self::reader(
+            config,
+            ADJUDICATE,
+            &format!("adjudicate.epochs.{name}"),
+            table
+                .skill
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "no skill in [adjudicate]".to_owned()),
+            (&kit.harness, &kit.model, &kit.effort),
+        ))
+    }
+
+    fn reader(
+        config: &'a Config,
+        stage: &str,
+        section: &str,
+        file: Result<&Path, String>,
+        (harness, model, effort): (&str, &str, &str),
+    ) -> Result<Self, String> {
+        let skill = file.and_then(|skill| {
+            std::path::absolute(skill).map_err(|e| format!("skill {}: {e}", skill.display()))
+        });
         let command = config
             .runner
-            .command(&kit.harness, &kit.model, &kit.effort, &config.permissions)
+            .command(harness, model, effort, &config.permissions)
             .map_err(|why| why.to_string());
-        let provider = Provider::of(&kit.harness);
+        let provider = Provider::of(harness);
         // An alias is to be replaced, so its missing price is not worth a word.
-        let model = lanes::alias(&kit.harness, &kit.model)
-            .or_else(|| config.runner.unpriced(&kit.model))
-            .map_or(Ok(()), |why| {
-                Err(format!("[adjudicate.epochs.{name}]: {why}"))
-            });
-        match (skill, command, provider, model) {
-            (Ok(skill), Ok(command), Ok(provider), Ok(())) => Some(Ok(Self {
+        let price = lanes::alias(harness, model)
+            .or_else(|| config.runner.unpriced(model))
+            .map_or(Ok(()), |why| Err(format!("[{section}]: {why}")));
+        match (skill, command, provider, price) {
+            (Ok(skill), Ok(command), Ok(provider), Ok(())) => Ok(Self {
                 skill,
-                logs: config.folders.adjudicator_logs(),
-                sessions: config.folders.adjudicator_sessions(),
-                kit,
-                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
+                logs: config.folders.0.join(stage).join("logs"),
+                sessions: config.folders.0.join(stage).join("sessions"),
+                priced: config.runner.kit(harness, model, effort),
                 command,
                 lanes: &config.lanes,
                 provider,
                 tries: config.runner.run.adjudicate_tries,
                 ceiling: config.runner.run.ceiling,
-            })),
-            (skill, command, provider, model) => {
-                Some(Err([skill.err(), command.err(), model.err()]
-                    .into_iter()
-                    .flatten()
-                    .chain(provider.err())
-                    .collect::<Vec<_>>()
-                    .join(", ")))
-            }
+            }),
+            (skill, command, provider, model) => Err([skill.err(), command.err(), model.err()]
+                .into_iter()
+                .flatten()
+                .chain(provider.err())
+                .collect::<Vec<_>>()
+                .join(", ")),
         }
     }
 }
@@ -183,11 +196,11 @@ struct Record {
 }
 
 impl Record {
-    fn new(epoch: &Id, line: &types::YieldLine, at: u64) -> Self {
+    fn new(epoch: &Id, card: &str, opened: Option<u64>, at: u64) -> Self {
         Self {
             epoch: epoch.as_str().to_owned(),
-            card: line.card.clone(),
-            opened: line.opened,
+            card: card.to_owned(),
+            opened,
             at,
         }
     }
@@ -261,17 +274,22 @@ fn locked(log: &Path) -> Result<bool, Error> {
 
 /// The card of a launch recorded here whose session has ended, and its log's lock.
 pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, fs::File)>, Error> {
-    let logs = folders.adjudicator_logs();
     // It comes from a process's environment, and becomes a path component.
     let launch: Id = launch.parse().map_err(Error::Input)?;
-    let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
-        let lock = super::super::setup::lock_log(&super::log_path(&logs, &launch))?;
-        Ok(lock.map(|lock| (record.card, lock)))
-    });
-    match ended {
-        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(None),
-        ended => ended,
+    for logs in [
+        folders.adjudicator_logs(),
+        folders.0.join(preceptor::STAGE).join("logs"),
+    ] {
+        let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
+            let lock = super::super::setup::lock_log(&super::log_path(&logs, &launch))?;
+            Ok(lock.map(|lock| (record.card, lock)))
+        });
+        match ended {
+            Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
+            ended => return ended,
+        }
     }
+    Ok(None)
 }
 
 /// Only a recorded launch can own a session. Its name becomes a path component.
@@ -389,6 +407,41 @@ impl<'p> Pass<'p> {
         }))
     }
 
+    async fn reader_permission(
+        &mut self,
+        epoch: &Id,
+        duty: &Duty<'_>,
+        starts: &[u64],
+    ) -> Result<Permission, Option<String>> {
+        if self.spend_held() || self.halted().await {
+            return Err(None);
+        }
+        let now = tokens::now();
+        if recent(starts, now).count() >= duty.ceiling {
+            return Err(Some(match duty.ceiling {
+                0 => "run.ceiling = 0 pauses starts".to_owned(),
+                limit => {
+                    let frees = recent(starts, now).min().map(|at| at + HOUR);
+                    format!(
+                        "hourly ceiling {limit} for reader starts, frees by {}",
+                        frees.map_or_else(|| "-".to_owned(), stamp)
+                    )
+                }
+            }));
+        }
+        let permission = self
+            .pick(epoch, duty.provider)
+            .await
+            .map_err(|stop| match stop {
+                Stop::Held { detail, .. } => Some(detail),
+                Stop::Missing(_) | Stop::Unavailable => None,
+            })?;
+        if self.spend_held() || self.halted().await {
+            return Err(None);
+        }
+        Ok(permission)
+    }
+
     /// The duty's moves, once a pass: a session for each yield, or its escalation.
     pub(in crate::run) async fn adjudicate(
         &mut self,
@@ -429,44 +482,20 @@ impl<'p> Pass<'p> {
                 }
                 continue;
             }
-            if self.spend_held() {
-                break;
-            }
-            if self.halted().await {
-                return;
-            }
-            let now = tokens::now();
-            if recent(&starts, now).count() >= duty.ceiling {
-                hold = Some(match duty.ceiling {
-                    0 => "run.ceiling = 0 pauses starts".to_owned(),
-                    limit => {
-                        let frees = recent(&starts, now).min().map(|at| at + HOUR);
-                        format!(
-                            "hourly ceiling {limit} for reader starts, frees by {}",
-                            frees.map_or_else(|| "-".to_owned(), stamp)
-                        )
-                    }
-                });
-                break;
-            }
-            let permission = match self.pick(epoch, duty.provider).await {
+            let permission = match self.reader_permission(epoch, &duty, &starts).await {
                 Ok(grant) => grant,
-                Err(Stop::Held { detail, .. }) => {
-                    hold = Some(detail);
+                Err(reason) => {
+                    hold = reason;
                     break;
                 }
-                Err(Stop::Missing(_) | Stop::Unavailable) => break,
             };
-            if self.spend_held() || self.halted().await {
-                return;
-            }
             let now = tokens::now();
             match start(
                 (epoch, self.cm),
                 self.key,
                 (&duty, &permission),
-                line,
-                now,
+                Record::new(epoch, &line.card, line.opened, now),
+                None,
                 self.refusals,
             ) {
                 Ok(launch) => {
@@ -496,15 +525,23 @@ impl<'p> Pass<'p> {
     }
 }
 
-/// One session for `line`: its folder and its own tokens, then the record, then the worker,
-/// which holds the log until it exits. A start that fails after the record counts as a
-/// stall, so it is tried again and, past the limit, escalated.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Job {
+    Adjudicate {
+        tokens: PathBuf,
+        opened: Option<u64>,
+    },
+    Forecast(preceptor::Task),
+}
+
+/// Publish the start under the pass lock before handing the log lock to the worker.
 fn start(
     (epoch, cm): (&Id, &Path),
     key: &Path,
     (duty, permission): (&Duty<'_>, &Permission),
-    line: &types::YieldLine,
-    now: u64,
+    record: Record,
+    forecast: Option<preceptor::Task>,
     refusals: &mut Refusals,
 ) -> Result<Id, Error> {
     let login = &permission.login;
@@ -514,38 +551,45 @@ fn start(
     let tokens = absolute(duty.sessions.join(format!("{launch}.tokens")))?;
     fs::create_dir_all(&folder).map_err(|e| Error::io(&folder, e))?;
     fs::create_dir_all(&duty.logs).map_err(|e| Error::io(&duty.logs, e))?;
-    let key = tokens::read_key(key)?;
-    let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
-    for grant in [
-        Grant::Read,
-        Grant::Adjudicate {
-            epoch: epoch.clone(),
-        },
-    ] {
-        tokens::mint_in(&tokens, &key, epoch, &grant, grant.name(), good_for)?;
-    }
     let mut command = worker_command(epoch, cm)?;
-    // The session's `cm` is this one, reading the session's tokens alone.
-    let mut path =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
-    if let Some(dir) = cm.parent() {
-        path.insert(0, dir.to_owned());
-    }
-    let path = std::env::join_paths(path)
-        .map_err(|e| Error::Input(format!("cannot put cm on the session's PATH: {e}")))?;
+    let job = if let Some(task) = forecast {
+        Job::Forecast(task)
+    } else {
+        let key = tokens::read_key(key)?;
+        let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
+        for grant in [
+            Grant::Read,
+            Grant::Adjudicate {
+                epoch: epoch.clone(),
+            },
+        ] {
+            tokens::mint_in(&tokens, &key, epoch, &grant, grant.name(), good_for)?;
+        }
+        // The session's `cm` is this one, reading the session's tokens alone.
+        let mut path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .collect::<Vec<_>>();
+        if let Some(dir) = cm.parent() {
+            path.insert(0, dir.to_owned());
+        }
+        let path = std::env::join_paths(path)
+            .map_err(|e| Error::Input(format!("cannot put cm on the session's PATH: {e}")))?;
+        command.env("PATH", path).env("CM_TOKEN_DIR", &tokens);
+        Job::Adjudicate {
+            tokens,
+            opened: record.opened,
+        }
+    };
     command
-        .env("PATH", path)
-        .env("CM_TOKEN_DIR", &tokens)
         .env("CM_EPOCH", epoch.as_str())
-        .env("CM_MODEL", &duty.kit.model)
-        .env("CM_EFFORT", &duty.kit.effort)
+        .env("CM_MODEL", &duty.priced.model)
+        .env("CM_EFFORT", &duty.priced.effort)
         .current_dir(&folder)
         .args([
             "adjudicate-worker",
             "--launch",
             launch.as_str(),
             "--card",
-            &line.card,
+            &record.card,
         ])
         .arg("--logs")
         .arg(absolute(duty.logs.clone())?)
@@ -562,18 +606,17 @@ fn start(
             &serde_json::to_string(&duty.priced)
                 .map_err(|e| Error::Input(format!("passing the kit to the reader: {e}")))?,
         ])
-        .arg("--tokens")
-        .arg(&tokens);
-    if let Some(opened) = line.opened {
-        command.arg("--opened").arg(opened.to_string());
-    }
+        .arg("--job")
+        .arg(serde_json::to_string(&job).map_err(|e| Error::Input(e.to_string()))?);
     permissions::hand_over(&duty.command, duty.lanes, &mut command)?;
     command.arg("--").args(&duty.command.args);
     login.give(&mut command);
     let account = login.account().to_string();
     if let Err(error) = permission.current(refusals) {
         // No worker will take ownership of the session or remove its grants.
-        if let Err(why) = fs::remove_dir_all(&tokens) {
+        if let Job::Adjudicate { tokens, .. } = job
+            && let Err(why) = fs::remove_dir_all(&tokens)
+        {
             tracing::warn!(%launch, %why, "could not remove unused adjudication tokens");
         }
         if let Err(why) = fs::remove_dir(&folder) {
@@ -581,12 +624,7 @@ fn start(
         }
         return Err(error);
     }
-    let record = Record::new(epoch, line, now);
-    let path = duty.logs.join(format!("{launch}{RECORD}"));
-    let text = serde_json::to_vec(&record).map_err(|e| Error::Input(e.to_string()))?;
-    let part = path.with_extension("part");
-    fs::write(&part, text).map_err(|e| Error::io(&part, e))?;
-    fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
+    crate::setup::write(&duty.logs.join(format!("{launch}{RECORD}")), &record)?;
     detach(
         command,
         "cm adjudicate-worker",
@@ -713,24 +751,17 @@ fn stalled_why(
     toml::to_string(&why).map_err(|e| Error::Input(format!("the why does not encode: {e}")))
 }
 
-/// The reader the loop starts for one session: it builds the packet with the session's
-/// tokens, hands the harness the prompt on its standard input, and removes the tokens when
-/// the harness ends, however it ends.
+/// A detached reader. Only the adjudicator is handed tokens.
 #[derive(clap::Args)]
 pub(crate) struct AdjudicateWorker {
     #[arg(long)]
     launch: Id,
     #[arg(long)]
     card: Id,
-    /// The event opening this yield, shared across its retries.
-    #[arg(long)]
-    opened: Option<u64>,
-    /// The `cm-adjudicator` skill, handed over as read.
+    #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Job>>(s))]
+    job: Box<Job>,
     #[arg(long)]
     skill: PathBuf,
-    /// The session's token folder, which the reader removes when the session ends.
-    #[arg(long)]
-    tokens: PathBuf,
     /// The harness, model, effort and price its spend is recorded with.
     #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
     kit: Box<Kit>,
@@ -745,6 +776,17 @@ pub(crate) struct AdjudicateWorker {
     command: Vec<String>,
 }
 
+enum Finish<'a> {
+    Adjudicate {
+        hash: String,
+        opened: Option<u64>,
+    },
+    Forecast {
+        task: &'a preceptor::Task,
+        commit: String,
+    },
+}
+
 impl AdjudicateWorker {
     pub(crate) async fn run(self, ctx: &Ctx) -> Result<(), Error> {
         if !std::env::var_os(RUN_WORKER_LAUNCH).is_some_and(|id| id == self.launch.as_str()) {
@@ -753,10 +795,12 @@ impl AdjudicateWorker {
             ));
         }
         let ended = self.session(ctx.epoch()?).await;
-        if let Err(error) = fs::remove_dir_all(&self.tokens) {
+        if let Job::Adjudicate { tokens, .. } = *self.job
+            && let Err(error) = fs::remove_dir_all(&tokens)
+        {
             eprintln!(
                 "cm adjudicate-worker: the session's tokens at {} were not removed: {error}",
-                self.tokens.display()
+                tokens.display()
             );
         }
         ended
@@ -764,13 +808,71 @@ impl AdjudicateWorker {
 
     async fn session(&self, epoch: &Id) -> Result<(), Error> {
         let skill = fs::read_to_string(&self.skill).map_err(|e| Error::io(&self.skill, e))?;
-        let built = adjudicate::build(epoch, &self.card).await?;
         let dir = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
+        match &*self.job {
+            Job::Adjudicate { opened, .. } => {
+                let built = adjudicate::build(epoch, &self.card).await?;
+                self.read(
+                    epoch,
+                    &dir,
+                    prompt(epoch, &self.card, &self.skill, &skill, &built),
+                    built.seen.detail.generation,
+                    &built.pins(),
+                    Finish::Adjudicate {
+                        hash: built.hash,
+                        opened: *opened,
+                    },
+                )
+                .await
+            }
+            Job::Forecast(task) => {
+                let (card, commit) = task.prepare(epoch, &self.card, &dir)?;
+                self.read(
+                    epoch,
+                    &dir,
+                    format!("{skill}\n\n{card}"),
+                    task.generation,
+                    std::slice::from_ref(&task.file),
+                    Finish::Forecast { task, commit },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn read(
+        &self,
+        epoch: &Id,
+        dir: &Path,
+        prompt: String,
+        generation: u64,
+        pins: &[types::Pin],
+        finish: Finish<'_>,
+    ) -> Result<(), Error> {
+        let until = tokens::now() + SESSION + harness::LEFT;
+        let kit = &self.kit;
+        let (stage, span, ends) = match &finish {
+            Finish::Adjudicate { opened, .. } => (
+                ADJUDICATE,
+                "cm.adjudicator",
+                Ends::WithWrite {
+                    until,
+                    generation,
+                    pins,
+                    kit,
+                    opened: *opened,
+                },
+            ),
+            Finish::Forecast { .. } => (
+                preceptor::STAGE,
+                "cm.preceptor",
+                Ends::Private { until, kit },
+            ),
+        };
         let packet = dir.join(PACKET);
         if let Some(parent) = packet.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let prompt = prompt(epoch, &self.card, &self.skill, &skill, &built);
         fs::write(&packet, prompt).map_err(|e| Error::io(&packet, e))?;
         let account = telemetry::account();
         let launch = Launch {
@@ -778,39 +880,23 @@ impl AdjudicateWorker {
             id: Some(self.launch.as_str()),
             card: Some(self.card.as_str()),
             card_kind: None,
-            lane: ADJUDICATE,
+            lane: stage,
             account: account.as_deref(),
         };
-        let trace = Span::new("cm.adjudicator", launch);
-        let ends = tokens::now() + SESSION + harness::LEFT;
-        let pins = built.pins();
+        let trace = Span::new(span, launch);
         let command = Line::handed(
             &self.kit.harness,
             self.command.clone(),
             self.permissions.as_deref(),
         )?;
-        let mut run = harness::ran(
-            &dir,
-            &command,
-            None,
-            &trace,
-            launch,
-            Ends::WithWrite {
-                until: ends,
-                generation: built.seen.detail.generation,
-                pins: &pins,
-                kit: &self.kit,
-                opened: self.opened,
-            },
-            || Ok(()),
-        )?;
+        let mut run = harness::ran(dir, &command, None, &trace, launch, ends, || Ok(()))?;
         (self.refusal).commands(run.refused, launch, run.attempt_id.as_ref());
-        if let Some(refusal) = account
+        let refusal = account
             .as_deref()
-            .and_then(|name| run.account_refusal(name))
-        {
-            self.refusal.refused(&refusal, run.used_tokens);
-            if !run.used_tokens {
+            .and_then(|name| run.account_refusal(name));
+        if let Some(refusal) = &refusal {
+            self.refusal.refused(refusal, run.used_tokens);
+            if !run.used_tokens && matches!(finish, Finish::Adjudicate { .. }) {
                 let marker = exemption(&self.logs, self.launch.as_str());
                 if let Err(error) = fs::write(&marker, []) {
                     eprintln!(
@@ -820,27 +906,59 @@ impl AdjudicateWorker {
                 }
             }
         }
-        let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
+        // A private session id belongs only in the seal.
+        let (hash, session, signer) = match &finish {
+            Finish::Adjudicate { hash, .. } => (Some(hash.clone()), None, None),
+            Finish::Forecast { task, .. } => (
+                run.packet_hash.take(),
+                run.session_id.take(),
+                Some(spend::Signer {
+                    epoch,
+                    key: &task.key,
+                    adjudicate: false,
+                    preceptor: true,
+                }),
+            ),
+        };
+        let lane: Id = stage.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
             epoch,
             card: self.card.clone(),
             lane: &lane,
             launch: Some(&self.launch),
-            generation: Some(built.seen.detail.generation),
-            packet_hash: Some(&built.hash),
-            pins: Some(&pins),
+            generation: Some(generation),
+            packet_hash: hash.as_deref(),
+            pins: Some(pins),
         };
         let kit = Some((*self.kit).clone());
-        if let Err(error) = spend::record(whose, kit, &command.args, &mut run, &trace).await {
-            eprintln!("cm adjudicate-worker: could not record spend: {error}");
+        match spend::record(whose, kit, &command.args, &mut run, &trace, signer).await {
+            Ok(record) if matches!(finish, Finish::Forecast { .. }) => {
+                eprintln!(
+                    "cm {stage}: card {} cost_usd={:?}",
+                    self.card, record.cost_usd
+                );
+                let path = self.logs.join(format!("{}.cost", self.launch));
+                if let Err(error) = crate::setup::write(&path, &record.cost_usd) {
+                    eprintln!("cm {stage}: cannot save cost for status: {error}");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("cm {stage}: could not record spend: {error}"),
+        }
+        if let Finish::Forecast { task, commit } = finish
+            && matches!(&run.status, Ran::Exited(status) if status.success())
+            && refusal.is_none()
+            && !run.failed_turn()
+        {
+            task.seal(epoch, self, commit, session).await?;
         }
         match run.status {
-            Ran::Exited(status) => eprintln!("cm adjudicate-worker: the session ended: {status}"),
+            Ran::Exited(status) => eprintln!("cm {stage}: the session ended: {status}"),
             Ran::Cut { .. } => eprintln!(
-                "cm adjudicate-worker: the session was stopped after {} minutes",
+                "cm {stage}: the session was stopped after {} minutes",
                 SESSION / 60
             ),
-            Ran::Cancelled => eprintln!("cm adjudicate-worker: the session was cancelled"),
+            Ran::Cancelled => eprintln!("cm {stage}: the session was cancelled"),
         }
         Ok(())
     }
