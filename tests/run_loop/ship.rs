@@ -963,7 +963,7 @@ fn a_pass_during_release_cannot_spend_the_ship_skip() {
                 return (200, json!({"lanes":[lane("ship", &[], 0, 0)]}).to_string());
             }
         }
-        if req.path == EVENTS && pass.get() > 1 {
+        if events_read(req) && pass.get() > 1 {
             let mut entries = state.events.clone();
             entries.push(released.clone());
             return (

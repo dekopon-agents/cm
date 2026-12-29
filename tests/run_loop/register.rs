@@ -62,7 +62,7 @@ fn created(id: &str) -> (u16, String) {
 fn recording(service: Api) -> StandIn {
     let opened = RefCell::new(Vec::new());
     StandIn::start(move |req, _| {
-        if req.path == EVENTS {
+        if events_read(req) {
             return (
                 200,
                 json!({"lineage":"l-1","page":"all","entries":[

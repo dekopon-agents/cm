@@ -1467,6 +1467,105 @@ fn start_event(seq: u64, lane: &str, at: u64) -> Value {
         "lane": lane, "launch": format!("old-{seq}")})
 }
 
+// Each pending start takes one card from the head of demand. An extra or missing
+// event changes which cards the loop launches.
+fn event_passes(rig: &Rig, passes: Vec<(usize, Value)>, queries: &[&str]) -> Vec<Value> {
+    let service = rig.basic(vec![]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let i = pass.get();
+            pass.set(i + 1);
+            let cards = ["one", "two", "three", "four"];
+            let count = passes.get(i).map_or(0, |p| p.0);
+            let row = lane("build", &cards[..count], 4, 0);
+            return (200, json!({"lanes":[row]}).to_string());
+        }
+        if events_read(req)
+            && let Some((_, page)) = passes.get(pass.get() - 1)
+        {
+            if page.is_null() {
+                return (503, problem("store", "events unavailable"));
+            }
+            return (200, page.to_string());
+        }
+        service.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command.arg("--json").env("CM_TEST_EVERY_MS", "100");
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", queries.len());
+    let (stdout, stderr) = text(&runner.stop());
+    let reads = requests(&api, EVENTS);
+    for (read, query) in reads[..queries.len()].iter().zip(queries) {
+        assert_eq!(read.path, format!("{EVENTS}{query}"), "{stderr}");
+    }
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["card"].clone())
+        .collect()
+}
+
+#[test]
+fn event_pages_choose_the_same_work_as_full_reads() {
+    for incremental in [true, false] {
+        let rig = Rig::new();
+        let mut entries = Vec::new();
+        let mut passes = Vec::new();
+        for (i, seq) in [3, 5, 7].into_iter().enumerate() {
+            entries.push(start_event(seq, "build", rig.now));
+            let (page, rows) = if incremental && i > 0 {
+                ("after", &entries[i..])
+            } else {
+                ("all", &entries[..])
+            };
+            passes.push((i + 2, json!({"lineage":"a","page":page,"entries":rows})));
+        }
+        let cards = event_passes(
+            &rig,
+            passes,
+            &["", "?after=3&lineage=a", "?after=5&lineage=a"],
+        );
+        assert_eq!(cards, ["two", "three", "four"]);
+    }
+}
+
+#[test]
+fn event_pages_survive_failure_and_replace_history_on_restore() {
+    let rig = Rig::new();
+    let start = |seq| start_event(seq, "build", rig.now);
+    let passes = vec![
+        (0, json!({"lineage":"a","page":"all","entries":[]})),
+        (
+            1,
+            json!({"lineage":"a","page":"after","entries":[start(1)]}),
+        ),
+        (2, Value::Null),
+        (1, json!({"lineage":"a","page":"after","entries":[]})),
+        (
+            3,
+            json!({"lineage":"a","page":"after","entries":[start(1),start(2)]}),
+        ),
+        (2, json!({"lineage":"b","page":"all","entries":[start(1)]})),
+        (1, json!({"lineage":"b","page":"after","entries":[]})),
+    ];
+    let a = "?after=1&lineage=a";
+    let cards = event_passes(
+        &rig,
+        passes,
+        &[
+            "",
+            "?after=0&lineage=a",
+            a,
+            a,
+            a,
+            "?after=2&lineage=a",
+            "?after=1&lineage=b",
+        ],
+    );
+    assert_eq!(cards, ["three", "two"]);
+}
+
 fn claim_event(
     seq: u64,
     lane: &str,
@@ -1549,7 +1648,7 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
                 .retain(|lane| lane["lane"] != "room");
             return (status, demand.to_string());
         }
-        if req.path == EVENTS {
+        if events_read(req) {
             // By the next snapshot the start on hour released its card.
             let launched = api.starts.borrow();
             if let Some(launch) = launched.get("hour").and_then(|ids| ids.first()) {
@@ -1625,7 +1724,7 @@ fn run_ceiling_is_reread_and_bounds_launches() {
                 return (200, json!({"lanes": []}).to_string());
             }
         }
-        if req.path == EVENTS && demands.get() == 1 {
+        if events_read(req) && demands.get() == 1 {
             return (
                 200,
                 json!({"lineage": "l-1", "page": "all", "entries": &api.events[..1]}).to_string(),
@@ -2757,7 +2856,7 @@ fn a_two_start_ceiling_reserves_slots_and_reloads_on_the_next_pass() {
     let confirmed_pass = Cell::new(false);
     let (observed, pass) = mpsc::sync_channel(1);
     let api = StandIn::start(move |req, _| {
-        if req.path == EVENTS {
+        if events_read(req) {
             confirmed_pass.set(released.get() >= 2);
             return (
                 200,
@@ -2904,6 +3003,7 @@ fn check_selection_in_both_modes(rig: &Rig, api: Api, expected: &str) {
         .unwrap();
     let (stdout, stderr) = text(&once);
     assert!(once.status.success(), "{stderr}");
+    assert_eq!(requests(&api, EVENTS)[0].path, EVENTS);
     assert!(requests(&api, "/starts").is_empty());
 
     let runner = rig.run(&api, "60");
@@ -2956,7 +3056,7 @@ fn unrecorded_retry(reply: StartReply) {
                 confirmed.replace(Some(req.json()["launch"].clone()));
             }
         }
-        if req.path == EVENTS
+        if events_read(req)
             && let Some(launch) = confirmed.borrow().as_ref()
         {
             let mut start = start_event(2, "build", at);
@@ -3009,7 +3109,7 @@ fn a_retried_start_claims_between_reads_and_can_be_released() {
                 first.replace(Some(req.json()["launch"].clone()));
                 return (503, problem("store", "start reply lost"));
             }
-            if req.path == EVENTS
+            if events_read(req)
                 && let Some(launch) = first.borrow().as_ref()
             {
                 let mut start = start_event(2, "build", at);
@@ -3122,7 +3222,7 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
             first.replace(Some(req.json()["launch"].clone()));
         }
         if let Some(launch) = first.borrow().as_ref() {
-            if req.path == EVENTS {
+            if events_read(req) {
                 let mut start = start_event(2, "build", at);
                 start["launch"] = launch.clone();
                 let entries = match next {
@@ -3152,10 +3252,11 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     // The second pass can outlast the first worker's 503 retries. Keep its claim
     // pending through selection, then let it finish so the next worker can claim.
     let pending = api.hold(1, |req| req.path.ends_with("/claims"));
-    let runner = if matches!(
+    let restart = matches!(
         next,
         NextPass::Restarted | NextPass::RestartedWithoutTarget | NextPass::RestartedAfterRelease
-    ) {
+    );
+    let runner = if restart {
         let runner = rig.run(&api, "60");
         calls(&api, "/health", 1);
         runner.stop();
@@ -3177,6 +3278,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     let reported = calls(&api, "/asks", 1);
     assert_eq!(api.admissions().len(), 2);
     runner.stop();
+    if restart {
+        assert_eq!(requests(&api, EVENTS)[1].path, EVENTS);
+    }
     assert_eq!(requests(&api, "/starts").len(), 2);
     assert!(
         reported[0].path.contains(&format!("/claim-{expected}/")),
@@ -3197,7 +3301,7 @@ fn a_report_that_moves_the_ceiling_time_earlier_is_said() {
     api.events.push(start.clone());
     let passes = Cell::new(0);
     let api = StandIn::start(move |req, _| {
-        if req.path == EVENTS {
+        if events_read(req) {
             passes.set(passes.get() + 1);
             if passes.get() > 1 {
                 let mut log = api.events.clone();
@@ -3358,7 +3462,7 @@ fn the_same_ceiling_time_is_said_once_across_lease_errors_and_release() {
     view["line"]["lane"] = json!("build");
     let pass = Cell::new(0);
     let api = StandIn::start(move |req, _| {
-        if req.path == EVENTS {
+        if events_read(req) {
             pass.set(pass.get() + 1);
             if pass.get() >= 5 {
                 let mut log = api.events.clone();
@@ -3704,7 +3808,7 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
         if req.path == DEMAND {
             pass.set(pass.get() + 1);
         }
-        if req.path == EVENTS && pass.get() >= 3 {
+        if events_read(req) && pass.get() >= 3 {
             let mut entries = api.events.clone();
             wasted_start(&mut entries, "build", at + 60, 2);
             return (

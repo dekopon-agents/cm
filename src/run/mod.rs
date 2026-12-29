@@ -368,6 +368,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     pass(
         ctx,
         epoch,
+        &mut None,
         Mode::Once {
             checkout: args.worktree.as_deref().or(args.checkout.as_deref()),
             landings: &landings,
@@ -423,7 +424,40 @@ impl DemandTime {
     }
 }
 
-async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
+async fn read_events<'a>(
+    epoch: &Id,
+    saved: &'a mut Option<types::Events>,
+) -> Result<&'a types::Events, Error> {
+    let (after, lineage) = saved.as_ref().map_or((None, None), |log| {
+        let last = log.entries.last().map_or(0, |event| event.seq);
+        (Some(last), Some(log.lineage.as_str()))
+    });
+    let page = call!(
+        with(epoch, "read")?,
+        list_events,
+        epoch.as_str(),
+        after,
+        lineage
+    )?;
+    match (page.page, saved) {
+        (types::PageWord::After, Some(log)) => {
+            for entry in page.entries {
+                if log.entries.last().is_none_or(|last| entry.seq > last.seq) {
+                    log.entries.push(entry);
+                }
+            }
+            Ok(log)
+        }
+        (_, saved) => Ok(saved.insert(page)),
+    }
+}
+
+async fn pass(
+    ctx: &Ctx,
+    epoch: &Id,
+    saved: &mut Option<types::Events>,
+    mut mode: Mode<'_>,
+) -> Result<(), Error> {
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
         logging::diagnostic!("cm run: {duty}: {error}");
@@ -468,16 +502,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     // Read events after demand so card selection can see intervening claims.
     let events = match &demand {
         Some(_) => {
-            let read = async {
-                call!(
-                    with(epoch, "read")?,
-                    list_events,
-                    epoch.as_str(),
-                    None,
-                    None
-                )
-            };
-            let result = read.await;
+            let result = read_events(epoch, saved).await;
             if let Mode::Loop(pass) = &mut mode {
                 pass.read(wait::Read::Events, &result);
                 if let Ok(events) = &result {

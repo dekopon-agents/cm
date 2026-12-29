@@ -138,6 +138,7 @@ pub(super) async fn run(
     let mut refusals = Refusals::open(&dir, settings)?;
     let mut traces = Traces::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
+    let mut events = None;
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
     let mut idle = Idle::default();
@@ -339,7 +340,7 @@ pub(super) async fn run(
             .filter(|_| config.is_ok() && !draining);
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
-            telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))),
+            telemetry::unattributed(super::pass(ctx, epoch, &mut events, Mode::Loop(pass))),
         );
         passed?;
         traces.refresh();
