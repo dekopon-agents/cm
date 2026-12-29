@@ -436,6 +436,21 @@ fn a_conflict_mergiraf_leaves_goes_to_an_agent_with_nothing_of_the_try() {
     assert!(told.starts_with("work\n") && told.contains(why), "{told}");
 }
 
+#[test]
+fn a_clean_merge_waits_for_checks_that_start_on_the_third_look() {
+    let scene = scene(OURS, THEIRS);
+    let delayed = r#"
+if [ "$(wc -l < "$HOME/reads")" -le 2 ]; then
+    echo 'no checks reported on the branch' >&2
+    exit 1
+fi"#;
+    let attempt = merge(&scene, 1, "exit 1", &[("ON_CHECKS", delayed)]);
+    assert_eq!(home(&scene, "ran"), None, "{}", attempt.log);
+    assert_eq!(home(&scene, "reads").unwrap().lines().count(), 3);
+    assert_eq!(attempt.revision()["head"], scene.tip());
+    told_apart(&attempt, "merged by cm");
+}
+
 /// A clean merge that does not pass its checks. The agent's own is the first commit after the
 /// accepted head on what it submits, and cm's is behind it.
 #[test]
