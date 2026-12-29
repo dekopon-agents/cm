@@ -24,15 +24,17 @@ impl Pass<'_> {
             tracing::info!("cm run: cannot look for what ended agents left running: {error}");
             Default::default()
         });
-        for launch in launches {
+        for (launch, runs) in launches {
             match self.ended(&launch) {
                 Ok(Some((card, _locks))) => {
-                    let left = leftovers::end_launch(&launch);
-                    if left.any() {
-                        tracing::info!(
-                            card, %launch,
-                            "cm run: launch {launch}, card {card}: {left}"
-                        );
+                    for (mark, dir) in runs {
+                        let left = leftovers::end_run(mark, dir);
+                        if left.any() {
+                            tracing::info!(
+                                card, %launch,
+                                "cm run: launch {launch}, card {card}: {left}"
+                            );
+                        }
                     }
                 }
                 Ok(None) => {}

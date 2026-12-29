@@ -1208,6 +1208,7 @@ fn two_codex_refusals_ask_once_with_the_last_raw_line() {
     let (work, sent, runs) = codex_runs(
         &op,
         r#"
+echo "$TMPDIR" >> .cm/temps
 if test "$run" -eq 1; then
     echo incomplete > .cm/result.json
     echo "$refusal" | sed 's/details/first/'
@@ -1216,6 +1217,11 @@ else
 fi"#,
     );
     assert_eq!(runs, 2);
+    let temps = std::fs::read_to_string(work.join(".cm/temps")).unwrap();
+    let temps: Vec<_> = temps.lines().map(Path::new).collect();
+    assert_eq!(temps.len(), 2);
+    assert_ne!(temps[0], temps[1]);
+    assert!(temps.iter().all(|p| !p.try_exists().unwrap()));
     assert!(sent.path.ends_with("/claim-operator/asks"));
     let rows = attempts(&op.tokens.join("state"));
     assert_eq!(rows.len(), 2);

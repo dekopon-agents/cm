@@ -384,6 +384,8 @@ fn what_a_killed_adjudicator_left_running_ends_before_the_next_session() {
         r#"
 [ -f "$HOME/died" ] && exit 0
 touch "$HOME/died"
+printf %s "$TMPDIR" > "$HOME/temp"
+touch "${{TMPDIR:?}}/data"
 {}
 kill -KILL "$PPID"
 "#,
@@ -395,6 +397,11 @@ kill -KILL "$PPID"
     until(|| (rig.sessions().len() == 2).then_some(()));
     let log = text(&runner.stop()).1;
     assert!(!left.signal("-KILL"), "{log}");
+    let tmp = PathBuf::from(read(&rig.path("home"), "temp"));
+    assert!(
+        tmp.is_absolute() && !tmp.try_exists().unwrap(),
+        "{tmp:?}: {log}"
+    );
     // The first by the log: two records of one second have no order.
     let launch = run_lines(&log)
         .find_map(|line| line.strip_prefix("cm run: adjudicate: started "))
