@@ -952,6 +952,73 @@ fn an_agent_exit_five_seconds_into_a_minute_wait_starts_its_successor_at_ten() {
 }
 
 #[test]
+fn two_agent_exits_before_ten_seconds_share_a_pass_and_a_tip_query() {
+    let rig = Rig::new();
+    drain::hold_workers(&rig);
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &HARNESS.replace("$HOME/let-worker-finish", "let-worker-finish"),
+    );
+    let (forge, _) = idle_rows(&rig, 1);
+    let cards = ["one", "two", "three", "four"];
+    let api = serve(&rig, vec![lane("build", &cards, 2, 0)]);
+    let counts = || {
+        let gh = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        (
+            requests(&api, DEMAND).len(),
+            gh.matches("query ReleaseTips").count(),
+        )
+    };
+    let held = |index: usize| {
+        let claim = calls(&api, "/claims", index + 1)[index].json();
+        assert_eq!(claim["card"], cards[index]);
+        let launch = claim["launch"].as_str().unwrap();
+        let tree = rig.path(&format!("trees.noindex/build/{launch}"));
+        until(|| tree.join("worker-ready").exists().then_some(()));
+        (tree, rig.path(&format!("logs/build/{launch}.log")))
+    };
+    let finish = |(tree, log): (PathBuf, PathBuf)| {
+        fs::write(tree.join("let-worker-finish"), "").unwrap();
+        let log = fs::File::open(log).unwrap();
+        until(|| match log.try_lock() {
+            Ok(()) => Some(()),
+            Err(fs::TryLockError::WouldBlock) => None,
+            Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+        });
+    };
+
+    let mut command = rig.cmd(&api);
+    command.env("CM_TEST_AGAIN_SECONDS", "0");
+    let runner = rig.run_with(command, "60");
+    calls(&api, LOOP, 1);
+    let (one, two) = (held(0), held(1));
+    finish(one);
+    // Let idle reap the first exit before the second worker finishes.
+    thread::sleep(Duration::from_secs(1));
+    finish(two);
+    assert_eq!(counts(), (1, 1));
+
+    calls(&api, LOOP, 2);
+    let (three, four) = (held(2), held(3));
+    // Keep both successors alive past the earliest possible third pass.
+    thread::sleep(Duration::from_secs(11));
+    let after_refill = counts();
+    assert_eq!(requests(&api, "/asks").len(), 2);
+
+    // The third exit wakes idle. The fourth, during that pass, must wake the next.
+    let tips = forge.hold("tips");
+    finish(three);
+    tips.entered();
+    finish(four);
+    tips.release();
+    calls(&api, LOOP, 4);
+    runner.stop();
+    assert_eq!(after_refill, (2, 2));
+    assert_eq!(counts(), (4, 4));
+}
+
+#[test]
 fn settled_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_pass() {
     let rig = Rig::new();
     let (forge, repos) = idle_rows(&rig, 3);

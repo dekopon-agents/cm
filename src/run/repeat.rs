@@ -184,10 +184,13 @@ pub(super) async fn run(
             None
         };
         let draining = interrupt.draining();
+        // Reap exits during the minimum wait before reading demand. This pass
+        // covers them, while exits during the pass still wake the next one.
+        let workers_running = working();
         // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
         // deploy check still unanswered is a request of this process, not a child.
         let asking = releasers.values().any(release::Releaser::asking);
-        let last = draining && !working() && !asking;
+        let last = draining && !workers_running && !asking;
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
