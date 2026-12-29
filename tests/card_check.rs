@@ -96,6 +96,7 @@ claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']
             "codexbar",
             r#"
 echo "$* ${CLAUDE_CONFIG_DIR:-}" >> "$OUT/gauge"
+echo "$CODEX_HOME" > "$OUT/gauge-home"
 printf '[{"usage":{"secondary":{"usedPercent":%s,"resetsAt":"2099-01-01T00:00:00Z"}}}]\n' "${USED:-10}"
 "#,
         );
@@ -115,6 +116,8 @@ exec "$OUT/codex" "$@"
             r#"
 set -eu
 if [ "$*" = "login status" ]; then exit 2; fi
+if test -f "$CODEX_HOME/AGENTS.md"; then touch "$OUT/personal"; fi
+echo "$CODEX_HOME" > "$OUT/agent-home"
 pwd > "$OUT/checkout"
 if test "${INTERRUPT:-}" = yes; then
     kill -INT "$PPID"
@@ -267,6 +270,7 @@ fn accepts_disk_bytes_at_the_requested_base() {
     let (draft, api) = (Draft::new(), api());
     let journals = draft.root.path().join("codex-home/sessions");
     fs::create_dir_all(&journals).unwrap();
+    fs::write(draft.root.path().join("codex-home/AGENTS.md"), "personal").unwrap();
     fs::write(journals.join("rollout-date-thread-1.jsonl"), r#"{"type":"session_meta","payload":{"id":"thread-1"}}
 {"type":"turn_context","payload":{"turn_id":"check-turn","model":"actual-check","effort":"medium"}}"#).unwrap();
     let out = draft
@@ -276,6 +280,11 @@ fn accepts_disk_bytes_at_the_requested_base() {
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(draft.read("gauge").trim(), "usage --provider codex --json");
+    assert_eq!(
+        Path::new(draft.read("gauge-home").trim()),
+        draft.root.path().join("codex-home")
+    );
+    assert!(!draft.root.path().join("personal").exists());
     assert_eq!(
         fs::read_dir(draft.root.path().join("state/cm/demo/checks"))
             .unwrap()
@@ -545,6 +554,24 @@ fn no_verdict_after_a_failed_or_incomplete_run() {
 }
 
 #[test]
+fn a_blocked_journal_directory_stops_the_judge_before_spawn() {
+    let (draft, api) = (Draft::new(), api());
+    let home = draft.root.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("sessions"), "keep").unwrap();
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    let error = text(&out).1;
+    assert!(
+        error.contains("codex-home/sessions") && error.contains("File exists"),
+        "{error}"
+    );
+    assert_eq!(draft.read("codex-home/sessions"), "keep");
+    assert!(!draft.root.path().join("checkout").exists());
+    draft.cleaned();
+}
+
+#[test]
 fn interrupted_check_reaps_the_judge_without_reporting() {
     let (draft, api) = (Draft::new(), api());
     let out = draft
@@ -559,6 +586,7 @@ fn interrupted_check_reaps_the_judge_without_reporting() {
     assert!(!draft.root.path().join("head").exists());
     let rows = common::attempts(&draft.root.path().join("state"));
     assert_eq!(rows[0]["outcome"], "cancelled");
+    assert!(!Path::new(draft.read("agent-home").trim()).exists());
     draft.cleaned();
 }
 

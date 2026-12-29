@@ -20,6 +20,8 @@ if sys.argv[1:] in (["login", "status"], ["auth", "status"]):
     sys.exit(2)
 packet = sys.stdin.read()
 Path("packet-seen").write_text(packet)
+if (Path(os.environ["CODEX_HOME"]) / "AGENTS.md").is_file():
+    Path("personal").touch()
 assert not any("runner-only-" in value for value in [*sys.argv, *os.environ.values()])
 for root in [Path(".cm"), Path(os.environ["CODEX_HOME"]), Path.home()]:
     for file in root.rglob("*"):
@@ -1424,6 +1426,7 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         let mut command = rig.cmd(&api);
         let endpoint = with_collector(&mut command, &otlp);
         codex_collector(&rig, &endpoint);
+        fs::write(rig.path("codex/AGENTS.md"), "personal").unwrap();
         let runner = rig.run_with(command, "60");
         if crash {
             let releases = calls(&api, "/release", 2);
@@ -1442,7 +1445,9 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         assert_eq!(starts.len(), if crash { 2 } else { 1 });
         assert!(starts.iter().all(|req| req.json()["launch"] == *launch));
         let work = named(&seen, "cm.worker");
-        assert_closed(&worker_tree(&rig, "build", launch.as_str().unwrap()));
+        let tree = worker_tree(&rig, "build", launch.as_str().unwrap());
+        assert_closed(&tree);
+        assert!(!tree.join("personal").exists());
         assert!(work["traceState"].as_str().unwrap_or("").is_empty());
         if crash {
             prior = Some((launch.clone(), start["traceId"].clone()));

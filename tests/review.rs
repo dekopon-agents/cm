@@ -139,6 +139,7 @@ case "$0" in
         ;;
     *)
         # As Codex does, it takes each option once and leaves its last message only where told.
+        if test -f "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"; then touch "$HOME/personal"; fi
         given=" " to= json= previous=
         for arg; do
             case "$previous" in -o|--output-last-message) to=$arg ;; esac
@@ -687,6 +688,8 @@ fn a_program_that_passes_codex_its_arguments_gets_the_result_options() {
 fn a_script_around_codex_gets_the_permissions_and_keeps_its_result_options() {
     for (options, prose) in [("--json -o .cm/last.txt", false), ("--json", true)] {
         let r = Review::new();
+        fs::create_dir(r.home.path().join(".codex")).unwrap();
+        fs::write(r.home.path().join(".codex/AGENTS.md"), "personal").unwrap();
         let codex = r.home.path().join("bin/codex");
         r.codex_line(&format!(
             r#"["sh", "-c", 'm=$1 e=$2; shift 2; "$0" exec "$m" "$e" {options} "$@"', "{}", "{{model}}", "{{effort}}", "{{permissions}}"]"#,
@@ -710,6 +713,7 @@ fn a_script_around_codex_gets_the_permissions_and_keeps_its_result_options() {
         assert!(args.starts_with(&start), "{args}");
         assert!(!args.contains("--output-"), "{args}");
         assert!(r.read("rules").contains("prefix_rule("));
+        assert!(!r.home.path().join("personal").exists());
     }
 }
 
