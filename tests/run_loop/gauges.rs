@@ -741,7 +741,15 @@ esac"#
     refusals::next_pass(&api);
     let log = text(&runner.stop()).1;
     assert_eq!(rig.gauge_calls().len(), 3, "{log}");
+    let checks = fs::read_to_string(rig.path("home/status-calls")).unwrap();
     for profile in ["one", "two", "backup"] {
+        // One check shared by both lanes, then one idle check at the boundary.
+        let dir = format!(".claude-{profile}");
+        assert_eq!(
+            checks.lines().filter(|line| *line == dir).count(),
+            2,
+            "{checks}"
+        );
         assert_eq!(
             log.matches(&format!("claude:{profile} login expires at {date}"))
                 .count(),
@@ -749,8 +757,6 @@ esac"#
             "{log}"
         );
     }
-    let checks = fs::read_to_string(rig.path("home/status-calls")).unwrap();
-    assert_eq!(checks.lines().count(), 9, "{checks}");
 }
 
 #[test]
@@ -990,11 +996,12 @@ fn the_admitted_login_replaces_the_parent_profile_only_for_claude() {
 #[test]
 fn one_provider_hold_covers_the_queue_and_a_full_lane_for_one_pass() {
     let rig = Rig::new();
-    rig.profiles(&[("review", "one"), ("test", "one")]);
+    rig.profiles(&[("review", "one"), ("test", "one"), ("other", "one")]);
     rig.reads("one", "bad JSON");
     let mut state = rig.basic(vec![
         lane("test", &["full"], 0, 0),
         lane("review", &["a", "b", "c"], 1, 0),
+        lane("other", &["x", "y"], 1, 0),
         lane("build", &["ready"], 1, 0),
     ]);
     state.events[0]["at"] = json!(rig.now - 2 * 86400);
@@ -1004,7 +1011,7 @@ fn one_provider_hold_covers_the_queue_and_a_full_lane_for_one_pass() {
     calls(&api, "/asks", 1);
     let log = text(&runner.stop()).1;
     assert_eq!(start_lanes(&api), ["build"], "{log}");
-    assert_eq!(api.admissions().len(), 2);
+    assert_eq!(api.admissions().len(), 3);
     assert_eq!(
         rig.gauge_calls()
             .iter()

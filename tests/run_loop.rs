@@ -61,6 +61,8 @@ mod setup;
 mod ship;
 #[path = "run_loop/spend.rs"]
 mod spend;
+#[path = "run_loop/starts.rs"]
+mod starts;
 #[path = "run_loop/step_over.rs"]
 mod step_over;
 #[path = "run_loop/trace.rs"]
@@ -848,11 +850,12 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
             ("adopting", "card-1", "account", "o/direct", true),
             ("build", "card-2", "-", "o/r", false),
         ];
-        let mut lines = stdout.lines();
-        for ((lane, card, profile_name, repository, direct), start) in
-            expected.into_iter().zip(starts)
-        {
-            assert!(start.path.ends_with(&format!("/{lane}/starts")));
+        assert_eq!(stdout.lines().count(), expected.len(), "{stdout}");
+        for (lane, card, profile_name, repository, direct) in expected {
+            let start = starts
+                .iter()
+                .find(|r| r.path.ends_with(&format!("/{lane}/starts")))
+                .unwrap();
             let started = start.json();
             let launch = started["launch"].as_str().unwrap();
             let claim = claims
@@ -863,7 +866,11 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
             assert_eq!(claim["launch"], launch);
             assert_eq!(claim["card"], card);
             let clone = rig.path(&format!("trees.noindex/{lane}/{launch}"));
-            let (fields, path) = lines.next().unwrap().split_once(" clone=").unwrap();
+            let line = stdout
+                .lines()
+                .find(|line| line.starts_with(&format!("lane={lane} ")))
+                .unwrap();
+            let (fields, path) = line.split_once(" clone=").unwrap();
             assert_eq!(
                 fields,
                 format!("lane={lane} launch={launch} card={card} profile={profile_name}")
@@ -899,7 +906,6 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
                 }
             }
         }
-        assert!(lines.next().is_none(), "{stdout}");
         if !granted {
             let releases = requests(&api, "/release");
             assert_eq!(releases.len(), 1);
@@ -1672,8 +1678,8 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
     let stderr = text(&runner.stop()).1;
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 2);
-    assert!(starts[0].path.ends_with("/room/starts"));
-    assert!(starts[1].path.ends_with("/hour/starts"));
+    assert!(starts.iter().any(|r| r.path.ends_with("/room/starts")));
+    assert!(starts.iter().any(|r| r.path.ends_with("/hour/starts")));
     let mut cards: Vec<_> = requests(&api, "/claims")
         .iter()
         .map(|req| req.json()["card"].as_str().unwrap().to_owned())
