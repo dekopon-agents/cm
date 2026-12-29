@@ -189,6 +189,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
         common::telemetry::isolate(&mut cmd);
         cmd.current_dir(self.dir.path())
             .env("HOME", self.dir.path())
+            .env_remove("CODEX_HOME")
             .env("XDG_STATE_HOME", self.tokens.join("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CM_API", &api.url)
@@ -1071,6 +1072,55 @@ exit 1"#
 }
 
 #[test]
+fn configured_codex_retries_with_the_same_login_and_only_project_instructions() {
+    let op = Operator::new(false, &[("AGENTS.md", "project")]);
+    let home = op.path(".codex");
+    std::fs::create_dir(&home).unwrap();
+    for file in [
+        "AGENTS.md",
+        "AGENTS.override.md",
+        "auth.json",
+        "auth.lock",
+        "test.config.toml",
+    ] {
+        std::fs::write(home.join(file), "original").unwrap();
+    }
+    for dir in ["skills", "rules"] {
+        std::fs::create_dir(home.join(dir)).unwrap();
+    }
+    let (_, report, runs) = codex_runs(
+        &op,
+        r#"
+test "$(cat AGENTS.md)" = project
+test ! -e "$CODEX_HOME/AGENTS.md"
+test ! -e "$CODEX_HOME/AGENTS.override.md"
+for file in auth.json auth.lock test.config.toml skills rules; do
+    test "$CODEX_HOME/$file" -ef "$HOME/.codex/$file"
+done
+echo "$CODEX_HOME" >> "$HOME/homes"
+if test "$run" -eq 1; then
+    # Codex replaces the resolved file on refresh.
+    echo renewed > "$HOME/replacement"
+    mv "$HOME/replacement" "$(readlink "$CODEX_HOME/auth.json")"
+    echo retry > "$CODEX_HOME/AGENTS.md"
+    echo "$refusal"
+else
+    test "$(cat "$CODEX_HOME/auth.json")" = renewed
+    echo '{"ask":"done"}' > .cm/result.json
+    exit 0
+fi"#,
+    );
+    assert_eq!(runs, 2);
+    assert_eq!(report.json()["reason"], "done");
+    let read = |file: &str| std::fs::read_to_string(home.join(file)).unwrap();
+    assert_eq!(read("AGENTS.md"), "original");
+    assert_eq!(read("auth.json"), "renewed\n");
+    for path in std::fs::read_to_string(op.path("homes")).unwrap().lines() {
+        assert!(!Path::new(path).exists());
+    }
+}
+
+#[test]
 fn codex_refusal_retries_in_place_only_without_a_valid_result() {
     for (expected, finish) in [
         (2, r#"echo '{"type":"turn.completed"}'; exit 0"#),
@@ -1430,6 +1480,7 @@ fn a_given_command_keeps_the_callers_profile_and_adopts_in_either_checkout() {
             r#"
 set -eu
 test -z "$(git branch --show-current)"
+test "$CODEX_HOME" = "$HOME/caller"
 printf '%s\n' "$CLAUDE_CONFIG_DIR" > .cm/profile
 printf 'A rule\n' > recipe.md
 printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
@@ -1440,6 +1491,7 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
             .args(["--launch", "recorded", "--worktree"])
             .arg(&work)
             .args(["--", "codex", "exec", "-"])
+            .env("CODEX_HOME", op.path("caller"))
             .env("CLAUDE_CONFIG_DIR", "caller")
             .output()
             .unwrap();

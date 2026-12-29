@@ -4,7 +4,6 @@
 use std::convert::Infallible;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,10 +52,7 @@ pub(super) fn codex_input(args: &[String]) -> Input {
     if args.iter().any(|arg| arg == "--ignore-user-config") {
         return Input::Http;
     }
-    let Some(home) = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".codex")))
-    else {
+    let Some(home) = crate::harness::codex::user_home() else {
         return Input::Http;
     };
     let profile = args

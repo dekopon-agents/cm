@@ -1466,6 +1466,12 @@ before it calls the API, so no check is used up:
 cm: settings.toml asks for {permissions}, which come from permissions.toml in the folder above the lane table's: /home/me/.config/permissions.toml: No such file or directory (os error 2). Name the lane table with --lanes <file>
 ```
 
+For every configured `codex-exec` start, including retries and lines without `{permissions}`, cm
+gives the child a temporary `CODEX_HOME`. Codex reads the repository's `AGENTS.md` where present
+and skips your global `AGENTS.md` and `AGENTS.override.md`. Links keep the login, its renewal
+lock and the session journals in your usual Codex home. Your skills, rules and configuration
+files remain available. Commands you supply by hand and operators keep their own environment.
+
 `cm run --loop --check` has each installed program read the settings: the argument of the line whose
 file name is `codex` or `claude`. If one doesn't take them, the check fails with the program, its
 version and what it said:

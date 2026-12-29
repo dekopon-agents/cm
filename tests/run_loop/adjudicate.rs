@@ -44,6 +44,7 @@ fi
 const CODEX: &str = r#"
 if [ "$*" = "login status" ]; then exit 2; fi
 cat > prompt-seen
+if test -f "$CODEX_HOME/AGENTS.md"; then touch personal; fi
 printf '%s\n' "$@" > args-seen
 prev=
 skip=
@@ -515,6 +516,8 @@ fn an_epoch_kit_needs_a_full_claude_id_and_a_price() {
 #[test]
 fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     let rig = Rig::new();
+    create(&rig.path("codex"));
+    fs::write(rig.path("codex/AGENTS.md"), "personal").unwrap();
     rig.adjudicating_with("", CODEX_EXEC, PRICE);
     fs::write(rig.path("home/decide"), b"").unwrap();
     let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
@@ -539,6 +542,7 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     assert!(args.contains("--skip-git-repo-check\n"), "{args}");
     assert!(!args.contains("--output"), "{args}");
     assert!(read(&folder, "prompt-seen").contains(SKILL));
+    assert!(!folder.join("personal").exists());
 
     let run = requests(&api, "/runs")
         .into_iter()

@@ -3,6 +3,7 @@
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
 pub(crate) mod attempt;
+pub(crate) mod codex;
 mod commands;
 pub(crate) mod evidence;
 mod reads;
@@ -208,6 +209,15 @@ pub(crate) enum Ends<'a> {
 }
 
 impl<'a> Ends<'a> {
+    /// A command supplied by hand has no kit, even when it uses a metered login.
+    fn configured_harness(self) -> Option<&'a str> {
+        match self {
+            Self::WithResult { kit, .. } => kit.map(|k| k.harness.as_str()),
+            Self::Review { kit, .. } | Self::WithWrite { kit, .. } => Some(&kit.harness),
+            Self::Draft { engine, .. } => Some(&engine.harness),
+        }
+    }
+
     /// What the worker's standard input holds after the packet.
     fn added(self) -> &'a str {
         match self {
@@ -236,8 +246,8 @@ pub fn ran(
 ) -> Result<Run, Error> {
     let mut command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
     let commands = match (ends, launch.card_kind) {
-        (Ends::WithResult { kit, .. }, Some(CardKind::Review | CardKind::Preflight)) => {
-            let harness = kit.map(|k| k.harness.as_str()).or(match launch.account {
+        (Ends::WithResult { .. }, Some(CardKind::Review | CardKind::Preflight)) => {
+            let harness = ends.configured_harness().or(match launch.account {
                 Some("codex") => Some("codex-exec"),
                 _ if launch.claude(None) => Some("claude-print"),
                 _ => None,
@@ -255,6 +265,12 @@ pub fn ran(
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
     let mut command = Spec::new(program);
+    let codex_home = (ends.configured_harness() == Some("codex-exec"))
+        .then(codex::agent_home)
+        .transpose()?;
+    if let Some(home) = &codex_home {
+        command.env("CODEX_HOME", home.path());
+    }
     if let Some(profile) = profile {
         command.env("CLAUDE_CONFIG_DIR", profile);
     }

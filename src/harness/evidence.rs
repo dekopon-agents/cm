@@ -368,10 +368,7 @@ enum Context {
 
 // Only inspect the named thread's rollout. Never choose by recency or checkout.
 fn journal(thread: &str, turn: Option<&str>) -> io::Result<Option<Context>> {
-    let Some(home) = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-    else {
+    let Some(home) = super::codex::user_home() else {
         return Ok(None);
     };
     let mut matches = Vec::new();
