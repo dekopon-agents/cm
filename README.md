@@ -1109,8 +1109,10 @@ the next pass takes the queue, and a revert whose main no longer grants it asks 
 cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
 A pull request based on another branch lands nothing. A workflow with no run after
 five minutes counts as passed, since its path filters matched nothing. When the runs
-pass and the forge's own main holds the commit, the pull request is closed with a
-comment naming it. For a commit ship pushed, a red run lands a revert as a new commit
+pass and the forge's own main holds the commit, ship closes the pull request with a
+comment naming it. If the head or base has changed, ship leaves the pull request open
+and asks the maintainer to review the change. The commit stays on main.
+For a commit ship pushed, a red run lands a revert as a new commit
 and ends the gate in `conflict`, naming the run and the revert, as a queue's failed
 checks do. A cancelled run asks instead. Ship notes each commit before pushing it, so
 a rerun after a crash never lands twice.

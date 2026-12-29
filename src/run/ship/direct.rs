@@ -4,8 +4,8 @@
 //! queue's failed checks do: the card goes to its merge worker, and no review round is spent.
 //! Each push goes on a main that grants it: the file is read again on the commit's own parent.
 //! Before each push a note names the commit, so a pass after a crash finds what landed and
-//! never lands it twice. The pull request only carried the review: it is closed once the runs
-//! pass, and stays open after a revert for the merge that follows.
+//! never lands it twice. Once the runs pass, ship closes the pull request only if its head and
+//! base still match the review. After a revert it stays open for the merge that follows.
 
 use std::collections::BTreeMap;
 
@@ -595,8 +595,8 @@ impl Pass<'_> {
         )))
     }
 
-    /// The runs passed: the tree proved, the forge's main shown to hold the commit, the pull
-    /// request closed with a comment naming it, and the receipt noted.
+    /// Once the runs pass, prove the tree and the forge's main, close the unchanged pull
+    /// request with a comment naming the commit, and note the receipt.
     async fn shipped(&mut self, landing: &Landing, runs: &[String]) -> Result<End, Halt> {
         let (dir, landed, after) = (self.forge.dir, &landing.landed, &landing.after);
         let parent = git::commit(dir, &format!("{landed}^"))?;
@@ -628,6 +628,14 @@ impl Pass<'_> {
         let pull = self.patient(Forge::pull).await?;
         let closed = match pull.state {
             State::Open => {
+                if pull.head_ref_oid != self.head() || pull.base_ref_name != MAIN {
+                    return Err(Halt::Out(format!(
+                        "The reviewed head {} landed on {MAIN} as {landed} and its runs passed. \
+                         Pull request #{} remains open with head {} and base {}. \
+                         Review the changes before closing it.",
+                        self.reviewed, self.forge.number, pull.head_ref_oid, pull.base_ref_name
+                    )));
+                }
                 let comment = format!("Landed on {MAIN} as {landed}, and the runs on it passed.");
                 if let Err(why) = self.write(|f| f.close(&comment))? {
                     return Err(Halt::Out(format!(

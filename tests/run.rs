@@ -5111,6 +5111,54 @@ fn a_direct_landing_whose_runs_pass_ships_one_commit_on_main() {
 }
 
 #[test]
+fn a_direct_push_leaves_a_replaced_pull_head_open() {
+    let (w, origin, before) = direct_world();
+    let pull = "refs/pull/7/head";
+    sh(&w.checkout, &["fetch", "origin", pull]);
+    let child = on_main(&w, &w.r, "new.txt", "not reviewed\n");
+    executable(
+        &w.checkout.join(".git/hooks/pre-push"),
+        &format!(
+            "#!/bin/sh\ngit --git-dir='{}' update-ref {pull} {child} {}\n",
+            origin.display(),
+            w.r
+        ),
+    );
+    leaves_changed_pull_open(&w, &origin, &before, &child, "main");
+    assert_eq!(sh(&origin, &["rev-parse", pull]), child);
+}
+
+#[test]
+fn a_direct_push_leaves_a_retargeted_pull_open() {
+    let (w, origin, before) = direct_world();
+    leaves_changed_pull_open(&w, &origin, &before, &w.r, "side");
+}
+
+fn leaves_changed_pull_open(w: &World, origin: &Path, before: &str, head: &str, base: &str) {
+    let changed = ok(set(pr(head), "baseRefName", json!(base)));
+    let mut calls = landing_calls(&w.r);
+    calls[0].1.push(changed.clone());
+    let s = direct(w, &[], &calls, |_| {});
+    let landed = main_of(origin);
+    proves(origin, &landed, before, &w.r);
+    let check = |pass: &Shipped| {
+        assert!(!closes(w), "{:?}", pass.report);
+        pass.asked(&format!("reviewed head {} landed on main as {landed}", w.r));
+        pass.asked(&format!("head {head} and base {base}"));
+    };
+    check(&s);
+    s.marks(&["set"]);
+    assert_eq!(s.notes, [landing(&w.r, &landed, before)]);
+
+    calls[0] = (READ, vec![changed]);
+    let again = direct(w, &s.notes, &calls, |_| {});
+    check(&again);
+    again.marks(&[]);
+    assert!(again.notes.is_empty());
+    assert_eq!(main_of(origin), landed);
+}
+
+#[test]
 fn a_direct_landing_tries_once_more_when_main_moved() {
     let (w, origin, before) = direct_world();
     let moved = on_main(&w, &before, "c.txt", "elsewhere\n");
