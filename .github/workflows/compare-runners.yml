@@ -1,0 +1,34 @@
+name: Compare full test runs
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  own:
+    name: Our own runner
+    if: github.ref == 'refs/heads/main'
+    runs-on: ci-box
+    outputs:
+      result: ${{ steps.checks.outputs.result }}
+    steps: &checks
+      - name: Record starting load and time
+        run: |
+          echo "LOAD=$(cut -d' ' -f1 /proc/loadavg)" >> "$GITHUB_ENV"
+          echo "START=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: checks
+        run: python3 .github/scripts/compare-runners.py
+
+  # Carry the first result to the second job even if a check failed.
+  hosted:
+    name: GitHub
+    needs: own
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    env:
+      OWN_RESULT: ${{ needs.own.outputs.result }}
+    steps: *checks
