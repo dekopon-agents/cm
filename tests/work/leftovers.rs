@@ -190,6 +190,26 @@ fn check_worker(last: &str, shared: bool) {
 }
 
 #[test]
+fn a_temporary_folder_failure_is_a_failed_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let root = work.join("src.txt");
+    let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .env("TMPDIR", &root)
+        .arg("true")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains(root.to_str().unwrap()),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(attempts(&tokens.join("state"))[0]["status"], "spawn_failed");
+}
+
+#[test]
 fn what_a_worker_left_ends_when_it_exits() {
     ends_what_it_left(r#"echo '{"ask":"decision"}' > .cm/result.json"#);
 }

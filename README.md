@@ -1376,8 +1376,9 @@ For each harness run with a launch, including retries, reviews and adjudication,
 `TMPDIR` to a new private folder inside its own temporary folder. Keep nothing there that you
 want to save. Once the harness and its leftover processes have ended, `cm` removes the folder
 and everything in it. If a shared daemon from that run is still using it, `cm` leaves the
-empty folder in place. If the worker was killed, the loop checks the local launch log's lock
-before cleaning up on its next pass.
+empty folder in place. If the worker was killed, the loop checks on its next pass. It can
+clean up only if it still knows the launch, uses the same temporary folder and can lock the
+local launch log.
 
 A builder with a finished result reads `main` and the pull request before it pushes a branch. If
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before

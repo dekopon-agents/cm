@@ -222,6 +222,49 @@ fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
 }
 
 #[test]
+fn a_killed_workers_unmarked_shared_daemon_keeps_its_temporary_folder() {
+    let rig = Rig::new();
+    // Hide the mark on Linux too. Give the worker time to see the daemon by ancestry.
+    dies_once(
+        &rig,
+        r#"
+printf %s "$TMPDIR" > "$HOME/temp"
+touch "$TMPDIR/data"
+echo 'echo $$ > "$HOME/daemon"; /bin/sleep 60 & wait' > fsmonitor--daemon
+perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!; delete $ENV{CM_HARNESS_RUN};
+    exec {"/bin/sh"} "git", "fsmonitor--daemon", "run" or die $!' </dev/null >/dev/null 2>&1 &
+until [ -s "$HOME/daemon" ]; do kill -0 $!; sleep .05; done
+sleep 2
+"#,
+    );
+    let api = work_desk(&rig);
+    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    refuse(&rig, "starts", 409);
+    let tmp = PathBuf::from(fs::read_to_string(rig.path("home/temp")).unwrap());
+    assert!(tmp.join("data").is_file());
+    let log = one_pass(&rig, &api);
+    let empty = tmp
+        .read_dir()
+        .is_ok_and(|mut entries| entries.next().is_none());
+    let daemon_file = tmp.join("new");
+    if empty {
+        fs::write(&daemon_file, "in use").unwrap();
+        one_pass(&rig, &api);
+    }
+    let pid = fs::read_to_string(rig.path("home/daemon")).unwrap();
+    let killed = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", pid.trim())])
+        .status()
+        .unwrap();
+    assert!(
+        killed.success() && empty && daemon_file.is_file(),
+        "{tmp:?}: {log}"
+    );
+    one_pass(&rig, &api);
+    assert!(!tmp.try_exists().unwrap());
+}
+
+#[test]
 fn the_next_pass_cleans_only_the_dead_workers_temporary_folder() {
     let rig = Rig::new();
     drain::hold_workers(&rig);

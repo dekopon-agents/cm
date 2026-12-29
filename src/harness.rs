@@ -344,7 +344,6 @@ pub fn ran(
         },
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
-        run: Some(leftovers::Run::new(launch.id, launch.card)?),
     };
     let switch = match ends {
         Ends::WithResult { switch, .. } => switch,
@@ -406,7 +405,6 @@ pub(crate) fn wrapped(
         output: Output::Whole,
         cutoff: None,
         cancel: Some(cancel),
-        run: None,
     };
     if std::io::stdin().is_terminal() {
         eprintln!("cm capture: the command also gets what you type here, until Ctrl-D");
@@ -458,8 +456,6 @@ struct Harness<'a> {
     output: Output,
     cutoff: Option<u64>,
     cancel: Option<&'a Path>,
-    /// None for a wrapped command: what a person's own command leaves is theirs.
-    run: Option<leftovers::Run>,
 }
 
 fn supervise(
@@ -482,7 +478,6 @@ fn supervise(
         output,
         cutoff,
         cancel,
-        run,
     } = harness;
     let executable = Path::new(program)
         .file_name()
@@ -495,8 +490,12 @@ fn supervise(
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let since = SystemTime::now();
-    let mut child = command
-        .supervised(program, run, authorize)
+    // Wrapped commands have no packet. What a person's own command leaves is theirs.
+    let mut child = sent
+        .as_ref()
+        .map(|_| leftovers::Run::new(launch.id, launch.card))
+        .transpose()
+        .and_then(|run| command.supervised(program, run, authorize))
         .inspect_err(|error| {
             if let Some(start) = &attempt {
                 start.not_started(error);
