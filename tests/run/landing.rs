@@ -56,6 +56,7 @@ fn submit(index: u32, head: &str, gate: &str) -> Value {
 struct Scene {
     work: Value,
     notes: Vec<String>,
+    second_notes: Vec<String>,
     refusals: usize,
     stale: bool,
     submitted_during_cancel: bool,
@@ -74,6 +75,7 @@ impl Scene {
         Self {
             work,
             notes: vec![arming(HEAD, "none"), armed(HEAD, "E1")],
+            second_notes: vec![],
             refusals: 1,
             stale: false,
             submitted_during_cancel: false,
@@ -87,6 +89,17 @@ impl Scene {
         let mut scene = Self::queued();
         scene.work["detail"]["role"] = work_role(&[]);
         scene.refusals = 0;
+        scene
+    }
+
+    fn resubmitted_after_drop(head: &str) -> Self {
+        let mut scene = Self::queued();
+        scene.work["detail"]["submissions"] = json!(2);
+        scene.work["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(submit(2, head, SECOND));
+        scene.second_notes.push(arming(head, "M1"));
         scene
     }
 
@@ -185,7 +198,7 @@ impl Scene {
                         gate
                     }
                     SECOND => {
-                        let mut seen = view(SECOND, "ship", ship_role(), &[], 1);
+                        let mut seen = view(SECOND, "ship", ship_role(), &self.second_notes, 1);
                         seen["detail"]["role"]["submission"] = json!(2);
                         seen
                     }
@@ -401,6 +414,37 @@ fn merge_on_readback_failed_dequeue_and_uncertain_reads_keep_the_mark() {
             assert_eq!(w.count(DEQUEUE), usize::from(calls.len() > 1));
         }
     }
+}
+
+#[test]
+fn cancel_dequeues_the_new_entry_on_a_resubmitted_pull() {
+    let w = world();
+    let mut scene = Scene::resubmitted_after_drop(&w.r);
+    scene.second_notes.push(armed(&w.r, "E2"));
+    let calls = [
+        (READ, vec![ok(queued(&w.r, "E2")), ok(pr(&w.r))]),
+        (DEQUEUE, vec![ok(json!({}))]),
+    ];
+    let (out, _) = scene.run(&w, CANCEL, &calls);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        w.log("log"),
+        ["refused", READ, DEQUEUE, READ, "clear", "accepted"]
+    );
+}
+
+#[test]
+fn cancel_keeps_the_mark_when_only_the_earlier_drop_is_confirmed() {
+    let w = world();
+    let scene = Scene::resubmitted_after_drop(&w.r);
+    let earlier_drop = removed(&w.r, "M1", Some("merge_conflict"), QUEUE);
+    let (out, _) = scene.run(&w, CANCEL, &[(READ, vec![ok(earlier_drop)])]);
+    assert_eq!(w.log("log"), ["refused", READ]);
+    let stderr = text(&out).1;
+    assert!(
+        !out.status.success() && stderr.contains("not confirmed"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -969,6 +1013,43 @@ fn earlier_gate(api: &mut Api, prior: &[String]) {
         (REVIEW.into(), review),
         ("prior".into(), old),
     ];
+}
+
+const EARLIER_PULL: &str = "https://forge.example.invalid/o/r/pull/8";
+
+fn failed_check_with_earlier_pull(w: &World, earlier: Value) -> Shipped {
+    let read_earlier = READ.replace("number=7", "number=8");
+    let earlier = set(earlier, "id", json!("PR_8"));
+    ship_with(
+        w,
+        &[],
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (CHECKS, vec![status_failed("test")]),
+            (&read_earlier, vec![ok(earlier)]),
+        ],
+        |api| {
+            earlier_gate(api, &[arming(HEAD, "none"), armed(HEAD, "E1")]);
+            let work = &mut api.histories[0].1;
+            work["history"][0]["event"]["revision"]["pull"] = json!(EARLIER_PULL);
+        },
+    )
+}
+
+#[test]
+fn failed_check_keeps_the_mark_when_an_earlier_pull_is_queued() {
+    let w = world();
+    let s = failed_check_with_earlier_pull(&w, queued(HEAD, "E1"));
+    s.marks(&[]);
+    s.asked(&format!("Check the earlier queue entry for {EARLIER_PULL}"));
+}
+
+#[test]
+fn failed_check_returns_to_the_builder_after_an_earlier_pull_was_dropped() {
+    let w = world();
+    let s = failed_check_with_earlier_pull(&w, removed(HEAD, "M1", Some("merge_conflict"), QUEUE));
+    s.marks(&["clear"]);
+    s.fixed(&format!("test on {} failed", w.r));
 }
 
 #[test]
