@@ -193,16 +193,69 @@ printf '{{"ask":"the next worker ran"}}' > .cm/result.json
 #[test]
 fn a_killed_workers_card_is_given_back_and_claimed_by_the_restarted_loop() {
     let rig = Rig::new();
-    dies_once(&rig, "");
+    dies_once(
+        &rig,
+        r#"touch "$TMPDIR/data"; printf %s "$TMPDIR" > "$HOME/temp""#,
+    );
     let api = work_desk(&rig);
-    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    let launch = first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    let tmp = PathBuf::from(fs::read_to_string(rig.path("home/temp")).unwrap());
+    let log = rig.path(&format!("logs/build/{launch}.log"));
+    let hidden = log.with_extension("hidden");
+    fs::rename(&log, &hidden).unwrap();
+    one_pass(&rig, &api);
+    assert!(tmp.join("data").is_file());
+    fs::rename(hidden, &log).unwrap();
+    let lock = fs::File::open(log).unwrap();
+    lock.try_lock().unwrap();
+    one_pass(&rig, &api);
+    assert!(tmp.join("data").is_file());
+    drop(lock);
     assert!(requests(&api, "/release").is_empty());
     let runner = rig.run(&api, "1");
     calls(&api, "/claim-2/asks", 1);
     let stderr = text(&runner.stop()).1;
+    assert!(!tmp.try_exists().unwrap());
     let reason = given_back(&api);
     assert!(reason.contains("ended without reporting"), "{reason}");
     assert!(stderr.contains("cm run: released card-1: "), "{stderr}");
+}
+
+#[test]
+fn the_next_pass_cleans_only_the_dead_workers_temporary_folder() {
+    let rig = Rig::new();
+    drain::hold_workers(&rig);
+    let script = r#"
+set -eu
+touch "$TMPDIR/data"
+if mkdir "$HOME/first" 2>/dev/null; then
+    printf %s "$TMPDIR" > "$HOME/dead"
+    i=0
+    while [ ! -s "$HOME/live" ] && [ "$i" -lt 600 ]; do sleep .05; i=$((i + 1)); done
+    kill -KILL "$PPID"
+    exit 0
+fi
+printf %s "$TMPDIR" > "$HOME/live"
+"#;
+    tool(&rig.path("bin"), "harness", &format!("{script}{HARNESS}"));
+    let api = rig
+        .basic(vec![lane("build", &["one", "two"], 2, 0)])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claims", 2);
+    until(|| rig.path("home/live").exists().then_some(()));
+    drain::more_passes(&api, 2);
+    let folder = |name| PathBuf::from(fs::read_to_string(rig.path(name)).unwrap());
+    let (dead, live) = (folder("home/dead"), folder("home/live"));
+    let cleaned = !dead.try_exists().unwrap();
+    let kept = live.join("data").is_file();
+    drain::let_go(&rig);
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert!(
+        cleaned && kept && !live.try_exists().unwrap(),
+        "{dead:?} {live:?}: {log}"
+    );
 }
 
 /// A process a worker left in a session of its own, holding the worker's stderr.

@@ -1,6 +1,7 @@
 //! What a worker leaves running ends with it, and nothing else does.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
 use std::time::Duration;
@@ -11,6 +12,8 @@ const LEAVES: &str = "CM_TEST_LEAVES";
 /// Runs [`stands_in`] in a session of its own, as Claude runs each shell command. Its mark is
 /// that of a run inside the worker's, which is itself inside another.
 const LEAVE: &str = r#"
+mkdir "$TMPDIR/build" && echo data > "$TMPDIR/build/output" || exit 1
+echo "$TMPDIR" > "$CM_TEST_LEAVES/temp"
 echo "$CM_HARNESS_RUN" > "$CM_TEST_LEAVES/run"
 CM_HARNESS_RUN="$CM_HARNESS_RUN/launch-3:1" perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!; exec @ARGV or die $!' \
     "$STANDS_IN" --exact leftovers::stands_in --ignored </dev/null >/dev/null 2>&1 &
@@ -29,6 +32,19 @@ fn stands_in() {
         };
         std::fs::write(dir.join("child"), std::process::id().to_string()).unwrap();
         start(Command::new("/bin/sleep").arg("60"), "grandchild");
+        let tmp = std::env::temp_dir();
+        assert_eq!(tmp.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(tmp.join("build/output").is_file());
+        if !dir.join("shared").exists() {
+            for i in 0..6000 {
+                std::fs::write(tmp.join("writing"), "data").unwrap();
+                if i == 0 {
+                    std::fs::write(dir.join("ready"), "").unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
         for (name, program, args) in [
             ("kache", "/opt/kache/bin/kache-engine", ["daemon", "run"]),
             ("git", "git", ["fsmonitor--daemon", "run"]),
@@ -86,9 +102,18 @@ impl Drop for Bystander {
 /// Runs `cm work` over a worker that leaves processes and then does `last`, and checks what
 /// lives on.
 fn ends_what_it_left(last: &str) {
+    for shared in [false, true] {
+        check_worker(last, shared);
+    }
+}
+
+fn check_worker(last: &str, shared: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    if shared {
+        std::fs::write(dir.path().join("shared"), "").unwrap();
+    }
     let status = dir.path().join("launch-1.setup.json");
     let mut bystanders = [
         Bystander::new(None),
@@ -105,6 +130,7 @@ fn ends_what_it_left(last: &str) {
     )
     .env("STANDS_IN", std::env::current_exe().unwrap())
     .env(LEAVES, dir.path())
+    .env("TMPDIR", dir.path())
     .env("CM_HARNESS_RUN", "launch-0:1")
     .env("CANCEL", status.with_extension("cancelled"))
     .env("CM_TEST_LEASE_CUTOFF", dir.path().join("cutoff"))
@@ -115,8 +141,14 @@ fn ends_what_it_left(last: &str) {
     let stderr = text(&out).1;
     let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
     let ended = ["child", "grandchild"].map(|name| (name, !alive(&read(name))));
-    let kept = ["kache", "kache.child", "git", "git.child"].map(|name| (name, alive(&read(name))));
-    for name in ["child", "kache", "git"] {
+    let tmp = PathBuf::from(read("temp").trim_end());
+    let kept = shared.then(|| {
+        ["kache", "kache.child", "git", "git.child"].map(|name| (name, alive(&read(name))))
+    });
+    for name in ["child", "kache", "git"]
+        .into_iter()
+        .filter(|name| *name == "child" || shared)
+    {
         // Each leads a group. One that has ended has none left to signal.
         let _ = Command::new("kill")
             .args(["-KILL", "--", &format!("-{}", read(name))])
@@ -124,7 +156,18 @@ fn ends_what_it_left(last: &str) {
     }
     assert!(out.status.success(), "{stderr}");
     assert!(ended.iter().all(|(_, gone)| *gone), "{ended:?}: {stderr}");
-    assert!(kept.iter().all(|(_, alive)| *alive), "{kept:?}: {stderr}");
+    let suffix = tmp
+        .strip_prefix(dir.path())
+        .unwrap()
+        .as_os_str()
+        .as_encoded_bytes();
+    assert!(suffix.is_ascii() && suffix.len() < 12, "{tmp:?}");
+    if let Some(kept) = kept {
+        assert!(kept.iter().all(|(_, alive)| *alive), "{kept:?}: {stderr}");
+        assert!(tmp.read_dir().unwrap().next().is_none(), "{tmp:?}");
+    } else {
+        assert!(!tmp.try_exists().unwrap(), "{tmp:?}: {stderr}");
+    }
     for bystander in &mut bystanders {
         assert!(bystander.0.try_wait().unwrap().is_none(), "{stderr}");
     }

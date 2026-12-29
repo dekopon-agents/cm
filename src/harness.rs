@@ -344,10 +344,7 @@ pub fn ran(
         },
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
-        run: Some(
-            leftovers::Run::new(launch.id, launch.card)
-                .map_err(|e| Error::Input(format!("no randomness: {e}")))?,
-        ),
+        run: Some(leftovers::Run::new(launch.id, launch.card)?),
     };
     let switch = match ends {
         Ends::WithResult { switch, .. } => switch,

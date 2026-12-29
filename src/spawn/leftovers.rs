@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{CleanupError, ProcessGroup, Spec};
@@ -35,16 +38,25 @@ const GONE: Duration = Duration::from_secs(10);
 pub(crate) struct Run {
     mark: String,
     who: String,
+    temp: Option<tempfile::TempDir>,
 }
 
 impl Run {
-    pub(crate) fn new(launch: Option<&str>, card: Option<&str>) -> Result<Self, getrandom::Error> {
+    pub(crate) fn new(launch: Option<&str>, card: Option<&str>) -> Result<Self, crate::Error> {
         let named = [("launch", launch), ("card", card)];
         let who: Vec<String> = (named.iter())
             .filter_map(|(what, name)| name.map(|name| format!("{what} {name}")))
             .collect();
+        let id =
+            crate::Id::random().map_err(|e| crate::Error::Input(format!("no randomness: {e}")))?;
+        let mark = format!("{}:{id}", launch.unwrap_or("none"));
+        let temp = launch
+            .map(|_| temporary(&mark))
+            .transpose()
+            .map_err(|e| crate::Error::io(&std::env::temp_dir(), e))?;
         Ok(Self {
-            mark: format!("{}:{}", launch.unwrap_or("none"), crate::Id::random()?),
+            mark,
+            temp,
             who: if who.is_empty() {
                 "a run with no launch".to_owned()
             } else {
@@ -60,34 +72,140 @@ impl Run {
         });
         runs.push(&self.mark);
         command.env(RUNS, runs);
+        if let Some(temp) = &self.temp {
+            command.env("TMPDIR", temp.path().join(TEMP));
+        }
     }
 }
 
-/// The launches that live processes came from, whether or not their `cm` still runs.
-pub(crate) fn launches() -> io::Result<BTreeSet<String>> {
-    let starts = pids()?.into_iter().filter_map(Start::read);
-    Ok(starts
-        .flat_map(|start| {
-            let launch = |run: &[u8]| {
-                let (launch, _) = std::str::from_utf8(run).ok()?.rsplit_once(':')?;
-                Some(launch.to_owned())
-            };
-            start.runs().filter_map(launch).collect::<Vec<_>>()
-        })
-        .collect())
+/// Keep the mark outside TMPDIR so even a run that empties it can be found after a crash.
+/// Including both separators, /cm.XXXXXX/t leaves room for Unix socket names on a Mac.
+const PREFIX: &str = "cm.";
+const RANDOM: usize = 6;
+const OWNER: &str = "cm-harness-run";
+const TEMP: &str = "t";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    mark: String,
+    shared: Vec<(libc::pid_t, u64)>,
+}
+
+impl Owner {
+    fn save(&self, dir: &Path) -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&file, self)?;
+        file.persist(dir.join(OWNER))?;
+        Ok(())
+    }
+}
+
+fn temporary(mark: &str) -> io::Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .rand_bytes(RANDOM)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join(TEMP))?;
+    Owner {
+        mark: mark.to_owned(),
+        shared: Vec::new(),
+    }
+    .save(dir.path())?;
+    Ok(dir)
+}
+
+/// Never take a path from the marker or follow a link in the shared temporary folder.
+fn owner(dir: &Path) -> io::Result<Option<Owner>> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Ok(None);
+    }
+    let file = dir.join(OWNER);
+    if !file.symlink_metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_reader(fs::File::open(file)?)?))
+}
+
+type Folders = Vec<(String, PathBuf)>;
+
+/// A dead worker may have left only files. As with live processes, these are candidates
+/// until the loop holds the launch's log locks.
+pub(crate) fn launches() -> io::Result<BTreeMap<String, Folders>> {
+    let mut launches = BTreeMap::<String, Folders>::new();
+    for start in pids()?.into_iter().filter_map(Start::read) {
+        for run in start.runs() {
+            if let Ok(run) = std::str::from_utf8(run)
+                && let Some((launch, _)) = run.rsplit_once(':')
+            {
+                launches.entry(launch.to_owned()).or_default();
+            }
+        }
+    }
+    if let Err(error) = find_folders(&mut launches) {
+        tracing::info!("cm run: cannot look for agents' temporary folders: {error}");
+    }
+    Ok(launches)
+}
+
+fn find_folders(launches: &mut BTreeMap<String, Folders>) -> io::Result<()> {
+    for entry in fs::read_dir(std::env::temp_dir())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if !name.starts_with(PREFIX.as_bytes()) || name.len() != PREFIX.len() + RANDOM {
+            continue;
+        }
+        let dir = entry.path();
+        let mark = match owner(&dir) {
+            Ok(Some(owner)) => owner.mark,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::info!("cm run: cannot read the owner of {}: {e}", dir.display());
+                continue;
+            }
+        };
+        if let Some((launch, id)) = mark.split_once(':')
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && launch.parse::<crate::Id>().is_ok()
+        {
+            launches
+                .entry(launch.to_owned())
+                .or_default()
+                .push((mark, dir));
+        }
+    }
+    Ok(())
 }
 
 /// Ends what the runs of a launch left, once the `cm` that ran them is gone.
-pub(crate) fn end_launch(launch: &str) -> Ended {
+pub(crate) fn end_launch(launch: &str, folders: Folders) -> Ended {
     let mut family = Family {
         mark: format!("{launch}:"),
-        groups: BTreeMap::new(),
-        ended: BTreeMap::new(),
+        ..Family::default()
     };
-    family.end()
+    let ended = family.end();
+    if ended.trouble.is_none() {
+        for (mark, dir) in folders {
+            if let Err(error) = family.clean(&mark, &dir) {
+                tracing::info!("cm run: cleaning {}: {error}", dir.display());
+            }
+        }
+    }
+    ended
 }
 
 /// The processes that came from a run.
+#[derive(Default)]
 struct Family {
     /// How the run's own part of [`RUNS`] starts.
     mark: String,
@@ -95,12 +213,14 @@ struct Family {
     /// there when the group was first seen.
     groups: BTreeMap<libc::pid_t, Option<u64>>,
     ended: BTreeMap<(libc::pid_t, u64), String>,
+    shared: HashSet<(libc::pid_t, u64)>,
 }
 
 /// Follows one running harness.
 pub(super) struct Watch {
     who: String,
     family: Family,
+    temp: Option<PathBuf>,
     next: Instant,
 }
 
@@ -113,10 +233,11 @@ impl Watch {
         });
         Self {
             who: run.who,
+            temp: run.temp.map(tempfile::TempDir::keep),
             family: Family {
                 mark: run.mark,
                 groups: BTreeMap::from([(group.0, leader.map(|leader| leader.started))]),
-                ended: BTreeMap::new(),
+                ..Family::default()
             },
             next: Instant::now(),
         }
@@ -152,8 +273,15 @@ impl Watch {
     }
 
     /// Once the harness's group is gone: end the rest, and say so if there was any.
-    pub(super) fn end(mut self) {
+    pub(super) fn end(mut self, group_gone: bool) {
         let ended = self.family.end();
+        if group_gone
+            && ended.trouble.is_none()
+            && let Some(dir) = self.temp
+            && let Err(error) = self.family.clean(&self.family.mark, &dir)
+        {
+            eprintln!("cm work: {}: cleaning {}: {error}", self.who, dir.display());
+        }
         if ended.any() {
             eprintln!("cm work: {}: {ended}", self.who);
         }
@@ -211,6 +339,15 @@ impl Family {
                 break;
             }
         }
+        // A shared program's group drops out of the search below. Remember the process
+        // itself even where macOS hides its environment on the final look.
+        self.shared
+            .retain(|(pid, start)| starts.get(pid) == Some(start));
+        self.shared.extend(
+            all.iter()
+                .filter(|p| shared.contains(&p.pid))
+                .map(Process::key),
+        );
         let mut left = all;
         left.retain(|p| found.contains(&p.pid) && !shared.contains(&p.pid));
         // This also forgets the groups that are empty, or only a shared program's.
@@ -221,6 +358,53 @@ impl Family {
             })
             .collect();
         Ok(left)
+    }
+
+    fn clean(&self, mark: &str, dir: &Path) -> io::Result<()> {
+        // The worker might have finished between discovery and taking the log lock.
+        let mut owner = match owner(dir) {
+            Ok(Some(found)) if found.mark == mark => found,
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Already emptied. Leave anything the daemon has created since then alone.
+        for (pid, start) in owner.shared {
+            if Process::read(pid)?.is_some_and(|p| p.started == start) {
+                return Ok(());
+            }
+        }
+        owner.shared = self
+            .shared
+            .iter()
+            .copied()
+            .filter(|(pid, _)| {
+                self.mark == mark
+                    || Start::read(*pid).is_some_and(|s| s.runs().any(|r| r == mark.as_bytes()))
+            })
+            .collect();
+        let tmp = dir.join(TEMP);
+        if owner.shared.is_empty() {
+            // Keep the marker until all the worker's files have gone.
+            if let Err(error) = fs::remove_dir_all(&tmp)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+            return fs::remove_dir_all(dir);
+        }
+        if !tmp.symlink_metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        for entry in fs::read_dir(tmp)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        owner.save(dir)
     }
 
     /// Kill until a look finds none: a process can fork while it is being killed.
@@ -567,7 +751,7 @@ mod tests {
             let mut family = Family {
                 mark: "launch-1:".to_owned(),
                 groups: BTreeMap::from([(group, first)]),
-                ended: BTreeMap::new(),
+                ..Family::default()
             };
             found.push(family.look(false).unwrap().len());
         }

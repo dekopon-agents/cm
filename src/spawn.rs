@@ -674,7 +674,7 @@ impl Supervised {
         }
         let reaped = reap_before(&mut child, Instant::now() + REAP);
         if let Some(left) = left {
-            left.end();
+            left.end(cleanup.is_ok() && reaped.is_ok());
         }
         let drain_end = Instant::now() + drain;
         match observed {
