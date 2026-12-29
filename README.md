@@ -921,8 +921,10 @@ the version they started with.
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
 readers for adjudication, that could start nothing with these settings, but not a lane they pause. It also
 tries the [permissions](#what-agents-may-do) on the installed harnesses, without a model. It
-starts no work, calls no API and keeps nothing it writes, so you can run it on an edited settings
-file too:
+starts no work, calls no cm API and keeps nothing it writes. With `release-each` it lists the
+resulting release names. For enabled deploys under those patterns it also asks `gh` to read
+each pin file on the deploy repository's `main`. Uncovered pins and failed reads are warnings,
+so they leave the settings usable even during an upgrade. You can check an edited file too:
 
 ```text
 cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
@@ -1561,9 +1563,34 @@ on main or move the local file aside, then run `cm instructions` again.
 
 ### Releases every N cards
 
-Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and
-hyphens for the name. Each asset cuts independently when `every` cards have
-landed on its repository's `main` since its newest tag.
+Give an asset a `[release.<name>]` table, or share a table across repositories with
+`[release-each.<pattern>]`. Use lowercase letters, digits and hyphens for release names.
+Each asset cuts independently when `every` cards have landed on its repository's `main`
+since its newest tag.
+
+```toml
+[release-each.plugin]
+repositories = "acme/plugin-*"
+every = 1
+workflow = "release.yml"
+tag_prefix = "v"
+card_prefix = "card/"
+jobs = ["release / verify"]
+```
+
+On each pass the loop takes the distinct repositories in all the lanes' `repos`, ignoring
+ASCII case. Use exactly one `*` in `repositories`. It must match at least one repository,
+and two patterns cannot match the same one. The part the star matches, in lowercase, is
+the release name and replaces `{name}` in string values throughout the table. For example,
+`acme/plugin-weather` gets the row `weather`. A person cuts its first release. Until then
+its row waits while other releases go on.
+
+A handwritten row for the same repository takes its place in full, even under another
+name. To hold back a deploy, give that repository its own release table and leave out
+its deploy. When replacing copied rows, keep the same names to keep their journals.
+Upgrade the loop before adding `release-each`. Older versions refuse the key. Run
+`cm run --loop --check` with the loop's usual arguments and compare the names with the
+old rows before restarting.
 
 Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
 GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
@@ -1795,6 +1822,35 @@ argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
 argo_apps = ["example-parent", "example"]
 ```
+
+For the plugin pattern [above](#releases-every-n-cards), add one deploy table. Include
+`{name}` in a pin line so the loop can tell which plugins the file names.
+
+```toml
+[release-each.plugin.deploy]
+enabled = true
+repository = "acme/deploy"
+workflow = "deploy.yml"
+file = "config/plugins.yaml"
+branch = "deploy/plugin-{name}-{core}"
+lines = ["- source: registry.example/acme/plugin-{name}@{digest} # {core}"]
+image = "registry.example/acme/plugin-{name}:{core}"
+render_check = "render"
+no_pod = true
+argo_url = "https://argo.example.net"
+argo_token_file = "argo-token"
+argo_apps = ["parent", "plugins"]
+```
+
+The installation and coverage checks share one read of each file per pass. A generated
+row whose pin lines are absent still releases. Its deploy says `not installed`, shows
+no live version and opens nothing. Add the lines on the deploy repository's `main` and
+the next pass deploys the newest ready release if it hasn't already tried that tag.
+A failed read holds new deploys from the pattern until the file can be read again.
+
+`--check` and the progress page name pins that match the pattern's lines but have no
+enabled deploy row writing that line in that file. A workflow outside cm may still
+move them.
 
 Rows can pin different lines in the same file. Give each its own branch and line templates.
 The loop requests one merge at a time for that file and updates the next branch when `main` moves.
@@ -2290,15 +2346,17 @@ far each epoch is, what waits for a person, and where the releases stand. It ope
 that `cm connector add progress --for 90d` writes, from any device.
 
 Where the releases stand only the loop knows, so `cm run --loop` tells the API at the end of a pass,
-with its `run` token (`PUT /v1/epochs/{epoch}/loop`). For each `[release.<name>]` it sends:
+with its `run` token (`PUT /v1/epochs/{epoch}/loop`). For each release row, including those from
+`release-each`, it sends:
 
 - the newest version tagged, and the live one if the row deploys;
 - what it stands at and since when: what the status file's `releases` says of it, else the step of
   its deploy, else that of its release;
 - whether the status file's `releases` lists it, so whether it needs somebody.
 
-With it go the ship gates that wait for a machine, as `cm why` shows them. The loop sends it when
-something changed, and otherwise every ten minutes, behind a motorcade too, so that the page can
+The page also shows pin warnings and the ship gates that wait for a machine, as `cm why` shows
+them. The loop sends an update when something changed, and otherwise every ten minutes,
+behind a motorcade too, so that the page can
 tell a quiet loop from a dead one. An API that restarted hears it again within ten minutes. A send
 that fails is one line in the log, holds up nothing, and is made again on the next pass. A motorcade
 and `cm run --once` send nothing.

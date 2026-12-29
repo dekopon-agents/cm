@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{Kept, Release, Settings, deploy};
+use super::{Kept, Release, Table, deploy};
 use crate::error::Error;
 
 #[derive(Default, Deserialize, Serialize)]
@@ -96,12 +96,10 @@ impl From<Error> for PrepareError {
 
 pub(in crate::run) fn prepare(
     dir: &Path,
-    table: Option<Settings>,
+    table: &Table,
 ) -> Result<(Vec<Release>, Files), PrepareError> {
-    let mut problems = Vec::new();
-    let settings = table
-        .map(|table| super::settings(table, &mut problems))
-        .unwrap_or_default();
+    let mut problems = table.problems.clone();
+    let settings = super::settings(table, &mut problems);
     // Check both files even when one is unreadable or no release is configured.
     let releases = File::<Kept>::read(dir.join("release.json"));
     let deploys = File::read(dir.join("deploy.json"));

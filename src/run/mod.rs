@@ -133,7 +133,8 @@ pub struct RunArgs {
     refresh_from_brew: bool,
     /// With --loop only, check the arguments, key, settings and lanes as a start does,
     /// print what this cm refuses and exit. Starts no work and writes nothing.
-    /// For example, cm run --loop --key signing.pem --check.
+    /// Lists release-each rows and reads their deploy pin files through gh to warn about
+    /// uncovered pins. For example, cm run --loop --key signing.pem --check.
     #[arg(long, requires = "loop", conflicts_with = "once")]
     pub(crate) check: bool,
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]

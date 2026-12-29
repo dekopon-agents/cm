@@ -75,7 +75,11 @@ use crate::git::Oid;
 use crate::id::Id;
 
 mod config;
+mod pins;
 mod raise;
+
+use pins::Installation;
+pub(in crate::run) use pins::PinFiles;
 
 pub(super) use raise::ran;
 
@@ -104,6 +108,8 @@ const RETIRED: [(&str, &str, &str); 4] = [
 pub(super) struct Settings {
     #[serde(default)]
     pub(super) enabled: bool,
+    #[serde(skip)]
+    installation: Installation,
     /// The deploy repository, `owner/name`.
     pub(super) repository: String,
     /// Its deploy workflow, which takes `action`, `file`, `branch`, `lines`, `expected_head`,
@@ -115,7 +121,7 @@ pub(super) struct Settings {
     /// The branch, and each new pin line: templates filled with `{core}`, `{chart}` and
     /// `{digest}`.
     branch: String,
-    lines: Vec<String>,
+    pub(super) lines: Vec<String>,
     /// The name of the check that renders the pull request's head.
     render_check: String,
     /// The image tag whose digest the release names under "Container images", a template
@@ -192,6 +198,10 @@ pub(super) fn retired(name: &str, deploy: &mut toml::Table) -> Vec<String> {
 }
 
 impl Settings {
+    pub(super) fn absent(&self) -> bool {
+        matches!(self.installation, Installation::Absent)
+    }
+
     /// What no deploy of the release `name` could run with, `rows` being every row's name.
     pub(super) fn problems(&self, name: &str, rows: &BTreeSet<String>) -> Vec<String> {
         let mut problems = Vec::new();
@@ -311,9 +321,14 @@ const HOLES: [&str; 3] = ["{core}", "{chart}", "{digest}"];
 /// the template's end.
 /// None when the line is another, or two holes touch and cannot be told apart.
 fn unfill(template: &str, line: &str) -> Option<Vec<(usize, String)>> {
+    unfill_with(template, line, None)
+}
+
+fn unfill_with(template: &str, line: &str, extra: Option<&str>) -> Option<Vec<(usize, String)>> {
     let next = |text: &str| {
         HOLES
-            .iter()
+            .into_iter()
+            .chain(extra)
             .enumerate()
             .filter_map(|(i, hole)| Some((text.find(hole)?, i, hole.len())))
             .min()
@@ -447,15 +462,16 @@ fn holds(text: &str, lines: &[String]) -> bool {
         .all(|line| text.lines().any(|had| had.trim() == line.trim()))
 }
 
+fn is_digest(word: &str) -> bool {
+    word.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The digest the release names for `image` under its "Container images" heading: on the line
 /// with a word that is exactly `image`, the `sha256:` digest written after it or beside it. A
 /// tag that only starts with `image` is another image.
 fn digest(body: &str, image: &str) -> Option<String> {
-    let is_digest = |word: &str| {
-        word.strip_prefix("sha256:").is_some_and(|hex| {
-            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-    };
     body.lines()
         .skip_while(|line| !line.contains("Container images"))
         .skip(1)
@@ -1019,6 +1035,7 @@ enum Hold {
 
 /// Where a pass stopped.
 enum Step {
+    NotInstalled(String),
     Held {
         tag: String,
         hold: Hold,
@@ -1102,6 +1119,7 @@ enum Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotInstalled(file) => write!(f, "not installed in {file}"),
             Self::Held { tag, hold } => {
                 write!(
                     f,
@@ -1245,7 +1263,7 @@ impl Step {
             // A raise can wait for hours, or for a later release: nothing stands still.
             Self::Unraised(_) => Stood::Idle(None),
             // The next loop goes on with it.
-            Self::Unasked => Stood::Idle(Some(what)),
+            Self::Unasked | Self::NotInstalled(_) => Stood::Idle(Some(what)),
             Self::Stopping => Stood::Stopping,
             // The seconds since it was sent are for the log: the step is the same one.
             Self::Answering { .. } => {
@@ -1654,8 +1672,12 @@ impl Gh<'_> {
     }
 
     fn main(&self) -> Result<String, Unread> {
+        self.main_with(super::Class::Local)
+    }
+
+    fn main_with(&self, class: super::Class) -> Result<String, Unread> {
         let path = format!("repos/{}/git/ref/heads/{}", self.repo, super::MAIN);
-        Ok(self.api::<GitRef>(&path)?.object.sha)
+        Ok(self.api_with::<GitRef>(&path, class)?.object.sha)
     }
 
     fn contains_main(&self, head: &str, main: &str) -> Result<bool, Failed> {
@@ -1667,18 +1689,25 @@ impl Gh<'_> {
     /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
     /// no such file there.
     fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
+        let path = self.contents_path(path, at);
+        self.find::<Contents>(&path)?
+            .map(|c| Self::decode(c, &path))
+            .transpose()
+    }
+
+    fn contents_path(&self, path: &str, at: &str) -> String {
         let at = utf8_percent_encode(at, PART);
-        let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
-        let Some(contents) = self.find::<Contents>(&path)? else {
-            return Ok(None);
-        };
+        format!("repos/{}/contents/{path}?ref={at}", self.repo)
+    }
+
+    fn decode(contents: Contents, path: &str) -> Result<String, Unread> {
         let unread = |why: &dyn fmt::Display| Unread::from(Failed::Other(format!("{path}: {why}")));
         if contents.encoding != "base64" {
             return Err(unread(&format!("encoded {}", contents.encoding)));
         }
         let packed: String = contents.content.split_whitespace().collect();
         let bytes = STANDARD.decode(packed).map_err(|e| unread(&e))?;
-        String::from_utf8(bytes).map(Some).map_err(|e| unread(&e))
+        String::from_utf8(bytes).map_err(|e| unread(&e))
     }
 
     /// The commit the tag `tag` comes to.
@@ -2325,6 +2354,11 @@ impl Deployer {
             if store.interrupt.halted().await {
                 return Ok(Some(Step::Stopping));
             }
+            // A missing pin is visible even after the deploy ended. Before the
+            // first release, leave the release's own wait on the progress page.
+            if s.absent() && (newest.released.is_some() || !store.kept.ended.is_empty()) {
+                return Ok(Some(Step::NotInstalled(s.file.clone())));
+            }
             let ended = |tags: &super::Tags| store.kept.ended.iter().any(|e| e.tag == tags.core());
             let (core, chart) = match newest.released.filter(|tags| !ended(tags)) {
                 Some(super::Tags::Core([core])) => (core, None),
@@ -2334,6 +2368,9 @@ impl Deployer {
                     return raise.await;
                 }
             };
+            if let Installation::Unread(why) = &s.installation {
+                return Err(Problem::File(why.clone()));
+            }
             if let Some(failed) = store.kept.fallen() {
                 let version = release.bare(failed);
                 if s.past.is_none_or(|past| past.to_string() != version) {
@@ -3212,7 +3249,10 @@ async fn start(
         digest: &digest,
         ..pins
     };
-    let head = gh.main()?;
+    let head = match &s.installation {
+        Installation::Installed(pins) => pins.head.clone(),
+        _ => gh.main()?,
+    };
     let flight = Flight {
         core: core.to_owned(),
         raise: None,

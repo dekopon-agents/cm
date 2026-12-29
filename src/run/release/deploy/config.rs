@@ -181,14 +181,20 @@ pub(super) fn collect(
         );
         return Ok(Ok(Carried::Nothing));
     };
-    let main = gh.main()?;
-    let text = gh.file(&s.file, &main)?.unwrap_or_default();
+    let (main, text);
+    let (main, text) = if let super::Installation::Installed(pins) = &s.installation {
+        (&pins.head, &pins.text)
+    } else {
+        main = gh.main()?;
+        text = gh.file(&s.file, &main)?.unwrap_or_default();
+        (&main, &text)
+    };
     // The core version alone: another line that reads two ways does not matter here.
     let cores: Vec<String> = (s.lines.iter())
         .filter(|line| line.contains("{core}"))
         .cloned()
         .collect();
-    let Some([Some(was), ..]) = pinned(&cores, &text, None) else {
+    let Some([Some(was), ..]) = pinned(&cores, text, None) else {
         return Ok(Err(format!(
             "{} on {} at {main} has no one line that names the release it pins, so the cards \
              since then are not known",

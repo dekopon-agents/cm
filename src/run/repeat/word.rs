@@ -71,6 +71,35 @@ impl Word {
         self.rows = Some(rows.iter().map(|&name| name.to_owned()).collect());
     }
 
+    /// Coverage is advice for the progress page only. These lines never enter the
+    /// journals or the status file's clocks.
+    pub(super) fn keep_with_pins(
+        &mut self,
+        rows: &[crate::run::release::Release],
+        warnings: BTreeMap<String, String>,
+        now: u64,
+    ) {
+        let names: Vec<_> = rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .chain(warnings.keys().map(String::as_str))
+            .collect();
+        self.keep(&names);
+        for (name, what) in warnings {
+            self.passed(
+                &name,
+                Some(Stands {
+                    what,
+                    since: None,
+                    needs_somebody: false,
+                }),
+                None,
+                None,
+                now,
+            );
+        }
+    }
+
     /// Where a pass left the row `name`. With no `stands`, the loop was told to stop before it
     /// knew, and what was said stands.
     pub(super) fn passed(
