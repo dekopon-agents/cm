@@ -1786,6 +1786,7 @@ config_free = ["apps/example/policy/"]   # optional: config here merges without 
 row = "example-client"             # another [release.<name>] in these settings
 document = "openapi/api.json"      # the API document that client is built from, in its repository
 serves = "api/openapi.json"        # the API document this release serves, in its own
+workflow = "api-document.yml"      # optional, fetch the document in the client's repository
 line = "minClient: {client}"       # optional, with branch: raise the oldest accepted client
 branch = "pins/min-client-{client}"
 
@@ -1887,6 +1888,12 @@ newer release of either row is judged in its turn. While there is no such releas
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
 rollback waits for no client. With `line` and `branch` too, the loop also
 [raises the oldest client the app accepts](#raising-the-oldest-accepted-client).
+
+If the comparison finds a mismatch and `client.workflow` is set, the loop dispatches that
+workflow on `main` in the client's repository, with no inputs. It starts on the first pass
+with no runs, or when all runs have finished and the newest started more than ten minutes
+ago. Each pass checks GitHub again, counting every trigger even after a restart. A failed
+lookup or dispatch leaves the deploy on hold and the hold line says why.
 
 After the merge, the live check, within 30 minutes of looking from the pull request's
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the

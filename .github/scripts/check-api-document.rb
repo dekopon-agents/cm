@@ -190,8 +190,8 @@ class TestApiDocument < Minitest::Test
     end
   end
 
-  # One scheduled run: `queue` follows `propose` when that says so.
-  def scheduled(world)
+  # One dispatch: `queue` follows `propose` when that says so.
+  def dispatch(world)
     log = propose(world)
     @waiting == "true" ? log + queue(world) : log
   end
@@ -253,6 +253,12 @@ class TestApiDocument < Minitest::Test
     queued = world(next: document("0.2.9", "one"), pull: pull(isInMergeQueue: true))
     assert_includes propose(queued), "in the merge queue"
     assert_equal ["graphql"], queued["calls"].map { |call| call[1] }
+
+    queued["main"] = queued["next"]
+    queued["pull"] = nil
+    dispatch(queued)
+    assert_equal queued["docs"]["cm-api-0.2.16"], queued["next"]
+    assert_equal "Take the API document of release 0.2.16", queued["pull"]["title"]
   end
 
   def test_a_main_ahead_of_the_release_opens_nothing
@@ -310,7 +316,7 @@ class TestApiDocument < Minitest::Test
 
   def test_when_it_runs_and_what_its_tokens_can_do
     on = @workflow["on"] || @workflow[true]
-    assert_equal [{ "cron" => "3-59/10 * * * *" }], on["schedule"]
+    refute on.key?("schedule")
     assert on.key?("workflow_dispatch")
     assert_equal({ "workflows" => ["CI"], "types" => ["completed"], "branches" => ["api-document/next"] }, on["workflow_run"])
     assert_equal "CI", YAML.safe_load_file(".github/workflows/ci.yml", aliases: true)["name"]
@@ -356,31 +362,31 @@ class TestApiDocument < Minitest::Test
     assert green["pull"]["isInMergeQueue"]
 
     green["pull"]["isInMergeQueue"] = false # the queue dropped it
-    assert_includes scheduled(green), "if it was dropped, run CI on it again"
+    assert_includes dispatch(green), "if it was dropped, run CI on it again"
     assert_empty writes(green)
 
     green["runs"] = [GREEN.merge("run_started_at" => "2026-01-01T00:30:00Z")]
-    scheduled(green)
+    dispatch(green)
     assert green["pull"]["isInMergeQueue"]
   end
 
-  def test_a_queue_job_that_failed_is_made_good_by_the_next_scheduled_run
+  def test_a_queue_job_that_failed_is_made_good_by_the_next_dispatch
     ["r/pulls", "commits/old-commit", "ci.yml/runs", "timelineItems", "enqueuePullRequest"].each do |url|
       missed = waiting(fail: url)
       queue(missed, ok: false)
       refute missed["pull"]["isInMergeQueue"]
       missed.delete("fail")
-      scheduled(missed)
+      dispatch(missed)
       assert missed["pull"]["isInMergeQueue"], url
     end
   end
 
-  def test_from_a_new_document_to_the_queue_by_scheduled_runs_alone
+  def test_from_a_new_document_to_the_queue_by_dispatches_alone
     new = world
-    scheduled(new)
-    assert_includes scheduled(new), "CI has not passed on #7 at new-commit"
+    dispatch(new)
+    assert_includes dispatch(new), "CI has not passed on #7 at new-commit"
     new["runs"] = [GREEN]
-    scheduled(new)
+    dispatch(new)
     assert new["pull"]["isInMergeQueue"]
   end
 
