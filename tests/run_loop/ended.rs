@@ -4,6 +4,7 @@ use super::*;
 use std::io::{Read, Write};
 
 pub(super) const FAR: u64 = 4_000_000_000;
+const TRIAGE: &str = "change~ship~1~bug~1";
 
 /// The API's side of one card: who holds it, what the events say, and whether it is on offer.
 /// `reply` answers a claim and `view` the card's read, each with the holder filled in. A route
@@ -20,7 +21,11 @@ fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandI
         let route = path.rsplit('/').next().unwrap();
         if let Ok(status) = fs::read_to_string(home.join(format!("refuse-{route}"))) {
             let status = status.trim().parse().unwrap();
-            let code = if status == 503 { "store" } else { "not_holder" };
+            let code = match status {
+                503 => "store",
+                409 => "nothing_to_hand_on",
+                _ => "not_holder",
+            };
             return (status, problem(code, "the stand-in refused it"));
         }
         let mut events = events.borrow_mut();
@@ -44,6 +49,16 @@ fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandI
                 generation.set(generation.get() + 1);
                 let n = generation.get();
                 events.push(claim_event(seq, lane_name, now, &launch, &card, n));
+                if card == TRIAGE && n == 1 {
+                    events.push(json!({
+                        "seq":seq+1, "at":now, "actor":"t", "verb":"create", "opened":[],
+                        "receipt":{"kind":"created","card":"new"},
+                        "event":{"verb":"create","lane":lane_name,
+                            "parent":{"card":card,"generation":n,"front":true},
+                            "file":{"reference":format!("cmrn:demo:card/new@{}", service.base),
+                                "hash":"0".repeat(64)}}
+                    }));
+                }
                 *holder = Some((launch, n));
                 let mut reply = reply.clone();
                 reply["claim"] = json!(format!("claim-{n}"));
@@ -67,6 +82,12 @@ fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandI
                 };
                 reported.set(route != "release");
                 json!({"repeated": false, "receipt": receipt, "opened": []})
+            }
+            "change~ship~1" if card == TRIAGE => return ship::gate(route),
+            "change" if card == TRIAGE => {
+                let mut work = expired_view(&json!("none"), FAR);
+                work["line"]["card"] = json!(route);
+                work
             }
             "subject" if card == "subject~bug~1" => {
                 let mut work = expired_view(&json!("none"), FAR);
@@ -244,19 +265,21 @@ fn what_a_killed_worker_left_running_ends_when_the_loop_finds_it_gone() {
 
 #[test]
 fn what_a_killed_worker_left_running_ends_though_its_claim_is_closed() {
-    a_killed_worker_leaves(|api| {
-        let host = api.url.strip_prefix("http://").unwrap();
-        let mut stream = std::net::TcpStream::connect(host).unwrap();
-        let path = "/v1/epochs/demo/claims/claim-1/release";
-        write!(
-            stream,
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-        )
-        .unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    });
+    a_killed_worker_leaves(close_claim);
+}
+
+fn close_claim(api: &StandIn) {
+    let host = api.url.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    let path = "/v1/epochs/demo/claims/claim-1/release";
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
 /// The drain's last pass comes after its last worker, and closes the claim one left open.
@@ -319,15 +342,79 @@ fn a_killed_ship_is_given_back() {
     given_back(&api);
 }
 
-/// A finished build whose worker ended while the API was down: its folder's saved report.
-fn unsent(rig: &Rig) -> (StandIn, PathBuf) {
+fn build(rig: &Rig) -> StandIn {
     tool(&rig.path("bin"), "gh", &format!("{REST}{OPENS_ONE}"));
     tool(
         &rig.path("bin"),
         "harness",
         "echo change > source; printf '{\"summary\":\"Change\"}' > .cm/result.json",
     );
-    let api = work_desk(rig);
+    work_desk(rig)
+}
+
+fn refused_result(rig: &Rig, api: &StandIn, operation: &str) {
+    refuse(rig, "result", 409);
+    first_worker_ends(rig, "build", api, rig.cmd(api));
+    assert_eq!(requests(api, "/claim-1/result").len(), 1);
+    assert!(requests(api, "/release").is_empty());
+    accept(rig, "result");
+    tool(&rig.path("bin"), "harness", HARNESS);
+    let runner = rig.run(api, "1");
+    calls(api, "/claim-2/asks", 1);
+    runner.stop();
+    assert_eq!(requests(api, "/result").len(), 1);
+    let reason = given_back(api);
+    assert!(reason.contains(operation), "{reason}");
+    assert!(
+        reason.contains("nothing_to_hand_on: the stand-in refused it"),
+        "{reason}"
+    );
+    assert!(!reason.contains("ended without reporting"), "{reason}");
+}
+
+#[test]
+fn a_refused_replace_names_the_decision_and_cause_on_release() {
+    let rig = Rig::new();
+    let mut reply = work_reply(&rig);
+    reply["card"] = json!(TRIAGE);
+    reply["card_kind"] = json!("bug");
+    let api = desk(&rig, "build", reply, expired_view(&json!("none"), FAR));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"printf '{"result":"replace","reason":"split in two"}' > .cm/result.json"#,
+    );
+    refused_result(&rig, &api, "bug result replace");
+    assert_eq!(requests(&api, "/result")[0].json()["result"], "replace");
+}
+
+#[test]
+fn a_refused_submission_names_the_operation_and_cause_on_release() {
+    let rig = Rig::new();
+    let api = build(&rig);
+    refused_result(&rig, &api, "submission");
+    assert_eq!(requests(&api, "/result")[0].json()["kind"], "submission");
+}
+
+#[test]
+fn a_refused_report_does_not_release_a_claim_closed_before_restart() {
+    let rig = Rig::new();
+    let api = build(&rig);
+    refuse(&rig, "result", 409);
+    first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    assert_eq!(requests(&api, "/claim-1/result").len(), 1);
+    close_claim(&api);
+    tool(&rig.path("bin"), "harness", HARNESS);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/claim-2/asks", 1);
+    runner.stop();
+    assert_eq!(requests(&api, "/result").len(), 1);
+    assert_eq!(requests(&api, "/claim-1/release").len(), 1);
+}
+
+/// A finished build whose worker ended while the API was down: its folder's saved report.
+fn unsent(rig: &Rig) -> (StandIn, PathBuf) {
+    let api = build(rig);
     refuse(rig, "result", 503);
     let mut command = rig.cmd(&api);
     command.env("CM_PATIENCE_SECONDS", "0");
@@ -405,7 +492,8 @@ fn a_saved_report_the_api_refuses_gives_the_card_back() {
     refuse(&rig, "result", 403);
     refuse(&rig, "release", 503);
     one_pass(&rig, &api);
-    assert_eq!(requests(&api, "/release").len(), 1);
+    let releases = requests(&api, "/release");
+    assert_eq!(releases.len(), 1);
     assert!(kept.exists(), "the release got no answer, so both stay");
     api.seen
         .lock()
@@ -417,6 +505,9 @@ fn a_saved_report_the_api_refuses_gives_the_card_back() {
     calls(&api, "/claim-2/asks", 1);
     runner.stop();
     let reason = given_back(&api);
+    assert_eq!(requests(&api, "/result").len(), 2);
+    assert_eq!(releases[0].json()["reason"], reason);
+    assert!(reason.contains("submission"), "{reason}");
     assert!(reason.contains("refused it: not_holder"), "{reason}");
     assert!(!kept.exists());
 }

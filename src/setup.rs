@@ -87,6 +87,11 @@ pub(crate) fn merge_line(status: &Path) -> PathBuf {
     status.with_extension("merge")
 }
 
+/// The release reason for a report the API has already refused.
+pub(crate) fn refusal(status: &Path) -> PathBuf {
+    status.with_extension("refused")
+}
+
 pub(crate) fn state_dir(epoch: &Id) -> Result<PathBuf, Error> {
     Ok(state_root()?.join(epoch.as_str().to_ascii_lowercase()))
 }
