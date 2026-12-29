@@ -224,7 +224,7 @@ impl Sweep<'_> {
                 if self.interrupt.wait(Duration::ZERO).await || !owned()? {
                     return Ok(());
                 }
-                git::clean_ignored(&path, &kept.checkouts, &kept.rules)?;
+                git::clean_ignored(&path, &kept.checkouts, &kept.records, &kept.rules)?;
                 for child in kept.checkouts {
                     if below_records(dir, &child)
                         && metadata(&child.join(".git"))?.is_some_and(|m| m.is_dir() || m.is_file())
@@ -312,9 +312,18 @@ fn checkouts(dir: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         if !is_dir(&path.join(".git"))? || metadata(&path.join(".git/worktrees"))?.is_some() {
             return Err(Error::Input("linked worktree".into()));
         }
-        for child in kept(&path)?.checkouts {
-            // Each remove_clone spares only its own .cm. An ignored directory
-            // elsewhere in this parent would take the child's records with it.
+        // remove_clone spares only its own .cm. A previous pass may have
+        // removed a nested checkout already, leaving just its records.
+        let kept = kept(&path)?;
+        let safe = path.join(".cm");
+        if let Some(records) = kept.records.iter().find(|dir| !dir.starts_with(&safe)) {
+            return Err(Error::Input(format!(
+                "removing {} would erase records in {}",
+                path.display(),
+                records.display()
+            )));
+        }
+        for child in kept.checkouts {
             if !below_records(&path, &child) {
                 return Err(Error::Input("nested checkout outside .cm".into()));
             }
@@ -331,12 +340,12 @@ struct Kept {
     checkouts: Vec<PathBuf>,
     /// Folders that hold a `.gitignore`.
     rules: Vec<PathBuf>,
-    records: bool,
+    records: Vec<PathBuf>,
 }
 
 impl Kept {
     fn disposable_cache(&self) -> bool {
-        self.checkouts.is_empty() && !self.records
+        self.checkouts.is_empty() && self.records.is_empty()
     }
 }
 
@@ -347,7 +356,9 @@ fn kept(dir: &Path) -> Result<Kept, Error> {
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
         for child in directories(&parent)? {
-            found.records |= child.ends_with(".cm");
+            if child.ends_with(".cm") {
+                found.records.push(child.clone());
+            }
             if metadata(&child.join(".git"))?.is_some() {
                 found.checkouts.push(child);
             } else {

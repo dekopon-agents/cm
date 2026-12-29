@@ -652,6 +652,112 @@ fn nested_run_records_survive_cleanup_of_an_ignored_parent() {
     }
 }
 
+// A previous cleanup removed the checkout, leaving only cm's ignored records.
+fn leave_result(dir: &Path) {
+    let records = dir.join(".cm");
+    create(&records);
+    fs::write(records.join(".gitignore"), "*\n").unwrap();
+    fs::write(records.join("result.json"), "unsent").unwrap();
+}
+
+#[test]
+fn records_without_a_checkout_keep_the_scratch_parent_but_not_its_builds() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    let builds = Path::new("target/trees.noindex/build");
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let inner = demo.join(builds).join("inner");
+        leave_result(&inner);
+        // Opening a deeper folder for its ignore file must still spare its records.
+        let reports = inner.join(".cm/reports");
+        create(&reports);
+        fs::write(reports.join(".gitignore"), "*\n").unwrap();
+        fs::write(reports.join("pending.json"), "pending").unwrap();
+        fs::write(demo.join(builds).join("output"), "scratch").unwrap();
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let demo = tree.join(".cm/scratch/demo");
+            let records = demo.join(builds).join("inner/.cm");
+            assert_eq!(fs::read(records.join("result.json")).unwrap(), b"unsent");
+            assert_eq!(
+                fs::read(records.join("reports/pending.json")).unwrap(),
+                b"pending"
+            );
+            assert!(!demo.join(builds).join("output").exists(), "{stderr}");
+            assert!(!demo.join("cache").exists(), "{stderr}");
+            assert!(demo.join(".git").is_dir(), "{stderr}");
+            assert!(tree.join(".git").is_dir(), "{stderr}");
+        }
+        assert_eq!(
+            stderr.matches("would erase records in").count(),
+            trees.len(),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn records_without_a_checkout_inside_cm_let_the_parent_go() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        leave_result(&tree.join(".cm/scratch/removed"));
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let result = tree.join(".cm/scratch/removed/.cm/result.json");
+            assert_eq!(fs::read(result).unwrap(), b"unsent", "{stderr}");
+            assert!(!tree.join(".git").exists(), "{stderr}");
+            assert!(!tree.join("source").exists(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn records_created_during_origin_checks_keep_the_whole_group() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        clone_at(&rig, &tree.join(".cm/scratch/demo"));
+    }
+    let api = serve(service);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *"/scratch/demo "*" ls-remote "*)
+        mkdir -p "$2/target/inner/.cm"
+        echo unsent > "$2/target/inner/.cm/result.json" ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    for tree in trees {
+        let demo = tree.join(".cm/scratch/demo");
+        let result = demo.join("target/inner/.cm/result.json");
+        assert_eq!(fs::read(result).unwrap(), b"unsent\n", "{stderr}");
+        assert!(demo.join(".git").is_dir(), "{stderr}");
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
+    assert_eq!(
+        stderr.matches("would erase records in").count(),
+        2,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn outer_ignore_rules_cannot_clean_inside_a_tracked_nested_checkout() {
     let rig = scene();

@@ -575,26 +575,33 @@ pub fn literal(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
 /// A single -f protects a whole untracked checkout, but Git still visits
 /// its contents if the outer index tracks a file there. Negate the checkout
 /// and everything below it, including checkouts with a broken .git pointer.
+/// The same protection covers nested records after their checkout is gone.
 /// `rules` are the folders that hold a .gitignore, which stays too.
 pub(crate) fn clean_ignored(
     dir: &Path,
     nested: &[PathBuf],
+    records: &[PathBuf],
     rules: &[PathBuf],
 ) -> Result<(), Error> {
     let mut paths = std::collections::BTreeSet::new();
-    let checkouts = nested.iter().map(|dir| (dir, true));
+    // Leave the top-level .cm open for ignored scratch files.
+    let top = dir.join(".cm");
+    let records = records.iter().filter(|path| **path != top);
+    let trees = nested.iter().chain(records).map(|dir| (dir, true));
     let rules = rules.iter().map(|dir| (dir, false));
-    for (kept, checkout) in checkouts.chain(rules) {
+    for (kept, whole) in trees.chain(rules) {
         let relative = kept
             .strip_prefix(dir)
             .map_err(|e| Error::Input(e.to_string()))?;
         for path in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            paths.insert((path, checkout && path == relative));
+            // Apply whole-directory exclusions last. Opening a descendant
+            // for its .gitignore would otherwise expose records beside it.
+            paths.insert((whole && path == relative, path));
         }
     }
     let mut patterns = Vec::new();
     let mut opened = std::collections::BTreeSet::new();
-    for (path, checkout) in paths {
+    for (whole, path) in paths {
         let name = path
             .to_str()
             .ok_or_else(|| Error::Input(format!("kept path {} is not UTF-8", path.display())))?;
@@ -604,7 +611,7 @@ pub(crate) fn clean_ignored(
             .replace('?', "\\?")
             .replace('[', "\\[");
         patterns.push(format!("!/{literal}/"));
-        if checkout {
+        if whole {
             patterns.push(format!("!/{literal}/**"));
         } else if !path
             .iter()
