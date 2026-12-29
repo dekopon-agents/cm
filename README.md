@@ -262,22 +262,32 @@ the live board, `ended` the finished rows and `left_out` the number still unread
 
 Land a card as `store/factory/cards/<epoch>/<card>.md` on the planning repository's
 main branch. The writer needs no cm token. Each standing loop pass fetches main through
-the lane table's checkout and looks for new files in that directory. This header puts
-`demo/topic.md` on the build lane.
+the lane table's checkout and looks for new files in that directory. This header sends
+`demo/topic.md` to the study lane when it lists `example/tools`.
 
 ```toml
 +++
 name = "cmrn:demo:card/topic"
-title = "Document the retry limit"
+title = "Measure retry delays"
 classes = ["change"]
 repo = "example/tools"
 relies_on = []
-lane = "build"
+kind = "study"
 +++
 ```
 
-Omit `lane` when exactly one model lane lists the repository in `repos`. Use
-`lane = "mac"` for a person to take. For another try at earlier work, add
+The loop and `cm card create --file cards/topic.md` choose the same way. The command
+reads the configured lane table when needed and prints the lane it chose.
+
+- For `study`, `eval` or `design`, the study lane must list the repository in `repos`.
+- For `build`, exactly one model lane besides study and rules must list it.
+- Without `kind`, exactly one model lane must list it, counting study and rules too.
+
+A header `lane` or `--lane` overrides that choice. If you give both they must agree.
+Use `lane = "rules"` for instruction changes or `lane = "mac"` for a person to take.
+`cm board`, `cm why` and `cm card check` show the kind when present (`promise` in JSON).
+
+For another try at earlier work, add
 `follows = "previous"` with the earlier card's local id. The loop reports a line
 refused twice on the board. A planner can run `cm card create` with that predecessor
 to file the question for the owner if none is waiting.

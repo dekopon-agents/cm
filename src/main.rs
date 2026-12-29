@@ -716,6 +716,11 @@ enum CardCommand {
     /// Create a card from its file at a commit on origin/main, on a lane (plan; with
     /// follows or --replaces, read too).
     ///
+    /// Without --lane or a header lane, cm reads the configured lane table and prints
+    /// its choice. For kind = "study", "eval" or "design", the study lane must list
+    /// the repo. For "build", exactly one model lane besides study and rules must list
+    /// it. Without kind, exactly one model lane must list it, counting study and rules.
+    ///
     /// On a work lane, omitting follows starts a new line. For another try, put
     /// follows = "topic" in the header or give --follows topic. The header and flags must
     /// agree on lane and follows. A card on disputes or mac takes neither line option.
@@ -741,14 +746,29 @@ enum CardCommand {
     /// holds with other content is refused. The commit cm makes is built from the file's
     /// bytes as read, so no Git hook or filter runs for it.
     #[command(
-        after_help = format!("{}\n\nFor example:\n  cm card create --lane build --file cards/topic.md\n  cm card create --lane build --follows topic --file cards/topic-2.md\n  cm card create --lane build --file cards/both.md --replaces topic --replaces other --reason \"one change does both\"", git::filing_help())
+        after_help = format!(r#"{}
+
+For example, cards/topic.md in epoch demo:
++++
+name = "cmrn:demo:card/topic"
+title = "Measure retry delays"
+classes = ["change"]
+repo = "example/tools"
+relies_on = []
+kind = "study"
++++
+
+  cm card create --file cards/topic.md
+  cm card create --lane build --follows topic --file cards/topic-2.md
+  cm card create --lane build --file cards/both.md --replaces topic --replaces other --reason "one change does both""#, git::filing_help())
     )]
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
         card: Option<Id>,
+        /// Override kind. Must agree with any lane in the header.
         #[arg(long)]
-        lane: Id,
+        lane: Option<Id>,
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
@@ -1185,7 +1205,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             replaces,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), said, replaces).await
+            plan::create_card(&ctx, card, lane, &file, at.as_deref(), said, replaces).await
         }
         Command::Card(CardCommand::Edit {
             card,

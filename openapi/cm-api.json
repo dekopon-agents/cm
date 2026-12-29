@@ -347,6 +347,9 @@
           "parent": {
             "type": "string"
           },
+          "promise": {
+            "$ref": "#/components/schemas/PromiseWord"
+          },
           "stale": {
             "items": {
               "$ref": "#/components/schemas/Behind"
@@ -2157,6 +2160,9 @@
           "moved_to": {
             "description": "The destination card's full name, or \"limbo\" while parked.",
             "type": "string"
+          },
+          "promise": {
+            "$ref": "#/components/schemas/PromiseWord"
           },
           "replaced_by": {
             "description": "The new card that superseded this one, or the children a bug handed on.",
@@ -6618,6 +6624,16 @@
         "title": "Problem_UpgradeRequired",
         "type": "object"
       },
+      "PromiseWord": {
+        "description": "The optional `kind` of the work card, also shown on its reviews and bugs.",
+        "enum": [
+          "build",
+          "study",
+          "eval",
+          "design"
+        ],
+        "type": "string"
+      },
       "Pruned": {
         "additionalProperties": false,
         "description": "An epoch whose events were pruned.",
@@ -8497,6 +8513,9 @@
           },
           "preflight": {
             "type": "string"
+          },
+          "promise": {
+            "$ref": "#/components/schemas/PromiseWord"
           },
           "relies_on": {
             "items": {
@@ -10499,7 +10518,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.7.6"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -10970,7 +10989,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
+        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
         "tags": [
           "Plan"
         ]

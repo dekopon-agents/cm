@@ -16,17 +16,79 @@ use serde_json::Value;
 use crate::api::DOCUMENT;
 use crate::api::types::{
     CardView, EngineRow, LaneHead, LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane,
-    LanesBody, RecipeKind, RoleView,
+    LanesBody, PromiseWord, RecipeKind, RoleView,
 };
 use crate::error::Error;
+use crate::id::{Id, same};
+use crate::plan::Header;
 use crate::strict::{resolve, variant};
 
 /// The person lane for refusals and disagreements.
 pub(crate) const DISPUTES: &str = "disputes";
 
+const STUDY: &str = "study";
+const RULES: &str = "rules";
+
+/// Only inference needs a table. Said::create checks an explicit lane against the header.
+pub(crate) fn card_lane<T: std::borrow::Borrow<Lanes>>(
+    given: Option<Id>,
+    header: Option<&Header>,
+    table: impl FnOnce() -> Result<T, Error>,
+) -> Result<Id, Error> {
+    if let Some(lane) = given.or_else(|| header?.lane.clone()) {
+        return Ok(lane);
+    }
+    let Some(Header {
+        repo: Some(repo),
+        kind,
+        ..
+    }) = header
+    else {
+        return Err(Error::Input(
+            "its header lacks repo. Set lane in the header or give --lane".into(),
+        ));
+    };
+    let table = table()?;
+    let table = table.borrow();
+    let lists = |head: &LaneHead| head.repos.iter().any(|r| same(r, repo));
+    let refuse = |why: String| Error::Input(format!("{why}. Set lane in the header"));
+    let build = match kind {
+        Some(PromiseWord::Study | PromiseWord::Eval | PromiseWord::Design) => {
+            let study = table
+                .row(STUDY)
+                .ok_or_else(|| refuse(format!("no {STUDY} lane in the table")))?;
+            if !lists(study.head()) {
+                return Err(refuse(format!("{STUDY} does not list {repo}")));
+            }
+            return study.head().name.parse().map_err(Error::Input);
+        }
+        Some(PromiseWord::Build) => true,
+        None => false,
+    };
+    // A model that accepts any repository is not a default for every file.
+    let choices: Vec<_> = table
+        .body
+        .lanes
+        .iter()
+        .filter(|row| matches!(row, LaneRow::ModelLane(_)))
+        .map(LaneRow::head)
+        .filter(|head| lists(head))
+        .map(|head| head.name.as_str())
+        .filter(|name| !build || (!same(name, STUDY) && !same(name, RULES)))
+        .collect();
+    match choices.as_slice() {
+        [one] => one.parse().map_err(Error::Input),
+        [] if build => Err(refuse(format!(
+            "no lane besides {STUDY} and {RULES} lists {repo}"
+        ))),
+        [] => Err(refuse(format!("no lane lists {repo}"))),
+        _ => Err(refuse(format!("{} list {repo}", choices.join(", ")))),
+    }
+}
+
 /// Who does a work card. Gate cards have readers even when they check a study.
 pub(crate) fn work_agent(lane: &str) -> &'static str {
-    if crate::id::same(lane, "study") || crate::id::same(lane, "eval") {
+    if same(lane, STUDY) || same(lane, "eval") {
         "researcher"
     } else {
         "builder"

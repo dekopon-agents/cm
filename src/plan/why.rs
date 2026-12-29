@@ -11,8 +11,8 @@ use super::{call, view, with};
 use crate::adjudicate::{card_id, hold_text, lane_queue};
 use crate::api;
 use crate::api::types::{
-    BandWord, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Receipt, RoleView,
-    StateView, StateWord, VerdictWord, WhyWord,
+    BandWord, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, PromiseWord, Receipt,
+    RoleView, StateView, StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
 use crate::lanes::{DISPUTES, Lanes, work_agent};
@@ -63,6 +63,8 @@ struct Step {
     card: String,
     lane: String,
     state: StateWord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    promise: Option<PromiseWord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     for_card: Option<String>,
     waits_on: Vec<String>,
@@ -391,6 +393,10 @@ async fn snapshot(
             card: card.line.card,
             lane: card.line.lane,
             state: card.line.state,
+            promise: match &card.detail.role {
+                RoleView::WorkView(work) => work.promise.or(card.line.promise),
+                _ => card.line.promise,
+            },
             role,
             queue,
         });
@@ -553,6 +559,9 @@ impl Step {
         let lane = &self.lane;
         let state = self.state;
         let mut row = format!("{indent}{card} on {lane}: {state}");
+        if let Some(word) = self.promise {
+            row.push_str(&format!(", kind={word}"));
+        }
         match &self.role {
             Role::Work => {}
             Role::Bug { why } => row.push_str(&format!(", bug ({why})")),

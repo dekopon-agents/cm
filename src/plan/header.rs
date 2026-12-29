@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use crate::api::types::PromiseWord;
 use crate::id::{Id, same};
 
 /// Why a file's header could not be read.
@@ -33,6 +34,7 @@ pub(crate) struct Header {
     pub(crate) name: Option<String>,
     pub(crate) repo: Option<String>,
     pub(crate) lane: Option<Id>,
+    pub(crate) kind: Option<PromiseWord>,
     pub(crate) follows: Option<Id>,
     pub(crate) replaces: Option<Vec<Id>>,
     #[serde(default)]

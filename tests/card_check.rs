@@ -441,6 +441,31 @@ fn the_named_lane_table_gives_the_permissions_and_the_preflight_lane() {
 }
 
 #[test]
+fn check_shows_the_kind_of_the_draft_it_sent() {
+    let draft = Draft::new();
+    let file = DRAFT.replacen("+++\n", "+++\nkind = 'eval'\n", 1);
+    fs::write(draft.root.path().join("work/drafts/topic.md"), &file).unwrap();
+    for json in [false, true] {
+        let api = api();
+        let mut cmd = draft.command(&api, ACCEPT);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(api.other_requests()[0].json()["file"]["text"], file);
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["promise"],
+                "eval"
+            );
+        } else {
+            assert_eq!(text(&out).0, "accept\nkind=eval\ntopic: 2/5 refusals\n");
+        }
+    }
+}
+
+#[test]
 fn fix_at_main_prints_every_finding_and_the_returned_count() {
     let (draft, api) = (Draft::new(), api());
     let findings = json!([{"row":"one","text":"first"},{"row":"new","text":"second"}]);

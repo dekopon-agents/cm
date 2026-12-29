@@ -12,7 +12,7 @@ use crate::api::{
     self,
     types::{
         CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, Problem,
-        ProblemPlainCode, RecipePin, VerdictWord,
+        ProblemPlainCode, PromiseWord, RecipePin, VerdictWord,
     },
 };
 use crate::git::{self, Oid};
@@ -60,13 +60,18 @@ struct Judge {
 struct Attempt {
     check: String,
     run: Result<harness::Run, Error>,
+    promise: Option<PromiseWord>,
 }
 
 impl CheckDraft {
     pub(crate) async fn run(self, ctx: &Ctx) -> Result<ExitCode, Error> {
         let epoch = ctx.epoch()?;
         let scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-        let Attempt { check, run } = match self.launch(ctx, epoch, scratch.path()).await {
+        let Attempt {
+            check,
+            run,
+            promise,
+        } = match self.launch(ctx, epoch, scratch.path()).await {
             Ok(attempt) => attempt,
             Err(error) => {
                 close(scratch);
@@ -131,7 +136,7 @@ impl CheckDraft {
                 path.display()
             );
         }
-        show(ctx, &body, &line)
+        show(ctx, &body, &line, promise)
     }
 
     async fn launch(self, ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<Attempt, Error> {
@@ -159,8 +164,9 @@ impl CheckDraft {
             return Err(why);
         }
         let file = git::draft_body(&self.file, &self.at)?;
-        let repo = Header::read(&file.text)
-            .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?
+        let header = Header::read(&file.text)
+            .map_err(|why| Error::Input(format!("{}: {why}", file.path)))?;
+        let repo = header
             .repo
             .ok_or_else(|| Error::Input(format!("{}: its header names no repo", file.path)))?;
         let origin = settings.origins()?.of(&repo);
@@ -254,6 +260,7 @@ impl CheckDraft {
         Ok(Attempt {
             check: made.check,
             run,
+            promise: header.kind,
         })
     }
 
@@ -416,16 +423,27 @@ fn verdict(dir: &Path, run: &harness::Run) -> Result<CheckVerdictBody, Error> {
     })
 }
 
-fn show(ctx: &Ctx, body: &CheckVerdictBody, line: &CheckLine) -> Result<ExitCode, Error> {
-    let answer = serde_json::json!({
+fn show(
+    ctx: &Ctx,
+    body: &CheckVerdictBody,
+    line: &CheckLine,
+    promise: Option<PromiseWord>,
+) -> Result<ExitCode, Error> {
+    let mut answer = serde_json::json!({
         "verdict": body.verdict, "blocked": body.blocked, "findings": body.findings,
         "line": line.line, "refusals": line.refusals, "limit": line.limit,
     });
+    if let Some(word) = promise {
+        answer["promise"] = serde_json::json!(word);
+    }
     ctx.show(&answer, || {
         let mut lines = vec![match body.verdict {
             Some(word) => word.to_string(),
             None => format!("blocked: {}", body.blocked.as_deref().unwrap_or_default()),
         }];
+        if let Some(word) = promise {
+            lines.push(format!("kind={word}"));
+        }
         for finding in &body.findings {
             lines.push(format!("{}: {}", finding.row, finding.text));
         }
