@@ -313,7 +313,9 @@ fn checkouts(dir: &Path) -> Result<BTreeSet<PathBuf>, Error> {
             return Err(Error::Input("linked worktree".into()));
         }
         for child in kept(&path)?.checkouts {
-            if !below_records(dir, &child) {
+            // Each remove_clone spares only its own .cm. An ignored directory
+            // elsewhere in this parent would take the child's records with it.
+            if !below_records(&path, &child) {
                 return Err(Error::Input("nested checkout outside .cm".into()));
             }
             todo.push(child);

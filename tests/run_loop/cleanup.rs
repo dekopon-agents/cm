@@ -621,6 +621,38 @@ fn finished_pair(rig: &Rig, service: &mut Api) -> [PathBuf; 2] {
 }
 
 #[test]
+fn nested_run_records_survive_cleanup_of_an_ignored_parent() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let inner = demo.join("target/inner");
+        clone_at(&rig, &inner);
+        create(&inner.join(".cm"));
+        fs::write(inner.join(".cm/result.json"), "unsent").unwrap();
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let demo = tree.join(".cm/scratch/demo");
+            let inner = demo.join("target/inner");
+            assert!(!demo.join("cache").exists(), "{stderr}");
+            assert!(!inner.join("cache").exists(), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(inner.join(".cm/result.json")).unwrap(),
+                "unsent"
+            );
+            for checkout in [tree, &demo, &inner] {
+                assert!(checkout.join(".git").is_dir(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
 fn outer_ignore_rules_cannot_clean_inside_a_tracked_nested_checkout() {
     let rig = scene();
     commit(

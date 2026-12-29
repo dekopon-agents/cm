@@ -1393,7 +1393,8 @@ work you want to recover in tracked or unignored files.
 Once the card finishes, the loop removes the clone and those checkouts together,
 leaving cm's records in `.cm/`. It keeps them all and logs why if any has pending changes,
 untracked files, saved submodule repositories or commits it cannot verify on its origin.
-A nested checkout outside `.cm/` or a linked worktree also keeps the clone.
+A nested checkout outside its immediate parent checkout's `.cm/` or a linked worktree
+also keeps the clone. This protects a nested run's records even under an ignored `target/`.
 The loop checks origin's current branches, tags and pull request heads, so a squash
 merge can leave proof of publication even after the branch is deleted. Remote-tracking
 refs alone prove nothing. For direct pushes, cm records the commits it rebased and
