@@ -629,7 +629,9 @@ fn a_green_run_without_a_tag_keeps_counting_until_the_next_merge() {
         .after()
         .runs(&[publish_run(802, &head, Some("success"))]);
     let api = serve(&rig, vec![]);
-    has_line(&passes(&rig, &api, 3), "1 of 1 card merges since v0.122.0");
+    let log = passes(&rig, &api, 3);
+    has_line(&log, "publish run 802 found nothing to release");
+    has_line(&log, "1 of 1 card merges since v0.122.0");
     forge.runs(&[]);
     passes(&rig, &api, 2);
     assert_eq!(writes(&rig), [publish_dispatch(&head)]);
@@ -646,7 +648,13 @@ fn a_green_run_without_a_tag_keeps_counting_until_the_next_merge() {
     forge.history("", &sha(9), line(&merges(100, &SIX[..2]), &sha(10)), None);
     forge.ci(&next, &[]);
     tagged(&forge.after(), &next, "success");
+    forge
+        .after()
+        .runs(&[publish_run(803, &next, Some("success"))]);
     passes(&rig, &api, 3);
+    // An older listing must not attribute the new tag to the empty run.
+    forge.runs(&[publish_run(802, &head, Some("success"))]);
+    passes(&rig, &api, 1);
     assert_eq!(
         writes(&rig),
         [publish_dispatch(&head), publish_dispatch(&next)]
@@ -657,6 +665,33 @@ fn a_green_run_without_a_tag_keeps_counting_until_the_next_merge() {
             "{REPO}: released v0.123.0 and chart-1.4.1 from {next}"
         )]
     );
+}
+
+#[test]
+fn an_older_listing_cannot_repeat_the_latest_empty_publish_after_restart() {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    let older = publish_run(801, &head, Some("success"));
+    forge.after().runs(std::slice::from_ref(&older));
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 2);
+
+    let next = sha(102);
+    forge.history("", &sha(9), line(&merges(100, &SIX[..2]), &sha(10)), None);
+    forge.ci(&next, &[]);
+    forge
+        .after()
+        .runs(&[publish_run(802, &next, Some("success"))]);
+    passes(&rig, &api, 2);
+
+    forge.runs(&[older]);
+    let log = passes(&rig, &api, 2);
+    assert_eq!(
+        writes(&rig),
+        [publish_dispatch(&head), publish_dispatch(&next)],
+        "{log}"
+    );
+    has_line(&log, "2 of 1 card merges since v0.122.0");
+    assert!(told(&api).is_empty());
 }
 
 #[test]
@@ -680,6 +715,46 @@ fn a_red_publish_with_tags_waits_for_the_listed_jobs_then_releases() {
         )]
     );
     assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+}
+
+#[test]
+fn late_tags_resume_a_failed_publish_and_wait_for_its_jobs_after_restart() {
+    for conclusion in ["failure", "success"] {
+        let (rig, forge, head) = counted(1, &SIX[..1]);
+        let after = forge.after();
+        after.runs(&[publish_run(802, &head, Some(conclusion))]);
+        if conclusion == "success" {
+            // Only the core tag is visible.
+            after.tags("v", &[("v0.123.0", &sha(30))]);
+            after.history(
+                "",
+                &head,
+                line(&[(head.clone(), "card/demo/a")], &sha(10)),
+                None,
+            );
+        }
+        let api = serve(&rig, vec![]);
+        passes(&rig, &api, 3);
+        assert_eq!(told(&api).len(), 1);
+        assert!(told(&api)[0].contains("failed"));
+
+        tagged(&forge, &head, conclusion);
+        forge.tags("chart-", &[("chart-1.4.2", &sha(30))]);
+        passes(&rig, &api, 1);
+        assert_eq!(told(&api).len(), 1);
+        forge.tags("chart-", &[("chart-1.4.1", &sha(30))]);
+        forge.jobs(900, &[("attest", None), ("publish-image", Some("success"))]);
+        has_line(&passes(&rig, &api, 1), "waiting for attest");
+        tagged(&forge, &head, conclusion);
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "0 of 1 card merges since v0.123.0");
+        let row = kept(&rig);
+        let latest = row["ended"].as_array().unwrap().last().unwrap();
+        assert_eq!(latest["tags"], json!(["v0.123.0", "chart-1.4.1"]));
+        assert!(stuck::told_stuck(&rig).is_empty());
+        assert_eq!(told(&api).len(), 2);
+        assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+    }
 }
 
 #[test]
@@ -719,8 +794,7 @@ fn the_first_release_counts_to_the_root_and_starts_at_0_1_0_even_for_patch() {
     );
 }
 
-#[test]
-fn a_manual_first_tag_during_the_count_precedes_dispatch() {
+fn first_release_during_count(change: impl FnOnce(&Forge, &str)) -> String {
     let (rig, forge, head) = counted(1, &SIX[..1]);
     forge.tags("v", &[]);
     forge.tags("chart-", &[]);
@@ -731,13 +805,42 @@ fn a_manual_first_tag_during_the_count_precedes_dispatch() {
     let api = serve(&rig, vec![]);
     let runner = rig.run(&api, "60");
     history.entered();
-    forge.tags("v", &[("v0.1.0", &head)]);
-    forge.tags("chart-", &[("chart-0.1.0", &head)]);
+    change(&forge, &head);
     history.release();
     calls(&api, LOOP, 1);
     let log = text(&runner.stop()).1;
-    has_line(&log, "0 of 1 card merges since v0.1.0");
     assert!(writes(&rig).is_empty(), "{log}");
+    log
+}
+
+#[test]
+fn a_manual_first_tag_during_the_count_precedes_dispatch() {
+    let log = first_release_during_count(|forge, head| {
+        forge.tags("v", &[("v0.1.0", head)]);
+        forge.tags("chart-", &[("chart-0.1.0", head)]);
+    });
+    has_line(&log, "0 of 1 card merges since v0.1.0");
+}
+
+#[test]
+fn a_first_publish_started_during_the_count_is_followed() {
+    let log = first_release_during_count(|forge, head| {
+        forge.runs(&[run(801, &format!("Release 0.1.0 publish {head}"), None, 1)]);
+    });
+    has_line(&log, "waiting for the publish run 801");
+}
+
+#[test]
+fn an_empty_first_publish_during_the_count_is_not_sent_again() {
+    let log = first_release_during_count(|forge, head| {
+        forge.runs(&[run(
+            801,
+            &format!("Release 0.1.0 publish {head}"),
+            Some("success"),
+            1,
+        )]);
+    });
+    has_line(&log, "1 of 1 card merges");
 }
 
 #[test]

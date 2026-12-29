@@ -978,7 +978,7 @@ impl Step {
 }
 
 enum Progress {
-    Empty,
+    Untagged(Option<Failure>),
     Step(Step),
     Done(Outcome),
 }
@@ -1608,8 +1608,8 @@ struct Kept {
     pending: Option<Pending>,
     #[serde(default)]
     flight: Option<Flight>,
-    /// A successful publish with no tag. Count from the last tag until the source moves.
-    empty: Option<String>,
+    /// A completed publish whose tags may still appear on a later read.
+    untagged: Option<Untagged>,
     /// The release stopped for the owner, while no newer one is tagged.
     #[serde(default)]
     held: Option<Held>,
@@ -1618,6 +1618,13 @@ struct Kept {
     /// The commits since the newest release whose files a row with `paths` has read.
     #[serde(default)]
     touched: Option<Touched>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Untagged {
+    run: u64,
+    source: String,
+    chart: Option<Version>,
 }
 
 /// What the loop asked for and saw of one attempt that the forge's reads may not carry, kept
@@ -1706,11 +1713,58 @@ impl Store<'_> {
             .map_err(|e| Problem::State(Box::new(e)))
     }
 
-    fn ended(&self, version: Version, source: &str) -> bool {
-        self.kept
-            .ended
-            .iter()
-            .any(|e| e.version == version && e.source == source)
+    fn follow(&self, attempt: &Attempt, tagged: bool) -> bool {
+        // A stale listing must not replace the source we are waiting to move past.
+        if let Some(last) = &self.kept.untagged
+            && attempt.run.id <= last.run
+        {
+            return attempt.run.id == last.run && tagged;
+        }
+        // A later source can have released the same version an empty run tried.
+        !self.kept.ended.iter().any(|e| {
+            e.version == attempt.version
+                && (e.source == attempt.source || e.ending == Ending::Released)
+        })
+    }
+
+    /// Keep counting, but remember which publish can still acquire its tags.
+    fn untagged(
+        &mut self,
+        s: &Release,
+        attempt: &Attempt,
+        failure: Option<Failure>,
+    ) -> Result<(), Problem> {
+        let run = attempt.run.id;
+        let source = attempt.source;
+        if self
+            .kept
+            .untagged
+            .as_ref()
+            .is_some_and(|last| last.run == run)
+        {
+            // The core tag is now visible but the chart is still missing.
+            if self
+                .failed()
+                .is_some_and(|e| attempt.of(e.version, &e.source))
+            {
+                return Ok(());
+            }
+        } else {
+            self.kept.untagged = Some(Untagged {
+                run,
+                source: source.to_owned(),
+                chart: self.kept.flight.as_ref().and_then(|f| f.chart),
+            });
+        }
+        if let Some(why) = failure {
+            return self.end(s, attempt.version, source, &Outcome::Failed(why));
+        }
+        tracing::info!(
+            "cm run: release: {}: publish run {run} found nothing to release from {source}",
+            s.repository
+        );
+        self.kept.flight = None;
+        self.save()
     }
 
     fn flight(&self, version: Version, source: &str) -> Option<&Flight> {
@@ -2268,21 +2322,16 @@ impl Releaser {
                     .max_by_key(|n| n.run.id),
             };
             if let Some(attempt) = attempt
-                && !store.ended(attempt.version, attempt.source)
-                && (store.kept.empty.as_deref() != Some(attempt.source)
-                    || core.contains_key(&attempt.version))
+                && store.follow(attempt, core.contains_key(&attempt.version))
             {
                 *version = Some(attempt.version);
                 match progress(s, gh, store, attempt, &core, &chart)? {
                     Progress::Step(step) => return Ok(step),
                     Progress::Done(outcome) => {
+                        store.kept.untagged = None;
                         store.end(s, attempt.version, attempt.source, &outcome)?;
                     }
-                    Progress::Empty => {
-                        store.kept.flight = None;
-                        store.kept.empty = Some(attempt.source.to_owned());
-                        store.save()?;
-                    }
+                    Progress::Untagged(failure) => store.untagged(s, attempt, failure)?,
                 }
             }
             *version = None;
@@ -2327,18 +2376,17 @@ impl Releaser {
                 .ended
                 .iter()
                 .rev()
-                .find(|e| e.ending == Ending::Failed && Some(&e.source) == source)
+                .find(|e| Some(&e.source) == source)
+                && failed.ending == Ending::Failed
             {
                 return Ok(Step::Blocked {
                     version: failed.version,
                     source: failed.source.clone(),
                 });
             }
+            let untagged = store.kept.untagged.as_ref().map(|last| &last.source);
             let source = match source {
-                Some(source)
-                    if cards >= s.every.get() as usize
-                        && store.kept.empty.as_ref() != Some(source) =>
-                {
+                Some(source) if cards >= s.every.get() as usize && untagged != Some(source) => {
                     source.clone()
                 }
                 _ => {
@@ -2385,10 +2433,17 @@ impl Releaser {
                 }
             };
             // Counting to the root and checking CI can take long enough for a
-            // maintainer to tag the first release. Count from that tag if so.
+            // maintainer to start or tag the first release. Follow it if so.
             if newest.is_none() {
                 let current = gh.initial(&s.workflow, &s.tag_prefix, s.generated)?;
-                if !current.core.is_empty() || current.runs.is_none() {
+                let started = current.runs.as_ref().is_none_or(|runs| {
+                    runs.iter()
+                        .filter_map(|run| Attempt::read(run, &s.tag_prefix))
+                        .any(|n| {
+                            n.version == FIRST && attempt.is_none_or(|old| n.run.id > old.run.id)
+                        })
+                });
+                if !current.core.is_empty() || started {
                     evidence = Evidence::AtTurn(Ok(current));
                     continue;
                 }
@@ -2463,7 +2518,7 @@ fn progress(
     core: &BTreeMap<Version, Tag>,
     chart: &BTreeMap<Version, Tag>,
 ) -> Result<Progress, Problem> {
-    let failed = |failure| Ok(Progress::Done(Outcome::Failed(failure)));
+    let failed = |failure| Ok(Progress::Untagged(Some(failure)));
     let version = attempt.version;
     let run = attempt.run.id;
     let Some(conclusion) = attempt.run.ended() else {
@@ -2471,7 +2526,7 @@ fn progress(
     };
     let Some(tag) = core.get(&version) else {
         return if conclusion == "success" {
-            Ok(Progress::Empty)
+            Ok(Progress::Untagged(None))
         } else {
             failed(Failure::Refused {
                 run,
@@ -2481,9 +2536,11 @@ fn progress(
     };
     let tags = if let Some(prefix) = &s.chart_tag_prefix {
         // For a manual publish, the chart at the same commit is the evidence.
+        let last = store.kept.untagged.as_ref().filter(|last| last.run == run);
         let asked = store
             .flight(version, attempt.source)
             .and_then(|f| f.chart)
+            .or_else(|| last.and_then(|last| last.chart))
             .or_else(|| chart.keys().next_back().copied());
         let Some(other) = asked.and_then(|v| chart.get(&v)) else {
             return failed(Failure::MissingChart(format!(

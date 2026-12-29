@@ -1724,7 +1724,8 @@ fallback and why, or the settings' `bump`.
 A failed listed job is re-run, at most twice. Any other job that did
 not pass is named in the notice. A failed run without a tag, a missing or
 mismatched chart tag, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
-a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
+a listed job still failing ends the release as failed. If the missing tags appear later, the loop
+checks their jobs and can still mark that release ready. A new dispatch waits until `main` moves
 past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
 
 Each release makes at most one write per pass and logs a `cm run: release:` line saying
