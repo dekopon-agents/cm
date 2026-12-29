@@ -6,7 +6,7 @@ pub(crate) use outbox::{Counter, current, push, retry};
 pub(crate) mod capture;
 
 mod card_work;
-pub(crate) use card_work::show as card_work;
+pub(crate) use card_work::{pull_size, show as card_work};
 
 use std::collections::BTreeMap;
 use std::fs;
