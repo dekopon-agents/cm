@@ -35,6 +35,7 @@ regress = { version = "=0.12.0", default-features = false, features = ["std"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 # dekopon-model-auth takes this version's client, which cm builds. Everything else uses 0.13.
 reqwest-012 = { package = "reqwest", version = "=0.12.28", default-features = false, features = ["http2", "rustls-tls-webpki-roots"] }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 rustix = { version = "=1.1.6", features = ["fs"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
