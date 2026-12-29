@@ -597,6 +597,20 @@ pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Fa
     }
 }
 
+/// Only a completed comparison can show that `head` lacks `commit`.
+/// A 404 can also mean the head itself could not be read.
+pub(super) fn holds(dir: &Path, repo: &str, head: &str, commit: &Oid) -> Result<bool, Failed> {
+    let compare = format!("repos/{repo}/compare/{commit}...{head}");
+    let status = call(dir, Class::Local, &["api", &compare, "--jq", ".status"])?;
+    match status.trim() {
+        "identical" | "ahead" => Ok(true),
+        "behind" | "diverged" => Ok(false),
+        other => Err(Failed::Other(format!(
+            "{compare} returned unexpected status {other:?}"
+        ))),
+    }
+}
+
 /// A pull request as the commit it merged as lists it.
 #[derive(Deserialize, Serialize)]
 struct Landing {
@@ -861,18 +875,8 @@ impl Forge<'_> {
         Ok(None)
     }
 
-    /// Only a completed comparison can show that a branch lacks a commit.
-    /// A 404 can also mean the branch itself could not be read.
     pub fn holds(&self, branch: &str, commit: &Oid) -> Result<bool, Failed> {
-        let compare = format!("repos/{}/compare/{commit}...{branch}", self.repo);
-        let status = self.gh(Class::Local, &["api", &compare, "--jq", ".status"])?;
-        match status.trim() {
-            "identical" | "ahead" => Ok(true),
-            "behind" | "diverged" => Ok(false),
-            other => Err(Failed::Other(format!(
-                "{compare} returned unexpected status {other:?}"
-            ))),
-        }
+        holds(self.dir, &self.repo, branch, commit)
     }
 
     /// Closes the pull request with `comment`.

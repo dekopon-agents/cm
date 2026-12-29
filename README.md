@@ -1732,9 +1732,10 @@ The deploy repository's workflow makes every write there. It takes `action` (`op
 or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and, for
 [config](#config-a-release-needs), `config` or `revert`. It names
 its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
-head, waits for the pull request and its `render_check` on its head, dispatches `update` first
-if `main` moved, then `merge` at the head. A run of the same dispatch already made, or any run
-queued or running for the branch, is followed instead of dispatching. A failed render check (a
+head. If `main` moved since `open` or `update`, the loop dispatches `update` only if the pull
+request's head lacks the latest commit on `main`. It waits for `render_check` to pass on the pull
+request's head, then dispatches `merge` at that head. A run of the same dispatch already made, or
+any run queued or running for the branch, is followed instead of dispatching. A failed render check (a
 release that needs a config change no card named) stops the deploy there. When a person merges the
 pull request first, at any head, the loop goes on to the live check of that merge.
 
