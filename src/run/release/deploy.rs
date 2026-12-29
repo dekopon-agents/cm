@@ -593,8 +593,7 @@ impl Flight {
     /// Its pull request's merge commit and when it merged, at whatever head; none when it did
     /// not. An older pull request of the same branch is another deploy's.
     fn merged(&self, pulls: &[Pull]) -> Option<(String, String)> {
-        let pull = pulls.iter().find(|p| Some(p.number) == self.pull)?;
-        Some((pull.merge_commit_sha.clone()?, pull.merged_at.clone()?))
+        pulls.iter().find(|p| Some(p.number) == self.pull)?.merged()
     }
 
     /// A branch can be reused. Only consider its newest pull, and require the release's
@@ -1575,6 +1574,12 @@ struct Pull {
     head: Head,
 }
 
+impl Pull {
+    fn merged(&self) -> Option<(String, String)> {
+        Some((self.merge_commit_sha.clone()?, self.merged_at.clone()?))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Head {
     sha: String,
@@ -2404,19 +2409,23 @@ impl Deployer {
                             };
                         }
                         Action::Merge => {
-                            // The pull request merged at the head the merge was made with.
                             let pulls = gh.pulls(&flight.branch)?;
-                            let merged =
-                                pulls.iter().filter(|p| p.head.sha == head).find_map(|p| {
-                                    Some((p.merge_commit_sha.clone()?, p.merged_at.as_deref()?))
-                                });
+                            // The workflow can rebuild the branch before merging. Only a loop
+                            // following a merge before seeing its pull has just the run's head.
+                            let merged = match flight.pull {
+                                Some(_) => flight.merged(&pulls),
+                                None => pulls
+                                    .iter()
+                                    .filter(|p| p.head.sha == head)
+                                    .find_map(Pull::merged),
+                            };
                             let Some((merge, merged_at)) = merged else {
                                 let failure = Failure::Unmerged {
                                     branch: flight.branch.clone(),
                                 };
                                 return store.fail(release, &tag, failure).map(Some);
                             };
-                            let since = merged_since(&s.repository, merged_at);
+                            let since = merged_since(&s.repository, &merged_at);
                             // This look counts with the live check's own, below.
                             flight.live(merge, since, self.watch.since_merge(since));
                         }
@@ -2507,8 +2516,6 @@ impl Deployer {
                             .then(|| r.conclusion.as_deref().unwrap_or("no conclusion"))
                     }) {
                         Some("success") => {
-                            // The workflow merges at `head` alone, so files read at a later one
-                            // merge nothing.
                             let files = match flight.carried {
                                 Carried::Config(_) => {
                                     gh.outside(pull.number, &s.file, &s.config_free)?
