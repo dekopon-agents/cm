@@ -64,7 +64,7 @@ const ARTIFACT: &str = "release-preview";
 const FLOOR: &str = "semver-floor";
 /// A failed listed job is re-run at most this many times: a third attempt that fails ends it.
 const RERUNS: u32 = 2;
-/// The newest dispatches of the workflow, where any release in flight is.
+/// The newest runs of the workflow, where any release in flight is.
 const RUNS: &str = "50";
 /// A write with no clear answer that the forge still does not show after this long ends its
 /// attempt as failed.
@@ -346,8 +346,8 @@ struct Tag {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Runs {
-    workflow_runs: Vec<Run>,
+struct Runs<T = Run> {
+    workflow_runs: Vec<T>,
 }
 
 /// An Actions run as the forge lists it.
@@ -2183,7 +2183,7 @@ impl Release {
     fn uses(&self, repo: &str, rows: &[Release]) -> bool {
         self.repository.eq_ignore_ascii_case(repo)
             || self.deploy.as_ref().is_some_and(|deploy| {
-                // A deploy can write its target and read its client's tags.
+                // A deploy can write its target and dispatch its client's document workflow.
                 deploy.enabled
                     && (deploy.repository.eq_ignore_ascii_case(repo)
                         || self

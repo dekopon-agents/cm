@@ -23,8 +23,9 @@
 //!
 //! With a `client` table, a deploy opens nothing until the newest ready release of the row it
 //! names can read every answer in the API document this release serves. A rollback waits for no
-//! client. With `line` and `branch` in it, the loop then raises the oldest client the app accepts,
-//! in a deploy of its own that changes that one pin line ([`raise`]).
+//! client. On a mismatch, the optional client workflow fetches the document. With `line` and
+//! `branch`, the loop then raises the oldest client the app accepts in a deploy of its own that
+//! changes that one pin line ([`raise`]).
 //!
 //! When the first lookup after an open finds only an earlier merge, cm checks its pins and
 //! those on main and runs the live check, but never rolls that merge back.
@@ -44,8 +45,8 @@
 //!
 //! Each pass makes at most one write, a dispatch, a refresh, a terminate or the turn, and reads
 //! the rest back. `deploy.json` in the state directory keeps the deploy in flight, each write
-//! recorded before it is made, where each condition stands, and the deploys that ended, with any
-//! line the webhook has not taken yet.
+//! for that deploy recorded before it is made, where each condition stands, and the deploys that
+//! ended, with any line the webhook has not taken yet. Only GitHub tracks the document runs.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
@@ -176,6 +177,8 @@ struct Client {
     document: String,
     /// The API document this release serves, a path in its own repository.
     serves: String,
+    /// Fetches the newest document in the client's repository on a confirmed mismatch.
+    workflow: Option<String>,
     /// The pin line that names the oldest client the app accepts, a template filled with
     /// `{client}`, and the branch of the deploy that raises it: both or neither.
     line: Option<String>,
@@ -1644,7 +1647,46 @@ struct CheckRun {
     conclusion: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct DocumentRun {
+    status: String,
+    created_at: String,
+}
+
+impl DocumentRun {
+    fn blocks_dispatch(&self, now: i64) -> Result<bool, Failed> {
+        let created = OffsetDateTime::parse(&self.created_at, &Rfc3339)
+            .map_err(|e| Failed::Other(format!("invalid created_at {:?}: {e}", self.created_at)))?;
+        Ok(self.status != "completed" || now - created.unix_timestamp() <= 10 * 60)
+    }
+}
+
 impl Gh<'_> {
+    /// Count every trigger, including a run after CI. GitHub keeps the clock across restarts.
+    async fn fetch_document(
+        &self,
+        workflow: &str,
+        interrupt: &mut Interrupt,
+    ) -> Result<(), Failed> {
+        let name = utf8_percent_encode(workflow, PART);
+        let path = format!(
+            "repos/{}/actions/workflows/{name}/runs?per_page={}",
+            self.repo,
+            super::RUNS
+        );
+        let runs: Runs<DocumentRun> = self.api(&path)?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for run in runs.workflow_runs {
+            if run.blocks_dispatch(now)? {
+                return Ok(());
+            }
+        }
+        if !interrupt.halted().await {
+            self.dispatch(workflow, &[])?;
+        }
+        Ok(())
+    }
+
     /// The body of the GitHub release of `tag`.
     fn published(&self, tag: &str) -> Result<String, Unread> {
         let release: Published = self.api(&self.release_path(tag))?;
@@ -2381,7 +2423,7 @@ impl Deployer {
                     }));
                 }
             }
-            if let Some(why) = self.held(s, &source, store, core, newest.client)? {
+            if let Some(why) = self.held(s, &source, store, core, newest.client).await? {
                 return Ok(Some(Step::Held {
                     tag: core.clone(),
                     hold: Hold::Client(why),
@@ -2656,7 +2698,7 @@ impl Deployer {
     /// Why the release `core` waits for its client, kept with its status; none when it does not:
     /// `client`, the newest ready release of the row the settings name, reads every answer in
     /// the document `core` serves, or they name none.
-    fn held(
+    async fn held(
         &mut self,
         s: &Settings,
         source: &Gh<'_>,
@@ -2668,10 +2710,23 @@ impl Deployer {
             store.kept.client = None;
             return Ok(None);
         };
-        let read = match client {
-            Some(client) => self.reads(settings, source, core, &client),
+        let mut read = match &client {
+            Some(client) => self.reads(settings, source, core, client),
             None => Read::Unread(format!("{} has no ready release yet", settings.row)),
         };
+        if let (Read::Unmet(why), Some(workflow), Some(client)) =
+            (&mut read, &settings.workflow, client)
+        {
+            let gh = Gh {
+                dir: source.dir,
+                repo: client.repository,
+            };
+            if let Err(failed) = gh.fetch_document(workflow, store.interrupt).await {
+                why.push_str(&format!(
+                    "; fetching the document with {workflow}: {failed}"
+                ));
+            }
+        }
         let name = format!("a client that reads {core}");
         let stands = Some(Condition::new(store.kept.client.as_ref(), name, &read));
         if store.kept.client != stands {
@@ -3635,6 +3690,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_document_run_blocks_dispatch_through_ten_minutes() {
+        let run = DocumentRun {
+            status: "completed".into(),
+            created_at: "1970-01-01T00:01:00Z".into(),
+        };
+        assert!(matches!(run.blocks_dispatch(660), Ok(true)));
+        assert!(matches!(run.blocks_dispatch(661), Ok(false)));
+    }
 
     #[test]
     fn schema_cards_escape_tag_paths_without_colliding_with_flat_tags() {
