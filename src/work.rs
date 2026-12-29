@@ -2120,13 +2120,14 @@ fn push_to_main(
     args: &SubmitArgs,
     bounds: Bounds<'_>,
 ) -> Result<Oid, Pushing> {
+    let mut before = Vec::new();
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
-        let head = file.head(dir)?;
-        if crate::git::ancestor(dir, &head, &tip)? {
+        let previous = file.head(dir)?;
+        if crate::git::ancestor(dir, &previous, &tip)? {
             return Err(Error::Input(format!(
-                "main already holds {head}; if it is the card's work, this finishes the submit:\n{}",
-                finishing(dir, file, &head, args)
+                "main already holds {previous}; if it is the card's work, this finishes the submit:\n{}",
+                finishing(dir, file, &previous, args)
             )).into());
         }
         let grant = direct_grant(dir, &direct_target(file)?.repository, &tip)?;
@@ -2148,6 +2149,9 @@ fn push_to_main(
             ))
         })?;
         let head = file.head(dir)?;
+        if previous != head {
+            before.push(previous);
+        }
         if head == tip {
             return Err(Error::Input(format!(
                 "nothing of the card's is left to push: main already holds every change. If main's {tip} holds the card's work, this finishes the submit:\n{}",
@@ -2170,7 +2174,12 @@ fn push_to_main(
         worktree::unleaked(dir, &tip, &head)?;
         bounds.uncancelled()?;
         match crate::git::push_main(dir, &head) {
-            Ok(crate::git::Pushed::Landed) => return Ok(head),
+            Ok(crate::git::Pushed::Landed) => {
+                if !before.is_empty() {
+                    worktree::record_rebases(dir, before, tip, &head);
+                }
+                return Ok(head);
+            }
             Ok(crate::git::Pushed::Moved) => {}
             Err(error) => {
                 let said = Error::Input(format!(

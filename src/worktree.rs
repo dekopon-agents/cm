@@ -492,13 +492,81 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
-pub(crate) fn disposable(dir: &Path) -> Result<(), Error> {
+const REBASED: &str = ".cm/rebased.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rebased {
+    before: Vec<Oid>,
+    onto: Oid,
+    pushed: Oid,
+}
+
+pub(crate) fn record_rebases(dir: &Path, before: Vec<Oid>, onto: Oid, pushed: &Oid) {
+    let record = Rebased {
+        before,
+        onto,
+        pushed: pushed.clone(),
+    };
+    if let Err(error) = crate::setup::write(&dir.join(REBASED), &record) {
+        tracing::warn!("cm: cannot record rebases for cleanup: {error}");
+    }
+}
+
+/// Excluding a tip from rev-list excludes its whole ancestry. Account for every
+/// commit outside main, in order, including attempts superseded by a push retry.
+pub(crate) fn rebased(dir: &Path, main: &Oid) -> Result<Vec<Oid>, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Only a regular file in this checkout can vouch for a rebase. Opening
+    // a pipe must not block the loop before we can check its type.
+    let path = dir.join(REBASED);
+    let io = |e| Error::io(&path, e);
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(io(e)),
+    };
+    if !file.metadata().map_err(io)?.is_file() {
+        return Ok(Vec::new());
+    }
+    let record: Rebased = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
+    if !crate::git::ancestor(dir, &record.pushed, main)? {
+        return Ok(Vec::new());
+    }
+    let patches = |base: &Oid, head: &Oid| {
+        git(dir, &["rev-list", "--parents", &format!("{base}..{head}")])?
+            .lines()
+            .map(|line| {
+                let (commit, parent) = line
+                    .split_once(' ')
+                    .ok_or_else(|| Error::Input(format!("no parent for {line}")))?;
+                let parent = Oid::parse(parent).map_err(Error::Input)?;
+                let commit = Oid::parse(commit).map_err(Error::Input)?;
+                patch_id(dir, &parent, &commit, false)
+            })
+            .collect::<Result<Vec<_>, Error>>()
+    };
+    let published = patches(&record.onto, &record.pushed)?;
+    for old in &record.before {
+        if patches(main, old)? != published {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(record.before)
+}
+
+pub(crate) fn disposable(dir: &Path, direct: bool) -> Result<crate::git::Publication, Error> {
     check_changes(dir)?;
     check_operations(dir, OperationCheck::Submit)?;
-    if let Some(commit) = crate::git::unpublished(dir)? {
-        return Err(Error::Input(format!("commit {commit} is not on origin")));
-    }
-    Ok(())
+    crate::git::publication(dir, direct)
 }
 
 /// A clean status alone can miss hidden edits or an unreadable directory.

@@ -160,6 +160,11 @@ impl Sweep<'_> {
                 // Stop at the first checkout, including a linked worktree.
                 if metadata(&child.join(".git"))?.is_some() {
                     self.visit(&child, card, Owner::Session).await;
+                } else if self.step == Step::Scratch
+                    && regular(&child.join("CACHEDIR.TAG"))?
+                    && kept(&child)?.disposable_cache()
+                {
+                    fs::remove_dir_all(&child).map_err(|e| Error::io(&child, e))?;
                 } else {
                     todo.push(child);
                 }
@@ -212,12 +217,27 @@ impl Sweep<'_> {
             return Ok(());
         }
         if self.step == Step::Scratch {
-            git::top(dir)?;
-            let kept = kept(dir)?;
-            if self.interrupt.wait(Duration::ZERO).await || !owned()? {
-                return Ok(());
+            let mut todo = vec![dir.to_owned()];
+            let mut tracked = BTreeSet::new();
+            while let Some(path) = todo.pop() {
+                git::top(&path)?;
+                let kept = kept(&path)?;
+                if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+                    return Ok(());
+                }
+                git::clean_ignored(&path, &kept.checkouts, &kept.records, &kept.rules, &tracked)?;
+                // Keep paths from every enclosing index, even across a checkout
+                // that tracks none of them itself.
+                let first = todo.len();
+                for child in kept.checkouts {
+                    if below_records(dir, &child)
+                        && metadata(&child.join(".git"))?.is_some_and(|m| m.is_dir() || m.is_file())
+                    {
+                        todo.push(child);
+                    }
+                }
+                tracked.extend(git::files_below(&path, "--cached", &todo[first..])?);
             }
-            git::clean_ignored(dir, &kept.checkouts, &kept.rules)?;
             let stages = &mut self.progress.stages;
             stages.insert(dir.to_owned(), Stage::WaitingForCard);
             return Ok(());
@@ -245,21 +265,81 @@ impl Sweep<'_> {
         // Report each retained clone once, even if origin cannot be reached.
         let stages = &mut self.progress.stages;
         stages.insert(dir.to_owned(), Stage::Finished);
-        git::top(dir)?;
-        worktree::disposable(dir)?;
-        // Recheck after the network round trip, still holding the launch log.
+        let direct = matches!(owner, Owner::Worker { .. }) && ClaimFile::read(dir)?.direct;
+        let paths = checkouts(dir)?;
+        let mut locks = Vec::new();
+        for path in &paths {
+            if path != dir {
+                locks.push((path, worktree::lock_pending(path)?));
+            }
+        }
+        let mut proofs = Vec::new();
+        for path in &paths {
+            if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+                return Ok(());
+            }
+            git::top(path)?;
+            proofs.push(worktree::disposable(path, direct && path == dir)?);
+        }
+        // No checkout goes until all are still the ones we checked and all are clean.
         if self.interrupt.wait(Duration::ZERO).await || !owned()? {
             return Ok(());
         }
-        if !kept(dir)?.checkouts.is_empty() || metadata(&dir.join(".git/worktrees"))?.is_some() {
-            return Err(Error::Input("nested checkout or linked worktree".into()));
+        if checkouts(dir)? != paths {
+            return Err(Error::Input("nested checkouts changed".into()));
         }
-        worktree::check_changes(dir)?;
+        for (path, lock) in &locks {
+            let current = path.symlink_metadata().map_err(|e| Error::io(path, e))?;
+            worktree::check_locked(path, lock, current)?;
+        }
+        for (path, proof) in paths.iter().zip(proofs) {
+            worktree::check_changes(path)?;
+            proof.check(path)?;
+        }
         if owned()? && !self.interrupt.wait(Duration::ZERO).await {
-            remove_clone(dir)?;
+            for path in paths.iter().rev() {
+                remove_clone(path)?;
+            }
         }
         Ok(())
     }
+}
+
+fn below_records(dir: &Path, path: &Path) -> bool {
+    let records = dir.join(".cm");
+    path != records && path.starts_with(records)
+}
+
+fn checkouts(dir: &Path) -> Result<BTreeSet<PathBuf>, Error> {
+    let mut paths = BTreeSet::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(path) = todo.pop() {
+        if !is_dir(&path.join(".git"))? || metadata(&path.join(".git/worktrees"))?.is_some() {
+            return Err(Error::Input("linked worktree".into()));
+        }
+        // remove_clone spares only its own .cm. A previous pass may have
+        // removed a nested checkout already, leaving just its records.
+        let mut kept = kept(&path)?;
+        let safe = path.join(".cm");
+        // Published source can also live in a .cm directory. check_changes
+        // and the origin checks cover all tracked files there.
+        kept.records.retain(|dir| !dir.starts_with(&safe));
+        if let Some(records) = git::files_below(&path, "--others", &kept.records)?.first() {
+            return Err(Error::Input(format!(
+                "removing {} would erase records in {}",
+                path.display(),
+                records.display()
+            )));
+        }
+        for child in kept.checkouts {
+            if !below_records(&path, &child) {
+                return Err(Error::Input("nested checkout outside .cm".into()));
+            }
+            todo.push(child);
+        }
+        paths.insert(path);
+    }
+    Ok(paths)
 }
 
 /// What clearing must leave, below a clone's top.
@@ -268,6 +348,13 @@ struct Kept {
     checkouts: Vec<PathBuf>,
     /// Folders that hold a `.gitignore`.
     rules: Vec<PathBuf>,
+    records: Vec<PathBuf>,
+}
+
+impl Kept {
+    fn disposable_cache(&self) -> bool {
+        self.checkouts.is_empty() && self.records.is_empty()
+    }
 }
 
 // Never descend into a nested checkout, including a worktree with a .git file.
@@ -277,6 +364,9 @@ fn kept(dir: &Path) -> Result<Kept, Error> {
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
         for child in directories(&parent)? {
+            if child.ends_with(".cm") {
+                found.records.push(child.clone());
+            }
             if metadata(&child.join(".git"))?.is_some() {
                 found.checkouts.push(child);
             } else {

@@ -321,6 +321,164 @@ fn only_owned_unlocked_launches_are_cleaned_even_after_restart() {
 }
 
 #[test]
+fn scratch_checkouts_lose_only_their_own_ignored_builds_after_exit() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "submitted");
+    let scratch = tree.join(".cm/scratch/demo");
+    clone_at(&rig, &scratch);
+    fs::write(scratch.join(".gitignore"), "target/\ncache/\n").unwrap();
+    sh(&scratch, &["commit", "-qam", "Keep notes"]);
+    fs::write(scratch.join("source"), "edited").unwrap();
+    fs::write(scratch.join("draft.md"), "untracked").unwrap();
+    create(&scratch.join("target"));
+    fs::write(scratch.join("target/build"), "ignored").unwrap();
+    let lock = fs::File::open(rig.path("logs/build/submitted.log")).unwrap();
+    lock.try_lock().unwrap();
+    let api = serve(service);
+    pass(&rig, &api, 1);
+    assert!(scratch.join("target/build").exists());
+    drop(lock);
+    let stderr = pass(&rig, &api, 2);
+    assert!(!scratch.join("target").exists(), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(scratch.join("source")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        fs::read_to_string(scratch.join("draft.md")).unwrap(),
+        "untracked"
+    );
+    assert_eq!(sh(&scratch, &["log", "-1", "--format=%s"]), "Keep notes");
+}
+
+#[test]
+fn only_published_clean_second_checkouts_go_with_the_clone() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let names = [
+        "done", "edit", "extra", "local", "offline", "during", "late",
+    ];
+    for name in names {
+        let tree = claim_clone(&rig, &mut service, "build", name);
+        let second = tree.join(".cm/second");
+        clone_at(&rig, &second);
+        match name {
+            "edit" => fs::write(second.join("source"), "edit").unwrap(),
+            "extra" => fs::write(second.join("draft"), "new").unwrap(),
+            "local" => drop(sh(&second, &["commit", "-qm", "mine", "--allow-empty"])),
+            "offline" => drop(sh(&second, &["remote", "set-url", "origin", "../missing"])),
+            _ => {}
+        }
+    }
+    let api = serve(service);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *"during/.cm/second "*" ls-remote "*) echo late > "$2/../../source" ;;
+    *"late/.cm/second "*" ls-remote "*) "$CM_TEST_REAL_GIT" -C "$2/../.." commit --allow-empty -qm late ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    for name in names {
+        let tree = rig.path("trees.noindex/build").join(name);
+        let second = tree.join(".cm/second");
+        assert!(tree.join(".cm/packet.md").exists());
+        assert!(!second.join("cache").exists(), "{name}: {stderr}");
+        if name == "done" {
+            assert!(!tree.join(".git").exists(), "{stderr}");
+            assert!(!second.exists());
+        } else {
+            assert!(tree.join(".git").is_dir(), "{name}: {stderr}");
+            assert!(second.join(".git").is_dir());
+            assert!(second.join("source").is_file());
+            let keeping = format!("keeping trees.noindex/build/{name}:");
+            assert_eq!(stderr.matches(&keeping).count(), 1, "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn only_the_direct_rebases_published_on_main_are_disposable() {
+    for extra in [false, true] {
+        let rig = scene();
+        let work = rig.path("work");
+        commit(&work, &[DIRECT_GRANT], "Allow direct work");
+        let mut service = rig.basic(vec![]);
+        let tree = claim_clone(&rig, &mut service, "build", "done");
+        let claim = tree.join(".cm/claim.json");
+        let mut file: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+        file["direct"] = json!(true);
+        fs::write(claim, file.to_string()).unwrap();
+        sh(&tree, &["checkout", "-q", "--detach"]);
+        fs::write(tree.join("source"), "direct").unwrap();
+        if extra {
+            // An unrelated reflog entry with the very same patch.
+            sh(&tree, &["commit", "-qam", "private"]);
+            sh(&tree, &["reset", "--soft", "HEAD^"]);
+        }
+        commit(&work, &[("other", "first")], "Move main");
+        sh(
+            &work,
+            &["commit", "--allow-empty", "-qm", "Move main again"],
+        );
+        tool(
+            &tree.join(".git/hooks"),
+            "pre-rebase",
+            r#"git -C "$HOME/../work" push -q origin HEAD:main"#,
+        );
+        let api = serve(service);
+        let out = rig
+            .cmd(&api)
+            .args(["submit", "--worktree"])
+            .arg(&tree)
+            .args(["--launch", "done", "--summary", "Direct edit"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            sh(&rig.path("origin.git"), &["show", "main:source"]),
+            "direct"
+        );
+        assert_eq!(
+            sh(&tree, &["rev-parse", "HEAD^"]),
+            sh(&work, &["rev-parse", "HEAD"])
+        );
+        let stderr = pass(&rig, &api, 1);
+        assert_eq!(tree.join(".git").exists(), extra, "{stderr}");
+        if extra {
+            assert!(stderr.contains("not on origin"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_rebase_record_cannot_excuse_a_private_commit() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    let claim = tree.join(".cm/claim.json");
+    let mut file: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    file["direct"] = json!(true);
+    fs::write(claim, file.to_string()).unwrap();
+    let onto = sh(&tree, &["rev-parse", "HEAD"]);
+    fs::write(tree.join("source"), "same change").unwrap();
+    sh(&tree, &["commit", "-qam", "private"]);
+    let private = sh(&tree, &["rev-parse", "HEAD"]);
+    let pushed = commit(&rig.path("work"), &[("source", "same change")], "public");
+    let record = json!({"before": [private], "onto": onto, "pushed": pushed});
+    fs::write(rig.path("elsewhere"), record.to_string()).unwrap();
+    symlink(rig.path("elsewhere"), tree.join(".cm/rebased.json")).unwrap();
+    let stderr = pass(&rig, &serve(service), 1);
+    assert!(tree.join(".git").is_dir(), "{stderr}");
+    assert!(stderr.contains("not on origin"), "{stderr}");
+}
+
+#[test]
 fn nested_checkouts_survive_both_steps_and_links_are_not_followed() {
     let rig = scene();
     let mut service = rig.basic(vec![]);
@@ -411,7 +569,12 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     create(&session.join(".cm"));
     fs::write(session.join(".cm/packet.md"), "packet").unwrap();
     fs::write(session.join("notes.md"), "notes").unwrap();
+    create(&session.join("build"));
+    fs::write(session.join("build/CACHEDIR.TAG"), "cache").unwrap();
+    create(&session.join("notes"));
+    fs::write(session.join("notes/draft"), "notes").unwrap();
     clone_at(&rig, &session.join("group/two"));
+    fs::write(session.join("group/CACHEDIR.TAG"), "cache").unwrap();
     clone_at(&rig, &session.join("dirty"));
     fs::write(session.join("dirty/source"), "edit").unwrap();
     clone_at(&rig, &session.join("outer"));
@@ -426,8 +589,11 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     let api = serve(rig.basic(vec![]));
     pass(&rig, &api, 1);
     assert!(session.join("one/cache/output").is_file());
+    assert!(session.join("build/CACHEDIR.TAG").is_file());
     drop(lock);
     pass(&rig, &api, 2);
+    assert!(!session.join("build").exists());
+    assert!(session.join("notes/draft").is_file());
     for name in ["one", "group/two", "dirty", "outer"] {
         assert!(session.join(name).join(".git").is_dir());
         assert!(!session.join(name).join("cache/output").exists());
@@ -474,6 +640,229 @@ fn finished_pair(rig: &Rig, service: &mut Api) -> [PathBuf; 2] {
     let session = rig.path("adjudicate/sessions/session/repo");
     clone_at(rig, &session);
     [claim_clone(rig, service, "build", "done"), session]
+}
+
+#[test]
+fn nested_run_records_survive_cleanup_of_an_ignored_parent() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let inner = demo.join("target/inner");
+        clone_at(&rig, &inner);
+        create(&inner.join(".cm"));
+        fs::write(inner.join(".cm/result.json"), "unsent").unwrap();
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let demo = tree.join(".cm/scratch/demo");
+            let inner = demo.join("target/inner");
+            assert!(!demo.join("cache").exists(), "{stderr}");
+            assert!(!inner.join("cache").exists(), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(inner.join(".cm/result.json")).unwrap(),
+                "unsent"
+            );
+            for checkout in [tree, &demo, &inner] {
+                assert!(checkout.join(".git").is_dir(), "{stderr}");
+            }
+        }
+    }
+}
+
+// A previous cleanup removed the checkout, leaving only cm's ignored records.
+fn leave_result(dir: &Path) {
+    let records = dir.join(".cm");
+    create(&records);
+    fs::write(records.join(".gitignore"), "*\n").unwrap();
+    fs::write(records.join("result.json"), "unsent").unwrap();
+}
+
+#[test]
+fn records_without_a_checkout_keep_the_scratch_parent_but_not_its_builds() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    let builds = Path::new("target/trees.noindex/build");
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let inner = demo.join(builds).join("inner");
+        leave_result(&inner);
+        // Opening a deeper folder for its ignore file must still spare its records.
+        let reports = inner.join(".cm/reports");
+        create(&reports);
+        fs::write(reports.join(".gitignore"), "*\n").unwrap();
+        fs::write(reports.join("pending.json"), "pending").unwrap();
+        fs::write(demo.join(builds).join("output"), "scratch").unwrap();
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let demo = tree.join(".cm/scratch/demo");
+            let records = demo.join(builds).join("inner/.cm");
+            assert_eq!(fs::read(records.join("result.json")).unwrap(), b"unsent");
+            assert_eq!(
+                fs::read(records.join("reports/pending.json")).unwrap(),
+                b"pending"
+            );
+            assert!(!demo.join(builds).join("output").exists(), "{stderr}");
+            assert!(!demo.join("cache").exists(), "{stderr}");
+            assert!(demo.join(".git").is_dir(), "{stderr}");
+            assert!(tree.join(".git").is_dir(), "{stderr}");
+        }
+        assert_eq!(
+            stderr.matches("would erase records in").count(),
+            trees.len(),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn records_without_a_checkout_inside_cm_let_the_parent_go() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        leave_result(&tree.join(".cm/scratch/removed"));
+    }
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in &trees {
+            let result = tree.join(".cm/scratch/removed/.cm/result.json");
+            assert_eq!(fs::read(result).unwrap(), b"unsent", "{stderr}");
+            assert!(!tree.join(".git").exists(), "{stderr}");
+            assert!(!tree.join("source").exists(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn records_created_during_origin_checks_keep_the_whole_group() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        clone_at(&rig, &tree.join(".cm/scratch/demo"));
+    }
+    let api = serve(service);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *"/scratch/demo "*" ls-remote "*)
+        mkdir -p "$2/target/inner/.cm"
+        echo unsent > "$2/target/inner/.cm/result.json" ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    for tree in trees {
+        let demo = tree.join(".cm/scratch/demo");
+        let result = demo.join("target/inner/.cm/result.json");
+        assert_eq!(fs::read(result).unwrap(), b"unsent\n", "{stderr}");
+        assert!(demo.join(".git").is_dir(), "{stderr}");
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
+    assert_eq!(
+        stderr.matches("would erase records in").count(),
+        2,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn inner_ignore_rules_spare_edits_tracked_by_ancestor_checkouts() {
+    let rig = scene();
+    commit(
+        &rig.path("work"),
+        &[
+            ("examples/sample", "published"),
+            ("examples/deep/out[1]/sample", "published"),
+        ],
+        "Track the fixtures",
+    );
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        let examples = demo.join("examples");
+        for dir in [&examples, &examples.join("deep")] {
+            sh(dir, &["init", "-q"]);
+            fs::write(dir.join(".git/info/exclude"), "*\n").unwrap();
+        }
+        for dir in [&examples, &examples.join("deep/out[1]")] {
+            fs::write(dir.join("sample"), "edited").unwrap();
+            fs::write(dir.join("output"), "build").unwrap();
+        }
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        let examples = tree.join(".cm/scratch/demo/examples");
+        for dir in [&examples, &examples.join("deep/out[1]")] {
+            assert_eq!(fs::read(dir.join("sample")).unwrap(), b"edited");
+            assert!(!dir.join("output").exists(), "{stderr}");
+        }
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
+}
+
+fn published_records() -> Rig {
+    let rig = scene();
+    let work = rig.path("work");
+    create(&work.join("store/one/.cm"));
+    fs::write(work.join("store/one/.cm/state.txt"), "published").unwrap();
+    sh(&work, &["add", "-f", "store/one/.cm/state.txt"]);
+    commit(&work, &[], "Publish state");
+    rig
+}
+
+#[test]
+fn published_cm_files_let_clean_checkouts_go() {
+    let rig = published_records();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        clone_at(&rig, &tree.join(".cm/scratch/demo"));
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        assert!(!tree.join(".git").exists(), "{stderr}");
+        assert!(!tree.join(".cm/scratch/demo").exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn ignored_results_beside_published_cm_files_keep_the_group() {
+    let rig = published_records();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let demo = tree.join(".cm/scratch/demo");
+        clone_at(&rig, &demo);
+        fs::write(demo.join("store/one/.cm/result.json"), "unsent").unwrap();
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        let demo = tree.join(".cm/scratch/demo");
+        assert_eq!(
+            fs::read(demo.join("store/one/.cm/result.json")).unwrap(),
+            b"unsent"
+        );
+        assert!(!demo.join("cache").exists(), "{stderr}");
+        assert!(demo.join(".git").is_dir(), "{stderr}");
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+    }
 }
 
 #[test]
