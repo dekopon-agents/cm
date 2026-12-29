@@ -820,12 +820,21 @@ fn check_merge(dir: &Path) -> Result<(), Error> {
             "--quiet",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=none",
         ];
         args.extend_from_slice(extra);
         args.extend(["AUTO_MERGE", "--"]);
         if !holds(dir, &args).map_err(failed)? {
             return Err(refuse("changes since AUTO_MERGE"));
         }
+    }
+    // Staging the survivor of a modify/delete conflict changes neither diff.
+    // Git records the conflict stages it replaced in the index's resolve-undo data.
+    if !crate::git::bytes(dir, &["ls-files", "--resolve-undo", "-z"])
+        .map_err(failed)?
+        .is_empty()
+    {
+        return Err(refuse("the index records a conflict resolution"));
     }
     Ok(())
 }

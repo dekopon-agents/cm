@@ -1410,6 +1410,16 @@ fn a_hand_claim_keeps_a_resolution_only_in_the_index() {
 }
 
 #[test]
+fn a_hand_claim_keeps_the_file_staged_in_a_modify_delete_conflict() {
+    interrupted_merge(Resolution::KeepModified);
+}
+
+#[test]
+fn a_retry_keeps_a_submodule_staged_during_a_merge_even_when_git_ignores_it() {
+    interrupted_merge(Resolution::Submodule);
+}
+
+#[test]
 fn a_missing_merge_snapshot_leaves_the_resolution_in_place() {
     interrupted_merge(Resolution::NoSnapshot);
 }
@@ -1418,18 +1428,37 @@ enum Resolution {
     Unstaged,
     Staged,
     IndexOnly,
+    KeepModified,
+    Submodule,
     NoSnapshot,
 }
 
 fn interrupted_merge(resolution: Resolution) {
     let (command, before_kill) = match resolution {
         Resolution::Unstaged => ("work", ""),
-        Resolution::Staged => ("claim", "git add src.txt"),
+        Resolution::Staged | Resolution::KeepModified => ("claim", "git add src.txt"),
         Resolution::IndexOnly => (
             "claim",
             "git add src.txt\ngit restore --source=AUTO_MERGE --worktree src.txt",
         ),
+        Resolution::Submodule => (
+            "work",
+            r#"git config diff.ignoreSubmodules all
+git update-index --add --cacheinfo "160000,$(git rev-parse side),sub""#,
+        ),
         Resolution::NoSnapshot => ("work", "git update-ref -d AUTO_MERGE"),
+    };
+    let (ours, resolve) = match resolution {
+        // Keep the surviving file exactly as Git wrote it, with a second conflict still open.
+        Resolution::KeepModified => (
+            "git rm -q src.txt\necho '# ours' >> .gitignore",
+            "test -n \"$(git ls-files -u -- .gitignore)\"",
+        ),
+        Resolution::Submodule => ("echo ours > src.txt", ""),
+        _ => (
+            "echo ours > src.txt",
+            "grep -q '^<<<<<<<' src.txt\necho resolved > src.txt",
+        ),
     };
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
@@ -1439,14 +1468,14 @@ fn interrupted_merge(resolution: Resolution) {
         r#"set -eu
 git checkout -qb side
 echo theirs > src.txt
+echo '# theirs' >> .gitignore
 git commit -qam theirs
 git checkout -q card/demo/card-1
-echo ours > src.txt
+{ours}
 git commit -qam ours
 git merge side || test "$?" = 1
 test -n "$(git ls-files -u -- src.txt)"
-grep -q '^<<<<<<<' src.txt
-echo resolved > src.txt
+{resolve}
 {before_kill}
 kill -KILL "$$""#
     );
@@ -1468,7 +1497,10 @@ kill -KILL "$$""#
     assert!(reason.contains("signal: 9"), "{reason}");
     let source = || std::fs::read_to_string(work.join("src.txt")).unwrap();
     let contents = match resolution {
-        Resolution::IndexOnly => format!("{}\n", sh(&work, &["show", "AUTO_MERGE:src.txt"])),
+        Resolution::IndexOnly | Resolution::Submodule => {
+            format!("{}\n", sh(&work, &["show", "AUTO_MERGE:src.txt"]))
+        }
+        Resolution::KeepModified => "theirs\n".to_owned(),
         _ => "resolved\n".to_owned(),
     };
     assert_eq!(source(), contents);
@@ -1476,7 +1508,10 @@ kill -KILL "$$""#
     let previous = claim();
     let index = || sh(&work, &["ls-files", "--stage"]);
     let staged = index();
-    if command == "claim" {
+    if matches!(resolution, Resolution::KeepModified) {
+        assert_eq!(sh(&work, &["show", ":src.txt"]), "theirs");
+        assert_eq!(sh(&work, &["show", "AUTO_MERGE:src.txt"]), "theirs");
+    } else if command == "claim" {
         assert_eq!(sh(&work, &["show", ":src.txt"]), "resolved");
     }
 
@@ -1516,6 +1551,7 @@ kill -KILL "$$""#
     assert_eq!(release["setup"], true);
     let why = match resolution {
         Resolution::NoSnapshot => "cannot compare with AUTO_MERGE",
+        Resolution::KeepModified => "the index records a conflict resolution",
         _ => "changes since AUTO_MERGE",
     };
     for message in [text(&out).1.as_str(), release["reason"].as_str().unwrap()] {
