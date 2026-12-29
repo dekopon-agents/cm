@@ -844,7 +844,7 @@ pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
 }
 
 /// Prove reachability from current origin tips, never stale tracking refs.
-pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
+pub(crate) fn publication(dir: &Path, direct: bool) -> Result<Publication, Error> {
     let args = [
         "ls-remote",
         "--refs",
@@ -854,6 +854,7 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
         "refs/pull/*/head",
     ];
     let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    let mut main = None;
     let mut tips = String::new();
     let mut branches = std::collections::BTreeSet::new();
     for line in listed.lines() {
@@ -865,19 +866,12 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
         if name.starts_with("refs/heads/") {
             branches.insert(tip.to_string());
         }
+        if direct && name == "refs/heads/main" {
+            main = Some(tip);
+        }
     }
 
-    // rev-list --reflog includes tracking logs even with --exclude. Walk
-    // local reflogs explicitly so an unrelated deleted branch cannot pin us.
-    let exclude = "--exclude=refs/remotes/*";
-    let logs = git(dir, &["reflog", "show", "--format=%H", exclude, "--all"])?;
-    let mut revisions = String::new();
-    for line in logs.lines() {
-        let id = Oid::parse(line).map_err(Error::Input)?;
-        revisions.push_str(&format!("{id}\n"));
-    }
-    let revs = ["rev-list", "-1", "HEAD", exclude, "--all", "--stdin", "--"];
-
+    let mut proof = Publication(String::new());
     // A pull request may be the only ref left after a squash merge. First
     // try the advertised tips already here, to avoid downloading the whole
     // pull request history into every disposable clone. In a partial clone Git
@@ -891,18 +885,23 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
             missing[usize::from(!branch)].push_str(&format!("{id}\n"));
         } else {
             let id = Oid::parse(line).map_err(Error::Input)?;
-            revisions.push_str(&format!("^{id}\n"));
+            proof.0.push_str(&format!("^{id}\n"));
         }
     }
-    let mut commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
     // Branches first: they settle most clones, and every pull request's history is a far
     // bigger download.
-    for missing in missing {
-        if commit.is_empty() {
-            break;
+    let [branches, others] = missing;
+    for (missing, fetched_main) in [(branches, None), (others, main)] {
+        if let Some(main) = fetched_main {
+            for old in crate::worktree::rebased(dir, &main)? {
+                proof.0.push_str(&format!("^{old}\n"));
+            }
         }
         if missing.is_empty() {
             continue;
+        }
+        if proof.unpublished(dir)?.is_none() {
+            break;
         }
         // Fetch without moving refs in a clone we may need to keep, and without the
         // maintenance Git leaves running after a fetch: the clone may be deleted next.
@@ -919,13 +918,41 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
         ];
         with_input(dir, &fetch, Class::Network, missing.as_bytes())?;
         for id in missing.lines() {
-            revisions.push_str(&format!("^{id}\n"));
+            proof.0.push_str(&format!("^{id}\n"));
         }
-        commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
     }
-    match commit.is_empty() {
-        true => Ok(None),
-        false => Oid::parse(&commit).map(Some).map_err(Error::Input),
+    Ok(proof)
+}
+
+/// Origin tips checked on this pass. Read the local refs and reflogs last,
+/// after every checkout has finished talking to its origin.
+pub(crate) struct Publication(String);
+
+impl Publication {
+    pub(crate) fn check(&self, dir: &Path) -> Result<(), Error> {
+        if let Some(commit) = self.unpublished(dir)? {
+            return Err(Error::Input(format!("commit {commit} is not on origin")));
+        }
+        Ok(())
+    }
+
+    fn unpublished(&self, dir: &Path) -> Result<Option<Oid>, Error> {
+        // rev-list --reflog includes tracking logs even with --exclude. Walk
+        // local reflogs explicitly so an unrelated deleted branch cannot pin us.
+        let exclude = "--exclude=refs/remotes/*";
+        let logs = git(dir, &["reflog", "show", "--format=%H", exclude, "--all"])?;
+        let mut revisions = self.0.clone();
+        for line in logs.lines() {
+            let id = Oid::parse(line).map_err(Error::Input)?;
+            revisions.push_str(&format!("{id}\n"));
+        }
+        let revs = ["rev-list", "-1", "HEAD", exclude, "--all", "--stdin", "--"];
+
+        let commit = with_input(dir, &revs, Class::Local, revisions.as_bytes())?;
+        match commit.is_empty() {
+            true => Ok(None),
+            false => Oid::parse(&commit).map(Some).map_err(Error::Input),
+        }
     }
 }
 

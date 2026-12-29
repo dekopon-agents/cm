@@ -1385,18 +1385,25 @@ cutoff. The agent leaves the clone intact and skips reporting. A cancelled ship
 script stops polling without sending a verdict or removing an existing queue entry.
 
 After an agent exits, the standing loop removes Git-ignored scratch files from its
-clone, including logs under an ignored `target/`. Ignored `.gitignore` files stay, also
+clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
+That includes logs under an ignored `target/`. Ignored `.gitignore` files stay, also
 inside ignored folders, because they can be all that makes untracked work visible. Keep
-work you want to recover in tracked or unignored files. Once the card finishes, the loop
-removes the clone except for its `.cm` records. It keeps the clone and logs why if it
-finds pending changes, untracked files, nested checkouts, saved submodule repositories
-or commits it cannot verify on origin. The loop checks origin's current branches,
-tags and pull request heads, so a squash merge can leave proof of publication
-even after the branch is deleted. Remote-tracking refs alone prove nothing.
+work you want to recover in tracked or unignored files.
+
+Once the card finishes, the loop removes the clone and those checkouts together,
+leaving cm's records in `.cm/`. It keeps them all and logs why if any has pending changes,
+untracked files, saved submodule repositories or commits it cannot verify on its origin.
+A nested checkout outside `.cm/` or a linked worktree also keeps the clone.
+The loop checks origin's current branches, tags and pull request heads, so a squash
+merge can leave proof of publication even after the branch is deleted. Remote-tracking
+refs alone prove nothing. For direct pushes, cm records the commits it rebased and
+checks that the pushed commits are still on main and carry the same changes.
 A clone whose scratch it cannot clear, such as one Git cannot read, also stays on disk.
 The loop logs either kind once, then leaves that clone alone until it starts again.
-The same cleanup applies to individual clones in an adjudication session. Session
-notes and records stay. Ship clones and hand-launched agents are exempt.
+
+The same cleanup applies to individual clones in an adjudication session. When the
+session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
+checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.
 A pass cleans up after it has started its agents, and clears every clone's scratch before it
 removes the first clone. Cleanup stops between clones once it has taken 30 seconds of a pass, and
 the next pass goes on with the clones it did not reach, so old clones or a slow origin don't hold
