@@ -97,7 +97,7 @@ pub(in crate::run) async fn deploy(
                 .rev()
                 .find_map(|e| Some((e.tags.as_ref()?, e.at.unwrap_or_else(now))))
         });
-        apps.entry((s.repository.to_ascii_lowercase(), &s.argo_apps[1]))
+        apps.entry((s.repository.to_ascii_lowercase(), s.argo_apps.app()))
             .or_default()
             .push(Target { row, s, ready });
     }
@@ -654,7 +654,7 @@ impl Flight {
         let digest = Sha256::digest(
             serde_json::json!([flight.lines(), config, flight.revert()]).to_string(),
         );
-        flight.branch = format!("{}-{}", s.argo_apps[1], crate::hex(&digest[..6]));
+        flight.branch = format!("{}-{}", s.argo_apps.app(), crate::hex(&digest[..6]));
         flight
     }
 

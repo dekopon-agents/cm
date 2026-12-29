@@ -47,8 +47,8 @@ pub(super) use raise::ran;
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// The parent app is refreshed once if its sync check has not passed by then.
 const REFRESH: Duration = Duration::from_secs(60);
-/// An operation on the old chart while the spec names the new one is terminated once after this.
-const STUCK: Duration = Duration::from_secs(2 * 60);
+/// A new pod has this long from creation to become healthy.
+const STARTUP: Duration = Duration::from_secs(10 * 60);
 /// The ended deploys `deploy.json` keeps.
 const ENDED: usize = 20;
 /// The most of a client's refusals a reason names.
@@ -90,8 +90,7 @@ pub(super) struct Settings {
     /// Files each holding one more header for Argo CD, `Name: value`, for an access proxy.
     #[serde(default)]
     argo_header_files: Vec<PathBuf>,
-    /// The parent app, then the deployed app.
-    argo_apps: [String; 2],
+    argo_apps: Apps,
     /// The file in the release repository, at a core tag, naming the store schema that release
     /// runs on. A rollback crosses no schema move.
     store_schema: Option<String>,
@@ -106,6 +105,29 @@ pub(super) struct Settings {
     /// Paths that may ship without review. Pin files are always excluded.
     #[serde(default)]
     config_free: Vec<String>,
+}
+
+/// The deployed app alone, or its parent followed by the app.
+#[derive(Clone, Deserialize)]
+#[serde(untagged, expecting = "argo_apps with one app or a parent and an app")]
+enum Apps {
+    Single([String; 1]),
+    Pair([String; 2]),
+}
+
+impl Apps {
+    fn app(&self) -> &str {
+        match self {
+            Self::Single([app]) | Self::Pair([_, app]) => app,
+        }
+    }
+
+    fn parent(&self) -> Option<&str> {
+        match self {
+            Self::Single(_) => None,
+            Self::Pair([parent, _]) => Some(parent),
+        }
+    }
 }
 
 /// Reads `past`, whose refusal says which key it is and how the version is written.
@@ -206,9 +228,11 @@ impl Settings {
     }
 
     fn argo_steps(&self) -> impl Iterator<Item = Check> {
-        Check::ARGO
-            .into_iter()
-            .filter(|check| *check != Check::Pods || !self.no_pod)
+        Check::ARGO.into_iter().filter(|check| match check {
+            Check::Parent => self.argo_apps.parent().is_some(),
+            Check::Pods => !self.no_pod,
+            _ => true,
+        })
     }
 
     /// Every step of the live check, in order: Argo CD's, then the declared checks.
@@ -650,10 +674,6 @@ struct Live {
     spent: Duration,
     /// The parent app's one refresh was made.
     refreshed: bool,
-    /// Since when the deployed app's operation was seen stuck on the old chart.
-    stuck: Option<u64>,
-    /// Its one terminate was made.
-    terminated: bool,
     #[serde(default)]
     asked: Asked,
     #[serde(default)]
@@ -663,19 +683,17 @@ struct Live {
     checks: Vec<Condition>,
 }
 
-/// Where the check's one turn stands. Only a turn the loop's own stop cut off is asked again.
+/// Each distinct turn has one window, even across a restart.
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Asked {
     #[default]
+    #[serde(alias = "cut")]
     No,
-    /// Open since `sent`, in Unix seconds.
-    Once { sent: u64 },
-    /// The loop stopped while it was open: the next one is the last.
-    Cut,
-    /// The last one, open since `sent`.
-    Again { sent: u64 },
-    /// The turn succeeded. Only the final pin check on main remains.
+    /// When first sent, in Unix seconds. Older journals kept the last send.
+    #[serde(alias = "once", alias = "again")]
+    Started { sent: u64 },
+    /// Only the final pin check on main remains.
     Answered,
 }
 
@@ -686,8 +704,6 @@ impl Live {
             since,
             spent,
             refreshed: false,
-            stuck: None,
-            terminated: false,
             asked: Asked::No,
             answered: 0,
             checks: Vec::new(),
@@ -742,6 +758,13 @@ impl Live {
     fn left(&self, watch: &Watch) -> Duration {
         DEADLINE.saturating_sub(self.with(watch.time()))
     }
+}
+
+fn turn_timeout() -> String {
+    format!(
+        "no answer within {} minutes of the first request",
+        turn::LIMIT.as_secs() / 60
+    )
 }
 
 /// Why a live check fails with nothing left to wait for.
@@ -856,10 +879,6 @@ enum Step {
         others: Unmet,
     },
     Refreshed(String),
-    Terminated {
-        app: String,
-        chart: String,
-    },
     /// All but the turn holds, and a loop told to stop does not ask it.
     Unasked,
     Sent,
@@ -914,12 +933,6 @@ impl fmt::Display for Step {
                 write!(f, "; waiting at {others}")
             }
             Self::Refreshed(app) => write!(f, "refreshed the parent app {app}"),
-            Self::Terminated { app, chart } => {
-                write!(
-                    f,
-                    "terminated the operation of {app} stuck on chart {chart}"
-                )
-            }
             Self::Unasked => f.write_str(
                 "every other check holds, and this loop is stopping, so the next one asks the turn",
             ),
@@ -930,7 +943,7 @@ impl fmt::Display for Step {
             Self::Answering { seconds } => {
                 write!(
                     f,
-                    "waiting for the check's answer, sent {seconds} seconds ago"
+                    "waiting for the check's answer, first sent {seconds} seconds ago"
                 )
             }
             Self::Failing { subject, failed } => write!(f, "{subject} failed {failed}"),
@@ -1684,27 +1697,68 @@ impl App {
         self.status.as_ref()?.operation_state.as_ref()
     }
 
-    /// A later sync counts only if its own pin file still holds the release's lines.
-    /// Walk from main all the way to the merge to prove the revision is between them.
-    fn synced_at(&self, merge: &str, gh: &Gh, flight: &Flight) -> Result<bool, Unread> {
+    fn revisions<'a>(&self, sync: &'a Sync) -> &'a [String] {
+        if self.spec.sources.is_empty() {
+            sync.revision.as_slice()
+        } else {
+            &sync.revisions
+        }
+    }
+
+    /// For an app without a parent, match Git sources to revisions by position.
+    /// A parent and its child keep accepting any matching revision.
+    fn synced_at(
+        &self,
+        merge: &str,
+        gh: &Gh,
+        flight: &Flight,
+        apps: &Apps,
+    ) -> Result<bool, Unread> {
         let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
             return Ok(false);
         };
-        let at = |sha: &str| {
-            sync.revision.as_deref() == Some(sha) || sync.revisions.iter().any(|r| r == sha)
+        let revisions: BTreeSet<_> = match apps {
+            Apps::Single(_) => {
+                let sources = self.spec.all();
+                let synced = self.revisions(sync);
+                if sources.len() != synced.len() {
+                    return Ok(false);
+                }
+                sources
+                    .iter()
+                    .zip(synced)
+                    .filter(|(source, _)| source.chart().is_none())
+                    .map(|(_, revision)| revision.as_str())
+                    .collect()
+            }
+            Apps::Pair(_) => sync
+                .revision
+                .iter()
+                .chain(&sync.revisions)
+                .map(String::as_str)
+                .collect(),
         };
-        if at(merge) {
+        let required = match apps {
+            Apps::Single(_) if revisions.is_empty() => return Ok(false),
+            Apps::Single(_) => revisions.len(),
+            Apps::Pair(_) => 1,
+        };
+        let mut matched = usize::from(revisions.contains(merge));
+        if matched == required {
             return Ok(true);
         }
+        // Walk all the way to the merge to prove the revisions are above it on main.
         let mut commit = gh.main()?;
-        let mut pinned = false;
         while commit != merge {
-            if !pinned && at(&commit) {
-                pinned = flight.pinned_at(gh, &commit)?;
+            if matched < required
+                && revisions.contains(commit.as_str())
+                && flight.pinned_at(gh, &commit)?
+            {
+                matched += 1;
             }
             commit = gh.parent(&commit)?;
         }
-        Ok(pinned)
+        Ok(matched == required)
     }
 
     /// It has sources and each is a chart, so Argo CD shows it synced at no commit.
@@ -1733,16 +1787,11 @@ impl App {
         let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
             return false;
         };
-        let revisions = if self.spec.sources.is_empty() {
-            sync.revision.as_slice()
-        } else {
-            sync.revisions.as_slice()
-        };
         let mut own = self
             .spec
             .all()
             .iter()
-            .zip(revisions)
+            .zip(self.revisions(sync))
             .filter(|(source, _)| source.chart().is_some_and(|(_, at)| at == version))
             .peekable();
         self.compared() && own.peek().is_some() && own.all(|(_, revision)| revision == version)
@@ -1766,19 +1815,6 @@ impl App {
                 !own.is_empty() && own.iter().all(|own| ran().any(|(name, _)| name == *own))
             };
             op.phase == "Succeeded" && chart.is_none_or(on)
-        })
-    }
-
-    /// The version of the release's own chart that an operation still running is stuck on,
-    /// while the spec names it at `version`.
-    fn stuck(&self, version: &str) -> Option<&str> {
-        let op = self.operation().filter(|op| op.phase == "Running")?;
-        self.own(version).into_iter().find_map(|own| {
-            let on: Vec<&str> = charts(op.sources())
-                .filter(|(name, _)| *name == own)
-                .map(|(_, at)| at)
-                .collect();
-            (!on.contains(&version)).then(|| on.first().copied())?
         })
     }
 
@@ -1823,28 +1859,77 @@ struct Node {
     name: String,
     #[serde(default)]
     images: Vec<String>,
+    health: Option<Health>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+}
+
+impl Node {
+    fn past_startup(&self) -> bool {
+        let Some(created) = &self.created_at else {
+            return false;
+        };
+        match OffsetDateTime::parse(created, &Rfc3339) {
+            Ok(at) => OffsetDateTime::now_utc() - at >= STARTUP,
+            Err(e) => {
+                tracing::info!(
+                    "cm run: deploy: pod {}: createdAt {created:?} does not read: {e}",
+                    self.name
+                );
+                false
+            }
+        }
+    }
 }
 
 impl Tree {
-    /// Why the pods do not run the release: the first image from `repository` that is not at
-    /// `digest`, or that no pod runs one. None when they do. Images from elsewhere, a helper's
-    /// or a job's, say nothing of the release.
-    fn unpinned(&self, app: &str, repository: &str, digest: &str) -> Option<String> {
-        let pinned = format!("@{digest}");
-        let mut own = self
-            .nodes
-            .iter()
-            .filter(|node| node.kind == "Pod")
-            .flat_map(|pod| pod.images.iter().map(move |image| (pod, image)))
-            .filter(|(_, image)| self::repository(image) == repository)
-            .peekable();
-        if own.peek().is_none() {
-            return Some(format!(
-                "no pod in {app}'s resource tree runs an image from {repository}"
-            ));
+    /// An old pod can delay success, but must not hide a new pod that cannot start.
+    fn pods(&self, app: &str, flight: &Flight, rows: &[Release]) -> Result<Read, Problem> {
+        let mut waiting = None;
+        for pin in flight.members() {
+            let row = pin.row(rows)?;
+            let Some(settings) = row.deploy.as_ref().filter(|s| !s.no_pod) else {
+                continue;
+            };
+            let image = pin.pins(row).fill(&settings.image);
+            let repo = repository(&image);
+            let pinned = format!("@{}", pin.digest);
+            let mut own = self
+                .nodes
+                .iter()
+                .filter(|node| node.kind == "Pod")
+                .flat_map(|pod| pod.images.iter().map(move |image| (pod, image)))
+                .filter(|(_, image)| repository(image) == repo)
+                .peekable();
+            if own.peek().is_none() {
+                waiting.get_or_insert_with(|| {
+                    format!("no pod in {app}'s resource tree runs an image from {repo}")
+                });
+            }
+            for (pod, image) in own {
+                if !image.ends_with(&pinned) {
+                    waiting.get_or_insert_with(|| {
+                        format!("pod {} runs {image}, not {}", pod.name, pin.digest)
+                    });
+                } else if let Some(health) = &pod.health
+                    && !health.status.is_empty()
+                    && health.status != "Healthy"
+                {
+                    let saw = format!("pod {} runs {image} and is {}", pod.name, health.status);
+                    if pod.past_startup() {
+                        return Ok(Read::Ended(format!(
+                            "{saw} at least {} minutes after creation",
+                            STARTUP.as_secs() / 60
+                        )));
+                    }
+                    waiting.get_or_insert(saw);
+                }
+            }
         }
-        own.find(|(_, image)| !image.ends_with(&pinned))
-            .map(|(pod, image)| format!("pod {} runs {image}, not {digest}", pod.name))
+        Ok(match waiting {
+            Some(why) => Read::Unmet(why),
+            None => Read::Met("it holds".into()),
+        })
     }
 }
 
@@ -1889,10 +1974,19 @@ impl Argo {
         let response = request.send().await.map_err(silent)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(Problem::Argo(format!(
-                "{path} answered HTTP {}",
-                status.as_u16()
-            )));
+            let why = format!("{path} answered HTTP {}", status.as_u16());
+            if status.is_server_error()
+                || status == 429
+                || (status == 403
+                    && (response
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .is_some_and(|v| v == "0")
+                        || response.headers().contains_key("retry-after")))
+            {
+                return Err(Problem::Silent(format!("Argo CD: {why}")));
+            }
+            return Err(Problem::Argo(why));
         }
         // An answer that stops short, or does not end in time, is none.
         Ok(response.bytes().await.map_err(silent)?.to_vec())
@@ -1918,12 +2012,6 @@ impl Argo {
         let path = Self::path(app, "?refresh=normal");
         let url = format!("{}{path}", self.base);
         self.send(self.http.get(url), &path).await.map(drop)
-    }
-
-    async fn terminate(&self, app: &str) -> Result<(), Problem> {
-        let path = Self::path(app, "/operation");
-        let url = format!("{}{path}", self.base);
-        self.send(self.http.delete(url), &path).await.map(drop)
     }
 }
 
@@ -2152,7 +2240,7 @@ impl Deployer {
     }
 
     /// The live check after the merge: Argo CD's steps and then the declared checks, read again
-    /// each pass until all hold, then the one turn if the settings declare one.
+    /// each pass until all hold, then each distinct turn in order.
     async fn live(
         &mut self,
         release: &super::Release,
@@ -2172,94 +2260,78 @@ impl Deployer {
                 .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
             self.turn = Some((tag.clone(), Turn::Ended(heard)));
         }
-        // A turn's own limit bounds it: the time it is open is not taken from the minutes, so a
-        // turn asked again has as long as the one cut off.
-        let asked = match live.asked {
-            Asked::Once { sent } => Some((sent, false)),
-            Asked::Again { sent } => Some((sent, true)),
-            Asked::No | Asked::Cut => None,
+        let next = s.turn(live.answered);
+        // The thirty minutes gate the first send. Retries share a separate wall clock.
+        let first = match live.asked {
             Asked::Answered => return passed(release, gh, store, flight, &live),
+            Asked::Started { sent } if next.is_some() => Some(sent),
+            Asked::No | Asked::Started { .. } => None,
         };
-        // A turn the settings no longer declare is not waited for.
-        if let Some((sent, again)) = asked
-            && let Some((check, _)) = s.turn(live.answered)
-        {
+        if let (Some(sent), Some((check, _))) = (first, next) {
+            let elapsed = now().saturating_sub(sent);
+            let expired = elapsed >= turn::LIMIT.as_secs();
+            let fail = |why| Failure::Live(Unmet::one(check, why));
             let turn = self.turn.as_ref().filter(|(turn, _)| *turn == tag);
-            let failed = |heard: &Heard| Failure::Live(Unmet::one(check, heard.to_string()));
             match turn.map(|(_, turn)| turn) {
-                Some(Turn::Open(_)) => {
-                    return Ok(Step::Answering {
-                        seconds: now().saturating_sub(sent),
-                    });
+                Some(Turn::Ended(Heard::Answered)) => {
+                    live.note(check, &Read::Met(Heard::Answered.to_string()));
+                    live.answered += 1;
+                    if s.turn(live.answered).is_some() {
+                        live.asked = Asked::No;
+                        store.keep_live(&flight, &live)?;
+                        self.turn = None;
+                        return Ok(Step::Ship("one turn passed, checking the next".into()));
+                    }
+                    if matches!(flight.stage, Stage::Earlier(_)) {
+                        // A drain can end on this pass even if the forge refuses a read.
+                        live.asked = Asked::Answered;
+                        store.keep_live(&flight, &live)?;
+                        self.turn = None;
+                    }
+                    let step = passed(release, gh, store, flight, &live)?;
+                    self.turn = None;
+                    return Ok(step);
                 }
                 Some(Turn::Ended(heard)) => {
-                    live.spent = live.with(self.watch.take());
-                    let step = if again && *heard == Heard::Busy && live.spent < DEADLINE {
-                        // The gateway still runs the turn cut off, and did not take this one.
-                        live.asked = Asked::Cut;
-                        let saw = format!("{heard} after the loop stopped while a turn was open");
-                        live.note(check, &Read::Unmet(saw.clone()));
-                        store.keep_live(&flight, &live)?;
-                        Step::Waiting(Unmet::one(check, saw))
-                    } else if *heard == Heard::Answered {
-                        live.answered += 1;
-                        if s.turn(live.answered).is_some() {
-                            live.asked = Asked::No;
-                            store.keep_live(&flight, &live)?;
-                            self.turn = None;
-                            return Ok(Step::Ship("one turn passed, checking the next".into()));
-                        }
-                        if matches!(flight.stage, Stage::Earlier(_)) {
-                            // A drain can end on this pass even if the forge refuses a read.
-                            live.asked = Asked::Answered;
-                            live.note(check, &Read::Met(heard.to_string()));
-                            store.keep_live(&flight, &live)?;
-                            self.turn = None;
-                        }
-                        passed(release, gh, store, flight, &live)?
+                    let why = heard.to_string();
+                    let step = if expired || matches!(heard, Heard::Refused(_)) {
+                        store.fail(release, &tag, fail(why))?
                     } else {
-                        store.fail(release, &tag, failed(heard))?
+                        live.note(check, &Read::Unmet(why.clone()));
+                        store.keep_live(&flight, &live)?;
+                        Step::Waiting(Unmet::one(check, why))
                     };
                     self.turn = None;
                     return Ok(step);
                 }
-                None if again => {
-                    let heard = Heard::NoAnswer(
-                        "the loop stopped again while the turn was open".to_owned(),
-                    );
-                    return store.fail(release, &tag, failed(&heard));
+                Some(Turn::Open(handle)) => {
+                    if !expired {
+                        return Ok(Step::Answering { seconds: elapsed });
+                    }
+                    handle.abort();
+                    self.turn = None;
+                    return store.fail(release, &tag, fail(turn_timeout()));
                 }
-                None => {
-                    tracing::info!(
-                        "cm run: deploy: {}: the loop stopped while the turn was open; asking it \
-                         once more",
-                        release.repository
-                    );
-                    live.asked = Asked::Cut;
-                    store.keep_live(&flight, &live)?;
-                }
+                None if expired => return store.fail(release, &tag, fail(turn_timeout())),
+                None => {} // Retry on a later pass, including after a restart.
             }
         }
         let mut looks: Vec<(Check, Read)> = Vec::new();
         let mut wrote = None;
         let mut key = None;
-        let argo = self.argo(release, s, gh, store, &flight, &mut live).await;
-        // The steps before the one it stopped at hold.
-        let hold = |stopped: Option<Check>| {
-            s.argo_steps()
-                .take_while(move |check| Some(*check) != stopped)
-                .map(|check| (check, Read::Met("it holds".to_owned())))
-        };
-        let state = match argo {
+        let state = match self
+            .argo(s, gh, store, &flight, &mut live, &mut looks)
+            .await
+        {
             Ok(()) => {
-                looks.extend(hold(None));
-                let (after, read) = after(s, gh, &live).await;
-                looks.extend(after);
-                key = read;
+                if looks.iter().all(|(_, read)| matches!(read, Read::Met(_))) {
+                    let (after, read) = after(s, gh, &live).await;
+                    looks.extend(after);
+                    key = read;
+                }
                 None
             }
             Err(Unheld::Stopped { check, read, step }) => {
-                looks.extend(hold(Some(check)));
                 looks.push((check, read));
                 wrote = step;
                 None
@@ -2269,9 +2341,10 @@ impl Deployer {
         let before = live.spent;
         // The minutes are read after the checks, so a slow read carries nothing past them, and
         // stay as they were when Argo CD or the forge did not answer.
-        if !looks
-            .iter()
-            .any(|(_, read)| matches!(read, Read::Silent(_)))
+        if first.is_none()
+            && !looks
+                .iter()
+                .any(|(_, read)| matches!(read, Read::Silent(_)))
         {
             live.spent = live.with(self.watch.take());
         }
@@ -2308,7 +2381,7 @@ impl Deployer {
             .iter()
             .map(|(check, read)| (*check, read.reason()))
             .collect();
-        let left = DEADLINE.saturating_sub(live.spent);
+        let late = live.spent >= DEADLINE && first.is_none();
         if let Some(ended) = ended {
             let ended = unmet.remove(ended);
             unmet.insert(0, ended);
@@ -2319,9 +2392,21 @@ impl Deployer {
             let others = Unmet(unmet);
             return Ok(Step::Unanswered { check, saw, others });
         }
+        let sent = now();
+        let first = first.unwrap_or(sent);
+        let limit = turn::LIMIT.saturating_sub(Duration::from_secs(sent.saturating_sub(first)));
+        if limit.is_zero()
+            && let Some((check, _)) = next
+        {
+            return store.fail(
+                release,
+                &tag,
+                Failure::Live(Unmet::one(check, turn_timeout())),
+            );
+        }
         if !unmet.is_empty() {
             let unmet = Unmet(unmet);
-            return if left.is_zero() {
+            return if late {
                 store.fail(release, &tag, Failure::Live(unmet))
             } else {
                 Ok(Step::Waiting(unmet))
@@ -2330,28 +2415,22 @@ impl Deployer {
 
         // Every check but the turn holds, and its key was read when there is one. Holding once the
         // minutes ran out is too late, with a turn or without.
-        if left.is_zero() {
-            let late = match s.turn(live.answered) {
+        if late {
+            let late = match next {
                 Some((check, _)) => Unmet::one(check, format!("not sent: {}", ran_out())),
                 None => live.late(s),
             };
             return store.fail(release, &tag, Failure::Live(late));
         }
-        // The one turn, held no longer than the minutes left.
-        let Some(((check, turn), key)) = s.turn(live.answered).zip(key) else {
+        let Some(((check, turn), key)) = next.zip(key) else {
             return passed(release, gh, store, flight, &live);
         };
         if store.interrupt.halted().await {
-            // A drain can last longer than the minutes, so a wait for the next loop takes none.
             live.spent = before;
             store.keep_live(&flight, &live)?;
             return Ok(Step::Unasked);
         }
-        let sent = now();
-        live.asked = match live.asked {
-            Asked::Cut => Asked::Again { sent },
-            _ => Asked::Once { sent },
-        };
+        live.asked = Asked::Started { sent: first };
         live.note(check, &Read::Unread("sent; no answer yet".to_owned()));
         store.keep_live(&flight, &live)?;
         let handle = tokio::spawn(turn::ask(
@@ -2359,101 +2438,74 @@ impl Deployer {
             key,
             turn.text.clone(),
             sent,
-            left.min(turn::LIMIT),
+            limit,
         ));
         self.turn = Some((tag, Turn::Open(handle)));
         Ok(Step::Sent)
     }
 
-    /// Argo CD's steps, 1 to 3, read again each pass. Stops at the first that does not hold, with
-    /// what it showed or why it could not be read, or at the pass's one write: the parent's
-    /// refresh or the stuck operation's terminate, neither made once the minutes ran out by the
-    /// time it would be.
+    /// Check the pods even while the app is progressing or retrying its operation.
     async fn argo(
         &self,
-        release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
         flight: &Flight,
         live: &mut Live,
+        looks: &mut Vec<(Check, Read)>,
     ) -> Result<(), Unheld> {
-        let [parent_app, app_name] = &s.argo_apps;
-        let argo = Argo::new(s).map_err(unread(Check::Parent, ""))?;
-
-        let parent = argo
-            .app(parent_app)
-            .await
-            .map_err(unread(Check::Parent, ""))?;
-        if !parent
-            .synced_at(&live.merge, gh, flight)
-            .map_err(unread(Check::Parent, ""))?
-        {
-            if !live.refreshed
-                && now().saturating_sub(live.since) >= REFRESH.as_secs()
-                && !live.left(&self.watch).is_zero()
+        let apps = &s.argo_apps;
+        let first = if apps.parent().is_some() {
+            Check::Parent
+        } else {
+            Check::App
+        };
+        let argo = Argo::new(s).map_err(unread(first, ""))?;
+        if let Some(name) = apps.parent() {
+            let parent = argo.app(name).await.map_err(unread(Check::Parent, ""))?;
+            if !parent
+                .synced_at(&live.merge, gh, flight, apps)
+                .map_err(unread(Check::Parent, ""))?
             {
-                live.refreshed = true;
-                store.keep_live(flight, live).map_err(Unheld::State)?;
-                argo.refresh(parent_app)
-                    .await
-                    .map_err(unread(Check::Parent, "the refresh failed: "))?;
-                let step = Step::Refreshed(parent_app.clone());
-                return Err(wrote(Check::Parent, step));
+                if !live.refreshed
+                    && now().saturating_sub(live.since) >= REFRESH.as_secs()
+                    && !live.left(&self.watch).is_zero()
+                {
+                    live.refreshed = true;
+                    store.keep_live(flight, live).map_err(Unheld::State)?;
+                    argo.refresh(name)
+                        .await
+                        .map_err(unread(Check::Parent, "the refresh failed: "))?;
+                    return Err(wrote(Check::Parent, Step::Refreshed(name.to_owned())));
+                }
+                return Err(at(Check::Parent)(parent.saw(name)));
             }
-            return Err(at(Check::Parent)(parent.saw(parent_app)));
+            looks.push((Check::Parent, Read::Met("it holds".into())));
         }
 
-        let app = argo.app(app_name).await.map_err(unread(Check::App, ""))?;
-        let stuck = flight
-            .pin
-            .chart_version
-            .as_deref()
-            .and_then(|v| app.stuck(v))
-            .map(str::to_owned);
-        let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
-        if since != live.stuck {
-            live.stuck = since;
-            store.keep_live(flight, live).map_err(Unheld::State)?;
-        }
-        if let (Some(chart), Some(since)) = (stuck, since)
-            && !live.terminated
-            && now().saturating_sub(since) >= STUCK.as_secs()
-            && !live.left(&self.watch).is_zero()
-        {
-            live.terminated = true;
-            store.keep_live(flight, live).map_err(Unheld::State)?;
-            argo.terminate(app_name)
-                .await
-                .map_err(unread(Check::App, "the terminate failed: "))?;
-            let app = app_name.clone();
-            return Err(wrote(Check::App, Step::Terminated { app, chart }));
-        }
-        let pins = flight.pin.pins(release);
-        let synced = if app.chart_only() {
+        let name = apps.app();
+        let app = argo.app(name).await.map_err(unread(Check::App, ""))?;
+        let synced = if apps.parent().is_some() && app.chart_only() {
+            let row = flight.pin.row(store.rows).map_err(Unheld::State)?;
+            let pins = flight.pin.pins(row);
             app.synced_on(pins.chart.unwrap_or(pins.core))
         } else {
-            app.synced_at(&live.merge, gh, flight)
+            app.synced_at(&live.merge, gh, flight, apps)
                 .map_err(unread(Check::App, ""))?
         };
-        if !(synced && app.healthy() && app.ran(flight.pin.chart_version.as_deref())) {
-            return Err(at(Check::App)(app.saw(app_name)));
-        }
-
-        if s.no_pod {
-            return Ok(());
-        }
-        let tree = argo.tree(app_name).await.map_err(unread(Check::Pods, ""))?;
-        for pin in flight.members() {
-            let row = pin.row(store.rows).map_err(Unheld::State)?;
-            if let Some(settings) = &row.deploy
-                && !settings.no_pod
-            {
-                let image = pin.pins(row).fill(&settings.image);
-                if let Some(saw) = tree.unpinned(app_name, repository(&image), &pin.digest) {
-                    return Err(at(Check::Pods)(saw));
-                }
-            }
+        let chart = apps.parent().and(flight.pin.chart_version.as_deref());
+        let read = if synced && app.healthy() && app.ran(chart) {
+            Read::Met("it holds".into())
+        } else {
+            Read::Unmet(app.saw(name))
+        };
+        looks.push((Check::App, read));
+        if !s.no_pod {
+            let tree = argo.tree(name).await.map_err(unread(Check::Pods, ""))?;
+            looks.push((
+                Check::Pods,
+                tree.pods(name, flight, store.rows).map_err(Unheld::State)?,
+            ));
         }
         Ok(())
     }
@@ -2464,12 +2516,17 @@ impl Deployer {
 /// turn's own.
 async fn after(s: &Settings, gh: &Gh<'_>, live: &Live) -> (Vec<(Check, Read)>, Option<Vec<u8>>) {
     let mut looks = Vec::new();
+    let mut answered = live.answered;
     for (check, after) in s.checks() {
         let read = match after {
             After::Http(http) => {
                 condition::http(&http.url, &http.header_files, &http.pointer, &http.equals).await
             }
             After::Probe(probe) => probed(gh, &probe.workflow, &live.merge),
+            After::Turn(_) if answered > 0 => {
+                answered -= 1;
+                Read::Met(Heard::Answered.to_string())
+            }
             After::Turn(_) => continue,
         };
         looks.push((check, read));
@@ -2847,7 +2904,12 @@ mod tests {
     #[tokio::test]
     async fn an_answer_cut_short_is_none_and_a_refusal_cut_short_is_an_answer() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        for (status, silent) in [(200, true), (403, false)] {
+        for (status, headers, silent) in [
+            (200, "", true),
+            (403, "", false),
+            (403, "x-ratelimit-remaining: 0\r\n", true),
+            (403, "retry-after: 60\r\n", true),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let argo = Argo {
                 http: reqwest::Client::new(),
@@ -2857,7 +2919,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
                 assert!(stream.read(&mut request).await.unwrap() > 0);
-                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\n{{");
+                let head = format!("HTTP/1.1 {status} X\r\n{headers}content-length: 100\r\n\r\n{{");
                 stream.write_all(head.as_bytes()).await.unwrap();
             });
             let read = argo.app("example").await;
@@ -2894,10 +2956,6 @@ mod tests {
         assert!(done.synced_on("1.4.1") && done.ran(Some("1.4.1")));
         let old = two_charts(new, "Succeeded", ["7.0.0", "1.4.0"]);
         assert!(!old.synced_on("1.4.1") && !old.ran(Some("1.4.1")));
-        assert_eq!(old.stuck("1.4.1"), None);
-        let running = two_charts(new, "Running", ["7.0.0", "1.4.0"]);
-        assert_eq!(running.stuck("1.4.1"), Some("1.4.0"));
-        assert_eq!(two_charts(new, "Running", new).stuck("1.4.1"), None);
         // The cache's own version says nothing of the release's chart.
         let cache = two_charts(new, "Succeeded", ["1.4.1", "1.4.0"]);
         assert!(!cache.ran(Some("1.4.1")));

@@ -1,4 +1,4 @@
-//! The live check's one real turn: one signed request to the gateway's check transport, which
+//! One attempt at the live check's turn: a signed request to the gateway's check transport, which
 //! holds it open until the turn ends and then says how it ended. No model judges a reply, and
 //! the reply's text never comes back: only the status, and the `outcome` and `errorType`.
 
@@ -7,9 +7,9 @@ use std::fmt;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 
-/// How long the request is held open. The gateway answers by its own limit, 5 minutes by
-/// default, and stops the turn itself.
+/// Time from the first request, including retries and time spent waiting for an answer.
 pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The most of an unknown body a notice quotes.
 const QUOTED: usize = 200;
@@ -21,7 +21,7 @@ pub(super) enum Heard {
     Answered,
     /// `503 {"outcome":"busy"}`: another check is running.
     Busy,
-    /// A 400, 401, 408 or 413 with an empty body: the gateway refused the request.
+    /// A 400, 401, 408 or 413: the gateway refused the request.
     Refused(u16),
     /// Anything else, as it came: a 502 with the turn's outcome, or what no contract names.
     Other {
@@ -49,7 +49,6 @@ impl Heard {
         match status {
             200 if only("answered") => Self::Answered,
             503 if only("busy") => Self::Busy,
-            400 | 401 | 408 | 413 if body.is_empty() => Self::Refused(status),
             _ => {
                 // An object of `outcome` and `errorType` alone says all it holds; any other
                 // body is quoted.
@@ -148,23 +147,33 @@ pub(super) async fn ask(
 ) -> Heard {
     let body = body(&text, timestamp);
     let sent = async {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
-            .timeout(limit)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        // The client holds no signing key. Each request gets its own signature and time left.
+        static HTTP: OnceCell<reqwest::Client> = OnceCell::const_new();
+        let http = HTTP
+            .get_or_try_init(|| async {
+                reqwest::Client::builder()
+                    .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .await?;
         let response = http
             .post(&url)
+            .timeout(limit)
             .header("content-type", "application/json")
             .header("x-hub-signature-256", signature(&secret, &body))
             .body(body)
             .send()
             .await?;
         let status = response.status().as_u16();
-        Ok::<_, reqwest::Error>((status, response.bytes().await?))
+        // A refusal is final even if the gateway never finishes sending its body.
+        Ok::<_, reqwest::Error>(match status {
+            400 | 401 | 408 | 413 => Heard::Refused(status),
+            _ => Heard::read(status, &response.bytes().await?),
+        })
     };
     match sent.await {
-        Ok((status, bytes)) => Heard::read(status, &bytes),
+        Ok(heard) => heard,
         Err(e) if e.is_timeout() => Heard::NoAnswer(format!("none within {limit:?}")),
         Err(e) => Heard::NoAnswer(causes(e)),
     }
@@ -235,11 +244,9 @@ mod tests {
                 error_type: error.map(str::to_owned),
                 body: body.map(str::to_owned),
             };
-        let cases: [(u16, &str, Heard); 13] = [
+        let cases: [(u16, &str, Heard); 11] = [
             (200, r#"{"outcome":"answered"}"#, Heard::Answered),
             (503, r#"{"outcome":"busy"}"#, Heard::Busy),
-            (401, "", Heard::Refused(401)),
-            (413, "", Heard::Refused(413)),
             (
                 502,
                 r#"{"outcome":"failed","errorType":"model"}"#,
