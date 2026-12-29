@@ -43,6 +43,7 @@ echo "$3" >> calls
 case "$3" in
   */1) echo '{"additions":7,"deletions":4}' ;;
   */2) echo 'rate limited' >&2; exit 1 ;;
+  */3) echo 'access denied' >&2; exit 1 ;;
   *) exit 2 ;;
 esac"#,
     );
@@ -94,6 +95,10 @@ fn three_pages_and_one_lookup_per_owned_pull() {
     let out = export(root, &api, "gates", &["--json"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr,
+        "cm: pull size unavailable for https://example.org/team/project/pull/2: gh pr view: rate limited\n"
+    );
     let requests = api.requests();
     assert_eq!(requests.len(), 3);
     for req in &requests {
@@ -133,12 +138,39 @@ fn three_pages_and_one_lookup_per_owned_pull() {
 }
 
 #[test]
+fn only_the_first_failed_lookup_is_reported_across_pages() {
+    let dir = fixture();
+    let root = dir.path();
+    let api = StandIn::start(|_, n| match n {
+        0 => page(vec![row(1, 3)], Some("a")),
+        _ => page(vec![row(2, 2)], None),
+    });
+    let out = export(root, &api, "gates", &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr,
+        "cm: pull size unavailable for https://example.org/team/project/pull/3: gh pr view: access denied\n"
+    );
+    let file = fs::read_to_string(root.join("gates")).unwrap();
+    let (_, body) = file.split_once('\n').unwrap();
+    assert_eq!(rows(body), [row(1, 3), row(2, 2)]);
+    assert_eq!(
+        stdout,
+        format!("as_of=42 missing_sizes=2 rows=2 sha256={}\n", sha256(body))
+    );
+}
+
+#[test]
 fn sizes_retries_only_the_missing_pull() {
     let dir = fixture();
     let root = dir.path();
     let api = StandIn::start(|_, _| page(vec![row(1, 1), row(2, 2)], None));
     let first = export(root, &api, "first", &[]);
     assert!(first.status.success(), "{:?}", text(&first));
+    let retry = export(root, &api, "retry", &["--sizes", "first"]);
+    assert!(retry.status.success(), "{:?}", text(&retry));
+    assert!(text(&retry).1.contains("pull/2: gh pr view: rate limited"));
     tool(
         root,
         "gh",
@@ -148,7 +180,10 @@ echo '{"additions":0,"deletions":0}'"#,
     let out = export(root, &api, "second", &["--sizes", "first", "--as-of", "42"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
-    assert_eq!(api.requests()[1].path, format!("{ROUTE}?as_of=42"));
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(api.requests()[2].path, format!("{ROUTE}?as_of=42"));
+    let cached = export(root, &api, "cached", &["--sizes", "second"]);
+    assert!(cached.status.success(), "{:?}", text(&cached));
     assert_eq!(
         fs::read_to_string(root.join("retried")).unwrap(),
         "https://example.org/team/project/pull/2\n"
@@ -161,6 +196,7 @@ echo '{"additions":0,"deletions":0}'"#,
         stdout,
         format!("as_of=42 missing_sizes=0 rows=2 sha256={}\n", sha256(body))
     );
+    assert_eq!(text(&cached), (stdout, String::new()));
 }
 
 #[test]
