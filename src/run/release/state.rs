@@ -58,12 +58,28 @@ impl<T: Default + DeserializeOwned + Serialize> File<T> {
 
     /// A later release must never persist a change this release failed to save.
     pub(super) fn put(&mut self, name: &str, kept: T) -> Result<(), Error> {
-        let previous = self.entries.releases.insert(name.to_owned(), kept);
+        self.put_many([(name.to_owned(), kept)])
+    }
+
+    /// The release rows of one deploy change together, in one rename.
+    pub(super) fn put_many(
+        &mut self,
+        changes: impl IntoIterator<Item = (String, T)>,
+    ) -> Result<(), Error> {
+        let previous: Vec<_> = changes
+            .into_iter()
+            .map(|(name, kept)| {
+                let was = self.entries.releases.insert(name.clone(), kept);
+                (name, was)
+            })
+            .collect();
         self.save().inspect_err(|_| {
-            if let Some(previous) = previous {
-                self.entries.releases.insert(name.to_owned(), previous);
-            } else {
-                self.entries.releases.remove(name);
+            for (name, was) in previous.into_iter().rev() {
+                if let Some(previous) = was {
+                    self.entries.releases.insert(name, previous);
+                } else {
+                    self.entries.releases.remove(&name);
+                }
             }
         })
     }

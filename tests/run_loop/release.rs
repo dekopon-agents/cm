@@ -42,6 +42,9 @@ case "$1 $2" in
         cat "$d/write-error" >&2
         exit 1
     fi
+    for field in "$@"; do
+        case "$field" in branch=*) printf '%s' "${field#branch=}" > "$d/branch" ;; esac
+    done
     if [ -d "$d/after" ]; then
         mv "$d/after" "$d/.next" && cp -R "$d/.next/." "$d/" && rm -r "$d/.next"
     fi
@@ -110,7 +113,10 @@ case "$1 $2" in
         exit 1
     fi
     if [ -f "$f" ]; then
-        cat "$f"
+        case "$2" in
+            */workflows/deploy.yml/runs*) sed "s/SHIP_BRANCH/$(cat "$d/branch" 2>/dev/null)/g" "$f" ;;
+            *) cat "$f" ;;
+        esac
         exit 0
     fi
     echo "gh: Not Found (HTTP 404)" >&2
@@ -1069,7 +1075,7 @@ fn settled_rows_recheck_on_changes_errors_and_restart_while_merges_count_every_p
 }
 
 #[test]
-fn settled_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
+fn settled_rows_skip_path_counts_but_retry_webhooks_on_each_pass() {
     let rig = Rig::new();
     let (_, repos) = idle_rows(&rig, 3);
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
@@ -1084,7 +1090,7 @@ fn settled_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
     let hook = serve_hook(&rig, vec![], 1);
     let log = minute_passes(&rig, 3, |pass, _, calls| {
         assert_eq!(calls.contains(&runs_path(&repos[0])), pass == 1, "{calls}");
-        assert!(calls.contains(&runs_path(&repos[2])), "{calls}");
+        assert_eq!(calls.contains(&runs_path(&repos[2])), pass == 1, "{calls}");
         if pass == 1 {
             let ended = json!({"repository":repos[1],"ended":[
                 {"version":"1.0.1","source":sha(10),"ending":"released","untold":"released"}
@@ -1098,7 +1104,7 @@ fn settled_rows_leave_webhook_retries_and_path_counts_on_each_pass() {
         assert_eq!(told(&hook), vec!["released"; pass - 1]);
     });
     has_line(&log, "the webhook was not told, trying again next pass");
-    assert_eq!(log.matches("0 of 1 card merges since v1.0.2").count(), 3);
+    assert_eq!(log.matches("0 of 1 card merges since v1.0.2").count(), 1);
 }
 
 #[test]

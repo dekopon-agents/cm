@@ -37,6 +37,7 @@ use crate::spawn::Class;
 mod above;
 mod condition;
 mod deploy;
+pub(super) use deploy::deploy;
 mod each;
 mod paths;
 mod state;
@@ -2090,7 +2091,6 @@ type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
 pub(super) struct Reads<'a> {
-    rows: &'a [Release],
     remaining: std::slice::Iter<'a, Release>,
     queued: VecDeque<(&'a Release, Option<ReadTask>)>,
 }
@@ -2109,7 +2109,6 @@ enum Evidence {
 impl<'a> Reads<'a> {
     pub(super) fn new(rows: &'a [Release]) -> Self {
         Self {
-            rows,
             remaining: rows.iter(),
             queued: VecDeque::new(),
         }
@@ -2137,7 +2136,7 @@ impl<'a> Reads<'a> {
                 let dependent = self
                     .queued
                     .iter()
-                    .any(|(earlier, _)| earlier.uses(&row.repository, self.rows));
+                    .any(|(earlier, _)| earlier.uses(&row.repository));
                 // Read in-flight attempts at their turn. In particular a queued
                 // list cannot prove a dispatch was missing after its deadline.
                 let kept = files.releases.get(&row.name);
@@ -2180,23 +2179,12 @@ impl Release {
         rows.iter().find(|row| row.name == name)
     }
 
-    fn uses(&self, repo: &str, rows: &[Release]) -> bool {
+    fn uses(&self, repo: &str) -> bool {
         self.repository.eq_ignore_ascii_case(repo)
-            || self.deploy.as_ref().is_some_and(|deploy| {
-                // A deploy can write its target and read its client's tags.
-                deploy.enabled
-                    && (deploy.repository.eq_ignore_ascii_case(repo)
-                        || self
-                            .client(rows)
-                            .is_some_and(|row| row.repository.eq_ignore_ascii_case(repo)))
-            })
     }
 
     fn plain(&self, kept: Option<&Kept>) -> bool {
-        self.chart_tag_prefix.is_none()
-            && self.deploy.is_none()
-            && self.paths.is_none()
-            && !kept.is_some_and(|k| k.held.is_some())
+        !kept.is_some_and(|k| k.held.is_some())
             && !kept
                 .and_then(|k| k.ended.last())
                 .is_some_and(|e| e.ending == Ending::Failed)
@@ -2238,9 +2226,11 @@ pub(super) struct Releaser {
     /// The newest version tagged, as last read.
     newest: Option<Version>,
     deployer: deploy::Deployer,
+    quiet: Option<Passed>,
 }
 
 /// Where a pass left a row, and its versions as `X.Y.Z`.
+#[derive(Clone)]
 pub(super) struct Passed {
     /// Main as the full history read saw it, even if it moved after the batch query.
     pub(super) counted_zero: Option<String>,
@@ -2254,17 +2244,12 @@ pub(super) struct Passed {
 impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
-    /// Then, with `[release.<name>.deploy]` enabled, one pass of the deploy of the newest release.
-    /// `rows` are every release in the settings. Returns where both stand, and what is out.
     /// Once `interrupt` says to stop, it goes on with what is in flight and begins nothing.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn pass(
         &mut self,
-        tick: Tick,
         interrupt: &mut Interrupt,
         epoch: &Id,
         read: Read<'_>,
-        rows: &[Release],
         dir: &Path,
         files: &mut state::Files,
     ) -> Passed {
@@ -2322,43 +2307,18 @@ impl Releaser {
         let ended = kept.ended.last().and_then(|e| e.at);
         let ready = || Some(settings.bare(kept.ready()?.core()).to_owned());
         let tagged = self.newest.map(|v| v.to_string()).or_else(ready);
-        let mut deploy_report = None;
-        let mut live = None;
-        if let Some(file) = &mut files.deploys {
-            let client = settings.client(rows);
-            let newest = deploy::Newest {
-                released: kept.ready(),
-                row: client,
-                client: client
-                    .and_then(|row| files.releases.get(&row.name))
-                    .and_then(|row| {
-                        Some(deploy::Tagged {
-                            repository: &row.repository,
-                            tag: row.ready()?.core(),
-                        })
-                    }),
-            };
-            let deployer = &mut self.deployer;
-            let pass = deployer.pass(tick, interrupt, epoch, settings, rows, dir, newest, file);
-            deploy_report = pass.await;
-            if let Some(deploy) = &settings.deploy
-                && deploy.enabled
-                && !deploy.absent()
-                && let Some(tag) = file.get(name).and_then(deploy::Kept::live)
-            {
-                live = Some(settings.bare(tag).to_owned());
-            }
-        }
-        Passed {
+        let passed = Passed {
             counted_zero,
             row: Row {
                 release,
-                deploy: deploy_report,
+                deploy: None,
                 ended,
             },
             newest: tagged,
-            live,
-        }
+            live: None,
+        };
+        self.quiet = passed.counted_zero.is_some().then(|| passed.clone());
+        passed
     }
 
     /// Whether a deploy's check was asked and has no answer yet.

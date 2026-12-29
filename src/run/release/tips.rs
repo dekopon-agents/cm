@@ -57,7 +57,7 @@ impl Settled {
     /// The journals are reloaded each pass. A pending write or webhook takes priority.
     pub(super) fn waiting(&mut self, row: &Release, files: &state::Files) -> bool {
         let kept = files.releases.get(&row.name);
-        if files.in_flight(&row.name)
+        if kept.is_some_and(super::Kept::in_flight)
             || !row.plain(kept)
             || kept.is_some_and(|k| k.ended.iter().any(|e| e.untold.is_some()))
         {
