@@ -1394,6 +1394,140 @@ fn a_worktree_left_dirty_by_a_killed_worker_is_carried_on_its_branch() {
     assert_eq!(sh(&work, &["show", &format!("{head}:src.txt")]), "half");
 }
 
+#[test]
+fn reusing_a_checkout_preserves_an_interrupted_conflict_resolution() {
+    interrupted_merge(Resolution::Unstaged);
+}
+
+#[test]
+fn a_hand_claim_keeps_a_staged_conflict_resolution() {
+    interrupted_merge(Resolution::Staged);
+}
+
+#[test]
+fn a_hand_claim_keeps_a_resolution_only_in_the_index() {
+    interrupted_merge(Resolution::IndexOnly);
+}
+
+#[test]
+fn a_missing_merge_snapshot_leaves_the_resolution_in_place() {
+    interrupted_merge(Resolution::NoSnapshot);
+}
+
+enum Resolution {
+    Unstaged,
+    Staged,
+    IndexOnly,
+    NoSnapshot,
+}
+
+fn interrupted_merge(resolution: Resolution) {
+    let (command, before_kill) = match resolution {
+        Resolution::Unstaged => ("work", ""),
+        Resolution::Staged => ("claim", "git add src.txt"),
+        Resolution::IndexOnly => (
+            "claim",
+            "git add src.txt\ngit restore --source=AUTO_MERGE --worktree src.txt",
+        ),
+        Resolution::NoSnapshot => ("work", "git update-ref -d AUTO_MERGE"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let first = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = format!(
+        r#"set -eu
+git checkout -qb side
+echo theirs > src.txt
+git commit -qam theirs
+git checkout -q card/demo/card-1
+echo ours > src.txt
+git commit -qam ours
+git merge side || test "$?" = 1
+test -n "$(git ls-files -u -- src.txt)"
+grep -q '^<<<<<<<' src.txt
+echo resolved > src.txt
+{before_kill}
+kill -KILL "$$""#
+    );
+    let out = run(
+        (&first.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        &script,
+        &[],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&first);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/claims/claim-1/release"));
+    assert_ne!(sent[0].json()["setup"], true);
+    let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("signal: 9"), "{reason}");
+    let source = || std::fs::read_to_string(work.join("src.txt")).unwrap();
+    let contents = match resolution {
+        Resolution::IndexOnly => format!("{}\n", sh(&work, &["show", "AUTO_MERGE:src.txt"])),
+        _ => "resolved\n".to_owned(),
+    };
+    assert_eq!(source(), contents);
+    let claim = || std::fs::read(work.join(".cm/claim.json")).unwrap();
+    let previous = claim();
+    let index = || sh(&work, &["ls-files", "--stage"]);
+    let staged = index();
+    if command == "claim" {
+        assert_eq!(sh(&work, &["show", ":src.txt"]), "resolved");
+    }
+
+    let mut second = reply("work", "claim-2", &base, FAR);
+    second["generation"] = json!(2);
+    let next = api(second, |_, _| None);
+    let mut args = vec![
+        "--epoch",
+        "demo",
+        command,
+        "--lane",
+        "lane-a",
+        "--launch",
+        "launch-2",
+        "--card",
+        "card-1",
+        "--worktree",
+        work.to_str().unwrap(),
+    ];
+    if command == "work" {
+        args.extend(["--", "sh", "-c", "touch .cm/started"]);
+    }
+    let out = cm_with_path(&next.url, &tokens, &bin, &args);
+    assert_eq!(source(), contents);
+    assert_eq!(index(), staged);
+    assert_eq!(
+        sh(&work, &["rev-parse", "MERGE_HEAD"]),
+        sh(&work, &["rev-parse", "side"])
+    );
+    assert_eq!(claim(), previous);
+    assert!(!work.join(".cm/started").exists());
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let sent = results(&next);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/claims/claim-2/release"));
+    let release = sent[0].json();
+    assert_eq!(release["setup"], true);
+    let why = match resolution {
+        Resolution::NoSnapshot => "cannot compare with AUTO_MERGE",
+        _ => "changes since AUTO_MERGE",
+    };
+    for message in [text(&out).1.as_str(), release["reason"].as_str().unwrap()] {
+        assert!(message.contains(why), "{message}");
+        assert!(message.contains(work.to_str().unwrap()), "{message}");
+        assert!(
+            message.contains("Finish or put aside the merge"),
+            "{message}"
+        );
+    }
+}
+
 /// A claim that names card-1 when only another card is claimable is answered nothing
 /// claimable: `cm work` exits 0, runs nothing and deletes nothing.
 #[test]
