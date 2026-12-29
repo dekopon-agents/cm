@@ -364,6 +364,62 @@ fn card_show_prints_each_transition_of_a_card_shipped_after_a_review_round() {
 }
 
 #[test]
+fn card_show_matches_sessions_by_sequence_and_keeps_them_in_json_history() {
+    let mut seen = view();
+    seen["transitions_from"] = json!(2);
+    seen["transitions"] = json!([
+        write(
+            2,
+            "writer",
+            "create",
+            [Value::Null, stood("planned", "build", 0)]
+        ),
+        write(
+            5,
+            "writer",
+            "claim",
+            [stood("planned", "build", 0), stood("working", "build", 1)]
+        )
+    ]);
+    seen["lanes"] = json!([step(2, "writer", "create", "build")]);
+    seen["history"] = json!([
+        {"seq": 5, "at": 300, "actor": "writer", "verb": "claim", "session": "t-2"},
+        {"seq": 2, "at": 120, "actor": "writer", "verb": "create", "session": "c-1"},
+        {"seq": 6, "at": 300, "actor": "writer", "verb": "note", "session": "t-2",
+         "event": {"verb": "note", "card": "card-9", "generation": 1, "note": "working"}},
+        {"seq": 7, "at": 300, "actor": "writer", "verb": "card_note", "session": "c-3",
+         "event": {"verb": "card_note", "card": "card-9", "note": "ready"}}
+    ]);
+    let expected = "card-9 on build: planned\n\
+        transitions, recorded from event 2 (earlier writes are only in the history):\n\
+        1970-01-01 00:02 UTC writer (session c-1) create: new → planned\n\
+        1970-01-01 00:05 UTC writer (session t-2) claim: planned → working\n\
+        lanes:\n\
+        1970-01-01 00:02 UTC writer (session c-1) build: create\n\
+        4 events in its history\n\
+        1970-01-01 00:05 UTC writer (session t-2) (claim 1): working\n\
+        1970-01-01 00:05 UTC writer (session c-3) (card note): ready\n";
+    assert_eq!(shown(seen.clone()), expected);
+    let api = api(seen.clone(), receipt("edited"));
+    let args = [
+        "--epoch", "demo", "card", "show", "--card", "card-9", "--json",
+    ];
+    let out = cm(&api.url, tokens().path(), &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["history"], seen["history"]);
+
+    for row in seen["history"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("session");
+    }
+    let plain = expected
+        .replace(" (session c-1)", "")
+        .replace(" (session t-2)", "")
+        .replace(" (session c-3)", "");
+    assert_eq!(shown(seen), plain);
+}
+
+#[test]
 fn card_show_prints_the_lanes_of_a_card_moved_twice() {
     let mut seen = view();
     seen["transitions_from"] = json!(1);

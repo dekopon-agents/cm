@@ -1,5 +1,7 @@
 //! A card's transitions and lane trail in `card show`: what each write changed, and why.
 
+use std::collections::BTreeMap;
+
 use crate::api::types::{
     CardView, CauseView, GateCause, LaneStep, StoodView, TransitionView, VerbWord,
 };
@@ -18,24 +20,37 @@ pub(super) fn plain(seen: &CardView) -> String {
     if seen.transitions.is_empty() {
         text.push_str(" none");
     }
+    let sessions: BTreeMap<_, _> = seen
+        .history
+        .iter()
+        .filter_map(|row| Some((row.seq, row.session.as_deref()?)))
+        .collect();
+    let session = |seq| sessions.get(&seq).copied();
     for row in &seen.transitions {
-        text.push_str(&format!("\n{}", transition(row)));
+        text.push_str(&format!("\n{}", transition(row, session(row.seq))));
     }
     if !seen.lanes.is_empty() {
         text.push_str("\nlanes:");
     }
     for step in &seen.lanes {
-        text.push_str(&format!("\n{}", lane(step)));
+        text.push_str(&format!("\n{}", lane(step, session(step.seq))));
     }
     text
 }
 
-fn transition(row: &TransitionView) -> String {
+pub(super) fn actor(name: &str, session: Option<&str>) -> String {
+    match session {
+        Some(id) => format!("{name} (session {id})"),
+        None => name.to_owned(),
+    }
+}
+
+fn transition(row: &TransitionView, session: Option<&str>) -> String {
     let wrote = write(row.verb, row.card.as_deref());
     let mut text = format!(
         "{} {} {wrote}: {}",
         utc(row.at),
-        row.actor,
+        actor(&row.actor, session),
         stood(row.from.as_ref(), &row.to)
     );
     for moved in &row.counters {
@@ -61,7 +76,7 @@ fn stood(from: Option<&StoodView>, to: &StoodView) -> String {
 }
 
 /// Why the card is on the lane: the write's own words, or else the write and its cause.
-fn lane(step: &LaneStep) -> String {
+fn lane(step: &LaneStep, session: Option<&str>) -> String {
     let why = match &step.why {
         Some(CauseView {
             reason: Some(reason),
@@ -77,7 +92,12 @@ fn lane(step: &LaneStep) -> String {
             }
         }
     };
-    format!("{} {} {}: {why}", utc(step.at), step.actor, step.lane)
+    format!(
+        "{} {} {}: {why}",
+        utc(step.at),
+        actor(&step.actor, session),
+        step.lane
+    )
 }
 
 fn write(verb: VerbWord, card: Option<&str>) -> String {

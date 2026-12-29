@@ -788,7 +788,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(
                 "\n{} {} ({kind}): {words}",
                 crate::line::utc(row.at),
-                row.actor
+                trail::actor(&row.actor, row.session.as_deref())
             ));
         }
         text
@@ -962,7 +962,13 @@ pub async fn events(ctx: &Ctx, after: Option<u64>, lineage: Option<String>) -> R
         let mut rows: Vec<String> = page
             .entries
             .iter()
-            .map(|e| format!("{} {} {} {}", e.seq, e.at, e.actor, e.verb))
+            .map(|e| {
+                let mut row = format!("{} {} {} {}", e.seq, e.at, e.actor, e.verb);
+                if let Some(id) = &e.session {
+                    row.push_str(&format!(" session {id}"));
+                }
+                row
+            })
             .collect();
         rows.push(format!("lineage {} ({})", page.lineage, page.page));
         rows.join("\n")

@@ -11,6 +11,8 @@ pub fn isolate(command: &mut Command) {
         }
     }
     for key in [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
         "TRACEPARENT",
         "TRACESTATE",
         "CM_TRACE_ACCOUNT",

@@ -151,6 +151,119 @@ fn every_call_says_its_version_and_never_prints_the_token() {
     assert_eq!(board["forces"], 0);
 }
 
+#[test]
+fn writes_send_the_first_usable_session() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "plan", None);
+    let api = StandIn::start(|_, _| {
+        let reply = json!({"opened": [], "repeated": false,
+            "receipt": {"kind": "card_noted", "card": "card-1", "actor": "writer", "at": 120}});
+        (200, reply.to_string())
+    });
+    let longest = "~".repeat(128);
+    for (claude, codex, expected) in [
+        (Some("c-1"), None, Some("c-1")),
+        (None, Some("t-2"), Some("t-2")),
+        (Some("c-1"), Some("t-2"), Some("c-1")),
+        (None, None, None),
+        (Some(""), Some(""), None),
+        (Some(""), Some("t-2"), Some("t-2")),
+        (Some("!"), None, Some("!")),
+        (None, Some(longest.as_str()), Some(longest.as_str())),
+        (Some(&"x".repeat(129)), None, None),
+        (Some("two words"), None, None),
+        (None, Some("two\nlines"), None),
+        (Some("café"), None, None),
+        (Some("bad\tid"), Some("t-2"), Some("t-2")),
+    ] {
+        let mut command = cm_command();
+        if let Some(id) = claude {
+            command.env("CLAUDE_CODE_SESSION_ID", id);
+        }
+        if let Some(id) = codex {
+            command.env("CODEX_THREAD_ID", id);
+        }
+        let out = command
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", dir.path())
+            .args([
+                "--epoch", "demo", "card", "note", "--card", "card-1", "--note", "words",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{:?}",
+            text(&out)
+        );
+        let requests = api.requests();
+        let sent = requests.last().unwrap();
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.header("cm-session"), expected, "{claude:?}, {codex:?}");
+    }
+}
+
+#[test]
+fn events_distinguishes_sessions_for_one_actor() {
+    let page = json!({"lineage":"l-1", "page":"all", "entries":[
+        {"seq":1, "at":60, "actor":"writer", "verb":"create", "session":"c-1"},
+        {"seq":2, "at":60, "actor":"writer", "verb":"edit", "session":"t-2"},
+        {"seq":3, "at":60, "actor":"writer", "verb":"edit"}
+    ]});
+    let reply = page.to_string();
+    let api = StandIn::start(move |_, _| (200, reply.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let mut command = cm_command();
+    command
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", dir.path())
+        .env("CODEX_THREAD_ID", "t-3")
+        .args(["--epoch", "demo", "events"]);
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).0,
+        "1 60 writer create session c-1\n2 60 writer edit session t-2\n\
+         3 60 writer edit\nlineage l-1 (all)\n"
+    );
+    let out = command.arg("--json").output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        page
+    );
+    for request in api.requests() {
+        assert!(events_read(&request));
+        assert_eq!(request.header("cm-session"), Some("t-3"));
+    }
+}
+
+#[test]
+fn redirects_keep_the_session_within_the_api() {
+    let elsewhere = StandIn::start(|_, _| (200, HEALTH));
+    let to = elsewhere.url.clone();
+    let api = StandIn::start_with(move |_, n| match n {
+        0 => Reply::<String>::Redirect(307, "/moved".to_owned()),
+        _ => Reply::Redirect(307, to.clone()),
+    });
+    let out = cm_command()
+        .env("CM_API", &api.url)
+        .env("CLAUDE_CODE_SESSION_ID", "c-1")
+        .arg("health")
+        .output()
+        .unwrap();
+    assert!(elsewhere.requests().is_empty());
+    assert!(
+        !out.status.success() && text(&out).1.contains("status 307"),
+        "{:?}",
+        text(&out)
+    );
+    let sent = api.requests();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].header("cm-session"), Some("c-1"));
+}
+
 fn cost_lines() -> serde_json::Value {
     let line =
         json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
