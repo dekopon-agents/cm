@@ -6,8 +6,9 @@ reference.
 
 ## Build and test
 
-The toolchain is pinned in `rust-toolchain.toml`. CI (`.github/workflows/ci.yml`, job "fmt, clippy,
-test") runs these, and a pull request needs them green:
+The toolchain is pinned in `rust-toolchain.toml`. Linux CI (`.github/workflows/ci.yml`) splits
+these checks across four parallel jobs. The required "fmt, clippy, test" job waits for all four
+and checks their results.
 
 ```sh
 cargo fmt --all --check
@@ -16,7 +17,12 @@ cargo test --workspace --locked
 cargo build --locked && .github/scripts/check-binary.sh target/debug/cm <Cargo.toml version>
 ```
 
-CI also builds `x86_64-unknown-linux-musl`, which needs `musl-gcc`.
+The first job runs format, clippy, the smaller tests, the binary check and the
+`x86_64-unknown-linux-musl` build (needs `musl-gcc`). It measures the release floor on
+`main` and in the merge queue. The other three jobs each take one of `work`, `run` and
+`chat_cases` plus part of `run_loop`. See `.github/scripts/test-group.sh` for the split.
+New integration targets and modules run automatically. Only the merge queue skips tests,
+including the first job's tests. Pull requests, pushes to `main` and release tags run all four.
 
 `.github/workflows/mac.yml` (job "macOS tests") runs the tests of the code only a Mac runs, on pull
 requests and on `main`: `cargo test --locked --bin cm --test work`.
@@ -32,10 +38,8 @@ cargo test --locked --bin cm
 Then run every test you added or changed, by name, and the test file or module for the code you
 changed: `cargo test --locked --test run_loop gauges::` for the gauges,
 `cargo test --locked --test work supervision::` for `src/spawn.rs`, `cargo test --locked -p cm-ci`
-for `cm-ci/`. Linux CI skips only the test step in the merge queue and runs the whole suite on
-pull requests, pushes to `main` and release tags. Don't run the whole suite yourself, even when
-a task says it passes: that means GitHub's run. It takes a long time on a busy machine, and what
-fails is usually the machine.
+for `cm-ci/`. Don't run the whole suite yourself, even when a task says it passes: that means
+GitHub's run. It takes a long time on a busy machine, and what fails is usually the machine.
 
 When a test your change doesn't reach fails, and passes when run alone, name it in the pull request
 and go on.

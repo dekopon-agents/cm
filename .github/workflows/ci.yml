@@ -14,28 +14,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # One job on purpose. Running the musl build beside the rest was measured on 2026-12-21: with a
-  # warm cache it saved about a minute in ten and almost no machine time.
-  # The merge queue skips only the workspace tests. They run on pull requests, pushes to main
-  # and release tags.
-  check:
-    name: fmt, clippy, test
+  # Compiling the tests takes about 80s of 900s. Build them in place on four runners
+  # and split the longest target (run_loop) across the three test-only jobs.
+  # Skip tests only in the merge queue. A skipped job can skip the release that calls CI.
+  checks:
+    name: checks and small tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
-      # One shared key for PR, main and release; only main saves, so every PR restores main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &toolchain
+        run: rustup toolchain install
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.job == 'checks' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-        if: github.event_name != 'merge_group'
+      - run: .github/scripts/test-group.sh checks
+        if: &run-tests github.event_name != 'merge_group'
       - name: Check the built binary
         run: |
           cargo build --locked
@@ -65,3 +66,49 @@ jobs:
           path: semver-floor.json
           if-no-files-found: error
           overwrite: true # a re-run of the whole job uploads it again
+
+  work:
+    name: work and run_loop release
+    if: *run-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - run: .github/scripts/test-group.sh work
+
+  run:
+    name: run and selected run_loop modules
+    if: *run-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - run: .github/scripts/test-group.sh run
+
+  chat:
+    name: chat_cases and the rest of run_loop
+    if: *run-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - run: .github/scripts/test-group.sh chat_cases
+
+  check:
+    name: fmt, clippy, test
+    needs: [checks, work, run, chat]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every job to pass
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .checks.result == "success" and
+            all(.[]; .result == "success" or
+              (env.GITHUB_EVENT_NAME == "merge_group" and .result == "skipped"))
+          ' <<< "$JOBS"
