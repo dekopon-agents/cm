@@ -1473,6 +1473,37 @@ fn a_restarted_loop_resumes_a_hand_merge_once_after_the_claim_ends() {
 }
 
 #[test]
+fn a_hand_merge_releases_a_descendant_bug_without_resuming_it() {
+    let (rig, state, merge) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    let descendant = format!("{BUG}~bug~1");
+    let claim = format!("claim-{descendant}");
+    let release = format!("/{claim}/release");
+    let api = StandIn::start(move |req, _| match req.path.split('?').next().unwrap() {
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/triage/claims") => {
+            let mut reply = claimed(req, &merge);
+            reply["card_kind"] = json!("bug");
+            reply["card"] = json!(descendant);
+            reply["claim"] = json!(claim);
+            (200, reply.to_string())
+        }
+        p if p.ends_with(LAND) => gate(LAND),
+        _ => state.answer(req),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    let claims = requests(&api, "/triage/claims");
+    assert_eq!(claims.len(), 1, "{log}");
+    assert_eq!(claims[0].json()["card"], BUG);
+    assert!(requests(&api, "/result").is_empty(), "{log}");
+    let releases = requests(&api, &release);
+    assert_eq!(releases.len(), 1, "{log}");
+    assert_eq!(releases[0].json()["setup"], true, "{log}");
+}
+
+#[test]
 fn a_hand_merge_claim_lost_to_triage_is_left_to_its_worker() {
     let (rig, state, _) = hand_merge_ask();
     let file = rig.path("home/state");

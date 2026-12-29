@@ -6457,6 +6457,35 @@ fn card_show_interleaves_notes_by_sequence_and_keeps_json_separate() {
 }
 
 #[test]
+fn a_worktree_note_reaches_its_claim_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[]);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "note",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--note",
+            "keep both changes",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let notes: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter(|req| req.path.ends_with("/notes"))
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].method, "POST");
+    assert_eq!(notes[0].path, "/v1/epochs/demo/claims/claim-1/notes");
+    assert_eq!(notes[0].json(), json!({"note": "keep both changes"}));
+}
+
+#[test]
 fn claim_note_help_points_to_card_note() {
     let out = cm_command().args(["note", "--help"]).output().unwrap();
     let (stdout, stderr) = text(&out);

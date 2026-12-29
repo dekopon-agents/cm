@@ -558,6 +558,29 @@ fn a_saved_report_is_sent_once_a_pass_until_the_api_answers() {
     assert!(requests(&api, "/release").is_empty());
 }
 
+#[test]
+fn an_unreadable_report_keeps_the_claim_until_the_next_pass_can_send_it() {
+    let rig = Rig::new();
+    let (api, kept) = unsent(&rig);
+    accept(&rig, "result");
+    let saved = kept.with_extension("saved");
+    fs::rename(&kept, &saved).unwrap();
+    fs::create_dir(&kept).unwrap();
+
+    let stderr = one_pass(&rig, &api);
+    assert!(requests(&api, "/release").is_empty(), "{stderr}");
+    assert_eq!(requests(&api, "/result").len(), 1, "{stderr}");
+    logging::has(&stderr, &["cannot close the claim", "unsent.json"]);
+
+    fs::remove_dir(&kept).unwrap();
+    fs::rename(&saved, &kept).unwrap();
+    let stderr = one_pass(&rig, &api);
+    let results = requests(&api, "/claim-1/result");
+    assert_eq!(results.len(), 2, "{stderr}");
+    assert_eq!(results[1].json(), results[0].json());
+    assert!(!kept.exists());
+}
+
 /// Two loops share an epoch, each with its own settings folder and the other's lanes paused. The
 /// one that did not start the worker cannot see the report, so it must not give the card back.
 #[test]
