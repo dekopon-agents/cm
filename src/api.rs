@@ -182,9 +182,19 @@ fn private(base: &str) -> Result<Private, AddressProblem> {
     }
 }
 
-/// reqwest drops the token when a redirect leaves the API but would forward the trace, and
-/// a policy cannot change headers. So with tracing on, such a redirect is not followed and
-/// its status is the error.
+/// The first session the API accepts, and its source for a decision's provenance.
+pub(crate) fn session(env: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
+        .into_iter()
+        .find_map(|name| {
+            let id = env(name)?;
+            ((1..=128).contains(&id.len()) && id.as_bytes().iter().all(u8::is_ascii_graphic))
+                .then_some((name, id))
+        })
+}
+
+/// reqwest drops the token when a redirect leaves the API but would forward the trace
+/// and session. A policy cannot change headers, so stop such redirects when sending either.
 fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
     let api = attempt.previous().first().map(reqwest::Url::origin);
     if api.is_some_and(|api| api != attempt.url().origin()) {
@@ -194,8 +204,8 @@ fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
     }
 }
 
-/// A client that sends `cm-version`, and the token's bearer header when given one. It waits a
-/// minute for an answer.
+/// A client that sends `cm-version`, the caller's session if known and the token's bearer
+/// header when given one. It waits a minute for an answer.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
     client_within(token, Duration::from_secs(60))
 }
@@ -205,6 +215,11 @@ pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, E
     let (base, how) = address()?;
     let mut headers = HeaderMap::new();
     headers.insert("cm-version", HeaderValue::from_static(VERSION));
+    if let Some((_, id)) = session(|name| std::env::var(name).ok())
+        && let Ok(value) = HeaderValue::try_from(id)
+    {
+        headers.insert("cm-session", value);
+    }
     if let Some(token) = token {
         let mut value = HeaderValue::from_str(&format!("Bearer {}", token.secret()))
             .map_err(|_| Error::Input(format!("{} is not a token", token.path().display())))?;
@@ -215,11 +230,12 @@ pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, E
         Private::Https => reqwest::Client::builder(),
         Private::Loopback => reqwest::Client::builder().no_proxy(),
     };
+    let stay_within_api = telemetry::enabled() || headers.contains_key("cm-session");
     let http = http
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
         .timeout(limit)
-        .redirect(if telemetry::enabled() {
+        .redirect(if stay_within_api {
             redirect::Policy::custom(within_the_api)
         } else {
             redirect::Policy::default()

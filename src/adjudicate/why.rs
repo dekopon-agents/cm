@@ -351,11 +351,9 @@ fn resolve(
     Ok(full.to_string())
 }
 
-/// Where cm reads who made the move: the model and effort the runner sets, and the session
-/// the harness gives, Claude Code's or Codex's.
+/// The model and effort the runner sets.
 const MODEL: &str = "CM_MODEL";
 const EFFORT: &str = "CM_EFFORT";
-const SESSIONS: [&str; 2] = ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"];
 
 impl Checked {
     /// The why as sent: its text with cm's `[provenance]` table after it.
@@ -378,10 +376,7 @@ impl Checked {
                 put(key, value);
             }
         }
-        if let Some((name, session)) = SESSIONS
-            .iter()
-            .find_map(|name| Some((*name, env(name).filter(|v| !v.is_empty())?)))
-        {
+        if let Some((name, session)) = crate::api::session(env) {
             put("session", session);
             put("session_from", name.to_owned());
         }
@@ -501,5 +496,21 @@ mod tests {
         assert_eq!(p["resolved"]["abc1234"].as_str(), Some("abc1234ff"));
         // The last array of tables is untouched by the table after it.
         assert_eq!(doc["alternatives"].as_array().unwrap().len(), 1);
+
+        for (claude, id, source) in [
+            ("c-2", "c-2", "CLAUDE_CODE_SESSION_ID"),
+            ("two words", "t-1", "CODEX_THREAD_ID"),
+        ] {
+            let sent = checked
+                .provenance("feed", |name| match name {
+                    "CLAUDE_CODE_SESSION_ID" => Some(claude.to_owned()),
+                    "CODEX_THREAD_ID" => Some("t-1".to_owned()),
+                    _ => None,
+                })
+                .unwrap();
+            let doc: toml::Table = toml::from_str(&sent).unwrap();
+            assert_eq!(doc["provenance"]["session"].as_str(), Some(id));
+            assert_eq!(doc["provenance"]["session_from"].as_str(), Some(source));
+        }
     }
 }

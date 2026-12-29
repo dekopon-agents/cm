@@ -8,10 +8,15 @@ give is an error naming it. `cm --help` lists the commands. The API's address is
 to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`, and such an
 address is never reached through a proxy, whatever `HTTP_PROXY` or `ALL_PROXY` says. Tokens are
 minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
-on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
-the release the API asks for in place of this binary, after checking its sha256 file. It reads
-only `min_client` from `/health`, so an API whose answer this binary cannot otherwise read still
-names the release that can.
+on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`.
+On every API call, cm checks `CLAUDE_CODE_SESSION_ID` and then `CODEX_THREAD_ID` and sends the
+first value with 1 to 128 visible ASCII characters as `cm-session`, if it finds one.
+The caller supplies the session ID shown by `cm events` and `cm card show`, so it proves nothing
+about who made the call.
+
+`cm upgrade` puts the release the API asks for in place of this binary, after checking its sha256
+file. It reads only `min_client` from `/health`, so an API whose answer this binary cannot otherwise
+read still names the release that can.
 
 A connector is one read-only secret for a hosted client, each revocable on its own. With the admin
 token, `cm connector add <name> --for 365d` makes one and writes the secret the API hands back
