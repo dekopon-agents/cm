@@ -999,6 +999,7 @@ its name in lower case:
 | `trees.noindex/<lane>` | the lane's clones, one for each launch |
 | `logs/<lane>` | the lane's launch logs and setup records |
 | `adjudicate/sessions`, `adjudicate/logs` | [adjudication](#adjudication) sessions and their logs |
+| `preceptor/sessions`, `preceptor/logs` | private [forecast](#sealed-forecasts) checkouts and pending answers, and the readers’ logs |
 
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
@@ -2769,8 +2770,11 @@ must tell the reader to write `.cm/result.json` (at most 32768 bytes) in one of 
 ```
 
 Use nonempty prose, confidence from 0 to 1 and an observation that would disprove
-the forecast. The loop seals the answer and retries an unacknowledged write. Logs,
-traces and status carry accounting information only. Keep the loop's session files private.
+the forecast. The worker saves a valid answer before sending the run. The loop retries
+an unacknowledged seal from that saved copy, even after a restart. Keep the session
+files private. Logs, traces and status carry accounting information only. The status
+file shows the current reader under `preceptor.active` and the last reader and its
+cost under `preceptor.last_completed` while the next session runs.
 
 ## Reviewing rewrites
 

@@ -7,6 +7,7 @@ const ANSWER: &str = r#"{"kind":"forecast","forecast":"sealed-marker","first_fai
 const READER: &str = r#"
 if [ "$1" != model-b ]; then exec harness "$@"; fi
 cat > seen
+echo "$PPID" > "$HOME/worker"
 pwd >> "$HOME/starts"
 test ! -d "$CM_TOKEN_DIR" && test -z "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" || exit 3
 echo sealed-marker >&2
@@ -29,8 +30,13 @@ fn configured(answer: &str, per_day: usize) -> Rig {
 }
 
 fn serve(rig: &Rig, lane_work: bool, lose: bool) -> StandIn {
+    serve_cards(rig, lane_work, lose, lose)
+}
+
+fn serve_cards(rig: &Rig, lane_work: bool, lose: bool, second: bool) -> StandIn {
     let cards = rig.path("cards/work");
-    let rev = commit(&cards, &[("z.md", FILE)], "register");
+    let another = format!("{FILE}Second.\n");
+    let rev = commit(&cards, &[("z.md", FILE), ("a.md", &another)], "register");
     commit(&cards, &[("z.md", "newer")], "edit");
     let file = json!({"reference":format!("card/z@{rev}"),"hash":sha256(FILE)});
     let mut state = rig.basic(if lane_work {
@@ -47,16 +53,16 @@ fn serve(rig: &Rig, lane_work: bool, lose: bool) -> StandIn {
     let mut live = board(json!([]));
     let mut views = BTreeMap::new();
     for name in names.into_iter().rev() {
-        if !lose && name == "a" {
+        if !second && name == "a" {
             continue;
         }
         let mut view = adjudicate::yield_view("a");
         view["line"]["card"] = json!(name);
         view["line"]["lane"] = json!(if name == "wrong" { "second" } else { "build" });
-        view["detail"]["role"]["file"] = if name == "z" {
-            file.clone()
-        } else {
-            json!({"reference":name, "hash":name})
+        view["detail"]["role"]["file"] = match name {
+            "z" => file.clone(),
+            "a" => json!({"reference":format!("card/a@{rev}"),"hash":sha256(&another)}),
+            _ => json!({"reference":name, "hash":name}),
         };
         if name == "busy" {
             view["line"]["state"] = json!("working");
@@ -69,7 +75,7 @@ fn serve(rig: &Rig, lane_work: bool, lose: bool) -> StandIn {
             .push(view["line"].clone());
         views.insert(name, view);
     }
-    let stored = RefCell::new(None);
+    let stored = RefCell::new(BTreeMap::new());
     let fail_run = Cell::new(lose);
     StandIn::start_with(move |req, _| {
         let path = req.path.split('?').next().unwrap();
@@ -79,13 +85,20 @@ fn serve(rig: &Rig, lane_work: bool, lose: bool) -> StandIn {
                 let mut rows = vec![
                     json!({"card":"sealed","file":{"reference":"sealed","hash":"sealed"},"at":1,"seq":1}),
                 ];
-                rows.extend(stored.borrow().clone());
+                rows.extend(stored.borrow().values().cloned());
                 json!({"forecasts":rows})
             }
-            "/v1/epochs/demo/cards/z/forecast" => {
+            "/v1/epochs/demo/cards/z/forecast" | "/v1/epochs/demo/cards/a/forecast" => {
                 assert_eq!(req.method, "PUT");
-                let receipt = json!({"card":"z","file":file,"at":1,"seq":2});
-                if stored.replace(Some(receipt.clone())).is_none() && lose {
+                let card = path.rsplit('/').nth(1).unwrap();
+                let pin = &views[card]["detail"]["role"]["file"];
+                let receipt = json!({"card":card,"file":pin,"at":1,"seq":2});
+                if stored
+                    .borrow_mut()
+                    .insert(card.to_owned(), receipt.clone())
+                    .is_none()
+                    && lose
+                {
                     return Reply::Disconnect;
                 }
                 receipt
@@ -147,9 +160,8 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     calls(&api, UNREGISTERED, 2);
     let log = text(&runner.stop()).1;
     let status = rig.status();
-    assert_eq!(status["preceptor"]["card"], "z", "{log}");
-    assert_eq!(status["preceptor"]["running"], true);
-    let launch = status["preceptor"]["launch"].as_str().unwrap();
+    assert_eq!(status["preceptor"]["active"]["card"], "z", "{log}");
+    let launch = status["preceptor"]["active"]["launch"].as_str().unwrap();
     let dir = rig.path(&format!("preceptor/sessions/{launch}"));
     assert_eq!(
         fs::read_to_string(dir.join("seen")).unwrap(),
@@ -185,8 +197,8 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     assert!(!pending.exists(), "{retried}");
     assert_eq!(api.admissions().len(), 2);
     let status = rig.status();
-    assert_eq!(status["preceptor"]["cost_usd"], 2.0);
-    assert_eq!(status["preceptor"]["running"], false);
+    assert_eq!(status["preceptor"]["last_completed"]["cost_usd"], 2.0);
+    assert!(status["preceptor"]["active"].is_null());
     assert_eq!(
         fs::read_to_string(rig.path("home/starts"))
             .unwrap()
@@ -242,6 +254,72 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
 }
 
 #[test]
+fn restart_seals_after_worker_dies_waiting_for_run_reply() {
+    let rig = configured(ANSWER, 1);
+    let api = serve(&rig, false, false);
+    let release = api.hold(1, |r| r.method == "POST" && r.path.ends_with("/runs"));
+    let runner = rig.run(&api, "60");
+    let run = calls(&api, "/runs", 1)[0].json();
+    runner.stop();
+    assert!(requests(&api, "/forecast").is_empty());
+    let pid = fs::read_to_string(rig.path("home/worker")).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", pid.trim()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let launch = run["launch"].as_str().unwrap();
+    let log = fs::File::open(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap();
+    until(|| match log.try_lock() {
+        Ok(()) => Some(()),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+    });
+    drop(log);
+    drop(release);
+
+    passes(&rig, &api);
+    let seals = requests(&api, "/forecast");
+    assert_eq!(seals.len(), 1);
+    assert_eq!(seals[0].json()["forecast"]["forecast"], MARKER);
+    assert_eq!(seals[0].json()["session"], "thread-z");
+    assert_eq!(api.admissions().len(), 1);
+    assert_eq!(requests(&api, "/runs")[1].json(), run);
+    assert_eq!(rig.status()["preceptor"]["last_completed"]["cost_usd"], 2.0);
+}
+
+#[test]
+fn consecutive_readers_keep_the_last_cost_visible_during_the_next_session() {
+    let rig = configured(ANSWER, 2);
+    let api = serve_cards(&rig, false, false, true);
+    let first = api.hold(1, |r| r.path.ends_with("/cards/z/forecast"));
+    let runner = rig.run(&api, "1");
+    calls(&api, "/cards/z/forecast", 1);
+    fs::remove_file(rig.path("home/ready")).unwrap();
+    fs::write(rig.path("home/hold"), "").unwrap();
+    first.send(()).unwrap();
+    until(|| rig.path("home/ready").exists().then_some(()));
+    runner.stop();
+    let started = rig.status();
+    passes(&rig, &api);
+    let restarted = rig.status();
+    fs::remove_file(rig.path("home/hold")).unwrap();
+    calls(&api, "/cards/a/forecast", 1);
+    for status in [started, restarted] {
+        let reader = &status["preceptor"];
+        assert_eq!(reader["last_completed"]["card"], "z", "{reader}");
+        assert_eq!(reader["last_completed"]["cost_usd"], 2.0);
+        assert_eq!(reader["active"]["card"], "a");
+        assert!(!status.to_string().contains(MARKER));
+    }
+    passes(&rig, &api);
+    assert_eq!(rig.status()["preceptor"]["last_completed"]["card"], "a");
+    assert_eq!(api.admissions().len(), 2);
+}
+
+#[test]
 fn failed_invalid_and_timed_out_readers_spend_the_start_without_sealing() {
     for case in ["fail", "refused", "bad", "range", "timeout"] {
         let rig = configured(
@@ -275,7 +353,7 @@ fn failed_invalid_and_timed_out_readers_spend_the_start_without_sealing() {
                 .count(),
             1
         );
-        let launch = rig.status()["preceptor"]["launch"]
+        let launch = rig.status()["preceptor"]["last_completed"]["launch"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -338,7 +416,7 @@ echo '{"type":"result","session_id":"abc","result":"sealed-marker","total_cost_u
     assert_eq!(api.admissions().len(), 1);
     let run = requests(&api, "/runs")[0].json();
     assert!(!run.to_string().contains(MARKER));
-    assert_eq!(rig.status()["preceptor"]["cost_usd"], 0.5);
+    assert_eq!(rig.status()["preceptor"]["last_completed"]["cost_usd"], 0.5);
 }
 
 #[test]

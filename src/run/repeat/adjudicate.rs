@@ -221,6 +221,7 @@ impl Record {
 struct Started {
     launch: String,
     record: Record,
+    written: std::time::SystemTime,
     running: bool,
 }
 
@@ -250,15 +251,19 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
         else {
             continue;
         };
-        let record = Record::read(&path)?;
+        let Some((written, record)) = crate::setup::read(&path)? else {
+            continue;
+        };
         let log = logs.join(format!("{launch}.log"));
         starts.push(Started {
             launch: launch.to_owned(),
             record,
+            written,
             running: locked(&log)?,
         });
     }
-    starts.sort_by_key(|start| start.record.at);
+    // Two short sessions can start in the same second.
+    starts.sort_by_key(|start| (start.record.at, start.written));
     Ok(starts)
 }
 
@@ -906,19 +911,24 @@ impl AdjudicateWorker {
                 }
             }
         }
-        // A private session id belongs only in the seal.
-        let (hash, session, signer) = match &finish {
-            Finish::Adjudicate { hash, .. } => (Some(hash.clone()), None, None),
-            Finish::Forecast { task, .. } => (
-                run.packet_hash.take(),
-                run.session_id.take(),
-                Some(spend::Signer {
+        let (hash, pending, signer) = match finish {
+            Finish::Adjudicate { hash, .. } => (Some(hash), None, None),
+            Finish::Forecast { task, commit } => {
+                // A private session id belongs only in the seal. Save the answer before
+                // either API write, but even an invalid answer must get its run.
+                let session = run.session_id.take();
+                let success = matches!(&run.status, Ran::Exited(status) if status.success())
+                    && refusal.is_none()
+                    && !run.failed_turn();
+                let pending = success.then(|| task.save(self, commit, session));
+                let signer = spend::Signer {
                     epoch,
                     key: &task.key,
                     adjudicate: false,
                     preceptor: true,
-                }),
-            ),
+                };
+                (run.packet_hash.take(), pending, Some(signer))
+            }
         };
         let lane: Id = stage.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
@@ -931,8 +941,9 @@ impl AdjudicateWorker {
             pins: Some(pins),
         };
         let kit = Some((*self.kit).clone());
-        match spend::record(whose, kit, &command.args, &mut run, &trace, signer).await {
-            Ok(record) if matches!(finish, Finish::Forecast { .. }) => {
+        let recorded = async {
+            let record = spend::ended(whose, kit, &command.args, &mut run, &trace)?;
+            if matches!(self.job.as_ref(), Job::Forecast(_)) {
                 eprintln!(
                     "cm {stage}: card {} cost_usd={:?}",
                     self.card, record.cost_usd
@@ -942,15 +953,13 @@ impl AdjudicateWorker {
                     eprintln!("cm {stage}: cannot save cost for status: {error}");
                 }
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("cm {stage}: could not record spend: {error}"),
+            record.enqueue(signer).await
+        };
+        if let Err(error) = recorded.await {
+            eprintln!("cm {stage}: could not record spend: {error}");
         }
-        if let Finish::Forecast { task, commit } = finish
-            && matches!(&run.status, Ran::Exited(status) if status.success())
-            && refusal.is_none()
-            && !run.failed_turn()
-        {
-            task.seal(epoch, self, commit, session).await?;
+        if let Some(saved) = pending {
+            saved?.seal(epoch, &self.card).await?;
         }
         match run.status {
             Ran::Exited(status) => eprintln!("cm {stage}: the session ended: {status}"),

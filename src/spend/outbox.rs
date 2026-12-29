@@ -91,7 +91,7 @@ impl Record {
         append(path, self)
     }
 
-    pub(super) async fn enqueue(self, signer: Option<Signer<'_>>) -> Result<Self, Error> {
+    pub(crate) async fn enqueue(self, signer: Option<Signer<'_>>) -> Result<Self, Error> {
         let path = super::path()?;
         self.append(&path)?;
         let run = self.clone().into_run(0)?;

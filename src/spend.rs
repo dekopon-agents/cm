@@ -243,15 +243,12 @@ pub(crate) async fn record(
     command: &[String],
     run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
-    signer: Option<Signer<'_>>,
 ) -> Result<Record, Error> {
-    ended(whose, kit, command, run, trace)?
-        .enqueue(signer)
-        .await
+    ended(whose, kit, command, run, trace)?.enqueue(None).await
 }
 
 /// The run's line, not yet appended.
-fn ended(
+pub(crate) fn ended(
     whose: Whose<'_>,
     kit: Option<Kit>,
     command: &[String],

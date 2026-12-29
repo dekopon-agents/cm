@@ -67,11 +67,16 @@ pub(crate) struct Status {
     pub releases: Releases,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Preceptor {
+    pub active: Option<Reader>,
+    pub last_completed: Option<Reader>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Reader {
     pub card: String,
     pub launch: String,
-    pub running: bool,
     pub cost_usd: Option<f64>,
 }
 

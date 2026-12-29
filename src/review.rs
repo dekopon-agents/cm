@@ -575,7 +575,6 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
         &plan.command.args,
         &mut run,
         &trace,
-        None,
     ));
     // Neither the run's ending nor a spend error may discard an answer. Read it before
     // propagating any error that would remove the checkout.

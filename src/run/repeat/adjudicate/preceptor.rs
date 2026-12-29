@@ -5,7 +5,7 @@ use std::io::Read;
 use super::*;
 use crate::card_files::CardFiles;
 use crate::origins::Origins;
-use crate::run::wait::Preceptor;
+use crate::run::wait::Reader;
 use crate::{forecast, git, setup, worktree};
 
 pub(in crate::run::repeat) const STAGE: &str = "preceptor";
@@ -84,31 +84,36 @@ impl Pass<'_> {
         };
         let started = starts(&duty.logs)?;
         let mine = |s: &&Started| same(&s.record.epoch, epoch.as_str());
-        if let Some(last) = started.iter().rfind(mine) {
-            let cost = setup::read(&duty.logs.join(format!("{}.cost", last.launch)))?;
-            let cost_usd = cost.and_then(|(_, cost)| cost);
-            if !last.running
-                && self
-                    .notices
-                    .status
-                    .preceptor
-                    .as_ref()
-                    .is_none_or(|s| s.running || s.launch != last.launch)
-            {
-                tracing::info!(
-                    card = last.record.card,
-                    ?cost_usd,
-                    "cm run: preceptor: ended {}",
-                    last.launch
-                );
-            }
-            self.notices.status.preceptor = Some(Preceptor {
-                card: last.record.card.clone(),
-                launch: last.launch.clone(),
-                running: last.running,
-                cost_usd,
-            });
+        let status = self.notices.status.preceptor.get_or_insert_default();
+        let reader = |s: &Started| -> Result<Reader, Error> {
+            let cost = setup::read(&duty.logs.join(format!("{}.cost", s.launch)))?;
+            Ok(Reader {
+                card: s.record.card.clone(),
+                launch: s.launch.clone(),
+                cost_usd: cost.and_then(|(_, cost)| cost),
+            })
+        };
+        let mut history = started.iter().filter(mine);
+        status.active = history
+            .clone()
+            .find(|s| s.running)
+            .map(reader)
+            .transpose()?;
+        let completed = history.rfind(|s| !s.running).map(reader).transpose()?;
+        if let Some(last) = &completed
+            && status
+                .last_completed
+                .as_ref()
+                .is_none_or(|s| s.launch != last.launch)
+        {
+            tracing::info!(
+                card = last.card,
+                cost_usd = ?last.cost_usd,
+                "cm run: preceptor: ended {}",
+                last.launch
+            );
         }
+        status.last_completed = completed;
         if started.iter().any(|s| s.running) || self.halted().await {
             return Ok(());
         }
@@ -220,10 +225,9 @@ impl Pass<'_> {
             )?;
             self.started_on(&permission);
             tracing::info!(card=line.card, %launch, "cm run: preceptor: started {launch} for {}",line.card);
-            self.notices.status.preceptor = Some(Preceptor {
+            self.notices.status.preceptor.get_or_insert_default().active = Some(Reader {
                 card: line.card,
                 launch: launch.to_string(),
-                running: true,
                 cost_usd: None,
             });
             break;
@@ -248,13 +252,12 @@ impl Task {
         Ok((text, commit.to_string()))
     }
 
-    pub(super) async fn seal(
+    pub(super) fn save(
         &self,
-        epoch: &Id,
         worker: &AdjudicateWorker,
         commit: String,
         session: Option<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<Pending, Error> {
         let body = types::ForecastBody {
             commit,
             hash: self.file.hash.clone(),
@@ -263,9 +266,23 @@ impl Task {
             session: session.unwrap_or_else(|| worker.launch.to_string()),
             forecast: answer()?,
         };
-        let pending = Path::new("..").join(format!("{}.pending", worker.launch));
-        setup::write(&pending, &body)?;
-        api::patiently(|| Ok(deliver(epoch, worker.card.as_str(), &body, &pending))).await
+        let root = Path::new("..");
+        let path = root.join(format!("{}.pending", worker.launch));
+        setup::prepared(root, &body)?
+            .persist(&path)
+            .map_err(|e| Error::io(&path, e.error))?;
+        Ok(Pending { path, body })
+    }
+}
+
+pub(super) struct Pending {
+    path: PathBuf,
+    body: types::ForecastBody,
+}
+
+impl Pending {
+    pub(super) async fn seal(self, epoch: &Id, card: &Id) -> Result<(), Error> {
+        api::patiently(|| Ok(deliver(epoch, card.as_str(), &self.body, &self.path))).await
     }
 }
 

@@ -3241,8 +3241,7 @@ async fn one(
                     let recorded = async {
                         let whose = crate::spend::Whose::claimed(file, hash.as_deref())?;
                         let kit = plan.kit.clone();
-                        crate::spend::record(whose, kit, &plan.command.args, &mut run, &trace, None)
-                            .await
+                        crate::spend::record(whose, kit, &plan.command.args, &mut run, &trace).await
                     };
                     if let Err(error) = recorded.await {
                         eprintln!("cm work: could not record spend: {error}");
