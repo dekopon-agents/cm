@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use super::repository;
 use crate::error::Error;
 use crate::git::{
-    Oid, clone_command, command, git, main_tip, push_to, remote_has, remote_tip_with, run_class,
-    shown,
+    Fetch, Oid, clone_command, command, git, main_tip, push_to, remote_has, remote_tip_with,
+    run_class, shown,
 };
 use crate::spawn::{Class, Mode, Spec};
 
@@ -38,7 +38,7 @@ PATH="${PATH#*:}" git -C "$WORK" show-ref --verify --quiet "${last#*:}"
 printf R
 exec sleep 30"#,
     );
-    let error = remote_tip_with(&work, "main", &[], |args, class| {
+    let error = remote_tip_with(&work, "main", Fetch::Ordinary, |args, class| {
         if args[0] != "fetch" {
             return run_class(&work, args, class);
         }
@@ -63,7 +63,7 @@ exec sleep 30"#,
 fn remote_tip_preserves_a_read_spawn_error_and_removes_the_ref() {
     let dir = tempfile::tempdir().unwrap();
     let (work, _, _) = repository(dir.path());
-    let error = remote_tip_with(&work, "main", &[], |args, class| {
+    let error = remote_tip_with(&work, "main", Fetch::Ordinary, |args, class| {
         if args[0] == "show-ref" {
             assert_eq!(class, Class::Local);
             return Ok(Spec::new(dir.path().join("missing-git"))
@@ -81,7 +81,7 @@ fn remote_tip_preserves_a_read_spawn_error_and_removes_the_ref() {
 fn remote_tip_returns_a_removal_failure_after_a_successful_read() {
     let dir = tempfile::tempdir().unwrap();
     let (work, _, _) = repository(dir.path());
-    let error = remote_tip_with(&work, "main", &[], |args, class| {
+    let error = remote_tip_with(&work, "main", Fetch::Ordinary, |args, class| {
         if args[0] == "update-ref" {
             assert_eq!(class, Class::Local);
             return Ok(Spec::new(dir.path().join("missing-git"))

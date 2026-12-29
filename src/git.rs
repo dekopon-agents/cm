@@ -688,17 +688,27 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
     commit(dir, "HEAD")
 }
 
+enum Fetch {
+    Ordinary,
+    /// Leave the shared checkout's tracking refs and FETCH_HEAD alone.
+    Cards,
+    /// A comparison reads just one tree and must not deepen a shallow checkout.
+    Compare,
+}
+
 /// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
 /// clone made whole. A clone still shallow after it is refused: its origin's history is
 /// cut too, and every history answer must come from a complete clone.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
-    fetch_with(dir, what, &[], &|args, class| run_class(dir, args, class))
+    fetch_with(dir, what, Fetch::Ordinary, &|args, class| {
+        run_class(dir, args, class)
+    })
 }
 
 fn fetch_with(
     dir: &Path,
     what: &str,
-    options: &[&str],
+    fetch: Fetch,
     run: &impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<(), Error> {
     let shallow = || -> Result<bool, Error> {
@@ -706,13 +716,21 @@ fn fetch_with(
         Ok(checked_text(dir, &args, run(&args, Class::Local)?)? == "true")
     };
     let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
-    args.extend_from_slice(options);
-    if shallow()? {
+    if !matches!(fetch, Fetch::Ordinary) {
+        args.extend([
+            "--no-auto-maintenance",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--no-prune",
+        ]);
+    }
+    let history = !matches!(fetch, Fetch::Compare);
+    if history && shallow()? {
         args.push("--unshallow");
     }
     args.extend(["origin", what]);
     checked_bytes(dir, &args, run(&args, Class::Network)?)?;
-    match shallow()? {
+    match history && shallow()? {
         false => Ok(()),
         true => Err(Error::Input(format!(
             "{} is still shallow after fetching from origin, whose own history is cut: cm reads history only from a complete clone",
@@ -757,19 +775,33 @@ pub(crate) fn fetch_pinned(root: &Path, pin: &crate::api::types::Pin) -> Result<
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
 /// even if Git failed after writing it. Keep the earliest failure.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
-    remote_tip_with(dir, branch, &[], |args, class| run_class(dir, args, class))
+    remote_tip_with(dir, branch, Fetch::Ordinary, |args, class| {
+        run_class(dir, args, class)
+    })
 }
 
 /// As `main_tip` in the shared card checkout. Leave tracking refs and FETCH_HEAD
 /// to the people and workers using it.
 pub(crate) fn card_tip(dir: &Path) -> Result<Oid, Error> {
-    let options = [
-        "--no-auto-maintenance",
-        "--no-write-fetch-head",
-        "--refmap=",
-        "--no-prune",
-    ];
-    remote_tip_with(dir, "main", &options, |args, class| {
+    card_tip_within(dir, None)
+}
+
+pub(crate) fn card_tip_within(dir: &Path, shorter: Option<Duration>) -> Result<Oid, Error> {
+    remote_tip_with(dir, "main", Fetch::Cards, |args, class| {
+        let mode = Mode::Run {
+            class,
+            shorter,
+            stdin: None,
+        };
+        Ok(command(dir, class)?
+            .args(args)
+            .start(&shown(dir, args), mode)?)
+    })
+}
+
+/// For comparisons only. No history answers can be inferred from this read.
+pub(crate) fn card_snapshot(dir: &Path) -> Result<Oid, Error> {
+    remote_tip_with(dir, "main", Fetch::Compare, |args, class| {
         run_class(dir, args, class)
     })
 }
@@ -777,13 +809,13 @@ pub(crate) fn card_tip(dir: &Path) -> Result<Oid, Error> {
 fn remote_tip_with(
     dir: &Path,
     branch: &str,
-    options: &[&str],
+    fetch: Fetch,
     run: impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<Oid, Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let own = format!("refs/cm/tip/{name}");
     let spec = format!("+refs/heads/{branch}:{own}");
-    let read = fetch_with(dir, &spec, options, &run).and_then(|()| {
+    let read = fetch_with(dir, &spec, fetch, &run).and_then(|()| {
         let args = ["show-ref", "--verify", "--hash", &own];
         let out = run(&args, Class::Local)?;
         let none = || {
@@ -1197,10 +1229,40 @@ pub(crate) fn draft_body(file: &Path, at: &Oid) -> Result<FileBody, Error> {
 /// under a commit that holds other bytes. Nothing is written to the checkout.
 pub(crate) fn on_disk(root: &Path, path: &str) -> Result<FileBody, Error> {
     let (_, text) = read_draft(&root.join(path))?;
-    let args = ["hash-object", "--no-filters", "--stdin"];
-    let id = with_input(root, &args, Class::Local, text.as_bytes())?;
-    let id = Oid::parse(&id).map_err(|why| failed(root, &args, why))?;
+    let id = blob_id(root, text.as_bytes())?;
     Ok(file_body(path.to_owned(), &id, text))
+}
+
+fn blob_id(root: &Path, bytes: &[u8]) -> Result<Oid, Error> {
+    let args = ["hash-object", "--no-filters", "--stdin"];
+    let id = with_input(root, &args, Class::Local, bytes)?;
+    Oid::parse(&id).map_err(|why| failed(root, &args, why))
+}
+
+/// A blob in the object store alone might be an unpushed edit. Find a change in its
+/// occurrence count in this history, including introductions at the root or in a merge.
+pub(crate) fn held_bytes(root: &Path, tip: &Oid, bytes: &[u8]) -> Result<bool, Error> {
+    let id = blob_id(root, bytes)?;
+    // Most edits can skip the history walk on every pass.
+    if !holds(root, &["cat-file", "-e", id.as_str()])? {
+        return Ok(false);
+    }
+    let found = git(
+        root,
+        &[
+            "log",
+            "--root",
+            "--diff-merges=separate",
+            "--no-renames",
+            "--no-patch",
+            "--format=%H",
+            "-1",
+            &format!("--find-object={id}"),
+            tip.as_str(),
+            "--",
+        ],
+    )?;
+    Ok(!found.is_empty())
 }
 
 /// `on_disk` for a path that a file's text names, not the caller. It is read only where a commit

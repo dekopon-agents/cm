@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use crate::api::{
     },
 };
 use crate::plan::call;
-use crate::run::{Version, gauge, login::Sample, refusal, repeat};
+use crate::run::{Version, gauge, instructions::Notices, login::Sample, refusal, repeat};
 use crate::spawn::{BaseEnv, Class, Mode, Spec, Terminal};
 use crate::tokens::{Token, now};
 use crate::work::shell_word;
@@ -120,7 +121,14 @@ enum Phase {
     Blocked,
 }
 
+#[derive(Clone, Default)]
+struct Instructions {
+    machine: Option<Id>,
+    notices: Arc<Mutex<Notices>>,
+}
+
 struct Service {
+    instructions: Instructions,
     name: String,
     settings: Settings,
     path: PathBuf,
@@ -277,7 +285,12 @@ fn report_windows(report: &mut Report, windows: &[QuotaWindow]) {
 }
 
 impl Service {
-    fn open(name: String, settings: Settings, path: &Path) -> Result<Self, Error> {
+    fn open(
+        name: String,
+        settings: Settings,
+        path: &Path,
+        instructions: Instructions,
+    ) -> Result<Self, Error> {
         let dir = path.with_file_name(".cm-operators");
         let lock = repeat::lock_file(&dir, &format!("{name}.lock"))?;
         lock.try_lock().map_err(|e| {
@@ -339,6 +352,7 @@ impl Service {
             log: Vec::new(),
         };
         Ok(Self {
+            instructions,
             name,
             settings,
             path: path.to_owned(),
@@ -722,7 +736,18 @@ impl Service {
         }
         let login = profile.clone();
         let directory = self.settings.directory.clone();
-        let mut meter = tokio::task::spawn_blocking(move || check(&login, &directory));
+        let instructions = self.instructions.clone();
+        let mut meter = tokio::task::spawn_blocking(move || {
+            // Keep polling during the fetch too, before the final admission and stop check.
+            if let Some(machine) = instructions.machine {
+                instructions
+                    .notices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .refresh(&machine, None);
+            }
+            check(&login, &directory)
+        });
         // Keep polling while a vendor call is slow. An old answer never
         // authorizes a start after stop or a switch to another profile.
         let probe = loop {
@@ -994,7 +1019,12 @@ fn poll_interval_for(value: Option<&str>) -> Duration {
 }
 
 pub(super) async fn run(epoch: &Id, path: &Path) -> Result<(), Error> {
-    let settings = repeat::operators(path)?;
+    let runner = repeat::read_settings(path)?;
+    let instructions = Instructions {
+        machine: runner.machine,
+        ..Instructions::default()
+    };
+    let settings = runner.operator;
     if settings.is_empty() {
         return Err(Error::Input(
             "add [operator.desk] and its profiles to the settings file".into(),
@@ -1002,7 +1032,7 @@ pub(super) async fn run(epoch: &Id, path: &Path) -> Result<(), Error> {
     }
     let services = settings
         .into_iter()
-        .map(|(name, op)| Service::open(name, op, path))
+        .map(|(name, op)| Service::open(name, op, path, instructions.clone()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut tasks = JoinSet::new();
     for service in services {
@@ -1042,7 +1072,13 @@ mod tests {
                 config_dir: dir.join("blue"),
             }],
         };
-        Service::open("desk".into(), settings, &dir.join("settings.toml")).unwrap()
+        Service::open(
+            "desk".into(),
+            settings,
+            &dir.join("settings.toml"),
+            Instructions::default(),
+        )
+        .unwrap()
     }
 
     #[test]

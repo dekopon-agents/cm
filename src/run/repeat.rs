@@ -146,6 +146,7 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     let mut cleanup = cleanup::Progress::default();
     let mut last_archive_try = None;
+    let mut instructions = super::instructions::Notices::default();
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
     let mut settled = release::Settled::default();
@@ -232,6 +233,11 @@ pub(super) async fn run(
         }
         if starting && let Scope::Named(family) = &scope {
             family.validate(epoch).await?;
+        }
+        if let Ok(settings) = &runner
+            && let Some(machine) = &settings.machine
+        {
+            instructions.refresh(machine, Some(lanes));
         }
         starting = false;
         tracing::info!("cm run: pass at {}", stamp(tokens::now()));
@@ -1435,11 +1441,12 @@ impl<'p> Pass<'p> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub(super) struct Settings {
+    pub(super) machine: Option<Id>,
     #[serde(default)]
     run: RunSettings,
     #[serde(default)]
-    operator: BTreeMap<String, super::operator::Settings>,
+    pub(super) operator: BTreeMap<String, super::operator::Settings>,
     #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -1870,11 +1877,7 @@ pub(crate) fn prices(path: Option<&Path>) -> Result<BTreeMap<String, Price>, Err
     }
 }
 
-pub(super) fn operators(path: &Path) -> Result<BTreeMap<String, super::operator::Settings>, Error> {
-    Ok(read_settings(path)?.operator)
-}
-
-fn read_settings(path: &Path) -> Result<Settings, Error> {
+pub(super) fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     let settings = parse_settings(text).map_err(|(text, error)| {
         // TOML's display includes the entire source line, which may contain an origin URL.

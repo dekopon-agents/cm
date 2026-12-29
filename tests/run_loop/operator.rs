@@ -175,6 +175,7 @@ fn service(rig: &Rig, api: &StandIn, fast: bool) -> Runner {
     Runner(Some(
         command
             .args(["operator", "run", "--settings", "settings.toml"])
+            .env_remove("XDG_CONFIG_HOME")
             .env("ANTHROPIC_API_KEY", "private-environment")
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -338,6 +339,52 @@ fn full_grace_stops_the_group_before_advertising_stopped() {
     assert!(live_group(&group).is_empty());
     release.send(()).unwrap();
     runner.stop();
+}
+
+#[test]
+fn instructions_reach_fresh_and_resumed_chats_in_each_profile() {
+    let (rig, api) = setup();
+    instructions::configure(&rig);
+    let work = rig.path("cards/work");
+    let table = ["blue", "gold"].map(|login| format!(
+        "[[files]]\nsource = 'chat.md'\ndestination = '{}/CLAUDE.md'\nmachines = ['desk']\n",
+        rig.path(login).display()
+    )).concat();
+    let script = CLAUDE.replace(
+        "test -f instructions",
+        r#"cat "$CLAUDE_CONFIG_DIR/CLAUDE.md" >> seen"#,
+    );
+    tool(&rig.path("bin"), "claude", &script);
+    let runner = service(&rig, &api, true);
+    seen(&api, |r| r["state"] == "stopped");
+    for (i, (action, profile)) in [
+        ("start", "blue"),
+        ("restart", "blue"),
+        ("fresh", "gold"),
+        ("restart", "gold"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = format!("{profile} {i}\n");
+        commit(
+            &work,
+            &[("instructions.toml", &table), ("chat.md", &version)],
+            "edit",
+        );
+        control(&rig, &api, &[action, "desk", "--profile", profile]);
+        linked(&api, i as u64);
+    }
+    runner.stop();
+    assert_eq!(
+        fs::read_to_string(rig.path("seen")).unwrap(),
+        "blue 0\nblue 1\ngold 2\ngold 3\n"
+    );
+    let chats = launches(&rig);
+    assert_eq!(chats.len(), 4);
+    for [fresh, resumed] in chats.as_chunks::<2>().0 {
+        assert_eq!(arg(fresh, "--session-id"), arg(resumed, "--resume"));
+    }
 }
 
 #[test]
