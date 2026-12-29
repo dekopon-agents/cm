@@ -68,8 +68,8 @@ fn a_release_that_waits_is_said_once_and_again_when_it_moves() {
 #[test]
 fn a_release_that_failed_is_said_with_its_words_and_needs_somebody() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, Some("failure"))]);
+    let (forge, source) = eligible(&rig);
+    forge.runs(&[publish_run(801, &source, Some("failure"))]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 2);
     let said = said(&api);
@@ -81,7 +81,7 @@ fn a_release_that_failed_is_said_with_its_words_and_needs_somebody() {
         said,
         [
             json!({"waits": [], "releases": [{"name": "dekopon", "newest": "0.122.0",
-            "stands": "the preview run 801 ended failure", "since": failed["since"],
+            "stands": "the publish run 801 ended failure", "since": failed["since"],
             "needs_somebody": true}]})
         ]
     );
@@ -118,11 +118,8 @@ const NOT_TAKEN: &str = "the API did not take where the releases stand";
 fn a_refused_or_lost_send_is_one_line_a_pass_and_holds_up_nothing() {
     for lost in [false, true] {
         let rig = Rig::new();
-        let (forge, source, commit) = previewed(&rig);
-        forge.after().runs(&[
-            preview_run(801, &source, Some("success")),
-            publish_run(802, &source, None),
-        ]);
+        let (forge, source) = eligible(&rig);
+        forge.after().runs(&[publish_run(802, &source, None)]);
         let taken = Arc::new(AtomicUsize::new(0));
         let open = taken.clone();
         let build = lane("build", &["card-1"], 1, 0);
@@ -138,7 +135,7 @@ fn a_refused_or_lost_send_is_one_line_a_pass_and_holds_up_nothing() {
         more(&api, 4);
         // The claim and the publish went on, and each pass sent it again.
         calls(&api, "/claims", 1);
-        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source)]);
         let tried = said(&api);
         assert!(tried.len() >= 3, "{tried:?}");
         taken.store(1, Ordering::SeqCst);
@@ -293,40 +290,31 @@ const SIGNED: &str = "https://files.example.test/a.zip?se=1&sig=made-up";
 
 #[test]
 fn a_download_that_broke_off_is_said_without_its_signature_at_once_and_once_stalled() {
-    for floor in [false, true] {
-        let broke = format!("error downloading: Get \"{SIGNED}\": EOF\n");
-        let (rig, error) = if floor {
-            let (rig, forge, head) = counted(6, &SIX);
-            forge.ci(&head, &[run(901, "CI", Some("success"), 1)]);
-            (rig, forge.0.join("floor-901.error"))
-        } else {
-            let rig = Rig::new();
-            let (forge, _, _) = previewed(&rig);
-            (rig, forge.0.join("preview.error"))
-        };
-        fs::write(error, broke).unwrap();
-        let api = serve(&rig, vec![]);
-        let log = passes(&rig, &api, 2);
-        let words = nothing_signed(&rig, &api, &log);
-        assert!(words.contains("EOF"), "{words}");
-        stuck::two_hours_on(&rig, 0, "error");
-        let log = passes(&rig, &api, 2);
-        assert_eq!(nothing_signed(&rig, &api, &log), words);
-        let last = said(&api).pop().unwrap();
-        assert_eq!(last["releases"][0]["needs_somebody"], true);
-    }
-}
-
-#[test]
-fn a_download_refused_is_kept_and_said_without_its_signature() {
-    let rig = Rig::new();
-    let (forge, _, _) = previewed(&rig);
-    let refused = format!("HTTP 403: Forbidden ({SIGNED})\n");
-    fs::write(forge.0.join("preview.error"), refused).unwrap();
+    let broke = format!("error downloading: Get \"{SIGNED}\": EOF\n");
+    let (rig, forge, head) = counted(6, &SIX);
+    forge.ci(&head, &[run(901, "CI", Some("success"), 1)]);
+    let error = forge.0.join("floor-901.error");
+    fs::write(error, broke).unwrap();
     let api = serve(&rig, vec![]);
     let log = passes(&rig, &api, 2);
     let words = nothing_signed(&rig, &api, &log);
-    assert!(words.contains("HTTP 403"), "{words}");
+    assert!(words.contains("EOF"), "{words}");
+    stuck::two_hours_on(&rig, 0, "error");
+    let log = passes(&rig, &api, 2);
+    assert_eq!(nothing_signed(&rig, &api, &log), words);
+    let last = said(&api).pop().unwrap();
+    assert_eq!(last["releases"][0]["needs_somebody"], true);
+}
+
+#[test]
+fn a_dispatch_refused_is_kept_and_said_without_its_signature() {
+    let (rig, forge, _) = counted(6, &SIX);
+    let refused = format!("HTTP 422: Refused ({SIGNED})\n");
+    fs::write(forge.0.join("write-error"), refused).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    let words = nothing_signed(&rig, &api, &log);
+    assert!(words.contains("HTTP 422"), "{words}");
     // A journal that an older cm wrote still has it.
     let journal = rig.path("state/cm/demo/release.json");
     let kept = fs::read_to_string(&journal).unwrap();
@@ -347,8 +335,8 @@ const ASKED: &str = "> GET /a.zip?se=1&sig=made-up HTTP/1.1\n> Host: files.examp
 /// there after a restart.
 fn a_saved_failure_is_sent_as(saved: &str, shown: &str) {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, Some("failure"))]);
+    let (forge, source) = eligible(&rig);
+    forge.runs(&[publish_run(801, &source, Some("failure"))]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
     let journal = rig.path("state/cm/demo/release.json");
@@ -393,18 +381,17 @@ fn an_address_an_older_cm_saved_is_sent_without_its_signature_after_a_restart() 
 #[test]
 fn every_gh_the_loop_starts_is_told_to_print_no_requests() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.after().runs(&[
-        preview_run(801, &source, Some("success")),
-        publish_run(802, &source, None),
-    ]);
+    let (forge, source) = eligible(&rig);
+    forge.ci(&source, &[run(801, "CI", Some("success"), 1)]);
+    forge.floor(801, "minor");
+    forge.after().runs(&[publish_run(802, &source, None)]);
     let sees = r#"printf '%s\n' "${GH_DEBUG-unset}." >> "$HOME/gh-debug""#;
     tool(&rig.path("bin"), "gh", &format!("{sees}\n{GH}"));
     let api = serve(&rig, vec![]);
     let mut command = rig.cmd(&api);
     command.env("GH_DEBUG", "api").env("DEBUG", "api");
     passes_by(&rig, &api, 2, command);
-    // Reads, the preview's download and the publish's dispatch.
+    // Reads, the floor download and the publish's dispatch.
     assert_eq!(writes(&rig).len(), 1);
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     assert!(calls.contains("run download 801"), "{calls}");

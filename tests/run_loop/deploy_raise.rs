@@ -183,7 +183,7 @@ fn a_client_sorted_after_the_app_reads_after_the_minimum_version_check() {
     );
     forge.answer(
         &runs_path(OTHER),
-        json!({"workflow_runs":[run(803, &format!("0.33.0 preview {}", sha(71)), None, 1)]}),
+        json!({"workflow_runs":[run(803, &format!("0.33.0 publish {}", sha(71)), None, 1)]}),
     );
     let mut command = rig.cmd(&api);
     command.env("CM_RUN_VERSION", "0.32.0");
@@ -192,7 +192,7 @@ fn a_client_sorted_after_the_app_reads_after_the_minimum_version_check() {
     let log = text(&runner.stop()).1;
     has_line(
         &log,
-        &format!("{OTHER}: waiting for the preview run 803 of 0.33.0"),
+        &format!("{OTHER}: waiting for the publish run 803 of 0.33.0"),
     );
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     let (before, after) = calls.split_once(&runs_path(OTHER)).unwrap();

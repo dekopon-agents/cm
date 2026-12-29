@@ -109,7 +109,7 @@ fn check(rig: &Rig, api: &StandIn) -> String {
 }
 
 #[test]
-fn editing_the_pattern_threshold_dispatches_a_preview_on_the_next_pass() {
+fn editing_the_pattern_threshold_dispatches_a_publish_on_the_next_pass() {
     let rig = Rig::new();
     let forge = plugins(&rig, &["wind"]);
     let repo = "acme/plugin-wind";
@@ -136,7 +136,7 @@ fn editing_the_pattern_threshold_dispatches_a_preview_on_the_next_pass() {
             assert_eq!(
                 writes(&rig),
                 [format!(
-                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=0.123.1 -f publish_commit=",
+                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=0.123.1 -f publish_commit=now",
                     sha(21)
                 )],
                 "{calls}"
@@ -146,7 +146,7 @@ fn editing_the_pattern_threshold_dispatches_a_preview_on_the_next_pass() {
 }
 
 #[test]
-fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
+fn three_plugins_release_in_order_and_a_fourth_counts_toward_its_first_tag() {
     let rig = Rig::new();
     let names = ["wind", "rain", "snow"];
     let forge = plugins(&rig, &names);
@@ -162,6 +162,9 @@ fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
         "repos/acme/plugin-sun/git/matching-refs/tags/v",
         json!([[]]),
     );
+    let mut root = line(&[(sha(10), "setup")], &sha(9));
+    root[0]["parents"]["nodes"] = json!([]);
+    forge.history_for("acme/plugin-sun", "", &sha(9), root, None);
     let log = minute_passes(&rig, 2, |pass, report, calls| {
         let rows = report["releases"].as_array().unwrap();
         assert_eq!(calls.matches("/contents/apps/example/pins.yaml").count(), 1);
@@ -171,7 +174,7 @@ fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
         } else {
             assert_eq!(rows.len(), 4);
             assert_eq!(rows[2]["name"], "sun");
-            assert_eq!(rows[2]["stands"], "waiting for its first release");
+            assert_eq!(rows[2]["stands"], "0 of 1 card merges; no release yet");
             assert_eq!(rows[2]["needs_somebody"], false);
         }
     });

@@ -1590,8 +1590,8 @@ On each pass the loop takes the distinct repositories in all the lanes' `repos`,
 ASCII case. Use exactly one `*` in `repositories`. It must match at least one repository,
 and two patterns cannot match the same one. The part the star matches, in lowercase, is
 the release name and replaces `{name}` in string values throughout the table. For example,
-`acme/plugin-weather` gets the row `weather`. A person cuts its first release. Until then
-its row waits while other releases go on.
+`acme/plugin-weather` gets the row `weather`. A new repository without a release workflow
+waits while other releases go on.
 
 A handwritten row for the same repository takes its place in full, even under another
 name. To hold back a deploy, give that repository its own release table and leave out
@@ -1607,7 +1607,7 @@ tip, an edit to the row or a restart prompts a full read. Rows with a chart, `pa
 a deploy, releases in progress, holds, failures and webhook retries still get a turn
 every pass.
 
-A preview or tag the maintainer makes by hand without moving `main` shows up at the
+A publish run or tag the maintainer makes by hand without moving `main` shows up at the
 next full read. The loop staggers those reads over a half hour, checking each row
 on the first pass at or after its turn.
 
@@ -1652,7 +1652,9 @@ merge commit when the head branch starts with `card_prefix` or a prefix in `also
 direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
 commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
 ride along in the release.
-When configured, the chart takes the next patch of the newest chart tag.
+Before the first tag, the loop counts from the start of `main` and cuts `0.1.0` once the
+threshold is met. When configured, the chart takes the next patch of the newest chart tag
+or starts at `0.1.0` too.
 
 `also_counts` names more branches whose merged pull requests count as a card's do. With
 `every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
@@ -1692,8 +1694,8 @@ not succeed counts as none. While no successful run has uploaded one and a run o
 still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
 checkout of the card files' repository on its `main`, pushes it and creates it on the `disputes`
-lane with the plan token, then cuts no release, and adopts no preview, until a newer core tag
-appears. Filing needs both `owner_cards` and the plan token. Without either, the release holds
+lane with the plan token, then cuts no release until a newer core tag appears. Filing
+needs both `owner_cards` and the plan token. Without either, the release holds
 all the same, nothing is written, and each pass logs why the card was not filed. A file already
 at the card's path is used only when it holds the same text, and otherwise left as it is. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
@@ -1705,21 +1707,23 @@ fallback and why, or the settings' `bump`.
 - CI runs on a commit upload the configured `floor` artifact, one JSON file such as
   `{"bump": "minor"}`. A row with `bump` needs none.
 - The release workflow accepts `workflow_dispatch` inputs `sha` (the source commit),
-  `version`, `chart_version` only for a chart, and `publish_commit` (empty for preview).
-- Each run's `run-name` contains the word `preview` or `publish`, the version as its
-  first `X.Y.Z`, and the full 40-character source SHA. For example,
-  `Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
-- The preview uploads `release-preview`, one JSON file containing the requested `version`
-  and, for a chart, `chart_version`, plus `source` equal to `sha` and `commit`, a
-  40-character SHA. The loop sends that commit as `publish_commit` to publish.
-- Publish pushes the core tag and any chart tag at `commit`. The runs those tags start
-  must include every job named in `jobs`, and all listed jobs must succeed.
+  `version`, `chart_version` only for a chart, and `publish_commit` set to `now`. Upgrade
+  every workflow a row calls, including any pinned reusable workflow, before restarting
+  the loop with this version of cm.
+- The run's `run-name` contains the word `publish`, the version as its first `X.Y.Z`,
+  and the full 40-character source SHA. For example,
+  `Release ${{ inputs.version }} publish ${{ inputs.sha }}`.
+- One run makes the release commit and pushes the core tag and any chart tag together
+  at that commit. If there is nothing to release, the run succeeds without tagging.
+  The loop keeps counting from the last tag and waits for a new source before trying
+  again. A tag starts the usual job checks even if the dispatch run ended red.
+  Every job named in `jobs` must run and succeed before the release is ready.
 - Only for deploys, the core tag's GitHub release must list the exact configured `image`
   under "Container images" with its `sha256:` digest beside or after it on the same line.
 
 A failed listed job is re-run, at most twice. Any other job that did
-not pass is named in the notice. Existing tags for the version, a failed run, a missing or
-mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
+not pass is named in the notice. A failed run without a tag, a missing or
+mismatched chart tag, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
 a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
 past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
 
@@ -1728,13 +1732,9 @@ where it stopped. The loop reads the workflow runs, tags and tag runs again afte
 It records each write in `release.json` before making it. Until the forge shows the write,
 the loop waits on that release. A write still unconfirmed after 30 minutes fails the attempt.
 
-The attempt stays in flight until it ends. A newer preview cannot replace it, even at the
-same version and source. The loop remembers the requested chart version, if any, and
-requires the artifact to match even if a publish is already listed. When dispatching a
-publish, it records the commit, any chart version and the preview run that named them.
-All tags must peel to that commit. If a listing omits the preview or dispatched publish,
-or shows an older attempt of a re-run, the pass waits. A finished or failed release is
-logged once and posted as one line to the webhook. `release.json` keeps the line until
+The loop follows the dispatch by its version and source until it ends. If a listing
+omits that run or shows an older attempt of a re-run, the pass waits. A finished or failed
+release is logged once and posted as one line to the webhook. `release.json` keeps the line until
 the webhook takes it, trying again each pass. With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is
 out while a job not in `jobs` failed did not fail.

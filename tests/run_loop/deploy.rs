@@ -727,8 +727,8 @@ card_prefix = "card/"
 jobs = ["build"]
 "#
     ));
-    let preview = preview_run(901, &sha(40), None);
-    opened.answer(&runs_path(&repo), json!({"workflow_runs":[preview]}));
+    let publish = publish_run(901, &sha(40), None);
+    opened.answer(&runs_path(&repo), json!({"workflow_runs":[publish]}));
     opened.answer(
         &format!("repos/{repo}/git/matching-refs/tags/v"),
         json!([[{"ref":"refs/tags/v0.122.0","object":{"sha":sha(39),"type":"commit"}}]]),
@@ -736,7 +736,7 @@ jobs = ["build"]
     let log = one_pass(&rig, &api);
     has_line(
         &log,
-        &format!("{repo}: waiting for the preview run 901 of 0.123.0"),
+        &format!("{repo}: waiting for the publish run 901 of 0.123.0"),
     );
     assert_eq!(writes(&rig), [dispatch("open", &sha(40))]);
 }

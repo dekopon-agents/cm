@@ -1,18 +1,18 @@
 //! One named release in the loop: once `every` cards have landed on its `main` since the newest
 //! release, of those that change its `paths` if it has them, it cuts the next one through the
-//! repository's dispatch workflow, a preview and then a publish. Nobody chooses when, which
+//! repository's dispatch workflow, one publish. Nobody chooses when, which
 //! version or whether: the version is the bump the CI on the released commit says it needs, its
 //! configured floor. A row that sets `bump` takes that one always, and waits for no CI.
 //!
 //! Each check reads where the release stands back from the forge: the workflow's runs, whose
-//! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
+//! run-name carries the version, the source SHA and `publish`, the tags, and the
 //! runs for the tags. It makes at most one write, a dispatch or a re-run, and returns; waits
 //! are passes. `release.json` in the state directory keeps what the forge cannot tell: a write
 //! made that it does not show yet, recorded before it is made so no loop makes it twice, what
 //! the attempt in flight asked for and saw that the forge's reads may not carry, and the
 //! attempts that ended, with any line the webhook has not taken yet.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
@@ -59,7 +59,7 @@ const PART: &AsciiSet = &CONTROLS
     .add(b'&')
     .add(b'+')
     .add(b'?');
-const ARTIFACT: &str = "release-preview";
+const FIRST: Version = Version::new(0, 1, 0);
 /// The artifact a CI run on a commit uploads with the least bump a release of it needs.
 const FLOOR: &str = "semver-floor";
 /// A failed listed job is re-run at most this many times: a third attempt that fails ends it.
@@ -74,9 +74,9 @@ const ENDED: usize = 20;
 /// Pages of `main`'s history, 100 commits each, searched in one pass for the newest release's
 /// source. The commits read stay in memory, so a pass after the first reads only the new ones.
 const PAGES: usize = 100;
-const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID!, \
-$cursor: String) { repository(owner: $owner, name: $name) { tag: object(oid: $tag) { ... on Commit { \
-parents(first: 1) { nodes { oid } } } } main: ref(qualifiedName: \"refs/heads/main\") { target { \
+const TAG_PARENT: &str =
+    "tag: object(oid: $tag) { ... on Commit { parents(first: 1) { nodes { oid } } } }";
+const MERGES: &str = "main: ref(qualifiedName: \"refs/heads/main\") { target { \
 ... on Commit { history(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { \
 oid message parents(first: 1) { nodes { oid } } associatedPullRequests(first: 10) { nodes { number \
 headRefName baseRefName mergeCommit { oid } } } } } } } } } }";
@@ -392,39 +392,25 @@ enum Kind {
     Publish,
 }
 
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Preview => "preview",
-            Self::Publish => "publish",
-        })
-    }
-}
-
-/// A run of the workflow, as its run-name tells it: the words `preview` or `publish`, the
-/// first `X.Y.Z` (with or without the core tag prefix) and a 40-character SHA, the source.
-struct Named<'a> {
+/// A publish run identified by its version and full source SHA in the title.
+struct Attempt<'a> {
     run: &'a Run,
-    kind: Kind,
     version: Version,
     source: &'a str,
 }
 
-impl<'a> Named<'a> {
+impl<'a> Attempt<'a> {
     fn read(run: &'a Run, prefix: &str) -> Option<Self> {
         let mut words = run
             .display_title
             .split(|c: char| c.is_whitespace() || ",;:()[]".contains(c))
             .filter(|word| !word.is_empty());
-        let kind = words.clone().find_map(|word| {
-            if word.eq_ignore_ascii_case("preview") {
-                Some(Kind::Preview)
-            } else if word.eq_ignore_ascii_case("publish") {
-                Some(Kind::Publish)
-            } else {
-                None
-            }
-        })?;
+        if !words
+            .clone()
+            .any(|word| word.eq_ignore_ascii_case("publish"))
+        {
+            return None;
+        }
         let version = words
             .clone()
             .find_map(|word| Version::loose(word, prefix))?;
@@ -433,7 +419,6 @@ impl<'a> Named<'a> {
         })?;
         Some(Self {
             run,
-            kind,
             version,
             source,
         })
@@ -442,61 +427,6 @@ impl<'a> Named<'a> {
     fn of(&self, version: Version, source: &str) -> bool {
         self.version == version && self.source == source
     }
-}
-
-/// One try at a version from one source: its newest preview run, and its newest publish run.
-struct Attempt<'a> {
-    version: Version,
-    source: &'a str,
-    preview: &'a Run,
-    publish: Option<&'a Run>,
-}
-
-impl<'a> Attempt<'a> {
-    /// The try with the newest run among those for `versions` that have a preview.
-    fn latest(named: &[Named<'a>], versions: &[Version]) -> Option<Self> {
-        let previewed = |n: &Named| {
-            versions.contains(&n.version)
-                && named
-                    .iter()
-                    .any(|p| p.kind == Kind::Preview && p.of(n.version, n.source))
-        };
-        let newest = named
-            .iter()
-            .filter(|n| previewed(n))
-            .max_by_key(|n| n.run.id)?;
-        Self::of(named, newest.version, newest.source, None)
-    }
-
-    /// The try at `version` from `source`, once a preview of it is listed: preview run `bound`
-    /// when given, else the newest.
-    fn of(named: &[Named<'a>], version: Version, source: &str, bound: Option<u64>) -> Option<Self> {
-        let last = |kind| {
-            named
-                .iter()
-                .filter(|n| n.kind == kind && n.of(version, source))
-                .filter(|n| kind == Kind::Publish || bound.is_none_or(|id| n.run.id == id))
-                .max_by_key(|n| n.run.id)
-        };
-        let preview = last(Kind::Preview)?;
-        Some(Self {
-            version,
-            source: preview.source,
-            preview: preview.run,
-            publish: last(Kind::Publish).map(|n| n.run),
-        })
-    }
-}
-
-/// What the preview run uploaded as `release-preview`: one JSON file.
-#[derive(Deserialize, Serialize, Clone)]
-struct Preview {
-    version: String,
-    // Workflows without a chart may omit this or supply an unrelated extra key.
-    // Only a chart release interprets the value as a version.
-    chart_version: Option<serde_json::Value>,
-    source: String,
-    commit: String,
 }
 
 /// The least bump a release needs, as CI reports it.
@@ -666,7 +596,7 @@ enum Write {
 impl fmt::Display for Write {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Dispatch(kind) => write!(f, "the {kind} dispatch"),
+            Self::Dispatch(_) => f.write_str("the publish dispatch"),
             Self::Rerun { run, attempt } => {
                 write!(f, "the re-run of run {run} after attempt {attempt}")
             }
@@ -707,29 +637,8 @@ impl Answer {
     }
 }
 
-/// A field of the preview's artifact.
-#[derive(Clone, Copy)]
-enum Field {
-    Version,
-    Source,
-    ChartVersion,
-    Commit,
-}
-
-impl fmt::Display for Field {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Version => "version",
-            Self::Source => "source",
-            Self::ChartVersion => "chart_version",
-            Self::Commit => "commit",
-        })
-    }
-}
-
 enum Failure {
     Refused {
-        kind: Kind,
         run: u64,
         conclusion: String,
     },
@@ -743,30 +652,13 @@ enum Failure {
         write: Write,
         minutes: u64,
     },
-    /// The preview's artifact is gone or does not read.
-    Artifact {
-        run: u64,
-        why: String,
-    },
-    /// The preview's artifact names another value than the one asked for.
-    Uploaded {
-        run: u64,
-        field: Field,
-        found: String,
-        wanted: String,
-    },
-    /// The publish run succeeded and the tag is not there.
-    Untagged {
-        run: u64,
-        tag: String,
-    },
-    /// The tag comes to another commit than the one it should be at.
+    MissingChart(String),
     Elsewhere {
         tag: String,
         commit: String,
-        wanted: Wanted,
+        core: String,
+        wanted: String,
     },
-    TagsExist(Vec<String>),
     Red {
         jobs: Vec<String>,
         run: u64,
@@ -779,40 +671,21 @@ enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused {
-                kind,
-                run,
-                conclusion,
-            } => write!(f, "the {kind} run {run} ended {conclusion}"),
+            Self::Refused { run, conclusion } => {
+                write!(f, "the publish run {run} ended {conclusion}")
+            }
             Self::Rejected { write, why } => write!(f, "the forge refused {write}: {why}"),
             Self::Unseen { write, minutes } => write!(
                 f,
                 "{write} got no clear answer, and the forge did not show it in {minutes} minutes"
             ),
-            Self::Artifact { run, why } => {
-                write!(f, "the {ARTIFACT} artifact of run {run}: {why}")
-            }
-            Self::Uploaded {
-                run,
-                field,
-                found,
-                wanted,
-            } => write!(
-                f,
-                "the preview run {run} uploaded {field} {found:?}, not {wanted}"
-            ),
-            Self::Untagged { run, tag } => {
-                write!(
-                    f,
-                    "the publish run {run} succeeded and {tag} does not exist"
-                )
-            }
+            Self::MissingChart(tag) => write!(f, "the release has no chart tag {tag}"),
             Self::Elsewhere {
                 tag,
                 commit,
+                core,
                 wanted,
-            } => write!(f, "{tag} is at {commit}, not {wanted}"),
-            Self::TagsExist(tags) => write!(f, "{} already exist", tags.join(" and ")),
+            } => write!(f, "{tag} is at {commit}, not at {core}'s commit {wanted}"),
             Self::Red {
                 jobs,
                 run,
@@ -843,31 +716,6 @@ fn write_unpassed(f: &mut fmt::Formatter<'_>, unpassed: &[(String, String)]) -> 
         .map(|(name, conclusion)| format!("{name} {conclusion}"))
         .collect();
     write!(f, "; not passed, not required: {}", jobs.join(", "))
-}
-
-/// The commit the tags must be at.
-enum Wanted {
-    /// The newest preview's, for a publish the loop did not dispatch.
-    Preview(String),
-    /// The one the loop's publish dispatch sent.
-    Sent(String),
-}
-
-impl Wanted {
-    fn commit(&self) -> &str {
-        match self {
-            Self::Preview(commit) | Self::Sent(commit) => commit,
-        }
-    }
-}
-
-impl fmt::Display for Wanted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Preview(commit) => write!(f, "the preview's commit {commit}"),
-            Self::Sent(commit) => write!(f, "the commit the publish dispatch sent {commit}"),
-        }
-    }
 }
 
 /// Preserve the array shape of tags in older journals.
@@ -943,8 +791,7 @@ enum Step {
         head: String,
         cards: usize,
         every: NonZeroU32,
-        tag: String,
-        source: String,
+        since: Option<(String, String)>,
     },
     Blocked {
         version: Version,
@@ -954,17 +801,9 @@ enum Step {
     Stopping,
     Unlisted(Pending),
     Running {
-        kind: Kind,
         version: Version,
         run: u64,
     },
-    Dispatched {
-        kind: Kind,
-        version: Version,
-        chart: Option<Version>,
-        source: String,
-    },
-    /// The preview of a new release dispatched, and where its version came from.
     Cut {
         version: Version,
         chart: Option<Version>,
@@ -984,10 +823,7 @@ enum Step {
         why: Unfloored,
     },
     Held(Held),
-    /// The attempt in flight, which `release.json` keeps, has no run of this kind in the runs
-    /// listed: its preview, or the publish the loop dispatched.
     Missing {
-        kind: Kind,
         version: Version,
         source: String,
     },
@@ -1018,13 +854,15 @@ impl fmt::Display for Step {
             Self::Counting {
                 cards,
                 every,
-                tag,
-                source,
+                since,
                 ..
-            } => write!(
-                f,
-                "{cards} of {every} card merges since {tag} (source {source}); no release yet"
-            ),
+            } => {
+                write!(f, "{cards} of {every} card merges")?;
+                if let Some((tag, source)) = since {
+                    write!(f, " since {tag} (source {source})")?;
+                }
+                f.write_str("; no release yet")
+            }
             Self::Blocked { version, source } => write!(
                 f,
                 "the release of {version} failed from {source}; nothing more until main moves past it"
@@ -1037,19 +875,9 @@ impl fmt::Display for Step {
                 "made {} of {} from {}, and the forge does not show it yet",
                 pending.write, pending.version, pending.source
             ),
-            Self::Running { kind, version, run } => {
-                write!(f, "waiting for the {kind} run {run} of {version}")
+            Self::Running { version, run } => {
+                write!(f, "waiting for the publish run {run} of {version}")
             }
-            Self::Dispatched {
-                kind,
-                version,
-                chart,
-                source,
-            } => write!(
-                f,
-                "dispatched the {kind} of {version}{} from {source}",
-                chart_label(*chart)
-            ),
             Self::Cut {
                 version,
                 chart,
@@ -1057,7 +885,7 @@ impl fmt::Display for Step {
                 basis,
             } => write!(
                 f,
-                "dispatched the preview of {version}{} from {source}; version: {basis}",
+                "dispatched the publish of {version}{} from {source}; version: {basis}",
                 chart_label(*chart)
             ),
             Self::Checking {
@@ -1100,13 +928,9 @@ impl fmt::Display for Step {
                     None => f.write_str("; no owner card filed yet"),
                 }
             }
-            Self::Missing {
-                kind,
-                version,
-                source,
-            } => write!(
+            Self::Missing { version, source } => write!(
                 f,
-                "the runs do not list the {kind} of {version} from {source}, the attempt in \
+                "the runs do not list the publish of {version} from {source}, the attempt in \
                  flight; waiting for them to"
             ),
             Self::NoTagRuns(tags) => {
@@ -1154,6 +978,7 @@ impl Step {
 }
 
 enum Progress {
+    Empty,
     Step(Step),
     Done(Outcome),
 }
@@ -1166,14 +991,13 @@ enum Problem {
         write: Write,
         failed: Failed,
     },
-    NoTag(String),
     NoMain,
     NotACommit {
         kind: String,
         sha: String,
     },
     Repository(String),
-    Unreached(String),
+    Unreached(Option<String>),
     /// The forge refused the download of a successful run's floor.
     Floor {
         floor: String,
@@ -1195,7 +1019,6 @@ impl Problem {
             key: match self {
                 Self::Forge(_) => "forge",
                 Self::Unanswered { .. } => "unanswered",
-                Self::NoTag(_) => "no tag",
                 Self::NoMain => "no main",
                 Self::NotACommit { .. } => "not a commit",
                 Self::Repository(_) => "repository",
@@ -1216,13 +1039,17 @@ impl fmt::Display for Problem {
                 f,
                 "{write} got no clear answer ({failed}); waiting for the forge to show it"
             ),
-            Self::NoTag(prefix) => write!(f, "no tag {prefix}X.Y.Z to release after"),
             Self::NoMain => write!(f, "the repository has no {MAIN}"),
             Self::NotACommit { kind, sha } => {
                 write!(f, "a tag comes to the {kind} {sha}, not a commit")
             }
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
-            Self::Unreached(commit) => write!(
+            Self::Unreached(None) => write!(
+                f,
+                "did not reach the start of main within {} commits",
+                PAGES * 100
+            ),
+            Self::Unreached(Some(commit)) => write!(
                 f,
                 "neither the release's commit {commit} nor its parent is on main's \
                  first-parent line within {} commits",
@@ -1240,7 +1067,8 @@ impl fmt::Display for Problem {
 
 /// `main`'s first-parent line since the newest release's source.
 struct Line {
-    source: String,
+    head: String,
+    source: Option<String>,
     /// Newest first.
     commits: Vec<Commit>,
 }
@@ -1589,15 +1417,6 @@ impl Gh<'_> {
         })
     }
 
-    /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
-    fn preview(&self, run: u64) -> Result<Result<Preview, String>, Problem> {
-        Ok(match self.artifact(run, ARTIFACT)? {
-            Artifact::Read(preview) => Ok(preview),
-            Artifact::Gone(why) | Artifact::Unread(why) => Err(why),
-            Artifact::Refused(failed) => Err(failed.to_string()),
-        })
-    }
-
     /// A run's artifact `name`, one JSON file.
     fn artifact<T: for<'de> Deserialize<'de> + Serialize>(
         &self,
@@ -1652,17 +1471,23 @@ impl Gh<'_> {
         })
     }
 
-    fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
+    fn history(&self, tag: Option<&str>, cursor: Option<&str>) -> HistoryRead {
         let (owner, name) = self
             .repo
             .split_once('/')
             .ok_or_else(|| Problem::Repository(self.repo.to_owned()))?;
-        let query = format!("query={MERGES}");
-        let vars = [
-            format!("owner={owner}"),
-            format!("name={name}"),
-            format!("tag={tag}"),
-        ];
+        let mut vars = vec![format!("owner={owner}"), format!("name={name}")];
+        let (param, parent) = match tag {
+            Some(tag) => {
+                vars.push(format!("tag={tag}"));
+                (", $tag: GitObjectID!", TAG_PARENT)
+            }
+            None => ("", ""),
+        };
+        let query = format!(
+            "query=query ReleaseMerges($owner: String!, $name: String!{param}, \
+            $cursor: String) {{ repository(owner: $owner, name: $name) {{ {parent} {MERGES}"
+        );
         let mut args = vec!["api", "graphql", "-f", &query];
         for var in &vars {
             args.extend(["-f", var.as_str()]);
@@ -1674,9 +1499,8 @@ impl Gh<'_> {
         let text = forge::call(self.dir, Class::Local, &args)?;
         let data: Data<MergesData> = forge::read(&text, "the merges into main")?;
         let repository = data.data.repository;
-        let parent = repository
-            .tag
-            .as_ref()
+        let parent = tag
+            .and(repository.tag.as_ref())
             .and_then(Parented::first)
             .map(str::to_owned);
         let main = repository.main.ok_or(Problem::NoMain)?;
@@ -1689,36 +1513,41 @@ impl Gh<'_> {
     /// on the way reverted it. `known` keeps the commits read, for the next pass.
     fn line(
         &self,
-        tag: &str,
+        tag: Option<&str>,
         s: &Release,
         known: &mut BTreeMap<String, Node>,
         first: Option<HistoryRead>,
     ) -> Result<Line, Problem> {
-        let unreached = || Problem::Unreached(tag.to_owned());
+        let unreached = || Problem::Unreached(tag.map(str::to_owned));
         let (parent, mut history) = first.unwrap_or_else(|| self.history(tag, None))?;
-        let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
+        let head = history.nodes.first().ok_or(Problem::NoMain)?.oid.clone();
+        let mut at = Some(head.clone());
         let mut pages = 1;
         let mut commits = Vec::new();
         let mut reverted = Reverted::default();
         loop {
             known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
-            while at != tag && parent.as_deref() != Some(at.as_str()) {
-                let Some(node) = known.get(&at) else {
+            while let Some(oid) = at.as_deref()
+                && Some(oid) != tag
+                && Some(oid) != parent.as_deref()
+            {
+                let Some(node) = known.get(oid) else {
                     break;
                 };
                 let card = reverted.stands(node)
                     && (node.merged().any(|branch| s.counts(branch))
                         || paths::landed(&node.message).is_some());
-                let next = node.parents.nodes.first().ok_or_else(unreached)?;
                 commits.push(Commit {
-                    oid: std::mem::replace(&mut at, next.oid.clone()),
+                    oid: node.oid.clone(),
                     card,
                 });
+                at = node.parents.nodes.first().map(|next| next.oid.clone());
             }
-            if at == tag || parent.as_deref() == Some(at.as_str()) {
+            if at.as_deref() == tag || (at.is_some() && at == parent) {
                 let walked: BTreeSet<&str> = commits.iter().map(|c| c.oid.as_str()).collect();
                 known.retain(|oid, _| walked.contains(oid.as_str()));
                 return Ok(Line {
+                    head,
                     source: at,
                     commits,
                 });
@@ -1741,7 +1570,6 @@ impl Gh<'_> {
         source: &str,
         version: Version,
         chart: Option<Version>,
-        commit: &str,
     ) -> Result<(), Failed> {
         let version = version.to_string();
         let chart = chart.map(|v| v.to_string());
@@ -1749,7 +1577,7 @@ impl Gh<'_> {
         if let Some(chart) = &chart {
             inputs.push(("chart_version", chart));
         }
-        inputs.push(("publish_commit", commit));
+        inputs.push(("publish_commit", "now"));
         self.dispatch(&s.workflow, &inputs)
     }
 
@@ -1780,6 +1608,8 @@ struct Kept {
     pending: Option<Pending>,
     #[serde(default)]
     flight: Option<Flight>,
+    /// A successful publish with no tag. Count from the last tag until the source moves.
+    empty: Option<String>,
     /// The release stopped for the owner, while no newer one is tagged.
     #[serde(default)]
     held: Option<Held>,
@@ -1796,26 +1626,27 @@ struct Kept {
 struct Flight {
     version: Version,
     source: String,
-    /// The chart version the loop's preview dispatch asked for, or its publish dispatch sent;
-    /// none for a preview it adopted and has dispatched no publish of.
     chart: Option<Version>,
-    /// What the loop's publish dispatch sent; none before it dispatches one.
     #[serde(default)]
     sent: Option<Sent>,
     /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
     #[serde(default)]
     attempts: BTreeMap<u64, u32>,
-    /// Where the version of the loop's cut came from; none for a preview it adopted.
+    /// Where the version of the loop's cut came from; none for a run it adopted.
     #[serde(default)]
     basis: Option<Basis>,
 }
 
-/// What the loop's publish dispatch sent, and the preview run whose artifact named it. That
-/// preview stands for the attempt until it ends: a newer one does not replace it.
+/// Older loops wrote an object for a sent publish and null for a preview.
 #[derive(Clone, Deserialize, Serialize)]
-struct Sent {
-    commit: String,
-    preview: u64,
+#[serde(rename_all = "snake_case")]
+enum Sent {
+    Now,
+    #[serde(untagged)]
+    Legacy {
+        commit: String,
+        preview: u64,
+    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1905,7 +1736,7 @@ impl Store<'_> {
                 version,
                 source: source.to_owned(),
                 chart: None,
-                sent: None,
+                sent: Some(Sent::Now),
                 attempts: BTreeMap::new(),
                 basis: None,
             }),
@@ -2005,14 +1836,6 @@ fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The tags as this pass read them.
-struct Found<'a> {
-    core: &'a BTreeMap<Version, Tag>,
-    chart: &'a BTreeMap<Version, Tag>,
-    /// The newest chart version tagged.
-    charted: Option<Version>,
-}
-
 /// Keeps that the loop runs cm `running`, for every row whose deploy names its client. Called
 /// before a pass starts a worker, so no version that started one is missed.
 pub(super) fn ran(rows: &[Release], files: &mut state::Files, running: Version) {
@@ -2042,22 +1865,24 @@ pub(super) struct Tick {
 /// Runs precede tags: a publish run seen finished has pushed its tags.
 #[derive(Default)]
 struct Initial {
-    runs: Vec<Run>,
+    runs: Option<Vec<Run>>,
     core: BTreeMap<Version, Tag>,
     /// Consumed at the count, so even a failed read leaves the newest tag known.
     first: Option<HistoryRead>,
 }
 
 impl Initial {
-    /// Only lightweight tags. A preview the loop could adopt can stop the row
-    /// before history, so allow only older previews and the last ended attempt.
+    /// Only lightweight tags. A publish the loop could adopt can stop the row
+    /// before history, so allow only older runs and the last ended attempt.
     fn idle_tag(&self, prefix: &str, ended: Option<(Version, String)>) -> Option<&str> {
         let (&newest, tag) = self.core.last_key_value()?;
-        let mut named = self.runs.iter().filter_map(|run| Named::read(run, prefix));
+        let mut named = self
+            .runs
+            .as_ref()?
+            .iter()
+            .filter_map(|run| Attempt::read(run, prefix));
         let idle = named.all(|n| {
-            n.kind != Kind::Preview
-                || n.version < newest
-                || ended.as_ref().is_some_and(|(v, source)| n.of(*v, source))
+            n.version < newest || ended.as_ref().is_some_and(|(v, source)| n.of(*v, source))
         });
         (idle && tag.object.kind == "commit").then_some(&tag.object.sha)
     }
@@ -2078,7 +1903,7 @@ impl Gh<'_> {
         };
         let core = self.tags(prefix)?;
         Ok(Initial {
-            runs,
+            runs: Some(runs),
             core,
             first: None,
         })
@@ -2219,18 +2044,17 @@ impl Release {
             };
             let mut initial = gh.initial(&workflow, &prefix, generated)?;
             if plain && let Some(tag) = initial.idle_tag(&prefix, ended) {
-                initial.first = Some(gh.history(tag, None));
+                initial.first = Some(gh.history(Some(tag), None));
             }
             Ok(initial)
         })
     }
 }
 
-/// What the loop keeps between passes besides `release.json`: the artifacts read, and the
+/// What the loop keeps between passes besides `release.json`: the history read and the
 /// deploy's check in flight.
 #[derive(Default)]
 pub(super) struct Releaser {
-    previews: BTreeMap<u64, Preview>,
     /// The commits of `main` since the newest release.
     known: BTreeMap<String, Node>,
     /// The commits above the source that showed no floor.
@@ -2381,7 +2205,8 @@ impl Releaser {
     ) -> Result<Step, Problem> {
         let s = read.release;
         let mut evidence = read.evidence;
-        let (newest, charted, source, from) = loop {
+        let floor = s.floor();
+        let (newest, charted, source, basis) = loop {
             if !store.kept.in_flight() && store.interrupt.halted().await {
                 return Ok(Step::Stopping);
             }
@@ -2390,89 +2215,73 @@ impl Releaser {
                 Evidence::Ahead(result) | Evidence::AtTurn(result) => result?,
                 Evidence::Deferred => gh.initial(&s.workflow, &s.tag_prefix, s.generated)?,
             };
-            // Only a read ahead can need another look. On the second trip
-            // through, read runs and then tags just as for a deferred row.
+            // When rechecking, read runs and then tags again at this row’s turn.
             evidence = Evidence::Deferred;
-            let Some((&newest, newest_tag)) = core.last_key_value() else {
-                if s.generated && !store.kept.in_flight() && store.kept.ended.is_empty() {
-                    self.newest = None;
-                    return Ok(Step::First);
-                }
-                return Err(Problem::NoTag(s.tag_prefix.clone()));
+            let Some(runs) = runs else {
+                self.newest = None;
+                return Ok(Step::First);
             };
-            self.newest = Some(newest);
-            let (chart, charted) = match &s.chart_tag_prefix {
-                Some(prefix) => {
-                    let tags = gh.tags(prefix)?;
-                    let Some((&latest, _)) = tags.last_key_value() else {
-                        return Err(Problem::NoTag(prefix.clone()));
-                    };
-                    (tags, Some(latest))
-                }
-                None => (BTreeMap::new(), None),
+            let newest = core.keys().next_back().copied();
+            self.newest = newest;
+            let chart = match &s.chart_tag_prefix {
+                Some(prefix) => gh.tags(prefix)?,
+                None => BTreeMap::new(),
             };
-            let named: Vec<Named> = runs
+            let charted = chart.keys().next_back().copied();
+            let named: Vec<_> = runs
                 .iter()
-                .filter_map(|run| Named::read(run, &s.tag_prefix))
+                .filter_map(|run| Attempt::read(run, &s.tag_prefix))
                 .collect();
             if let Some(step) = reconcile(s, gh, store, &named)? {
                 return Ok(step);
             }
-            // Before any attempt is adopted: a preview of the held source, by hand or not, is no
-            // release until the owner tags a newer one, or the row goes by its own `bump`.
             match &store.kept.held {
-                Some(held) if newest > held.after || s.bump.is_some() => {
+                Some(held) if newest > Some(held.after) || s.bump.is_some() => {
                     store.kept.held = None;
                     store.save()?;
                 }
                 Some(held) => return Ok(Step::Held(held.clone())),
                 None => {}
             }
-            // The attempt in flight stands until it ends: a newer run, by hand or not, does not
-            // replace it. With none in flight, the loop adopts the newest preview.
+            // A newer manual run cannot replace a dispatch already in flight.
             let attempt = match &store.kept.flight {
                 Some(f) => {
-                    let missing = |kind| Step::Missing {
-                        kind,
-                        version: f.version,
-                        source: f.source.clone(),
-                    };
-                    let bound = f.sent.as_ref().map(|sent| sent.preview);
-                    match Attempt::of(&named, f.version, &f.source, bound) {
-                        // A publish the loop dispatched and the runs no longer list is waited for,
-                        // not dispatched again.
-                        Some(attempt) if f.sent.is_some() && attempt.publish.is_none() => {
-                            return Ok(missing(Kind::Publish));
-                        }
-                        Some(attempt) => Some(attempt),
-                        None => return Ok(missing(Kind::Preview)),
+                    let listed = named
+                        .iter()
+                        .filter(|n| n.of(f.version, &f.source))
+                        .max_by_key(|n| n.run.id);
+                    if listed.is_none() {
+                        return Ok(Step::Missing {
+                            version: f.version,
+                            source: f.source.clone(),
+                        });
                     }
+                    listed
                 }
-                // A preview of another attempt is the next loop's.
                 None if store.interrupt.halted().await => None,
-                None => {
-                    Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()])
-                }
+                None => named
+                    .iter()
+                    .filter(|n| match newest {
+                        None => n.version == FIRST,
+                        Some(v) => [v, v.next_patch(), v.next_minor()].contains(&n.version),
+                    })
+                    .max_by_key(|n| n.run.id),
             };
             if let Some(attempt) = attempt
                 && !store.ended(attempt.version, attempt.source)
+                && (store.kept.empty.as_deref() != Some(attempt.source)
+                    || core.contains_key(&attempt.version))
             {
-                // Someone may have published this preview while an earlier row
-                // ran. Check again before acting, including before judging its tags.
-                if ahead && attempt.publish.is_none() && attempt.preview.ended() == Some("success")
-                {
-                    continue;
-                }
                 *version = Some(attempt.version);
-                let found = Found {
-                    core: &core,
-                    chart: &chart,
-                    charted,
-                };
-                match self.progress(s, gh, store, &attempt, &found).await? {
+                match progress(s, gh, store, attempt, &core, &chart)? {
                     Progress::Step(step) => return Ok(step),
                     Progress::Done(outcome) => {
                         store.end(s, attempt.version, attempt.source, &outcome)?;
+                    }
+                    Progress::Empty => {
+                        store.kept.flight = None;
+                        store.kept.empty = Some(attempt.source.to_owned());
+                        store.save()?;
                     }
                 }
             }
@@ -2487,10 +2296,11 @@ impl Releaser {
                 last.superseded = true;
                 store.save()?;
             }
-            let tag = gh.peel(&newest_tag.object)?;
-            let line = gh.line(&tag, s, &mut self.known, first)?;
+            let newest_tag = core.values().next_back();
+            let tag = newest_tag.map(|tag| gh.peel(&tag.object)).transpose()?;
+            let line = gh.line(tag.as_deref(), s, &mut self.known, first)?;
             // The commit to release, then with `paths` those above it, where its floor may be.
-            let head = line.commits.first().map_or(&line.source, |c| &c.oid);
+            let head = &line.head;
             let (cards, from) = match &s.paths {
                 Some(paths) => {
                     let mut touched =
@@ -2525,88 +2335,109 @@ impl Releaser {
                 });
             }
             let source = match source {
-                Some(source) if cards >= s.every.get() as usize => source.clone(),
+                Some(source)
+                    if cards >= s.every.get() as usize
+                        && store.kept.empty.as_ref() != Some(source) =>
+                {
+                    source.clone()
+                }
                 _ => {
                     return Ok(Step::Counting {
                         head: head.clone(),
                         cards,
                         every: s.every,
-                        tag: newest_tag.name.clone(),
-                        source: line.source,
+                        since: newest_tag
+                            .zip(line.source)
+                            .map(|(tag, source)| (tag.name.clone(), source)),
                     });
                 }
             };
-            // A queued list cannot rule out a preview started by hand. Only
+            // A queued list cannot rule out a publish started by hand. Only
             // rows ready to cut need a fresh count from the latest tags.
-            if !ahead {
-                break (newest, charted, source, from);
+            if ahead {
+                continue;
             }
+            let basis = if let Some(bump) = s.bump {
+                Basis::Settings { bump }
+            } else if s.paths.is_some() {
+                let read = |commit: &str| gh.seen(commit, commit == source, floor);
+                match self.above.floor(&from, now(), read)? {
+                    Ok(basis) => basis,
+                    Err(why) => {
+                        return Ok(Step::Unfloored {
+                            floor: floor.to_owned(),
+                            source,
+                            why,
+                        });
+                    }
+                }
+            } else {
+                match gh.floor(&source, floor)? {
+                    Floored::Running(runs) => {
+                        return Ok(Step::Checking {
+                            floor: floor.to_owned(),
+                            source,
+                            runs,
+                        });
+                    }
+                    Floored::Read { bump, run } => Basis::Floor { bump, run },
+                    Floored::Missing(why) => Basis::Fallback { why },
+                }
+            };
+            // Counting to the root and checking CI can take long enough for a
+            // maintainer to tag the first release. Count from that tag if so.
+            if newest.is_none() {
+                let current = gh.initial(&s.workflow, &s.tag_prefix, s.generated)?;
+                if !current.core.is_empty() || current.runs.is_none() {
+                    evidence = Evidence::AtTurn(Ok(current));
+                    continue;
+                }
+            }
+            break (newest, charted, source, basis);
         };
-        let floor = s.floor();
-        let basis = if let Some(bump) = s.bump {
-            Basis::Settings { bump }
-        } else if s.paths.is_some() {
-            let read = |commit: &str| gh.seen(commit, commit == source, floor);
-            match self.above.floor(&from, now(), read)? {
-                Ok(basis) => basis,
-                Err(why) => {
-                    return Ok(Step::Unfloored {
+        let next = if let Some(newest) = newest {
+            match basis.after(newest) {
+                Choice::Release(next) => next,
+                Choice::Owner(run) => {
+                    let held = Held {
                         floor: floor.to_owned(),
+                        after: newest,
                         source,
-                        why,
-                    });
+                        run,
+                        card: None,
+                    };
+                    store.kept.held = Some(held.clone());
+                    store.save()?;
+                    return Ok(Step::Held(held));
                 }
             }
         } else {
-            match gh.floor(&source, floor)? {
-                Floored::Running(runs) => {
-                    return Ok(Step::Checking {
-                        floor: floor.to_owned(),
-                        source,
-                        runs,
-                    });
-                }
-                Floored::Read { bump, run } => Basis::Floor { bump, run },
-                Floored::Missing(why) => Basis::Fallback { why },
-            }
-        };
-        let next = match basis.after(newest) {
-            Choice::Release(next) => next,
-            Choice::Owner(run) => {
-                let held = Held {
-                    floor: floor.to_owned(),
-                    after: newest,
-                    source,
-                    run,
-                    card: None,
-                };
-                store.kept.held = Some(held.clone());
-                store.save()?;
-                return Ok(Step::Held(held));
-            }
+            FIRST
         };
         if store.interrupt.halted().await {
             return Ok(Step::Stopping);
         }
         *version = Some(next);
-        let chart_next = charted.map(Version::next_patch);
+        let chart_next = s
+            .chart_tag_prefix
+            .as_ref()
+            .map(|_| charted.map_or(FIRST, Version::next_patch));
         let pending = Pending {
-            write: Write::Dispatch(Kind::Preview),
+            write: Write::Dispatch(Kind::Publish),
             version: next,
             source: source.clone(),
             at: now(),
         };
-        // Saved with the pending dispatch: the artifact must name this chart version.
         let flight = Flight {
             version: next,
             source: source.clone(),
             chart: chart_next,
-            sent: None,
+            sent: Some(Sent::Now),
             attempts: BTreeMap::new(),
             basis: Some(basis.clone()),
         };
         if let Some(failure) = store.write(pending, Some(flight), || {
-            gh.cut(s, &source, next, chart_next, "")
+            gh.cut(s, &source, next, chart_next)
         })? {
             store.end(s, next, &source, &Outcome::Failed(failure))?;
             return Ok(Step::Blocked {
@@ -2621,200 +2452,60 @@ impl Releaser {
             basis: basis.describe(floor),
         })
     }
+}
 
-    async fn progress(
-        &mut self,
-        s: &Release,
-        gh: &Gh<'_>,
-        store: &mut Store<'_>,
-        attempt: &Attempt<'_>,
-        found: &Found<'_>,
-    ) -> Result<Progress, Problem> {
-        let failed = |failure| Ok(Progress::Done(Outcome::Failed(failure)));
-        let version = attempt.version;
-        let preview = attempt.preview;
-        match preview.ended() {
-            None => {
-                return Ok(Progress::Step(Step::Running {
-                    kind: Kind::Preview,
-                    version,
-                    run: preview.id,
-                }));
-            }
-            Some("success") => {}
-            Some(conclusion) => {
-                return failed(Failure::Refused {
-                    kind: Kind::Preview,
-                    run: preview.id,
-                    conclusion: conclusion.to_owned(),
-                });
-            }
-        }
-        let read = match self.previews.entry(preview.id) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => match gh.preview(preview.id)? {
-                Ok(read) => entry.insert(read).clone(),
-                Err(why) => {
-                    return failed(Failure::Artifact {
-                        run: preview.id,
-                        why,
-                    });
-                }
-            },
-        };
-        let uploaded = |field, found: &str, wanted: String| {
-            failed(Failure::Uploaded {
-                run: preview.id,
-                field,
-                found: found.to_owned(),
-                wanted,
+/// Once the publish ends, its tag decides whether there is a release to follow.
+fn progress(
+    s: &Release,
+    gh: &Gh<'_>,
+    store: &mut Store<'_>,
+    attempt: &Attempt<'_>,
+    core: &BTreeMap<Version, Tag>,
+    chart: &BTreeMap<Version, Tag>,
+) -> Result<Progress, Problem> {
+    let failed = |failure| Ok(Progress::Done(Outcome::Failed(failure)));
+    let version = attempt.version;
+    let run = attempt.run.id;
+    let Some(conclusion) = attempt.run.ended() else {
+        return Ok(Progress::Step(Step::Running { version, run }));
+    };
+    let Some(tag) = core.get(&version) else {
+        return if conclusion == "success" {
+            Ok(Progress::Empty)
+        } else {
+            failed(Failure::Refused {
+                run,
+                conclusion: conclusion.to_owned(),
             })
         };
-        if Version::loose(&read.version, &s.tag_prefix) != Some(version) {
-            return uploaded(Field::Version, &read.version, version.to_string());
-        }
-        if read.source != attempt.source {
-            return uploaded(Field::Source, &read.source, attempt.source.to_owned());
-        }
-        let core = format!("{}{version}", s.tag_prefix);
-        let mut wanted = vec![(found.core, version)];
-        let (tags, chart_version) = if let Some(prefix) = &s.chart_tag_prefix {
-            let text = match &read.chart_version {
-                Some(serde_json::Value::String(text)) => text.as_str(),
-                Some(other) => {
-                    return uploaded(Field::ChartVersion, &other.to_string(), "X.Y.Z".to_owned());
-                }
-                None => return uploaded(Field::ChartVersion, "missing", "X.Y.Z".to_owned()),
-            };
-            let Some(chart) = Version::loose(text, prefix) else {
-                return uploaded(Field::ChartVersion, text, "X.Y.Z".to_owned());
-            };
-            wanted.push((found.chart, chart));
-            (
-                Tags::WithChart([core, format!("{prefix}{chart}")]),
-                Some(chart),
-            )
-        } else {
-            (Tags::Core([core]), None)
-        };
-        let kept = store.flight(version, attempt.source).and_then(|f| f.chart);
-        let Some(publish) = attempt.publish else {
-            let taken: Vec<String> = wanted
-                .iter()
-                .filter_map(|(tags, v)| tags.get(v).map(|tag| tag.name.clone()))
-                .collect();
-            if !taken.is_empty() {
-                return failed(Failure::TagsExist(taken));
-            }
-            // It publishes only the chart version asked for: the one the loop's dispatch kept,
-            // and for a preview it adopted, the next chart patch.
-            if let Some(asked) = kept.or_else(|| found.charted.map(Version::next_patch))
-                && let Some(chart) = chart_version
-                && chart != asked
-            {
-                return uploaded(Field::ChartVersion, &chart.to_string(), asked.to_string());
-            }
-            // An empty commit would dispatch another preview.
-            let sha = read.commit.len() == 40
-                && read
-                    .commit
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !sha {
-                return uploaded(
-                    Field::Commit,
-                    &read.commit,
-                    "a 40-character commit SHA".to_owned(),
-                );
-            }
-            // Publishing a preview the loop did not make is a new release.
-            if store.flight(version, attempt.source).is_none() && store.interrupt.halted().await {
-                return Ok(Progress::Step(Step::Stopping));
-            }
-            let pending = Pending {
-                write: Write::Dispatch(Kind::Publish),
-                version,
-                source: attempt.source.to_owned(),
-                at: now(),
-            };
-            // Saved with the pending dispatch, for a preview the loop adopted too: the attempt
-            // stands until it ends, read through this preview, and the tags must be at this
-            // commit.
-            let flight = Flight {
-                version,
-                source: attempt.source.to_owned(),
-                chart: chart_version,
-                sent: Some(Sent {
-                    commit: read.commit.clone(),
-                    preview: preview.id,
-                }),
-                attempts: BTreeMap::new(),
-                basis: store
-                    .flight(version, attempt.source)
-                    .and_then(|f| f.basis.clone()),
-            };
-            if let Some(failure) = store.write(pending, Some(flight), || {
-                gh.cut(s, attempt.source, version, chart_version, &read.commit)
-            })? {
-                return failed(failure);
-            }
-            return Ok(Progress::Step(Step::Dispatched {
-                kind: Kind::Publish,
-                version,
-                chart: chart_version,
-                source: attempt.source.to_owned(),
-            }));
-        };
-        // A publish listed already, by hand or not, releases only the chart version kept.
-        if let (Some(asked), Some(chart)) = (kept, chart_version)
-            && chart != asked
-        {
-            return uploaded(Field::ChartVersion, &chart.to_string(), asked.to_string());
-        }
-        match publish.ended() {
-            None => {
-                return Ok(Progress::Step(Step::Running {
-                    kind: Kind::Publish,
-                    version,
-                    run: publish.id,
-                }));
-            }
-            Some("success") => {}
-            Some(conclusion) => {
-                return failed(Failure::Refused {
-                    kind: Kind::Publish,
-                    run: publish.id,
-                    conclusion: conclusion.to_owned(),
-                });
-            }
-        }
-        // The commit the loop's publish dispatch sent, if it made one; else the preview's.
-        let at = match store
+    };
+    let tags = if let Some(prefix) = &s.chart_tag_prefix {
+        // For a manual publish, the chart at the same commit is the evidence.
+        let asked = store
             .flight(version, attempt.source)
-            .and_then(|f| f.sent.as_ref())
-            .map(|sent| sent.commit.clone())
-        {
-            Some(sent) => Wanted::Sent(sent),
-            None => Wanted::Preview(read.commit),
+            .and_then(|f| f.chart)
+            .or_else(|| chart.keys().next_back().copied());
+        let Some(other) = asked.and_then(|v| chart.get(&v)) else {
+            return failed(Failure::MissingChart(format!(
+                "{prefix}{}",
+                asked.unwrap_or(FIRST)
+            )));
         };
-        for ((tags_found, v), name) in wanted.iter().zip(tags.names()) {
-            let Some(tag) = tags_found.get(v) else {
-                return failed(Failure::Untagged {
-                    run: publish.id,
-                    tag: name.clone(),
-                });
-            };
-            let commit = gh.peel(&tag.object)?;
-            if commit != at.commit() {
-                return failed(Failure::Elsewhere {
-                    tag: name.clone(),
-                    commit,
-                    wanted: at,
-                });
-            }
+        let wanted = gh.peel(&tag.object)?;
+        let commit = gh.peel(&other.object)?;
+        if commit != wanted {
+            return failed(Failure::Elsewhere {
+                tag: other.name.clone(),
+                commit,
+                core: tag.name.clone(),
+                wanted,
+            });
         }
-        ready(s, gh, store, attempt, tags)
-    }
+        Tags::WithChart([tag.name.clone(), other.name.clone()])
+    } else {
+        Tags::Core([tag.name.clone()])
+    };
+    ready(s, gh, store, attempt, tags)
 }
 
 /// Whether a version after `failed` was released without the loop: a later tag for which every
@@ -2885,15 +2576,29 @@ fn reconcile(
     s: &Release,
     gh: &Gh,
     store: &mut Store<'_>,
-    named: &[Named],
+    named: &[Attempt],
 ) -> Result<Option<Step>, Problem> {
+    // Drop an old preview before counting again. Keep publishes and job retries,
+    // including retries on releases an older loop adopted.
+    let preview = match store.kept.pending.as_ref().map(|p| p.write) {
+        Some(Write::Dispatch(Kind::Preview)) => true,
+        Some(_) => false,
+        None => store
+            .kept
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.sent.is_none() && f.attempts.is_empty()),
+    };
+    if preview {
+        store.kept.pending = None;
+        store.kept.flight = None;
+        store.save()?;
+    }
     let Some(pending) = store.kept.pending.clone() else {
         return Ok(None);
     };
     let shown = match pending.write {
-        Write::Dispatch(kind) => named
-            .iter()
-            .any(|n| n.kind == kind && n.of(pending.version, &pending.source)),
+        Write::Dispatch(_) => named.iter().any(|n| n.of(pending.version, &pending.source)),
         Write::Rerun { run, attempt } => {
             let read = gh.run(run)?.run_attempt;
             let took = read > attempt;
@@ -3250,40 +2955,20 @@ mod tests {
     }
 
     #[test]
-    fn a_run_name_gives_kind_version_and_source() {
+    fn a_publish_title_gives_version_and_source() {
         let sha = "a".repeat(40);
-        let preview = run(1, &format!("Release v0.123.0 (chart 1.4.1) preview {sha}"));
-        let named = Named::read(&preview, "v").unwrap();
+        let publish = run(1, &format!("Release v0.123.0 (chart 1.4.1) publish {sha}"));
+        let named = Attempt::read(&publish, "v").unwrap();
         assert_eq!(
-            (named.kind, named.version.to_string(), named.source),
-            (Kind::Preview, "0.123.0".to_owned(), sha.as_str())
+            (named.version.to_string(), named.source),
+            ("0.123.0".to_owned(), sha.as_str())
         );
         for title in [
             format!("Release 0.123.0 {sha}"),
-            format!("Release preview {sha}"),
+            format!("Release 0.123.0 preview {sha}"),
             "Release 0.123.0 publish abc123".to_owned(),
         ] {
-            assert!(Named::read(&run(2, &title), "v").is_none(), "{title}");
+            assert!(Attempt::read(&run(2, &title), "v").is_none(), "{title}");
         }
-    }
-
-    #[test]
-    fn the_latest_attempt_is_the_newest_run_with_a_preview() {
-        let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let runs = [
-            run(1, &format!("release 0.123.0 preview {a}")),
-            run(2, &format!("release 0.123.0 publish {a}")),
-            run(3, &format!("release 0.123.0 preview {b}")),
-            run(4, &format!("release 0.124.0 publish {b}")),
-            run(5, &format!("release 0.200.0 preview {b}")),
-        ];
-        let named: Vec<Named> = runs.iter().filter_map(|r| Named::read(r, "v")).collect();
-        let versions = [
-            Version::parse("0.122.0").unwrap(),
-            Version::parse("0.123.0").unwrap(),
-        ];
-        let attempt = Attempt::latest(&named, &versions).unwrap();
-        assert_eq!((attempt.source, attempt.preview.id), (b.as_str(), 3));
-        assert!(attempt.publish.is_none());
     }
 }

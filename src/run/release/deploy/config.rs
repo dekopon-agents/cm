@@ -204,7 +204,7 @@ pub(super) fn collect(
     let was = format!("{}{was}", release.tag_prefix);
     let (from, to) = (source.tagged(&was)?, source.tagged(core)?);
     let mut nodes = BTreeMap::new();
-    let line = match source.line(&from.sha, release, &mut nodes, None) {
+    let line = match source.line(Some(&from.sha), release, &mut nodes, None) {
         Ok(line) => line,
         Err(Unwalked::Forge(failed)) => return Err(failed.into()),
         Err(why) => {
@@ -223,7 +223,7 @@ pub(super) fn collect(
         .find_map(|end| line.commits.iter().position(|commit| commit.oid == *end));
     let brought = match at {
         Some(at) => &line.commits[at..],
-        None if ends.contains(&line.source.as_str()) => &[],
+        None if line.source.as_deref().is_some_and(|s| ends.contains(&s)) => &[],
         None => {
             return Ok(Err(format!(
                 "the cards since {was}, the release {} pins, are not known: {core} is not above \
