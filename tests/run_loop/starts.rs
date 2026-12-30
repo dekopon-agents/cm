@@ -69,6 +69,101 @@ fn check_launches(api: &StandIn, name: &str, cards: &[&str]) {
 }
 
 #[test]
+fn a_five_second_admission_outage_keeps_both_rounds_in_one_pass() {
+    let rig = Rig::new();
+    rig.configure(&["build", "check"].map(|name| (name, "codex-exec", "model-a", "high")));
+    let api = rig
+        .basic(vec![
+            lane("build", &["a", "b"], 2, 0),
+            lane("check", &["c", "d"], 2, 0),
+        ])
+        .serve();
+    let outage = std::cell::OnceCell::new();
+    api.on_quota(move |req, n| {
+        if req.method == "GET" {
+            return (200, quota::accounts(&["codex"]));
+        }
+        // The first round has recorded both starts before the next two asks.
+        if n >= 2 && outage.get_or_init(Instant::now).elapsed() < Duration::from_secs(5) {
+            return (503, problem("store", "admission offline"));
+        }
+        (200, quota::answer(req).to_string())
+    });
+    let mut command = rig.cmd(&api);
+    command.env("CM_PATIENCE_SECONDS", "15");
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    assert_eq!(requests(&api, "/starts").len(), 4, "{log}");
+    assert!(api.admissions().len() > 4);
+    assert!(
+        log.contains("sending again") && !log.contains("Skipping starts"),
+        "{log}"
+    );
+    calls(&api, "/asks", 4);
+    check_launches(&api, "build", &["a", "b"]);
+    check_launches(&api, "check", &["c", "d"]);
+}
+
+#[test]
+fn a_503_on_each_start_read_still_starts_the_card_in_one_pass() {
+    let rig = Rig::new();
+    rig.two_engines();
+    let state = rig.basic(vec![lane("build", &["plain"], 1, 0)]);
+    const CARD: &str = "/v1/epochs/demo/cards/plain";
+    let pending = RefCell::new(BTreeSet::from([DEMAND, EVENTS, BOARD, CARD]));
+    let api = StandIn::start(move |req, _| {
+        if pending.borrow_mut().remove(req.path.as_str()) {
+            return (503, problem("store", "read offline"));
+        }
+        if req.path == CARD {
+            return engines::view("plain", None);
+        }
+        state.answer(req)
+    });
+    let first = Cell::new(true);
+    api.on_quota(move |req, _| match req.method.as_str() {
+        "GET" if first.replace(false) => (503, problem("store", "accounts offline")),
+        "GET" => (200, quota::accounts(&["codex"])),
+        _ => (200, quota::answer(req).to_string()),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    for path in [DEMAND, EVENTS, BOARD, CARD, "/v1/quota/accounts"] {
+        assert_eq!(requests(&api, path).len(), 2, "{path}: {log}");
+    }
+    assert!(!log.contains("Skipping starts"), "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    calls(&api, "/asks", 1);
+    check_launches(&api, "build", &["plain"]);
+}
+
+#[test]
+fn a_persistent_admission_outage_stops_the_provider_once_for_the_pass() {
+    let rig = Rig::new();
+    let api = rig
+        .basic(vec![lane("build", &["a", "b", "c"], 3, 0)])
+        .serve();
+    api.on_quota(|req, _| {
+        if req.method == "GET" {
+            (200, quota::accounts(&["codex"]))
+        } else {
+            (503, problem("store", "admission offline"))
+        }
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(api.admissions().len(), 2, "{log}");
+    assert_eq!(log.matches("Skipping starts").count(), 1, "{log}");
+    assert!(log.contains("admission offline. Skipping starts"), "{log}");
+    assert!(requests(&api, "/starts").is_empty());
+    assert_eq!(log.matches("pass ended").count(), 1, "{log}");
+}
+
+#[test]
 fn one_lane_waits_for_each_answer_in_queue_order() {
     let rig = Rig::new();
     let api = rig

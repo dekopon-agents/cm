@@ -1479,6 +1479,7 @@ fn start_event(seq: u64, lane: &str, at: u64) -> Value {
 // event changes which cards the loop launches.
 fn event_passes(rig: &Rig, passes: Vec<(usize, Value)>, queries: &[&str]) -> Vec<Value> {
     let service = rig.basic(vec![]);
+    let count = passes.len();
     let pass = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
@@ -1502,7 +1503,7 @@ fn event_passes(rig: &Rig, passes: Vec<(usize, Value)>, queries: &[&str]) -> Vec
     let mut command = rig.cmd(&api);
     command.arg("--json").env("CM_TEST_EVERY_MS", "100");
     let runner = rig.run_with(command, "1");
-    calls(&api, "/health", queries.len());
+    calls(&api, "/health", count);
     let (stdout, stderr) = text(&runner.stop());
     let reads = requests(&api, EVENTS);
     for (read, query) in reads[..queries.len()].iter().zip(queries) {
@@ -1565,6 +1566,7 @@ fn event_pages_survive_failure_and_replace_history_on_restore() {
             "",
             "?after=0&lineage=a",
             a,
+            a, // The retry reads the same page.
             a,
             a,
             "?after=2&lineage=a",
@@ -2322,8 +2324,8 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     api.copy_age = None;
     let demands = Cell::new(0);
     let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND && demands.get() == 0 {
-            demands.set(1);
+        if req.path == DEMAND && demands.get() < 2 {
+            demands.set(demands.get() + 1);
             return (503, problem("store", "demand is down"));
         }
         api.answer(req)
@@ -2333,8 +2335,16 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(
-        &paths[..6],
-        [DEMAND, "/health", "/v1/copies", ARCHIVE, LOOP, DEMAND]
+        &paths[..7],
+        [
+            DEMAND,
+            DEMAND,
+            "/health",
+            "/v1/copies",
+            ARCHIVE,
+            LOOP,
+            DEMAND
+        ]
     );
     assert!(
         text(&out)
@@ -2453,14 +2463,13 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
 fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     let rig = Rig::new();
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let (release, held) = mpsc::channel();
     let api = StandIn::start(move |req, _| {
-        if req.path.split('?').next() == Some(EVENTS) {
-            held.recv_timeout(WAIT).unwrap();
+        if events_read(req) {
             return (503, problem("store", "events unavailable"));
         }
         api.answer(req)
     });
+    let release = api.hold(1, events_read);
     let runner = rig.run(&api, "60");
     calls(&api, EVENTS, 1);
     runner.interrupt();
@@ -2474,7 +2483,8 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
         ["cm run: events: the API failed: store: events unavailable. Skipping starts"]
     );
     assert_eq!(stderr.matches("pass ended").count(), 1, "{stderr}");
-    assert_eq!(api.requests().len(), 2);
+    assert_eq!(requests(&api, EVENTS).len(), 2);
+    assert_eq!(api.requests().len(), 3);
 }
 
 #[derive(Clone, Copy)]
@@ -3849,7 +3859,11 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
     assert!(holds[1].contains(&gauges::stamp(at + 3660)), "{stderr}");
     assert!(holds[2].contains("fault: lane is paused"), "{stderr}");
     assert_eq!(holds[3], holds[1]);
-    assert_eq!(stderr.matches("board unavailable").count(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("board unavailable. Skipping starts").count(),
+        2,
+        "{stderr}"
+    );
     assert!(requests(&api, "/starts").is_empty());
 }
 

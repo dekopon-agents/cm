@@ -5,7 +5,7 @@ use std::io::Read;
 use super::*;
 use crate::card_files::CardFiles;
 use crate::origins::Origins;
-use crate::run::wait::Reader;
+use crate::run::{start_read, wait::Reader};
 use crate::{forecast, git, setup, worktree};
 
 pub(in crate::run::repeat) const STAGE: &str = "preceptor";
@@ -139,7 +139,7 @@ impl Pass<'_> {
             return Ok(());
         }
         let read = with(epoch, "read")?;
-        let board = call!(read, get_board, epoch.as_str(), None)?;
+        let board = start_read(async || call!(read, get_board, epoch.as_str(), None)).await?;
         let mut excluded: BTreeSet<_> = started
             .iter()
             .filter(mine)

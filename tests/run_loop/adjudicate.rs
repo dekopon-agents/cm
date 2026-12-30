@@ -592,6 +592,52 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
 }
 
 #[test]
+fn a_spend_retry_that_fails_or_reaches_the_limit_holds_ship_and_adjudication() {
+    for offline in [true, false] {
+        let rig = Rig::new();
+        rig.adjudicating("spend_limit_usd = 1");
+        script_lane(&rig, "ship");
+        let state = rig.basic(vec![lane("ship", &["one"], 1, 0)]);
+        let first = Cell::new(true);
+        let api = StandIn::start(move |req, _| {
+            if req.method == "GET" && req.path.ends_with("/runs") {
+                if first.replace(false) || offline {
+                    return (503, problem("store", "runs offline"));
+                }
+                return (
+                    200,
+                    json!({"runs":[],"by_model":{},"by_stage":{"build":{"runs":1,"cost_usd":1.}}})
+                        .to_string(),
+                );
+            }
+            if req.path == YIELDS {
+                return (200, json!({"yields":[yield_line(YIELD, 41)]}).to_string());
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert_eq!(spend::spend_reads(&api).len(), 2, "{log}");
+        assert_eq!(requests(&api, YIELDS).len(), 1);
+        assert!(requests(&api, "/starts").is_empty(), "{log}");
+        assert!(api.admissions().is_empty(), "{log}");
+        assert!(rig.sessions().is_empty(), "{log}");
+        if offline {
+            logging::has(
+                &log,
+                &[
+                    "epoch demo's runs can't be read",
+                    "runs offline. Skipping starts",
+                ],
+            );
+        } else {
+            logging::has(&log, &["spent $1.00 (limit $1.00)", "1 from API"]);
+        }
+    }
+}
+
+#[test]
 fn a_stalled_session_s_spend_holds_the_next_start() {
     let rig = Rig::new();
     rig.adjudicating_with(
@@ -1032,6 +1078,26 @@ fn a_session_starts_on_the_second_account_while_the_first_is_held() {
         ],
     );
     assert!(!log.contains("adjudicate held"), "{log}");
+}
+
+#[test]
+fn an_adjudicator_retries_accounts_and_admission_in_the_same_pass() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let first = Cell::new(true);
+    api.on_quota(move |req, n| match req.method.as_str() {
+        "GET" if first.replace(false) => (503, problem("store", "accounts offline")),
+        "POST" if n == 0 => (503, problem("store", "admission offline")),
+        _ => quota::after_grant(req, n, false),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, YIELDS).len(), 1);
+    assert_eq!(requests(&api, "/quota/accounts").len(), 2);
+    assert_eq!(api.admissions().len(), 2);
+    assert_eq!(rig.sessions().len(), 1, "{log}");
 }
 
 #[test]

@@ -47,7 +47,7 @@ use super::wait::{Idle, Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
     refusal::{Refusals, Watch},
-    reviews, stamp,
+    reviews, stamp, start_read,
     traces::Traces,
 };
 use crate::Ctx;
@@ -874,7 +874,8 @@ impl<'p> Pass<'p> {
             self.notices.demand(lanes);
             return Ok(());
         }
-        let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
+        let board =
+            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
         self.read(Read::Board, &board);
         if self.interrupted().await {
             return Ok(());
@@ -2768,7 +2769,10 @@ impl<'a> Model<'a> {
             return self.engines.first();
         }
         let read = tracing::info_span!("model", lane, card);
-        match history::standing(epoch, card).instrument(read).await {
+        match start_read(|| history::standing(epoch, card))
+            .instrument(read)
+            .await
+        {
             Ok(view) => Some(&self.engines[self.engine_of(lane, &view)]),
             Err(error) => {
                 tracing::info!(

@@ -486,6 +486,46 @@ fn spend_deduplicates_a_lost_receipt_and_the_limit_counts_both_until_retry() {
 }
 
 #[test]
+fn a_spend_outage_retries_only_the_failed_epoch_and_starts_once_that_pass() {
+    let rig = Rig::new();
+    limit(&rig, "3");
+    token(&rig.path("tokens"), "other", "read", None);
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if spend_read(req) && req.path == "/v1/epochs/other/runs" {
+            if first.replace(false) {
+                return (503, problem("store", "runs offline"));
+            }
+            return (
+                200,
+                json!({"runs":[],"by_model":{},"by_stage":{"build":{"runs":1,"cost_usd":2.}}})
+                    .to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        spend_reads(&api),
+        [
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/other/runs",
+            "/v1/epochs/other/runs"
+        ],
+        "{log}"
+    );
+    logging::has(&log, &["runs offline", "sending again"]);
+    assert!(!log.contains("Skipping starts"), "{log}");
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    let claims = calls(&api, "/claims", 1);
+    assert_eq!(claims[0].json()["card"], "one");
+}
+
+#[test]
 fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     let rig = Rig::new();
     limit(&rig, "6");
@@ -531,8 +571,14 @@ fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 2);
     let log = text(&runner.stop()).1;
-    let line = logging::has(&log, &["missing page"]);
-    assert!(line.contains("epoch demo's runs can't be read"), "{line}");
+    logging::has(
+        &log,
+        &[
+            "epoch demo's runs can't be read",
+            "missing page. Skipping starts",
+        ],
+    );
+    assert_eq!(log.matches("Skipping starts").count(), 1, "{log}");
     assert!(requests(&api, "/starts").is_empty());
 }
 

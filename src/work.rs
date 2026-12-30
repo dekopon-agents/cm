@@ -511,7 +511,7 @@ async fn send_report(
     patience: Duration,
     card: Option<&str>,
 ) -> Result<types::Written, Error> {
-    let once = || api::within(patience, || report.send(held, signer, card));
+    let once = || api::within(Duration::ZERO..patience, || report.send(held, signer, card));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],
@@ -521,7 +521,7 @@ async fn send_report(
             if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
         {
             for adopted in files {
-                let registered = api::within(patience, || {
+                let registered = api::within(Duration::ZERO..patience, || {
                     let work = held.client(Signer::Lane)?;
                     Ok(async move {
                         call!(

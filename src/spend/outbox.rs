@@ -624,6 +624,11 @@ pub(super) struct Reader {
     epochs: Vec<Id>,
 }
 
+enum Page<'a> {
+    Totals,
+    Runs(Option<&'a str>),
+}
+
 impl Reader {
     /// `epochs`, read with the read token of `token`, the epoch the command or loop runs in.
     pub(super) fn new(token: &Id, epochs: Vec<Id>) -> Result<Self, Error> {
@@ -654,17 +659,24 @@ impl Reader {
         &self,
         epoch: &Id,
         since: Option<u64>,
-        after: Option<&str>,
+        page: Page<'_>,
     ) -> Result<Option<RunPage>, Error> {
-        match call!(
-            self.client,
-            list_runs,
-            epoch.as_str(),
-            after,
-            None,
-            since,
-            None
-        ) {
+        let read = async |after: Option<&str>| {
+            call!(
+                self.client,
+                list_runs,
+                epoch.as_str(),
+                after,
+                None,
+                since,
+                None
+            )
+        };
+        let result = match page {
+            Page::Totals => crate::run::start_read(|| read(None)).await,
+            Page::Runs(after) => read(after).await,
+        };
+        match result {
             Ok(page) => Ok(Some(page)),
             Err(error) if no_such_epoch(&error) => Ok(None),
             Err(why) => Err(Error::RunsUnread {
@@ -741,7 +753,7 @@ pub(crate) async fn current(token: &Id) -> Result<Counter, Error> {
     if let Some(reader) = Reader::all(|| Ok(token))? {
         for epoch in &reader.epochs {
             // Every page carries the totals for the entire selection.
-            let Some(page) = reader.page(epoch, since, None).await? else {
+            let Some(page) = reader.page(epoch, since, Page::Totals).await? else {
                 continue;
             };
             for stage in page.by_stage.values() {
@@ -768,7 +780,10 @@ pub(super) async fn runs(
     {
         let mut after = None;
         let mut cursors = BTreeSet::new();
-        while let Some(page) = reader.page(epoch, since, after.as_deref()).await? {
+        while let Some(page) = reader
+            .page(epoch, since, Page::Runs(after.as_deref()))
+            .await?
+        {
             for run in page.runs {
                 if !crate::id::same(&run.epoch, epoch.as_str()) {
                     return Err(Error::BadReply {
