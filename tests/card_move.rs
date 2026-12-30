@@ -518,6 +518,14 @@ fn bad_pin_non_main_and_an_existing_destination_never_publish() {
     );
     rig.refused(&api, BOTH, "already holds cards/sun/two.md");
     assert!(!rig.work.join("cards/sun/one.md").exists());
+
+    commit(
+        &rig.work,
+        &[("cards/sun/two.md", "from snow")],
+        "Move planned cards\n\nMove cmrn:snow:card/two to cards/sun/two.md",
+    );
+    rig.refused(&api, BOTH, "already holds cards/sun/two.md");
+    assert!(!rig.work.join("cards/sun/one.md").exists());
 }
 
 #[test]

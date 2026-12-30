@@ -796,6 +796,7 @@ fn an_answer_that_is_not_the_expected_json_is_saved_as_text() {
             ("other", None, stopped),
             // A wrapper that drops cm's format prints the reply itself.
             ("other", Some("Looks wrong."), clean),
+            ("other", Some("{id} is not escaped in the URL."), clean),
             ("other", Some(r#"{"verdict":"fix"}"#), failed),
         ] {
             scope.spawn(move || {
