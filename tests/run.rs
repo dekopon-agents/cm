@@ -1058,7 +1058,7 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
         let report = if release { "release" } else { "result" };
         assert_eq!(posted(&api, &format!("/claims/claim-1/{report}")).len(), 1);
         let all = spans(&otlp, "/otlp/v1/traces", SENTINEL);
-        assert_eq!(all.len(), 3, "{all:#?}");
+        assert_eq!(all.len(), 3 + api.requests().len(), "{all:#?}");
         let start = named(&all, "cm.start");
         let terminal = if release { "cm.release" } else { "cm.verdict" };
         for (route, name) in [
@@ -1068,7 +1068,7 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
         ] {
             let sent = api.requests();
             let request = sent.iter().find(|r| r.path.ends_with(&route)).unwrap();
-            sent_in(request, named(&all, name));
+            sent_in(request, &all, named(&all, name));
         }
         for name in ["cm.start", "cm.claim", terminal] {
             let span = named(&all, name);
@@ -1093,10 +1093,9 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
 }
 
 #[test]
-fn idle_once_passes_stay_silent_even_with_an_exporter() {
+fn idle_once_traces_only_api_calls_and_keeps_the_same_output() {
     let w = world();
     let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
-    let otlp = telemetry::collector();
     let out = run(&w, &api.url, &["--no-ship"]);
     assert!(
         out.status.success() && out.stderr.is_empty(),
@@ -1108,15 +1107,28 @@ fn idle_once_passes_stay_silent_even_with_an_exporter() {
         ("OTEL_TRACES_EXPORTER", "none"),
         ("OTEL_SDK_DISABLED", "true"),
     ] {
-        let disabled = run_command(&w, &api.url, &["--no-ship"])
+        let otlp = telemetry::collector();
+        let before = api.requests().len();
+        let traced = run_command(&w, &api.url, &["--no-ship"])
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
             .env(key, value)
             .output()
             .unwrap();
-        assert!(disabled.status.success(), "{:?}", text(&disabled));
-        assert_eq!(text(&out), text(&disabled));
+        assert!(traced.status.success(), "{:?}", text(&traced));
+        assert_eq!(text(&out), text(&traced));
+        let sent = &api.requests()[before..];
+        if value == "otlp" {
+            let all = telemetry::spans(&otlp, "/v1/traces", "private");
+            assert_eq!(all.len(), sent.len());
+            for request in sent {
+                telemetry::api_span(request, &all);
+            }
+        } else {
+            assert!(otlp.requests().is_empty());
+            sent.iter().for_each(telemetry::untraced);
+        }
     }
-    assert!(otlp.requests().is_empty());
 }
 
 fn active_ship(w: &World) -> StandIn {
@@ -1125,15 +1137,15 @@ fn active_ship(w: &World) -> StandIn {
     serve(Api::ship(&w.r, &[]), &w.path("tokens")).0
 }
 
-fn assert_protobuf_pass(payload: &[u8]) {
+fn assert_protobuf_pass(payload: &[u8], api: &StandIn) {
     let data = ExportTraceServiceRequest::decode(payload).unwrap();
     let resources = &data.resource_spans;
     assert_eq!(resources.len(), 1);
     let spans = &resources[0].scope_spans[0].spans;
-    assert_eq!(spans.len(), 3);
-    assert_eq!(spans[0].name, "cm.start");
-    assert!(spans[0].parent_span_id.is_empty());
-    assert_eq!(spans[0].trace_id.len(), 16);
+    assert_eq!(spans.len(), 3 + api.requests().len());
+    let start = spans.iter().find(|span| span.name == "cm.start").unwrap();
+    assert!(start.parent_span_id.is_empty());
+    assert_eq!(start.trace_id.len(), 16);
 }
 
 #[test]
@@ -1157,7 +1169,7 @@ fn once_exports_protobuf_by_default() {
         requests[0].header("content-type"),
         Some("application/x-protobuf")
     );
-    assert_protobuf_pass(&requests[0].body);
+    assert_protobuf_pass(&requests[0].body, &api);
 }
 
 #[tokio::test]
@@ -1222,7 +1234,7 @@ async fn once_exports_over_grpc_when_configured() {
     assert_eq!(payload[0], 0, "uncompressed gRPC frame");
     let body_length = u32::from_be_bytes(payload[1..5].try_into().unwrap()) as usize;
     assert_eq!(body_length, payload[5..].len());
-    assert_protobuf_pass(&payload[5..]);
+    assert_protobuf_pass(&payload[5..], &api);
     server.abort();
     if let Err(error) = server.await {
         assert!(error.is_cancelled());

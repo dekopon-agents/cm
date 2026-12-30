@@ -243,7 +243,11 @@ impl CheckDraft {
         let cancel = dir.join(".git/cm-check-cancel");
         let mut task = tokio::task::spawn_blocking({
             let (dir, epoch, cancel) = (dir.to_owned(), epoch.clone(), cancel.clone());
-            move || judge.run(&dir, &epoch, &cancel)
+            let context = opentelemetry::Context::current();
+            move || {
+                let _guard = context.attach();
+                judge.run(&dir, &epoch, &cancel)
+            }
         });
         let run = tokio::select! {
             biased;

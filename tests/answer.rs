@@ -214,7 +214,7 @@ fn answers_a_bug_with_either_word() {
         new_claim(&sent, BUG, &out);
         assert!(sent[0].header("traceparent").is_some());
         for (at, name) in [(1, "cm.start"), (2, "cm.claim"), (4, "cm.bug_result")] {
-            sent_in(&sent[at], named(&all, name));
+            sent_in(&sent[at], &all, named(&all, name));
         }
         assert_eq!(sent[3].json(), json!({"note": "The file moved."}));
         assert_eq!(

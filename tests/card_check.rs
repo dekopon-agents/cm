@@ -275,6 +275,20 @@ exit "${STATUS:-0}"
 }
 
 #[test]
+fn draft_quota_reads_inherit_the_commands_trace() {
+    use common::telemetry;
+    for otlp in [None, Some(telemetry::collector())] {
+        let (draft, api) = (Draft::new(), api());
+        let mut command = draft.command(&api, ACCEPT);
+        telemetry::inherit(&mut command, otlp.as_ref());
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(api.admissions().len(), 1);
+        telemetry::check_inherited(&api.requests(), otlp.as_ref());
+    }
+}
+
+#[test]
 fn accepts_disk_bytes_at_the_requested_base() {
     let (draft, api) = (Draft::new(), api());
     let journals = draft.root.path().join("codex-home/sessions");

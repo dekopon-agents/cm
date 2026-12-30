@@ -2615,12 +2615,12 @@ say one again. The spans cm passes on for a harness don't count.
 
 Search `cm.work_card` for a work card across loops. A child keeps its full work
 ID. For example, the build of `parent~child` and its gate `parent~child~review~1`
-both carry `cm.work_card=parent~child`. Each span records the full claimed piece in
+both carry `cm.work_card=parent~child`. Each launch span records the full claimed piece in
 `cm.card` alongside `cm.epoch`, `cm.lane` and `cm.launch_id`. The start and claim
 also carry `cm.requested_card` when the caller named a card.
-The agent exports the original start interval
-once the API identifies the piece. Idle passes and starts without a known claim
-send nothing. The resource names the sender as `cm`, `cm-worker-codex` or
+The agent exports the original `cm.start` interval and `cm.claim` once the API
+identifies the piece. Without a known claim, cm omits both spans.
+The resource names the sender as `cm`, `cm-worker-codex` or
 `cm-worker-claude`. Its `service.version` identifies the cm build sending the spans.
 
 A command run by `cm capture` has a `cm.capture` span, whose `cm.launch_id` is its run's ID.
@@ -2637,12 +2637,38 @@ Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original agent account for `cm work --resend`.
 
-Every request to the cm API from a traced command carries the `traceparent` of the span it
-was made in, and its `tracestate` if it has one. Retries repeat the same header, and
-`cm work --resend` continues the trace its report was first sent in. Requests outside any
-span, such as an idle pass's reads, carry the inherited trace or else an ID that cm does not
-export, new for each pass. No other service gets these headers. While tracing is on, cm does
-not follow a redirect from the API to another origin and reports its status as the error.
+On Linux, each `cm.worker` span, including a standalone review, records
+`cm.disk.read_bytes` and `cm.disk.write_bytes` for that attempt. These are the changes
+in cm's storage I/O counters, including children it waited for. A detached server's
+work is left out. Overlapping attempts in one process share its counters.
+
+Each pass of the standing loop has a `cm.pass` span with `cm.epoch`, even when it
+starts nothing. Its reads belong to that pass. Each launch keeps its own trace
+or continues the trace the loop inherited. `cm run --once` and `cm motorcade`
+export API calls without a `cm.pass`.
+
+On Linux, `cm run --loop` also sends a `cm.host` span at startup and every minute,
+even while a pass is stuck. Look for one-minute load (`cm.load1`), available memory
+(`cm.memory.available_bytes`) and pressure percentages such as
+`cm.pressure.io.some.avg60` and `cm.pressure.io.full.avg60` for I/O, CPU and memory.
+For the state folder's filesystem, `cm.disk.free_bytes` and `cm.disk.total_bytes`
+give its free space and size. From the second reading of the same device, the span
+also gives `cm.disk.read_bytes`, `cm.disk.write_bytes`, average request wait
+(`cm.disk.wait_ms`) and average queue length (`cm.disk.queue`) since the previous
+sample. Missing counters are left out.
+
+Each call to the cm API, including each retry, has its own `cm.api` span under the
+span making the call. It lasts through the response body and records the method,
+route pattern (`http.route`), response status and body size. A failed request or
+body read records the kind of error. The request carries the `traceparent` of
+`cm.api` and its `tracestate` if present. `cm work --resend` continues the trace
+its report was first sent in.
+
+Without a collector, cm forwards a valid `TRACEPARENT` and any `TRACESTATE` from
+its environment to the API without creating spans. Set `OTEL_TRACES_EXPORTER=none`
+or `OTEL_SDK_DISABLED=true` to disable both tracing and forwarding. No other service
+gets these headers. When sending them, cm stops at a redirect to another origin
+and reports its status as the error.
 
 For a traced `cm claim`, cm saves the launch ID and card kind under the epoch's local
 state directory in `trace-launches`, keyed by a hash of the API address, lane and claim ID.
@@ -2650,7 +2676,7 @@ Hand reports recover them across processes and retries and get the card from the
 `claim_closed` refusal. On another machine or without that record, pass `--launch <id>`
 alongside `--lane` and `--claim`. When the kind is unknown, cm infers the work ID
 from trailing `~gate~number` and `~bug~number` suffixes. Reports without a known
-launch or card still run but emit no span.
+launch or card still run but omit the report span.
 
 For each traced Codex or Claude Code launch, cm starts a temporary loopback relay
 and passes the agent the trace context of `cm.worker`. Only cm knows the runner's
@@ -2660,6 +2686,18 @@ those labels to every span. Other span attributes are preserved. The relay build
 fresh request with the runner's headers and follows no redirects. This also applies to
 `cm work` with a configured harness. An unknown command supplied explicitly receives
 no relay.
+
+For Codex the relay keeps the run (`codex.exec`), each turn (`run_turn`), each
+sampling request (`try_run_sampling_request`), each automatic context compaction
+(`run_auto_compact`) and each tool call (`dispatch_tool_call_with_state`).
+Sampling requests include the token counts from the end of the stream and
+`codex.sampling.duration_ns` for the time spent sampling, since the request can
+also wait for tools. Compaction spans give the duration, reason and phase.
+Codex reports no separate token counts for them.
+
+The relay drops all other Codex spans. It looks for the nearest kept parent in
+the current and previous batches, falling back to `cm.worker` without waiting.
+Claude Code keeps all spans.
 
 Codex receives per-launch overrides for all three exporters and the header helper.
 cm checks the user config and selected profile for a gRPC trace exporter so the

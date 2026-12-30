@@ -3,6 +3,8 @@
 //! spans retain their original attributes except for runner-owned labels.
 
 mod exports;
+#[cfg(target_os = "linux")]
+pub(crate) mod host;
 mod relay;
 
 use std::cell::Cell;
@@ -315,12 +317,6 @@ impl Target {
                 }
             },
         };
-        if setting("OTEL_SDK_DISABLED")?.is_some_and(|value| value.eq_ignore_ascii_case("true"))
-            || setting("OTEL_TRACES_EXPORTER")?
-                .is_some_and(|value| !value.split(',').any(|item| item.trim() == "otlp"))
-        {
-            return Ok(None);
-        }
         let transport = match signal(
             "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
             "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -457,9 +453,10 @@ impl Tracing {
     }
 
     /// What a span or request made in `current` belongs to: cm's own active
-    /// span, else the launch this process claims for, else the inherited trace.
-    fn parent(&self, current: &Context) -> Context {
-        match self.root.get() {
+    /// span, else the launch this process claims for, else the request's
+    /// fallback (such as the current pass), else the inherited trace.
+    fn parent(&self, current: &Context, fallback: Option<&ApiParent>) -> Context {
+        match self.root.get().or_else(|| fallback.map(|parent| &parent.0)) {
             Some(root)
                 if !current.has_active_span() || current.span().span_context().is_remote() =>
             {
@@ -540,9 +537,26 @@ fn tracer_provider(
         .build()
 }
 
-fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, ConfigError> {
+/// A validated inherited trace to forward unchanged when there is no collector.
+struct Forward(HeaderMap);
+
+fn tracing(configured: Option<Configured>) -> Result<(Context, Option<Export>), ConfigError> {
+    if setting("OTEL_SDK_DISABLED")?.is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || setting("OTEL_TRACES_EXPORTER")?
+            .is_some_and(|value| !value.split(',').any(|item| item.trim() == "otlp"))
+    {
+        return Ok((Context::new().with_value(TracesDisabled), None));
+    }
+    let inherited = Carrier::inherited();
+    let parent = inherited.context(&Context::new());
     let Some(target) = Target::read(configured)? else {
-        return Ok(None);
+        if parent.has_active_span() {
+            // Validate with the propagator, but preserve the caller's version and flags.
+            let mut headers = HeaderMap::new();
+            inherited.add_headers(&mut headers);
+            return Ok((Context::new().with_value(Forward(headers)), None));
+        }
+        return Ok((Context::new(), None));
     };
     // Git and the harness wait synchronously. Keep the exporter and its timers
     // running independently so completed spans can arrive while a worker is busy.
@@ -564,17 +578,17 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
         }
     };
     let tracer = provider.tracer("cm");
-    Ok(Some((
-        Tracing {
+    Ok((
+        parent.with_value(Tracing {
             tracer,
             reserver: SdkTracerProvider::builder().build().tracer("cm"),
             root: OnceLock::new(),
             runtime: runtime.handle().clone(),
             target: Arc::new(target),
             reader,
-        },
-        Export { runtime, provider },
-    )))
+        }),
+        Some(Export { runtime, provider }),
+    ))
 }
 
 // Even if the configured exporter failed, workers must still suppress harness logging.
@@ -583,20 +597,17 @@ struct TracesDisabled;
 /// Runs `future` traced when the `OTEL_*` variables, `configured` or the loop that started this
 /// process name a collector.
 pub async fn run<T>(configured: Option<Configured>, future: impl Future<Output = T>) -> T {
-    let (tracing, export) = match tracing(configured) {
-        Ok(Some(tracing)) => tracing,
-        Ok(None) => return future.await,
+    let (context, export) = match tracing(configured) {
+        Ok(tracing) => tracing,
         Err(error) => {
             crate::run::logging::diagnostic!("cm: OTLP traces disabled: {error}");
-            return future
-                .with_context(Context::current_with_value(TracesDisabled))
-                .await;
+            (Context::current_with_value(TracesDisabled), None)
         }
     };
-    let parent = Carrier::inherited().context(&Context::new());
-    let result = unattributed(future)
-        .with_context(parent.with_value(tracing))
-        .await;
+    let result = unattributed(future).with_context(context).await;
+    let Some(export) = export else {
+        return result;
+    };
     // Keep the Tokio reactor running while the SDK drains its batch, including on --once.
     match tokio::task::spawn_blocking(move || {
         let result = export.provider.shutdown();
@@ -618,20 +629,34 @@ pub(crate) fn listen(dir: &Path) -> Option<tokio::sync::mpsc::UnboundedReceiver<
     exports::listen(&Context::current().get::<Tracing>()?.reader, dir)
 }
 
-pub fn enabled() -> bool {
+fn enabled() -> bool {
     Context::current().get::<Tracing>().is_some()
 }
 
-struct Unattributed(SpanContext);
+/// The parent for requests outside a launch. Keep it separate from the
+/// active span so a launch still starts its own trace or inherits the caller's.
+struct ApiParent(SpanContext);
 
-/// Requests that belong to no launch, such as an idle pass's reads, export no
-/// span. Without an inherited trace, give them an identity to share.
-pub async fn unattributed<T>(future: impl Future<Output = T>) -> T {
+async fn unattributed<T>(future: impl Future<Output = T>) -> T {
     let current = Context::current();
     let context = match current.get::<Tracing>() {
-        Some(tracing) => current.with_value(Unattributed(tracing.reserve(&current))),
-        None => current,
+        Some(tracing) if !current.has_active_span() => {
+            current.with_value(ApiParent(tracing.reserve(&current)))
+        }
+        _ => current,
     };
+    future.with_context(context).await
+}
+
+pub async fn pass<T>(standing: Option<&Id>, future: impl Future<Output = T>) -> T {
+    let current = Context::current();
+    let (Some(epoch), Some(tracing)) = (standing, current.get::<Tracing>()) else {
+        return future.await;
+    };
+    let span = tracing.tracer.start_with_context("cm.pass", &current);
+    let context = current.with_value(ApiParent(span.span_context().clone()));
+    let pass = Span(Some(current.with_span(span)));
+    pass.text(EPOCH, epoch.as_str());
     future.with_context(context).await
 }
 
@@ -646,32 +671,15 @@ pub async fn next_launch<T>(future: impl Future<Output = T>) -> T {
     unattributed(future).with_context(context).await
 }
 
-/// Adds the headers for the span an API request is made in, if tracing is on.
-/// Only the API client may call this.
-pub fn add_headers(headers: &mut HeaderMap) {
+/// Install any fixed trace headers and tell the client whether it must keep
+/// redirects within the API. With a collector, each attempt gets its own headers.
+pub fn api_headers(headers: &mut HeaderMap) -> bool {
     let current = Context::current();
-    let Some(tracing) = current.get::<Tracing>() else {
-        return;
-    };
-    let mut context = tracing.parent(&current);
-    if !context.has_active_span()
-        && let Some(Unattributed(identity)) = current.get()
-    {
-        context = context.with_remote_span_context(identity.clone());
+    if let Some(Forward(inherited)) = current.get() {
+        headers.extend(inherited.clone());
+        return true;
     }
-    let mut carrier = Carrier::new(&context);
-    for header in [TRACEPARENT_HEADER, TRACESTATE_HEADER] {
-        let Some(value) = carrier.0.remove(header) else {
-            continue;
-        };
-        // The propagator accepts an inherited tracestate that HTTP cannot carry.
-        match HeaderValue::try_from(value) {
-            Ok(value) => {
-                headers.insert(header, value);
-            }
-            Err(error) => tracing::debug!(header, %error, "trace header not sent"),
-        }
-    }
+    current.get::<Tracing>().is_some()
 }
 
 /// A span's context as it travels to another process or waits in a file.
@@ -697,6 +705,21 @@ impl Carrier {
             .filter_map(|(header, variable)| Some((header.to_owned(), inherited(variable)?)))
             .collect(),
         )
+    }
+
+    fn add_headers(mut self, headers: &mut HeaderMap) {
+        for header in [TRACEPARENT_HEADER, TRACESTATE_HEADER] {
+            let Some(value) = self.0.remove(header).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            // The propagator accepts an inherited tracestate that HTTP cannot carry.
+            match HeaderValue::try_from(value) {
+                Ok(value) => {
+                    headers.insert(header, value);
+                }
+                Err(error) => tracing::debug!(header, %error, "trace header not sent"),
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -929,7 +952,7 @@ impl Reserved {
         Self {
             began: SystemTime::now(),
             ids: current.get::<Tracing>().map(|tracing| {
-                let parent = tracing.parent(&current);
+                let parent = tracing.parent(&current, None);
                 let own = tracing.reserve(&parent);
                 Ids { parent, own }
             }),
@@ -1058,6 +1081,37 @@ impl Span {
         Reserved::new().span(name, launch)
     }
 
+    pub fn api(method: &http::Method, route: &'static str, headers: &mut HeaderMap) -> Self {
+        let current = Context::current();
+        let Some(tracing) = current.get::<Tracing>() else {
+            return Self(None);
+        };
+        let parent = tracing.parent(&current, current.get());
+        let span = tracing.tracer.start_with_context("cm.api", &parent);
+        let context = parent.with_span(span);
+        Carrier::new(&context).add_headers(headers);
+        let span = Self(Some(context));
+        span.text("http.request.method", method.as_str());
+        span.text("http.route", route);
+        span
+    }
+
+    pub fn api_status(&self, status: http::StatusCode) {
+        self.count("http.response.status_code", status.as_u16().into());
+        if status.as_u16() >= 400
+            && let Some(context) = &self.0
+        {
+            context.span().set_status(Status::error(""));
+        }
+    }
+
+    pub fn api_error(&self, reason: &'static str) {
+        self.text("error.type", reason);
+        if let Some(context) = &self.0 {
+            context.span().set_status(Status::error(reason));
+        }
+    }
+
     /// Whether this span goes anywhere.
     pub fn on(&self) -> bool {
         self.0.is_some()
@@ -1128,10 +1182,12 @@ impl Span {
     }
 
     pub fn cost(&self, cost: f64) {
+        self.number("cm.cost_usd", cost);
+    }
+
+    fn number(&self, key: impl Into<Key>, value: f64) {
         if let Some(context) = &self.0 {
-            context
-                .span()
-                .set_attribute(KeyValue::new("cm.cost_usd", cost));
+            context.span().set_attribute(KeyValue::new(key, value));
         }
     }
 
@@ -1182,13 +1238,15 @@ impl Span {
             return None;
         }
         disable_content_logging(command);
+        // Removing the exporter setting must not re-enable forwarding in a nested cm.
+        if private || Context::current().get::<TracesDisabled>().is_some() {
+            command.env_remove(TRACEPARENT).env_remove(TRACESTATE);
+        }
         if private {
             command
                 .env("OTEL_SDK_DISABLED", "true")
                 .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
-                .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0")
-                .env_remove(TRACEPARENT)
-                .env_remove(TRACESTATE);
+                .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0");
         }
         let codex = launch.account.or(executable) == Some("codex");
         let claude = launch.claude(executable);
@@ -1208,17 +1266,13 @@ impl Span {
             inject(context, command);
             let attributes = launch.resource_attributes();
             command.env(RESOURCE_ATTRIBUTES, &attributes);
-            let input = if codex {
-                relay::codex_input(options)
+            let (input, worker) = if codex {
+                let worker = relay::Worker::codex(&attributes, context.span().span_context());
+                (relay::codex_input(options), worker)
             } else {
-                relay::Input::Http
+                (relay::Input::Http, relay::Worker::claude(&attributes))
             };
-            let service = if codex {
-                "cm-worker-codex"
-            } else {
-                "cm-worker-claude"
-            };
-            match relay::Relay::start(tracing, &attributes, input, service) {
+            match relay::Relay::start(tracing, input, worker) {
                 Ok(listener) => relay = Some(listener),
                 Err(error) => eprintln!("cm: agent traces disabled: {error}"),
             }
