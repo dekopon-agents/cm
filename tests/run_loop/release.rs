@@ -2,8 +2,7 @@
 //! answer to one read, and a write (a dispatch or a re-run) moves the files staged in
 //! `after/` into place, as the forge would show the write on the next read. A write while
 //! `write-error` exists fails with its text instead, and shows nothing. A run's
-//! `semver-floor`
-//! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
+//! `semver-floor` is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
 //! seconds, is answered that much later. A REST read with a `.error` file fails with its text.
 //! While `silent` exists no read is answered, as when `gh` cannot connect. Main's history down
@@ -746,7 +745,8 @@ fn retry(hidden: bool) {
             one_pass(&rig, &api);
             expected.push(cut(&sha(102), "0.123.0", chart.then_some("1.4.1")));
             assert_eq!(writes(&rig), expected);
-            runs.push(publish_run(803, &sha(102), Some("failure")));
+            // The first and newest run names 102, but the tag belongs to 101.
+            runs.insert(0, publish_run(803, &sha(102), Some("failure")));
         }
         forge.runs(&runs);
         tagged(&forge, chart, 102);
@@ -806,10 +806,14 @@ fn an_untagged_publish_waits_for_the_next_merge_and_only_red_is_reported() {
     for chart in [false, true] {
         for conclusion in ["success", "failure", "cancelled"] {
             let (rig, forge, api) = one_merge(chart);
-            forge
-                .after()
-                .runs(&[publish_run(801, &sha(101), Some(conclusion))]);
+            let mut runs = [
+                publish_run(800, &sha(101), Some("failure")),
+                publish_run(801, &sha(101), Some(conclusion)),
+            ];
+            forge.after().runs(&runs);
             passes(&rig, &api, 3);
+            runs.reverse();
+            forge.runs(&runs);
             passes(&rig, &api, 1);
             let first = cut(&sha(101), "0.123.0", chart.then_some("1.4.1"));
             assert_eq!(writes(&rig), std::slice::from_ref(&first));
@@ -820,6 +824,9 @@ fn an_untagged_publish_waits_for_the_next_merge_and_only_red_is_reported() {
                     .iter()
                     .all(|n| n.contains("publish run 801 ended failure"))
             );
+            // Neither merge alone meets the new threshold. Both must still count.
+            let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+            rig.settings(&settings.replace("every = 1", "every = 2"));
             second_merge(&forge);
             let log = passes(&rig, &api, 2);
             assert_eq!(
