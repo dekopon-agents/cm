@@ -571,8 +571,14 @@ fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 2);
     let log = text(&runner.stop()).1;
-    let line = logging::has(&log, &["missing page"]);
-    assert!(line.contains("epoch demo's runs can't be read"), "{line}");
+    logging::has(
+        &log,
+        &[
+            "epoch demo's runs can't be read",
+            "missing page. Skipping starts",
+        ],
+    );
+    assert_eq!(log.matches("Skipping starts").count(), 1, "{log}");
     assert!(requests(&api, "/starts").is_empty());
 }
 

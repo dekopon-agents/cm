@@ -141,6 +141,27 @@ fn absent_table_adds_no_reads_or_starts() {
 }
 
 #[test]
+fn the_preceptor_retries_its_board_read_in_the_same_pass() {
+    let rig = configured(ANSWER, 1);
+    // With no lane demand only the preceptor needs the board.
+    let state = rig.basic(vec![]);
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD && first.replace(false) {
+            return (503, problem("store", "board offline"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    assert_eq!(requests(&api, BOARD).len(), 2, "{log}");
+    logging::has(&log, &["board offline", "sending again"]);
+    assert!(!log.contains("cm run: preceptor: the API failed"), "{log}");
+}
+
+#[test]
 fn one_blind_snapshot_survives_restart_and_lost_replies() {
     let rig = configured(ANSWER, 2);
     let api = serve(&rig, true, true);

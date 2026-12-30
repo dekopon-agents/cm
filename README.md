@@ -1174,10 +1174,12 @@ It can reuse a reading for five minutes with its original host and time. Every d
 gets a fresh decision. A hold names the API's reasons. Expiry, a new vendor refusal or a sign-out
 during setup also stops the launch.
 
-If the API doesn't answer or returns a server error, cm asks again for about half a minute.
-This applies to demand, events, the board, the card read to choose an engine, the account list
-and admission. If admission still fails, that provider's remaining starts wait for the next
-pass. If the account list stays unreadable, all model starts wait.
+If the API doesn't answer or returns a server error, the loop retries the failed read for
+about half a minute. This covers each epoch's spend total when a limit is set, demand,
+events, the board, the card read to choose an engine, the account list and admission.
+Each admission retry asks for a fresh decision. If admission still fails, that provider's
+remaining starts wait for the next pass. If the account list stays unreadable, all model
+starts wait, including adjudication and preceptors. The loop continues its other duties.
 
 Codex uses the default login. The account `claude:example` needs a local `~/.claude-example`
 folder. The agent receives the chosen folder in `CLAUDE_CONFIG_DIR`. Every Claude that cm
@@ -1229,9 +1231,9 @@ a pass with no claimable cards on the lane or a restart lets it announce a hold 
 Capacity alone produces no hold line. On a lane with several engines, a card can wait
 for its own provider while other cards start.
 
-If demand, events or the board cannot be read after retries, the loop skips starts and logs the
-failed read once until it succeeds. It remembers the previous lane holds across
-these failures.
+If demand, events or the board cannot be read after retries, lane starts wait for the next
+pass. The loop logs the failed read once until it succeeds and remembers the previous lane
+holds. Preceptors also need demand and events and retry their own board read.
 
 After a day without an epoch write, both modes file at most one stall per lane per pass.
 Starts, `archive` and `unarchive` don't count as writes in the epoch or a card's history.
@@ -2076,17 +2078,17 @@ Use `cm spend --json` for unrounded amounts. A failed API read stops the report 
 the epoch.
 
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
-`cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
-and accepts any finite non-negative dollar amount. At the start of each pass the
-loop reads unsent runs, then adds the stage totals from one request for each epoch
-`cm spend` reads, with the loop's own `read` token. Those totals cover every page.
+`cm run --loop` hold all new starts, including ship, adjudication and preceptors, at $5,000.
+The limit is optional and accepts any finite non-negative dollar amount. At the start
+of each pass the loop reads unsent runs, then adds the stage totals from the first page
+for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover every page.
 Before each start and before filing stalls, the loop adds any new lines in the local
 outbox to the total. Runs from other machines and resets take effect next pass.
 A run sent during the API read can count twice until then. A lost receipt can also
 make a run count twice until a retry succeeds.
 In-flight starts and agents finish, so the recorded total can go over the limit.
-Unknown costs do not count. If a file or API read fails, the loop holds starts
-until it can read again. The loop skips stall filing during either hold.
+Unknown costs do not count. If a file read fails or an epoch's total is still unreadable
+after retries, all starts wait for the next pass. The loop skips stall filing during either hold.
 
 Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
 The command saves the current Unix time in `spend.reset` on this machine without

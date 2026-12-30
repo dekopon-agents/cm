@@ -428,7 +428,7 @@ impl DemandTime {
     }
 }
 
-async fn start_read<T>(read: impl AsyncFn() -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) async fn start_read<T>(read: impl AsyncFn() -> Result<T, Error>) -> Result<T, Error> {
     // Leave room for the retry after 1 + 2 + 4 + 8 + 16 seconds of backoff.
     let patience = api::patience().min(Duration::from_secs(40));
     api::within(patience, || Ok(read())).await
@@ -1312,6 +1312,15 @@ fn stamp(at: u64) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_start_read_failure_stops_within_forty_seconds() {
+        let began = tokio::time::Instant::now();
+        let answer: Result<(), _> =
+            start_read(async || Err(Error::Unavailable("offline".into()))).await;
+        assert!(matches!(answer, Err(Error::Unavailable(why)) if why == "offline"));
+        assert!(began.elapsed() < Duration::from_secs(40));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_start_read_survives_thirty_seconds_without_the_api() {
