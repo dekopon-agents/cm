@@ -174,12 +174,20 @@ impl fmt::Display for Restart {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Rows {
+    /// Every version with its current state, as printed by `cm card show --line`.
+    Live,
+    /// Only refusal history, so a bug closing or a version changing state
+    /// leaves the queued question byte for byte the same.
+    Question,
+}
+
 impl Counted {
-    /// The line as `cm card show --line` prints it, its count last.
-    fn text(&self) -> String {
+    fn text(&self, show: Rows) -> String {
         format!(
             "{}\nrefusals since {}: {}",
-            rows(&self.line),
+            rows(&self.line, show),
             self.restart,
             self.refusals
         )
@@ -187,8 +195,13 @@ impl Counted {
 }
 
 /// A row per version, oldest first, with each answer of the owner's where it falls.
-fn rows(line: &LineView) -> String {
-    let mut rows: Vec<(u64, String)> = line.cards.iter().map(|c| (c.seq, row(c))).collect();
+fn rows(line: &LineView, show: Rows) -> String {
+    let mut rows: Vec<(u64, String)> = line
+        .cards
+        .iter()
+        .filter(|c| matches!(show, Rows::Live) || !c.refusals.is_empty())
+        .map(|c| (c.seq, row(c, show)))
+        .collect();
     rows.extend(line.answers.iter().map(|a| {
         let words = one_line(&a.words);
         (a.seq, format!("owner ({}): {words}", short(&a.commit)))
@@ -199,11 +212,11 @@ fn rows(line: &LineView) -> String {
 }
 
 /// `v<version> <card> <lane> <state>`, then each refusal: whose it was, its bug card and why.
-fn row(card: &LineCard) -> String {
-    let mut text = format!(
-        "v{} {} {} {}",
-        card.version, card.card, card.lane, card.state
-    );
+fn row(card: &LineCard, show: Rows) -> String {
+    let mut text = format!("v{} {} {}", card.version, card.card, card.lane);
+    if matches!(show, Rows::Live) {
+        text.push_str(&format!(" {}", card.state));
+    }
     for refusal in &card.refusals {
         let by = match refusal.why {
             WhyWord::Refusal => "preflight".to_owned(),
@@ -334,7 +347,7 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path, source: Source<'_>) ->
     let Some(mut filing) = stopped(epoch, follows.as_str(), file).await? else {
         return Ok(());
     };
-    let line = filing.counted.text();
+    let line = filing.counted.text(Rows::Live);
     let (card, end) = match filing.waiting()? {
         Some(card) => (card, End::Waiting),
         None => filing.file(source).await,
@@ -372,8 +385,7 @@ pub(crate) async fn check_registration(
     let counted = count(read, epoch, line, &mut checkout, Some(events)).await?;
     if counted.refusals >= STOPS_AT {
         let mut filing = Filing { counted, checkout };
-        // The batch already owns these questions. Their text can change
-        // between attempts as bugs close. Register the original bytes once.
+        // The batch already owns these questions. Register them once.
         let queued = pending
             .iter()
             .find(|id| is_stop(id.as_str(), &filing.counted.line.line));
@@ -401,7 +413,7 @@ pub async fn check_replace(epoch: &Id, follows: &str, file: &Path) -> Result<(),
     match stopped(epoch, follows, file).await? {
         None => Ok(()),
         Some(filing) => Err(Error::LineStopped(Box::new(Stopped {
-            line: filing.counted.text(),
+            line: filing.counted.text(Rows::Live),
             stop: None,
         }))),
     }
@@ -425,10 +437,10 @@ pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     if ctx.json {
         return ctx.show(&line, String::new);
     }
-    let versions = rows(&line);
+    let versions = rows(&line, Rows::Live);
     match count(&read, epoch, line, &mut Checkout::here(), None).await {
         Ok(counted) => {
-            println!("{}", counted.text());
+            println!("{}", counted.text(Rows::Live));
             Ok(())
         }
         // The versions were read all the same, and a caller can tell the count is missing.
@@ -726,13 +738,6 @@ impl Checkout {
     }
 }
 
-/// What a stop card takes from its line's newest version.
-struct Newest {
-    repo: String,
-    /// Its refusal's bug card, while that is open.
-    bug: Option<String>,
-}
-
 impl Filing {
     /// The line's stop card filed since the restart that waits for the owner, if any.
     fn waiting(&mut self) -> Result<Option<String>, Error> {
@@ -745,38 +750,37 @@ impl Filing {
     }
 
     /// Writes the line's stop card in the scanner's folder and queues it for `disputes`.
-    /// Whatever stops the filing is said, with the
-    /// card's text. With the id it was filed as, or would have been.
+    /// On failure, return the reason and the question to file by hand.
     async fn file(&mut self, source: Source<'_>) -> (String, End) {
-        let newest = match self.newest().await {
-            Ok(newest) => newest,
+        let repo = match self.newest_repo().await {
+            Ok(repo) => repo,
             Err(why) => {
                 let line = &self.counted.line.line;
                 let id = self.ids().next().unwrap_or(format!("{line}-stopped"));
-                return self.unfiled(id, None, why);
+                return self.unfiled(id, "(unknown)", why);
             }
         };
-        let (card, path) = match self.free_id(&newest) {
+        let (card, path) = match self.free_id(&repo) {
             Ok(free) => free,
             Err(why) => {
                 let id = format!("{}-stopped", self.counted.line.line);
-                return self.unfiled(id, Some(&newest), why);
+                return self.unfiled(id, &repo, why);
             }
         };
-        let text = self.text(&card, Some(&newest));
+        let text = self.text(&card, &repo);
         match self.register(&card, &path, &text, source).await {
             Ok(end) => (card, end),
-            Err(why) => self.unfiled(card, Some(&newest), why),
+            Err(why) => self.unfiled(card, &repo, why),
         }
     }
 
-    fn unfiled(&self, card: String, newest: Option<&Newest>, why: Error) -> (String, End) {
-        let text = self.text(&card, newest);
+    fn unfiled(&self, card: String, repo: &str, why: Error) -> (String, End) {
+        let text = self.text(&card, repo);
         let why = Box::new(why);
         (card, End::Unfiled { text, why })
     }
 
-    async fn newest(&mut self) -> Result<Newest, Error> {
+    async fn newest_repo(&mut self) -> Result<String, Error> {
         let (epoch, line) = (&self.counted.epoch, &self.counted.line);
         let version = line.cards.last().ok_or_else(|| Error::BadReply {
             operation: "get_card_line",
@@ -788,7 +792,7 @@ impl Filing {
             return Err(Error::Input(format!("{} is no work card", version.card)));
         };
         let body = self.checkout.pinned(epoch, &version.card, &role.file)?;
-        let repo = Header::read(&body.text)
+        Header::read(&body.text)
             .map_err(|why| Error::Input(why.to_string()))
             .and_then(|header| {
                 header
@@ -800,16 +804,7 @@ impl Filing {
                     "the newest version {}'s file, at its current pin, gives no repo: {why}",
                     version.card
                 ))
-            })?;
-        let board = call!(read, get_board, epoch.as_str(), None)?;
-        let bug = version.refusals.iter().rev().map(|r| &r.bug);
-        let bug = bug
-            .into_iter()
-            .find(|bug| board.cards.iter().any(|live| same(&live.card, bug)));
-        Ok(Newest {
-            repo,
-            bug: bug.cloned(),
-        })
+            })
     }
 
     /// `<line>-stopped`, `<line>-stopped-2`, … without those the epoch created.
@@ -822,13 +817,13 @@ impl Filing {
     }
 
     /// The first free path in the scanner's folder. Reuse an identical filing.
-    fn free_id(&mut self, newest: &Newest) -> Result<(String, String), Error> {
+    fn free_id(&mut self, repo: &str) -> Result<(String, String), Error> {
         let ids: Vec<String> = self.ids().collect();
         for id in ids {
             let path = crate::card_files::card_path(&self.counted.epoch, &id);
             match self.checkout.on_main(&path)? {
                 None => return Ok((id, path)),
-                Some(held) if held == self.text(&id, Some(newest)) => return Ok((id, path)),
+                Some(held) if held == self.text(&id, repo) => return Ok((id, path)),
                 Some(_) => {}
             }
         }
@@ -839,21 +834,16 @@ impl Filing {
     }
 
     /// The stop card's text, as the card `id`.
-    fn text(&self, id: &str, newest: Option<&Newest>) -> String {
+    fn text(&self, id: &str, repo: &str) -> String {
         let Counted {
             epoch,
             line,
             refusals,
             ..
         } = &self.counted;
-        let open_bug = newest
-            .and_then(|n| n.bug.as_deref())
-            .map_or(String::new(), |bug| {
-                format!(" Its newest version's bug card {bug} is open.")
-            });
         format!(
             "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nlane = \"{DISPUTES}\"\nrepo = {repo}\nrelies_on = []\n+++\n\n\
-             The card line {line} was refused {refusals} times and stops until the owner answers this card.{open_bug}\n\n\
+             The card line {line} was refused {refusals} times and stops until the owner answers this card.\n\n\
              ```text\n{rows}\n```\n\n\
              ## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n\
              ## Acceptance\n\nAn answer from the owner.\n",
@@ -862,9 +852,9 @@ impl Filing {
                 "The card line {} stopped after {refusals} refusals: what next?",
                 line.line
             )),
-            repo = toml_string(newest.map_or("(unknown)", |n| &n.repo)),
+            repo = toml_string(repo),
             line = line.line,
-            rows = self.counted.text(),
+            rows = self.counted.text(Rows::Question),
         )
     }
 

@@ -770,7 +770,8 @@ fn a_line_refused_twice_registers_nothing_and_files_one_stop_card_named_after_it
     assert_eq!(
         stop,
         format!(
-            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nlane = \"disputes\"\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x was refused 2 times and stops until the owner answers this card. Its newest version's bug card y~bug~1 is open.\n\n```text\n{TWICE}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n"
+            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nlane = \"disputes\"\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x was refused 2 times and stops until the owner answers this card.\n\n```text\n{}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n",
+            TWICE.replace(" cancelled;", ";").replace(" planned;", ";")
         )
     );
     // Origin's main gained the stop card alone, and the checkout stayed where it was.
