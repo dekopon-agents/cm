@@ -111,6 +111,10 @@ fn a_paid_refusal_charges_and_needs_both_thirty_minutes_and_a_clean_read() {
 
 #[test]
 fn lookalikes_spend_attempts_and_do_not_hold() {
+    let mut failure: Value = serde_json::from_str(EXPIRED).unwrap();
+    failure["result"] = json!("The request timed out.");
+    let free = failure.to_string();
+    failure["total_cost_usd"] = json!(0.01);
     for (account, output) in [
         (
             "claude:blue",
@@ -118,6 +122,8 @@ fn lookalikes_spend_attempts_and_do_not_hold() {
         ),
         ("claude:blue", CLAUDE.replace("true", "false")),
         ("claude:blue", CLAUDE.replace("429", "400")),
+        ("claude:blue", failure.to_string()),
+        ("claude:blue", free),
         ("codex", CODEX.replace("You've", "quote: You've")),
         ("codex", json!({"verdict":"fix","findings":[{"row":"check","text":"You've hit your usage limit"}]}).to_string()),
         ("codex", format!("{CODEX}\nplain exit")),
@@ -216,7 +222,19 @@ fn a_claude_limit_before_any_work_returns_the_card_unspent() {
 fn assistant_tokens_before_a_zero_result_still_cost_an_attempt() {
     let rig = Rig::new();
     configure(&rig, "claude:blue");
-    event(&rig, &paid_claude());
+    let stream = paid_claude();
+    let (paid, limit) = stream.split_once('\n').unwrap();
+    let result: Value = serde_json::from_str(limit).unwrap();
+    let reply = json!({
+        "type": "assistant",
+        "message": {
+            "id": "msg_2",
+            "role": "assistant",
+            "content": [{"type": "text", "text": result["result"]}],
+            "usage": result["usage"]
+        }
+    });
+    event(&rig, &format!("{paid}\n{reply}\n{limit}"));
     let api = serial(&rig);
     let runner = rig.run(&api, "1");
     let body = calls(&api, "/release", 1)[0].json();
