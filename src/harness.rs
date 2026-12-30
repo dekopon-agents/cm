@@ -169,11 +169,15 @@ impl Run {
     /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
     /// leave the event stream incomplete. Keep the original line for the operator.
     pub fn codex_refusal(&self) -> Option<&str> {
-        if !matches!(self.status, Ran::Exited(status) if status.code().is_some())
-            || !self.turn_failure()?.starts_with(
-                "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
-            )
-        {
+        const PREFIXES: [&str; 2] = [
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
+            "This content was flagged for possible cybersecurity risk.",
+        ];
+        if !matches!(self.status, Ran::Exited(status) if status.code().is_some()) {
+            return None;
+        }
+        let message = self.turn_failure()?;
+        if !PREFIXES.iter().any(|prefix| message.starts_with(prefix)) {
             return None;
         }
         std::str::from_utf8(&self.last_line).ok()?.lines().next()
@@ -812,8 +816,13 @@ mod tests {
 
     #[test]
     fn codex_refusal_needs_the_exact_event_and_message_prefix_at_normal_exit() {
-        let prefix =
-            "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
+        check_codex_refusal(
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
+        );
+        check_codex_refusal("This content was flagged for possible cybersecurity risk.");
+    }
+
+    fn check_codex_refusal(prefix: &str) {
         let event = json!({"type":"turn.failed","error":{"message":prefix}});
         let raw = format!("  {event}  ");
         let mut run = Run {
@@ -838,6 +847,7 @@ mod tests {
             json!({"type":"turn.failed","error":[prefix]}),
             json!({"type":"turn.failed","error":{"message":format!("quoted {prefix}")}}),
             json!({"type":"turn.failed","error":{"message":"Invalid prompt"}}),
+            json!({"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk"}}),
         ] {
             run.last_line = other.to_string().into_bytes();
             assert_eq!(run.codex_refusal(), None, "{other}");

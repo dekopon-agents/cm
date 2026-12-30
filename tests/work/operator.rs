@@ -1029,6 +1029,7 @@ printf '{"ask":"Written by Codex"}\n' > "$output"
 }
 
 const REFUSAL: &str = r#"{ "type":"turn.failed", "error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. See details."} }"#;
+const CYBERSECURITY_REFUSAL: &str = r#"{ "type":"turn.failed", "error":{"message":"This content was flagged for possible cybersecurity risk. See details."} }"#;
 
 /// Run a configured Codex stand-in, checking the command and packet on every invocation.
 fn codex_runs(op: &Operator, script: &str) -> (PathBuf, Request, usize) {
@@ -1174,17 +1175,20 @@ fi"#,
 
 #[test]
 fn codex_refusal_retries_in_place_only_without_a_valid_result() {
-    for (expected, finish) in [
-        (2, r#"echo '{"type":"turn.completed"}'; exit 0"#),
-        (1, r#"echo "$refusal""#),
-        (2, r#"echo "$refusal""#),
+    for (expected, refusal, finish) in [
+        (2, REFUSAL, r#"echo '{"type":"turn.completed"}'; exit 0"#),
+        (1, REFUSAL, r#"echo "$refusal""#),
+        (2, REFUSAL, r#"echo "$refusal""#),
+        (1, CYBERSECURITY_REFUSAL, r#"echo "$refusal""#),
+        (2, CYBERSECURITY_REFUSAL, r#"echo "$refusal""#),
     ] {
         let op = Operator::new(false, FILES);
         forge(op.dir.path(), OPENS_ONE);
         let (work, sent, runs) = codex_runs(
             &op,
             &format!(
-                r#"if test "$run" -eq 1; then echo retained > src.txt; fi
+                r#"refusal='{refusal}'
+if test "$run" -eq 1; then echo retained > src.txt; fi
 if test "$run" -eq {expected}; then
     test "$(cat src.txt)" = retained
     echo '{{"summary":"Keep the edit"}}' > .cm/result.json
@@ -1204,19 +1208,39 @@ fi"#
 
 #[test]
 fn two_codex_refusals_ask_once_with_the_last_raw_line() {
+    check_two_codex_refusals(REFUSAL, REFUSAL, "incomplete");
+    check_two_codex_refusals(REFUSAL, CYBERSECURITY_REFUSAL, "");
+}
+
+#[test]
+fn two_codex_cybersecurity_refusals_keep_the_claim_and_edits() {
+    check_two_codex_refusals(CYBERSECURITY_REFUSAL, CYBERSECURITY_REFUSAL, "");
+}
+
+fn check_two_codex_refusals(first: &str, last: &str, initial_result: &str) {
     let op = Operator::new(false, FILES);
+    let first_line = first.replace("details", "first");
     let (work, sent, runs) = codex_runs(
         &op,
-        r#"
+        &format!(
+            r#"
 echo "$TMPDIR" >> .cm/temps
 if test "$run" -eq 1; then
-    echo incomplete > .cm/result.json
-    echo "$refusal" | sed 's/details/first/'
+    echo retained > src.txt
+    printf '%s' '{initial_result}' > .cm/result.json
+    echo '{first_line}'
 else
-    printf '%s' "$refusal"
-fi"#,
+    test "$(cat src.txt)" = retained
+    : > .cm/result.json
+    printf '%s' '{last}'
+fi"#
+        ),
     );
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 2, "reported {}", sent.path);
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "retained\n"
+    );
     let temps = std::fs::read_to_string(work.join(".cm/temps")).unwrap();
     let temps: Vec<_> = temps.lines().map(Path::new).collect();
     assert_eq!(temps.len(), 2);
@@ -1235,13 +1259,14 @@ fi"#,
     assert!(rows.iter().all(|r| r["outcome"] == json!({"exit":1})));
     let body = sent.json();
     let reason = body["reason"].as_str().unwrap();
+    assert_eq!(reason.lines().last(), Some(last));
+    assert!(!reason.contains(&first_line), "{reason}");
     for fact in [
         "provider refused twice",
         "codex-exec",
         "test-model",
         work.to_str().unwrap(),
         "Only the owner may release, change or drop the card",
-        REFUSAL,
     ] {
         assert!(reason.contains(fact), "{reason}");
     }
@@ -1266,12 +1291,17 @@ fn a_codex_refusal_event_from_another_harness_releases() {
 
 #[test]
 fn only_the_final_codex_refusal_counts_on_either_run() {
-    for expected in [2, 1] {
+    for (expected, earlier) in [
+        (2, REFUSAL),
+        (1, REFUSAL),
+        (2, CYBERSECURITY_REFUSAL),
+        (1, CYBERSECURITY_REFUSAL),
+    ] {
         let op = Operator::new(false, FILES);
         let (_, sent, runs) = codex_runs(
             &op,
             &format!(
-                r#"echo "$refusal"
+                r#"echo '{earlier}'
 if test "$run" -eq {expected}; then
     echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}}}'
     echo '{{"type":"item.completed","item":{{"type":"command_execution","aggregated_output":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}}}'
