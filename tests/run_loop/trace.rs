@@ -88,7 +88,8 @@ if target:
         {"key": key, "value": {"stringValue": urllib.parse.unquote(value)}}
         for key, value in attrs.items()
     ]}
-    span = {"name": "worker.interaction", "traceId": trace_id, "parentSpanId": parent,
+    name = "codex.exec" if len(sys.argv) > 3 else "worker.interaction"
+    span = {"name": name, "traceId": trace_id, "parentSpanId": parent,
             "spanId": os.urandom(8).hex(), "traceState": values.get("TRACESTATE", ""),
             "attributes": [{"key": key, "value": {"stringValue": value}}
                            for key, value in labels.items()]}
@@ -285,12 +286,14 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
             );
         }
         assert!(attribute(work, "cm.requested_card").is_null());
-        let interaction = all
-            .iter()
-            .find(|span| {
-                span["name"] == "worker.interaction" && span["parentSpanId"] == work["spanId"]
-            })
-            .unwrap();
+        let interaction = named(
+            &all,
+            if account == "codex" {
+                "codex.exec"
+            } else {
+                "worker.interaction"
+            },
+        );
         child_of(interaction, work);
         assert_eq!(interaction["traceState"], "fixture=parent");
         for span in mine.iter().chain([interaction]) {
@@ -457,7 +460,11 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
                     .unwrap()
                     .starts_with(env!("CARGO_PKG_VERSION"))
             );
-            if group["scopeSpans"][0]["spans"][0]["name"] != "worker.interaction" {
+            if group["scopeSpans"][0]["spans"][0]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("cm.")
+            {
                 assert_eq!(attribute(resource, "service.name")["stringValue"], "cm");
             }
         }
@@ -583,7 +590,7 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
         assert!(request.header("x-common").is_none());
         assert_scrubbed(&request);
     }
-    let interaction = named(&exported, "worker.interaction");
+    let interaction = named(&exported, "codex.exec");
     child_of(interaction, worker);
     assert_eq!(attribute(interaction, "cm.account")["stringValue"], "codex");
     if configured {
@@ -620,7 +627,7 @@ fn relay_rejects_non_traces_and_does_not_follow_or_return_redirects() {
     calls(&api, "/asks", 1);
     runner.stop();
     let all = spans(&source, TRACE_PATH, PACKET);
-    named(&all, "worker.interaction");
+    named(&all, "codex.exec");
     for request in source.requests() {
         assert_scrubbed(&request);
         assert_eq!(request.header("x-otel-test"), Some("fixture"));
@@ -662,7 +669,7 @@ fn relay_exports_protobuf_with_the_common_runner_headers_by_default() {
             }
         }
     }
-    assert!(names.iter().any(|name| name == "worker.interaction"));
+    assert!(names.iter().any(|name| name == "codex.exec"));
 }
 
 async fn grpc_collector() -> (
@@ -754,9 +761,10 @@ echo '{"ask":"finished"}' > .cm/result.json
         .unwrap();
     let batch: Batch = serde_json::from_value(json!({"resourceSpans": [{
         "resource": {"attributes":[{"key":"extra","value":{"stringValue":"worker-resource"}}]},
-        "scopeSpans": [{"spans": [{"name":"worker.interaction",
-        "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7"}]},
-        {"spans":[{"name":"worker.detail","traceId":"4bf92f3577b34da6a3ce929d0e0e4736",
+        "scopeSpans": [{"spans": [{"name":"codex.exec",
+        "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7"},
+        {"name":"receiving","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b9"}]},
+        {"spans":[{"name":"run_turn","traceId":"4bf92f3577b34da6a3ce929d0e0e4736",
         "spanId":"00f067aa0ba902b8","attributes":[{"key":"cm.work_card","value":{"stringValue":"other"}}]}]}]
     }]}))
     .unwrap();
@@ -770,7 +778,7 @@ echo '{"ask":"finished"}' > .cm/result.json
     let received = loop {
         let received = rx.try_recv().unwrap();
         let first = &received.get_ref().resource_spans[0].scope_spans[0].spans[0];
-        if first.name == "worker.interaction" {
+        if first.name == "codex.exec" {
             break received;
         }
         assert!(matches!(
@@ -785,12 +793,13 @@ echo '{"ask":"finished"}' > .cm/result.json
     );
     let batch = serde_json::to_value(received.into_inner()).unwrap();
     assert!(!batch.to_string().contains("worker-resource"));
+    assert!(!batch.to_string().contains("receiving"));
     assert_eq!(
         batch["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
-        "worker.interaction"
+        "codex.exec"
     );
     let detail = &batch["resourceSpans"][0]["scopeSpans"][1]["spans"][0];
-    assert_eq!(detail["name"], "worker.detail");
+    assert_eq!(detail["name"], "run_turn");
     assert_eq!(attribute(detail, "cm.work_card")["stringValue"], "work");
     assert_eq!(
         attribute(detail, "cm.launch_id")["stringValue"],
@@ -806,39 +815,175 @@ echo '{"ask":"finished"}' > .cm/result.json
     server.abort();
 }
 
+fn manual_worker(rig: &Rig, lane: &str) -> StandIn {
+    let api = rig.basic(Vec::new()).serve();
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let out = command
+        .env(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "x-otel-test=runner-only-traces",
+        )
+        .args([
+            "work",
+            "--lane",
+            lane,
+            "--launch",
+            "manual",
+            "--card",
+            "work",
+            "--lanes",
+            LANES,
+            "--settings",
+            "settings.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    otlp
+}
+
+#[test]
+fn relay_keeps_one_span_per_codex_action_and_all_of_claude() {
+    // Codex 0.177.4, with invented IDs and values. The last response piece
+    // carries usage. Its stream and the sampling timer share a request parent.
+    let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
+    common::executable(
+        &rig.path("bin/harness"),
+        r#"#!/usr/bin/env python3
+import json, os, sys, tomllib, urllib.request
+from pathlib import Path
+sys.stdin.read()
+# The exporter can start its own trace instead of inheriting cm's.
+trace = "0123456789abcdef0123456789abcdef"
+if len(sys.argv) > 3:
+    target = tomllib.loads("\n".join(sys.argv[4::2]))["otel"]["trace_exporter"]["otlp-http"]["endpoint"]
+else:
+    target = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] + "/v1/traces"
+def span(name, id, parent, **extra):
+    return dict(name=name, traceId=trace, spanId=f"{id:016x}",
+                parentSpanId=f"{parent:016x}" if parent else "", **extra)
+def send(*spans):
+    body = {"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}
+    with urllib.request.urlopen(target, json.dumps(body).encode(), timeout=5) as reply:
+        assert reply.status == 200
+send(span("receiving", 10, 5), span("handle_responses", 11, 5),
+     span("handle_responses", 12, 5, attributes=[
+         {"key":"gen_ai.usage.input_tokens","value":{"intValue":"101"}},
+         {"key":"gen_ai.usage.output_tokens","value":{"intValue":"11"}}]),
+     span("codex.sampling", 13, 4, startTimeUnixNano="100", endTimeUnixNano="190"))
+# Tool work can fill another batch before the stream closes.
+send(span("tool_dispatch.exclusive_lock", 21, 9))
+send(span("dispatch_tool_call_with_state", 9, 8, events=[{"name":"result","attributes":[
+         {"key":"tool_name","value":{"stringValue":"exec_command"}}]}]),
+     span("exec_command", 8, 7), span("handle_responses", 7, 5),
+     span("receiving_stream", 5, 4), span("try_run_sampling_request", 4, 3),
+     span("run_sampling_request", 3, 2),
+     span("model_client.stream_responses_api", 22, 24), span("codex.compaction", 23, 24),
+     span("run_auto_compact", 24, 2, startTimeUnixNano="200", endTimeUnixNano="280",
+          attributes=[{"key":"reason","value":{"stringValue":"ContextLimit"}},
+                      {"key":"phase","value":{"stringValue":"MidTurn"}}]),
+     span("run_turn", 2, 14),
+     span("session_task.run", 14, None), span("codex.exec", 1, None),
+     span("session_task.turn", 25, None))
+send(span("handle_responses", 19, 20, attributes=[
+         {"key":"gen_ai.usage.input_tokens","value":{"intValue":"102"}}]),
+     span("receiving_stream", 20, 16), span("future.name", 15, 2),
+     span("try_run_sampling_request", 16, 15),
+     span("dispatch_tool_call_with_state", 17, 18))
+send(span("unknown.parent", 18, 2))
+Path(".cm/result.json").write_text('{"ask":"finished"}')
+"#,
+    );
+    for lane in ["build", "review"] {
+        let otlp = manual_worker(&rig, lane);
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        let worker = named(&all, "cm.worker");
+        let batches: Vec<_> = otlp
+            .requests()
+            .into_iter()
+            .map(|r| r.json()["resourceSpans"][0].clone())
+            .filter(|r| attribute(&r["resource"], "service.name")["stringValue"] != "cm")
+            .map(|r| r["scopeSpans"][0]["spans"].as_array().unwrap().clone())
+            .collect();
+        let ids: Vec<Vec<_>> = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|s| u64::from_str_radix(s["spanId"].as_str().unwrap(), 16).unwrap())
+                    .collect()
+            })
+            .collect();
+        if lane == "review" {
+            assert_eq!(
+                ids,
+                [
+                    vec![10, 11, 12, 13],
+                    vec![21],
+                    vec![9, 8, 7, 5, 4, 3, 22, 23, 24, 2, 14, 1, 25],
+                    vec![19, 20, 15, 16, 17],
+                    vec![18]
+                ]
+            );
+            child_of(&batches[2][0], &batches[2][1]);
+            assert_eq!(batches[2][0]["traceId"], "0123456789abcdef0123456789abcdef");
+            child_of(&batches[3][4], &batches[4][0]);
+            assert_eq!(
+                attribute(&batches[0][2], "gen_ai.usage.input_tokens")["intValue"],
+                "101"
+            );
+            continue;
+        }
+        assert_eq!(ids, [vec![9, 4, 24, 2, 1], vec![16, 17]]);
+        let [tool, request, compact, turn, run] = batches[0].as_slice() else {
+            unreachable!()
+        };
+        child_of(tool, request);
+        child_of(request, turn);
+        child_of(compact, turn);
+        assert_eq!(attribute(compact, "reason")["stringValue"], "ContextLimit");
+        assert_eq!(attribute(compact, "phase")["stringValue"], "MidTurn");
+        assert_eq!(compact["startTimeUnixNano"], "200");
+        assert_eq!(compact["endTimeUnixNano"], "280");
+        child_of(turn, worker);
+        child_of(run, worker);
+        child_of(&batches[1][0], turn);
+        assert_eq!(
+            attribute(&batches[1][0], "gen_ai.usage.input_tokens")["intValue"],
+            "102"
+        );
+        child_of(&batches[1][1], worker);
+        assert_eq!(
+            attribute(&tool["events"][0], "tool_name")["stringValue"],
+            "exec_command"
+        );
+        assert_eq!(
+            attribute(request, "gen_ai.usage.input_tokens")["intValue"],
+            "101"
+        );
+        assert_eq!(
+            attribute(request, "gen_ai.usage.output_tokens")["intValue"],
+            "11"
+        );
+        assert_eq!(
+            attribute(request, "codex.sampling.duration_ns")["intValue"],
+            "90"
+        );
+    }
+}
+
 #[test]
 fn configured_manual_workers_use_the_same_relay() {
     let rig = Rig::new();
     rig.profiles(&[("review", "demo")]);
     fixture(&rig);
-    for lane in ["build", "review"] {
-        let api = rig.basic(Vec::new()).serve();
-        let otlp = collector();
-        let mut command = rig.cmd(&api);
-        with_collector(&mut command, &otlp);
-        let out = command
-            .env(
-                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-                "x-otel-test=runner-only-traces",
-            )
-            .args([
-                "work",
-                "--lane",
-                lane,
-                "--launch",
-                "manual",
-                "--card",
-                "work",
-                "--lanes",
-                LANES,
-                "--settings",
-                "settings.toml",
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
+    for (lane, interaction) in [("build", "codex.exec"), ("review", "worker.interaction")] {
+        let otlp = manual_worker(&rig, lane);
         let all = spans(&otlp, TRACE_PATH, PACKET);
-        child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+        child_of(named(&all, interaction), named(&all, "cm.worker"));
         for request in otlp.requests() {
             assert_eq!(request.header("x-otel-test"), Some("runner-only-traces"));
             assert_scrubbed(&request);
@@ -900,7 +1045,7 @@ fn codex_overrides_exporters_and_helper_after_stdin() {
     );
     assert!(other.requests().is_empty());
     let all = spans(&otlp, TRACE_PATH, PACKET);
-    child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+    child_of(named(&all, "codex.exec"), named(&all, "cm.worker"));
 }
 
 #[test]
@@ -926,7 +1071,7 @@ headers = {{ "content-type" = "application/x-protobuf" }}
     explicit_codex(&rig, &otlp, &["--", "-"]);
     assert!(other.requests().is_empty());
     let all = spans(&otlp, TRACE_PATH, PACKET);
-    child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+    child_of(named(&all, "codex.exec"), named(&all, "cm.worker"));
 }
 
 #[test]
@@ -2231,7 +2376,7 @@ fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
             assert_eq!(attribute(span, "cm.lane")["stringValue"], lane_name);
         }
         let worker = named(&mine, "cm.worker");
-        child_of(named(&mine, "worker.interaction"), worker);
+        child_of(named(&mine, "codex.exec"), worker);
         assert_eq!(
             attribute(worker, "gen_ai.request.model")["stringValue"],
             "model-a"

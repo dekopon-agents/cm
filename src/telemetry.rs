@@ -1262,17 +1262,13 @@ impl Span {
             inject(context, command);
             let attributes = launch.resource_attributes();
             command.env(RESOURCE_ATTRIBUTES, &attributes);
-            let input = if codex {
-                relay::codex_input(options)
+            let (input, worker) = if codex {
+                let worker = relay::Worker::codex(&attributes, context.span().span_context());
+                (relay::codex_input(options), worker)
             } else {
-                relay::Input::Http
+                (relay::Input::Http, relay::Worker::claude(&attributes))
             };
-            let service = if codex {
-                "cm-worker-codex"
-            } else {
-                "cm-worker-claude"
-            };
-            match relay::Relay::start(tracing, &attributes, input, service) {
+            match relay::Relay::start(tracing, input, worker) {
                 Ok(listener) => relay = Some(listener),
                 Err(error) => eprintln!("cm: agent traces disabled: {error}"),
             }

@@ -1,6 +1,8 @@
 //! A launch owns one loopback listener. Decode only OTLP traces and build
 //! fresh requests in both directions. Neither peer gets the other's headers.
 
+mod codex;
+
 use std::convert::Infallible;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,12 +16,13 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use opentelemetry::KeyValue;
+use opentelemetry::trace::SpanContext;
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest as Batch, ExportTraceServiceResponse as Ack,
     trace_service_client::TraceServiceClient,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans};
 use opentelemetry_proto::transform::common::tonic::{Attributes, ResourceAttributesWithSchema};
 use opentelemetry_proto::transform::trace::tonic::group_spans_by_resource_and_scope;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
@@ -98,6 +101,27 @@ pub(super) fn codex_input(args: &[String]) -> Input {
     input
 }
 
+pub(super) struct Worker {
+    labels: Resource,
+    filter: Option<codex::Filter>,
+}
+
+impl Worker {
+    pub(super) fn codex(attributes: &str, worker: &SpanContext) -> Self {
+        Self {
+            labels: runner_resource(attributes, "cm-worker-codex"),
+            filter: Some(codex::Filter::new(worker)),
+        }
+    }
+
+    pub(super) fn claude(attributes: &str) -> Self {
+        Self {
+            labels: runner_resource(attributes, "cm-worker-claude"),
+            filter: None,
+        }
+    }
+}
+
 pub(crate) struct Relay {
     addr: SocketAddr,
     input: Input,
@@ -113,17 +137,13 @@ impl Drop for Relay {
 impl Relay {
     pub(super) fn start(
         tracing: &Tracing,
-        attributes: &str,
         input: Input,
-        service: &'static str,
+        worker: Worker,
     ) -> Result<Self, ConfigError> {
         // The harness blocks the command runtime in wait(). Serve on the
         // export runtime, whose reactor is alive throughout the launch.
         let _guard = tracing.runtime.enter();
-        let collector = Arc::new(Collector::new(
-            &tracing.target,
-            runner_resource(attributes, service),
-        )?);
+        let collector = Arc::new(Collector::new(&tracing.target, worker)?);
         let socket =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(ConfigError::Listener)?;
         socket
@@ -292,7 +312,7 @@ enum Protocol {
 
 // Worker batches have a replacement OTLP resource. cm's own spans arrive
 // from the SDK with the resource used to group them into an OTLP batch.
-struct Collector<R = Resource> {
+struct Collector<R = Worker> {
     destination: Destination,
     headers: HeaderMap,
     resource: R,
@@ -394,8 +414,8 @@ impl<R> Collector<R> {
 }
 
 impl Collector {
-    fn sanitize(&self, batch: Batch) -> Option<Batch> {
-        let mut scope_spans: Vec<_> = batch
+    fn validated(batch: Batch) -> Option<Vec<ScopeSpans>> {
+        let scope_spans: Vec<_> = batch
             .resource_spans
             .into_iter()
             .flat_map(|r| r.scope_spans)
@@ -413,30 +433,38 @@ impl Collector {
         {
             return None;
         }
+        Some(scope_spans)
+    }
+
+    async fn export(&self, batch: Batch) -> StatusCode {
+        let Some(mut scope_spans) = Self::validated(batch) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if let Some(filter) = &self.resource.filter {
+            filter.apply(&mut scope_spans).await;
+            if scope_spans.is_empty() {
+                return StatusCode::OK;
+            }
+        }
+        let resource = &self.resource.labels;
         // Harnesses can omit or override labels, even within one batch.
         // Replace only reserved keys and leave all other span data intact.
         for span in scope_spans.iter_mut().flat_map(|scope| &mut scope.spans) {
             span.attributes.retain(|field| !super::reserved(&field.key));
             span.attributes.extend(
-                self.resource
+                resource
                     .attributes
                     .iter()
                     .filter(|field| super::reserved(&field.key) && field.key.starts_with("cm."))
                     .cloned(),
             );
         }
-        Some(Batch {
+        let batch = Batch {
             resource_spans: vec![ResourceSpans {
-                resource: Some(self.resource.clone()),
+                resource: Some(resource.clone()),
                 scope_spans,
                 ..ResourceSpans::default()
             }],
-        })
-    }
-
-    async fn export(&self, batch: Batch) -> StatusCode {
-        let Some(batch) = self.sanitize(batch) else {
-            return StatusCode::BAD_REQUEST;
         };
         match self.send(batch).await {
             Ok(()) => StatusCode::OK,
