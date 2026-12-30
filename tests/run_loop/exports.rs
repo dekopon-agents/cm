@@ -88,7 +88,7 @@ fn three_refused_exports_of_several_workers_and_one_that_arrives_are_two_lines()
     let count = own.clone();
     let otlp = StandIn::start(move |req, _| {
         // The relay's never arrive, and count for nothing.
-        let relayed = String::from_utf8_lossy(&req.body).contains("worker.interaction");
+        let relayed = String::from_utf8_lossy(&req.body).contains("codex.exec");
         let refused = relayed || count.fetch_add(1, Ordering::Relaxed) < 3;
         (if refused { 503 } else { 200 }, "private reply")
     });

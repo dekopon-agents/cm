@@ -2580,6 +2580,14 @@ fresh request with the runner's headers and follows no redirects. This also appl
 `cm work` with a configured harness. An unknown command supplied explicitly receives
 no relay.
 
+For Codex the relay keeps the run (`codex.exec`), each turn (`run_turn`), each
+model request (`try_run_sampling_request`) and each tool call
+(`dispatch_tool_call_with_state`). The request includes the token counts from
+the end of the stream and `codex.sampling.duration_ns` for the time spent
+sampling, since the request can also wait for tools. The relay drops all other
+Codex spans. It looks for the nearest kept parent in the current and previous
+batches, falling back to `cm.worker` without waiting. Claude Code keeps all spans.
+
 Codex receives per-launch overrides for all three exporters and the header helper.
 cm checks the user config and selected profile for a gRPC trace exporter so the
 override matches its type. Other Codex launches use HTTP/JSON. User span labels
