@@ -1321,18 +1321,24 @@ fn a_local_finish_holds_the_hand_merge_resume() {
 
 #[test]
 fn the_loop_waits_for_a_hand_merge_then_resumes_once_and_ships() {
-    resumes_and_ships(hand_merge_ask());
+    resumes_and_ships(
+        hand_merge_ask(),
+        "the base branch main has no merge queue, and main has no .cm-direct.toml to land without one",
+    );
 }
 
 #[test]
 fn the_loop_resumes_a_by_hand_path_after_the_maintainer_merges() {
-    resumes_and_ships(merge_ask(&[(
-        DIRECT_GRANT.0,
-        "repository = 'o/r'\nby_hand = ['reviewed']\n",
-    )]));
+    resumes_and_ships(
+        merge_ask(&[(
+            DIRECT_GRANT.0,
+            "repository = 'o/r'\nby_hand = ['reviewed']\n",
+        )]),
+        r#".cm-direct.toml on main leaves these paths to the maintainer: "reviewed""#,
+    );
 }
 
-fn resumes_and_ships((rig, state, merge): (Rig, Api, String)) {
+fn resumes_and_ships((rig, state, merge): (Rig, Api, String), cause: &str) {
     let file = rig.path("home/state");
     let pass = Cell::new(0);
     let resumed = Cell::new(false);
@@ -1388,7 +1394,13 @@ fn resumes_and_ships((rig, state, merge): (Rig, Api, String)) {
     let answer = answers[0].json();
     assert_eq!(answer["result"], "resume");
     assert_eq!(answer["revision"]["commit"], merge);
-    assert!(answer["reason"].as_str().unwrap().contains(&merge));
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains(cause), "{reason}");
+    assert!(
+        reason.contains(&format!("The maintainer merged o/r#7 as {merge}")),
+        "{reason}"
+    );
+    assert!(reason.contains("Ship can now check its tree"), "{reason}");
 }
 
 #[test]
