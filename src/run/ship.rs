@@ -858,7 +858,7 @@ impl<'a> Pass<'a> {
             .into(),
         };
         call!(
-            with(self.epoch, "ship")?,
+            with(self.epoch, crate::tokens::Slot::Lane(super::SHIP))?,
             edit_landing,
             self.epoch.as_str(),
             self.held.claim(),
@@ -887,7 +887,11 @@ impl<'a> Pass<'a> {
         self.check_cancelled()?;
         let (epoch, claim) = (self.epoch.to_string(), self.held.claim().to_owned());
         api::patiently(|| {
-            let (ship, epoch, claim) = (with(self.epoch, "ship")?, epoch.clone(), claim.clone());
+            let (ship, epoch, claim) = (
+                with(self.epoch, crate::tokens::Slot::Lane(super::SHIP))?,
+                epoch.clone(),
+                claim.clone(),
+            );
             let body = types::NoteBody { note: text.clone() };
             Ok(async move { call!(ship, add_note, &epoch, &claim, &body) })
         })

@@ -36,7 +36,7 @@ fn leaks(text: &str) -> bool {
 fn made(req: &Request) -> (u16, String) {
     let name = req.path.rsplit('/').next().unwrap().to_owned();
     let ends = req.json()["ends"].as_u64().unwrap();
-    let body = json!({"connector": name, "secret": SECRET, "made": 1_000, "ends": ends});
+    let body = json!({"connector": name, "secret": SECRET,"scopes":req.json()["scopes"], "made": 1_000, "ends": ends});
     (200, body.to_string())
 }
 
@@ -69,7 +69,10 @@ fn add_writes_the_secret_into_a_private_file_and_prints_no_part_of_it() {
                 .is_some_and(|h| h.starts_with("Bearer "))
         );
         let ends = requests[0].json()["ends"].as_u64().unwrap();
-        assert_eq!(requests[0].json(), json!({"ends": ends}));
+        assert_eq!(
+            requests[0].json(),
+            json!({"ends": ends,"scopes":scopes("chat")})
+        );
         assert!((before + 30 * 86_400..=now() + 30 * 86_400).contains(&ends));
 
         let folder = tokens.join("connectors");
@@ -88,7 +91,7 @@ fn add_writes_the_secret_into_a_private_file_and_prints_no_part_of_it() {
             let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(
                 answer,
-                json!({"connector": "chat-a", "made": 1_000, "ends": ends, "file": shown})
+                json!({"connector": "chat-a", "made": 1_000, "ends": ends, "file": shown,"scopes":scopes("chat")})
             );
         } else {
             assert!(stdout.contains(shown), "{stdout}");
@@ -166,7 +169,7 @@ fn add_the_api_refuses_leaves_no_file() {
 }
 
 fn revoked(name: &str) -> serde_json::Value {
-    json!({"connector": name, "made": 1_000, "ends": 9_000_000_000u64,
+    json!({"connector": name, "made": 1_000, "scopes":["mcp:use"],"ends": 9_000_000_000u64,
         "revoked": {"at": 2_000, "by": "admin", "reason": "rotated"}})
 }
 
@@ -269,7 +272,7 @@ fn a_refused_revoke_keeps_the_file() {
 
 #[test]
 fn a_revoke_answered_without_this_connectors_revocation_keeps_the_file() {
-    let standing = json!({"connector": "chat-a", "made": 1_000, "ends": 9_000_000_000u64});
+    let standing = json!({"connector": "chat-a", "made": 1_000, "scopes":["mcp:use"],"ends": 9_000_000_000u64});
     for answer in [standing, revoked("chat-b")] {
         let dir = tempfile::tempdir().unwrap();
         let tokens = dir.path();
@@ -384,7 +387,7 @@ fn list_shows_a_revoked_connector_with_its_reason() {
     let tokens = dir.path();
     token(tokens, "demo", "admin", None);
     let answer = json!({"connectors": [
-        {"connector": "chat-b", "made": 1_000, "ends": 5_000},
+        {"connector": "chat-b", "made": 1_000,"scopes":["mcp:use"], "ends": 5_000},
         revoked("chat-a"),
     ]});
     let body = answer.to_string();
@@ -401,8 +404,8 @@ fn list_shows_a_revoked_connector_with_its_reason() {
     assert_eq!(
         lines,
         [
-            "chat-b made 1000 ends 5000 standing",
-            "chat-a made 1000 ends 9000000000 revoked at 2000 by admin: rotated",
+            "chat-b made 1000 ends 5000 standing  mcp:use",
+            "chat-a made 1000 ends 9000000000 revoked at 2000 by admin: rotated  mcp:use",
         ]
     );
     let out = cm(
@@ -452,7 +455,7 @@ fn renew_leaves_the_connectors_folder_byte_for_byte() {
             .unwrap();
     }
     let before = snapshot(&folder);
-    let read = tokens.join("demo/read.jwt");
+    let read = tokens.join("demo/@read.jwt");
     let read_before = std::fs::read(&read).unwrap();
     let out = cm(
         "http://127.0.0.1:1",
@@ -464,4 +467,24 @@ fn renew_leaves_the_connectors_folder_byte_for_byte() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_ne!(std::fs::read(&read).unwrap(), read_before, "renew ran");
     assert_eq!(snapshot(&folder), before);
+}
+
+#[test]
+fn a_connector_can_request_only_board_or_explicitly_request_control() {
+    for (selection, list) in [
+        (
+            vec!["--template", "mcp:use", "--template", "board:read:all"],
+            json!(["board:read:all", "mcp:use"]),
+        ),
+        (vec!["--template", "chat_control"], scopes("chat_control")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        token(dir.path(), "demo", "admin", None);
+        let api = StandIn::start(|req, _| made(req));
+        let mut args = vec!["--epoch", "demo", "connector", "add", "desk", "--for", "1h"];
+        args.extend(selection);
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(api.requests()[0].json()["scopes"], list);
+    }
 }

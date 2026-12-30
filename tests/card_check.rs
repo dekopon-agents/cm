@@ -73,6 +73,7 @@ impl Draft {
         let origin = dir.join("target/origin.git");
         common::github(dir, &dir.join("github"), "o/r", &origin);
         token(dir, "demo", "read", None);
+        token(dir, "demo", "admit", None);
         token(dir, "demo", "plan", None);
         fs::create_dir(dir.join("scratch")).unwrap();
         fs::write(
@@ -141,7 +142,7 @@ if test "${INTERRUPT:-}" = after; then
     kill -TERM "$PPID"
     sleep 10
 fi
-if test "${LOSE_PLAN:-}" = yes; then mv "$OUT/demo/plan.jwt" "$OUT/aside"; fi
+if test "${LOSE_PLAN:-}" = yes; then mv "$OUT/demo/@plan.jwt" "$OUT/aside"; fi
 if test "${DENY_CLEANUP:-}" = yes; then
     mkdir locked
     touch locked/file
@@ -244,7 +245,14 @@ exit "${STATUS:-0}"
             common::quota::assert_scope(request, "plan");
         }
         for request in api.requests().iter().filter(|r| r.quota_read()) {
-            common::quota::assert_scope(request, "read");
+            common::quota::assert_scope(
+                request,
+                if request.method == "POST" {
+                    "admit"
+                } else {
+                    "read"
+                },
+            );
         }
         assert_eq!(api.admissions().len(), 1);
         for r in &requests {
@@ -710,7 +718,8 @@ fn help_explains_the_required_destination_and_reuse() {
         "recipe revision",
         "skips preflight",
         "check_limit",
-        "read token",
+        "read token lists accounts",
+        "admit token",
         "provider-wide",
         "retry the verdict",
         "Exit 0",

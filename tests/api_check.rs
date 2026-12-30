@@ -202,3 +202,20 @@ fn no_document_is_no_answer() {
     assert!(!out.status.success());
     assert!(text(&out).1.contains("did not answer"), "{:?}", text(&out));
 }
+
+#[test]
+fn grant_format_must_be_present_numeric_and_match() {
+    for value in [
+        json!({}),
+        json!({"format":null}),
+        json!({"format":"1"}),
+        json!({"format":2}),
+    ] {
+        let mut live = document();
+        live["x-cm-grants"] = value;
+        assert!(refused(live).contains("x-cm-grants.format"));
+    }
+    let mut live = document();
+    live.as_object_mut().unwrap().remove("x-cm-grants");
+    assert!(refused(live).contains("x-cm-grants.format"));
+}

@@ -127,7 +127,7 @@ pub(super) fn during_client_setup(rig: &Rig, release: mpsc::Sender<()>, action: 
     use rustix::fs::{Mode, OFlags, open};
     use std::io::Write;
 
-    let token = rig.path("tokens/demo/run.jwt");
+    let token = rig.path("tokens/demo/@run.jwt");
     let saved = token.with_extension("saved");
     fs::rename(&token, &saved).unwrap();
     assert!(
@@ -849,7 +849,7 @@ fi
     assert_eq!(first, sent[1].json());
     assert_eq!(first, sent[2].json());
     for req in api.requests().iter().filter(|r| r.quota_read()) {
-        quota::assert_scope(req, "read");
+        quota::assert_scope(req, if req.method == "POST" { "run" } else { "read" });
     }
 }
 

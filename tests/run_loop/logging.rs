@@ -89,6 +89,15 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
             &log,
             &[" INFO ", "token renewed", r#"lane="build""#, "expires_at="],
         );
+        has(
+            &log,
+            &[
+                " INFO ",
+                "work token minted",
+                r#"lane="full""#,
+                "expires_at=",
+            ],
+        );
         assert_eq!(log.matches("token renewed").count(), 4, "{log}");
         has(&log, &[" INFO ", "pass ended", "duration_ms="]);
         assert_eq!(

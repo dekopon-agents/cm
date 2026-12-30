@@ -296,6 +296,7 @@ pub(super) enum Decision {
 
 async fn ask(
     epoch: &Id,
+    caller: tokens::Slot<'_>,
     provider: Provider,
     local: &[Login],
     history: &Logins,
@@ -328,9 +329,20 @@ async fn ask(
         .collect();
     let body = provider.request(logins);
     // Admission reserves nothing. Only the decision we receive can authorize a start.
-    let answer =
-        start_read(async || call!(with(epoch, "read")?, admit_quota, epoch.as_str(), &body))
-            .await?;
+    let answer = start_read(async || {
+        let client = with(epoch, caller).map_err(|why| match (&caller, &why) {
+            (tokens::Slot::Service("admit"), Error::Io { why: cause, .. })
+                if cause.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Error::Input(format!(
+                    "{why}. Ask the issuer for cm --epoch {epoch} token mint --key <file> --template quota:admit:epoch --for 1h"
+                ))
+            }
+            _ => why,
+        })?;
+        call!(client, admit_quota, epoch.as_str(), &body)
+    })
+    .await?;
     if matches!(answer.permission, AdmitWord::Hold) {
         let ceiling = !answer.candidates.is_empty()
             && answer
@@ -391,6 +403,7 @@ async fn ask(
 
 pub(super) async fn standalone(
     epoch: &Id,
+    caller: tokens::Slot<'_>,
     provider: Provider,
     only: Option<&str>,
     settings: &Path,
@@ -426,20 +439,29 @@ pub(super) async fn standalone(
             snapshot.refused(name, *at);
         }
     }
-    ask(epoch, provider, &local, history, &snapshot.latest, &dir)
-        .await
-        .map_err(|e| Error::Input(format!("quota admit: {e}")))
+    ask(
+        epoch,
+        caller,
+        provider,
+        &local,
+        history,
+        &snapshot.latest,
+        &dir,
+    )
+    .await
+    .map_err(|e| Error::Input(format!("quota admit: {e}")))
 }
 
 pub(super) async fn worker(
     epoch: &Id,
     lane: &Id,
+    caller: tokens::Slot<'_>,
     provider: Provider,
     only: Option<&str>,
     settings: &Path,
     history: &mut Logins,
 ) -> Result<Permission, Error> {
-    let reason = match standalone(epoch, provider, only, settings, history).await {
+    let reason = match standalone(epoch, caller, provider, only, settings, history).await {
         Ok(Decision::Start(permission)) => return Ok(permission),
         Ok(Decision::Hold { detail, .. }) => detail,
         Err(error) => error.to_string(),
@@ -532,6 +554,7 @@ impl Pass<'_> {
         Some(
             ask(
                 epoch,
+                "run".into(),
                 provider,
                 local.get(&provider)?,
                 &self.refusals.logins,

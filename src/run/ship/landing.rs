@@ -86,6 +86,12 @@ fn manual_help(f: &mut fmt::Formatter<'_>, card: &str) -> fmt::Result {
     )
 }
 
+fn clearing(epoch: &Id) -> Result<Client, Error> {
+    with(epoch, "plan").map_err(|why| Error::Input(format!(
+        "{why}. Clearing a landing mark needs landing:clear:all. Mint it with cm --epoch {epoch} token mint --template landing:clear:all --slot plan --key <file> --for 10m"
+    )))
+}
+
 pub(crate) enum Action<'a> {
     Cancel(types::DependentsWord),
     Replace,
@@ -113,7 +119,7 @@ impl Action<'_> {
     ) -> Result<Written, Error> {
         match self {
             Self::Cancel(_) | Self::Replace => call!(
-                with(epoch, "plan")?,
+                clearing(epoch)?,
                 clear_landing,
                 epoch.as_str(),
                 card,
@@ -177,7 +183,7 @@ pub(crate) async fn manual(ctx: &Ctx, card: &Id, reason: String) -> Result<(), E
     let seen = view(epoch, card).await?;
     let body = checked(epoch, &seen, reason.into_text()).await?;
     ctx.answer(&call!(
-        with(epoch, "plan")?,
+        clearing(epoch)?,
         clear_landing,
         epoch.as_str(),
         card.as_str(),

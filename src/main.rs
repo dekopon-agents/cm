@@ -97,10 +97,8 @@ pub fn hex(bytes: &[u8]) -> String {
     after_help = "The API's address is CM_API, else api in the user's cm config \
 (~/.config/cm/config.toml): https://, or http:// to a loopback IP address such as 127.0.0.1. \
 A token is read, on every call, from \
-<folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command, --as for `cm card note` (default plan, admin with --answer), and otherwise \
-the scope \
-(plan, run, read, operate, admin, adjudicate, label).\n\n\
+<folder>/<epoch>/@<slot>.jwt or <folder>/<epoch>/<lane>.jwt. The folder is CM_TOKEN_DIR or \
+~/.config/cm/tokens. See cm token --help for examples and cm token templates for defaults and permissions.\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -123,10 +121,10 @@ enum Command {
     /// The token signing key.
     #[command(subcommand)]
     Key(KeyCommand),
-    /// Tokens minted from the signing key.
-    #[command(subcommand)]
+    /// List API permissions or mint and renew local tokens.
+    #[command(subcommand,after_help=tokens::help())]
     Token(TokenCommand),
-    /// Connectors: a read-only secret each for a hosted client, kept in
+    /// Connectors: one scoped secret per hosted client, read-only by default, kept in
     /// <folder>/connectors/<name>.secret (admin token).
     #[command(subcommand)]
     Connector(connector::Command),
@@ -243,7 +241,7 @@ Codex
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
-    /// Ask the API for a login in provider-wide order after cloning (read token).
+    /// Ask the API for a login in provider-wide order after cloning (read and lane tokens).
     Review(review::Args),
     /// Record a harness run cm did not start: run a command, or read a finished Claude session
     /// (admin token).
@@ -263,13 +261,13 @@ Codex
     #[command(
         after_help = "Runs go with the epoch's admin token. Without one they wait in the local outbox, and the next\n\
 cm capture or cm spend push sends them. To mint one:\n  \
-cm token mint --key <file> --scope admin --for 10m\n\n\
+cm token mint --key <file> --template run:record:all --slot admin --for 10m\n\n\
 For example:\n  \
 cm capture --stage second-opinion --card topic -- codex exec --json -o verdict.md - < question.md\n  \
 cm capture --stage operator --card operator ~/.claude/projects/<folder>/<session-id>.jsonl"
     )]
     Capture(spend::capture::Args),
-    /// Ask the API whether one more job can start on this account (read token).
+    /// Ask the API whether one more job can start on this account (read and admit tokens).
     /// Prints the API's reason and exits non-zero if held. Does not reserve a start.
     /// For example, cm usage claude:example.
     Usage {
@@ -297,7 +295,7 @@ Example settings.toml prices in USD per million tokens
         command: Option<SpendCommand>,
     },
     /// Write a child card under a bug or carding card's claim (work token; with --follows,
-    /// read too, and plan to file a stopped line's stop card).
+    /// read too). A stopped line queues a question for the loop to register.
     ///
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
     /// refusals count; or --new-line if it isn't. A child on disputes or mac takes neither. A line
@@ -318,7 +316,12 @@ Example settings.toml prices in USD per million tokens
 --follows topic --file cards/rain/topic-2.md", git::filing_help())
     )]
     Child(work::ChildArgs),
-    /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
+    /// Per lane: claimable cards, capacity left, starts not yet claimed (run slot, epoch-bound loop template).
+    #[command(
+        after_help = "For a hand read in a separate token folder, mint just the bound permission:
+  cm --epoch demo token mint --key signing.pem --template demand:read:epoch --slot run --sub sky --for 10m
+  cm --epoch demo demand"
+    )]
     Demand,
     /// Record an agent start and print its launch id (run token).
     Start {
@@ -469,7 +472,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
-    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate token).
+    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate and read tokens).
     Escalate {
         #[arg(long)]
         card: Id,
@@ -519,7 +522,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
 enum ApiCommand {
     /// Whether this cm reads every answer the API can send (no token): compares the document
     /// it was built from with the API's /openapi.json on each route this cm has. Exits
-    /// non-zero, naming the first route or schema it cannot read, when it does not.
+    /// non-zero on a grant format mismatch or an unreadable route or schema.
     Check,
     /// For cm's own CI: the least bump, patch or minor, that a release of the checked-out
     /// commit needs over the newest cm-X.Y.Z tag here. A minor when the client at that tag
@@ -536,7 +539,7 @@ enum ApiCommand {
 enum SpendCommand {
     /// Import old spend lines and retry outstanding sends.
     #[command(
-        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs. A session's run that met an earlier import counts as imported_before: that import stands.\nExample: cm spend push --settings settings.toml"
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --lanes lanes.toml). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs. A session's run that met an earlier import counts as imported_before: that import stands.\nExample: cm spend push --settings settings.toml"
     )]
     Push {
         /// Runner settings for pricing old runs with unknown cost.
@@ -561,28 +564,40 @@ enum KeyCommand {
 
 #[derive(Subcommand)]
 enum TokenCommand {
-    /// Mint a token into <folder>/<epoch>/<name>.jwt, mode 0600.
+    /// Show named scope lists and required bindings, without a key or API call.
+    Templates {
+        /// Include local TOML [templates] definitions.
+        #[arg(long)]
+        templates: Option<PathBuf>,
+    },
+    /// Write <epoch>/@<slot>.jwt or <epoch>/<lane>.jwt, mode 0600. Prints only the path.
     Mint {
         #[arg(long)]
         key: PathBuf,
-        #[arg(long, value_enum)]
-        scope: tokens::Scope,
-        /// The lane a work token is bound to.
+        #[command(flatten)]
+        selection: tokens::Selection,
+        /// Service file to write. Defaults to the slot of the first built-in choice.
+        #[arg(long)]
+        slot: Option<String>,
+        /// Required exactly when a scope requires a lane binding.
         #[arg(long)]
         lane: Option<Id>,
         /// How long it is good for, such as 30m, 24h or 30d; negative for an expired one.
         #[arg(long = "for", allow_hyphen_values = true, value_parser = tokens::seconds)]
         good_for: i64,
-        /// Who holds it, as the event log names the actor; the file's name by default.
+        /// Actor in the event log. Defaults to the slot or lane name, except lane run uses lane-run.
         #[arg(long)]
         sub: Option<String>,
     },
-    /// Mint again, with the same claims and a fresh 24 hours, every token of the epoch
-    /// that ends within the duration. Never makes a new file; never renews an admin token.
+    /// Renew matching read, run and supervisor files for 24 hours. Supply --lanes
+    /// to include existing model and ship files. Remint changed lists by hand.
     Renew {
         #[arg(long)]
         key: PathBuf,
-        #[arg(long, value_parser = tokens::seconds)]
+        #[arg(long)]
+        lanes: Option<PathBuf>,
+        /// Shorten the six-hour renewal window.
+        #[arg(long, default_value = "6h", value_parser = tokens::seconds)]
         within: i64,
     },
 }
@@ -703,15 +718,15 @@ enum CardCommand {
         #[arg(long, value_name = "FILE")]
         declaration: PathBuf,
     },
-    /// Run preflight on a draft from disk without registering it (plan and read).
+    /// Run preflight on a draft from disk without registering it (plan, read and admit).
     ///
     /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
     /// temporary checkout detached at the base, saves the result, removes the checkout
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
-    /// Planning and delivery use plan. A read token asks the API for the judge's login
-    /// in provider-wide order before spawn.
+    /// Planning and delivery use plan. The read token lists accounts. The admit token
+    /// asks the API for the judge's login in provider-wide order before spawn.
     ///
     /// Give --lanes where cm's config names no lane table. A harness line that says
     /// {permissions} needs permissions.toml, in the folder above the lane table's:
@@ -745,7 +760,7 @@ enum CardCommand {
     /// card's line. Once the line was refused twice (a preflight's fix, or a review's round
     /// cap) since it last shipped or the owner last answered for it, nothing is registered: the
     /// line is printed as `cm card show --line` prints it, and its stop card `<line>-stopped`
-    /// is filed on disputes unless one is waiting.
+    /// is queued on main for disputes unless one is waiting. With run, cm also registers it.
     ///
     /// A header that doesn't close, doesn't parse or names another card is refused, changing
     /// nothing. So is a body line starting `Importance:` that gives
@@ -917,9 +932,12 @@ kind = "study"
         /// The words. With --answer, the owner's.
         #[arg(long)]
         note: String,
-        /// Token name: plan, admin, adjudicate, run or a lane for its work token.
+        /// Service slot or lane name. For a lane named like a service use --lane.
         #[arg(long = "as", value_name = "NAME", default_value = "plan")]
         name: Id,
+        /// Use this lane file even if a service has the same name.
+        #[arg(long, conflicts_with_all=["name","answer"])]
+        lane: Option<Id>,
         /// The full id of the commit that holds the owner's answer (admin, read). It carries
         /// the owner's own answer only, and restarts that card's line: the refusals before it
         /// no longer count. Put it on the version that failed; a card on disputes or mac is
@@ -1162,23 +1180,46 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 public.clone()
             })
         }
+        Command::Token(TokenCommand::Templates { templates }) => {
+            tokens::Templates::load(templates.as_deref())?.show(&ctx)
+        }
         Command::Token(TokenCommand::Mint {
             key,
-            scope,
+            selection,
+            slot,
             lane,
             good_for,
             sub,
         }) => {
             let epoch = ctx.epoch()?;
-            let grant = tokens::Grant::new(scope, epoch, lane)?;
-            let sub = sub.unwrap_or_else(|| grant.name().to_owned());
-            let file = tokens::mint(&tokens::read_key(&key)?, epoch, &grant, &sub, good_for)?;
+            let scopes = selection.resolve()?;
+            let first = selection
+                .choices
+                .first()
+                .ok_or_else(|| Error::Input("give --template".into()))?;
+            let slot = tokens::Slot::select(slot.as_deref(), lane.as_ref(), first)?;
+            let file = tokens::mint_in(
+                &tokens::root()?,
+                &tokens::read_key(&key)?,
+                epoch,
+                slot,
+                scopes,
+                sub.as_deref().unwrap_or(slot.subject()),
+                good_for,
+            )?;
             ctx.show(&serde_json::json!({"token": file}), || {
                 file.display().to_string()
             })
         }
-        Command::Token(TokenCommand::Renew { key, within }) => {
-            let files = tokens::renew(&tokens::read_key(&key)?, ctx.epoch()?, within)?;
+        Command::Token(TokenCommand::Renew { key, within, lanes }) => {
+            let table = lanes.as_deref().map(run::read_lanes).transpose()?;
+            let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
+            let result =
+                tokens::renew(&tokens::read_key(&key)?, ctx.epoch()?, rows, false, within)?;
+            for warning in result.warnings {
+                eprintln!("cm: {warning}");
+            }
+            let files = result.files;
             ctx.show(&serde_json::json!({"renewed": files}), || {
                 let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
                 format!("renewed {}: {}", names.len(), names.join(" "))
@@ -1264,8 +1305,14 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             card,
             note,
             name,
+            lane,
             answer: None,
-        }) => plan::note(&ctx, &card, note, &name).await,
+        }) => {
+            let slot = lane
+                .as_ref()
+                .map_or_else(|| tokens::Slot::named(&name), tokens::Slot::from);
+            plan::note(&ctx, &card, note, slot).await
+        }
         Command::Card(CardCommand::Note {
             card,
             note,

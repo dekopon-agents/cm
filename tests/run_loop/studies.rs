@@ -616,7 +616,7 @@ fn the_first_pass_with_two_runs_after_both_shipments_registers_once() {
         sent[0].header("authorization"),
         requests(&api, DEMAND)[0].header("authorization")
     );
-    assert!(!rig.path("tokens/demo/plan.jwt").exists());
+    assert!(!rig.path("tokens/demo/@plan.jwt").exists());
 }
 
 #[test]

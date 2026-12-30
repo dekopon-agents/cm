@@ -219,11 +219,11 @@ fn decide_help_explains_replace_and_refusals() {
 fn an_adjudicate_token_is_bound_to_its_epoch() {
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "adjudicate", None);
-    let file = dir.path().join("demo/adjudicate.jwt");
+    let file = dir.path().join("demo/@adjudicate.jwt");
     let token = std::fs::read_to_string(file).unwrap();
     let body = token.trim().split('.').nth(1).unwrap();
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
-    assert_eq!(claims["scope"], "adjudicate");
+    assert_eq!(claims["scopes"], crate::common::scopes("adjudicate"));
     assert_eq!(claims["epoch"], "demo");
     assert!(claims.get("lane").is_none(), "{claims}");
     let key = dir.path().join("signing.pem");
@@ -234,8 +234,8 @@ fn an_adjudicate_token_is_bound_to_its_epoch() {
         "mint",
         "--key",
         key.to_str().unwrap(),
-        "--scope",
-        "adjudicate",
+        "--template",
+        "adjudicator",
         "--lane",
         "build",
         "--for",
@@ -243,11 +243,7 @@ fn an_adjudicate_token_is_bound_to_its_epoch() {
     ];
     let out = cm("http://127.0.0.1:1", dir.path(), &args);
     assert!(!out.status.success());
-    assert!(
-        text(&out)
-            .1
-            .contains("only a work token is bound to a lane")
-    );
+    assert!(text(&out).1.contains("these scopes do not take --lane"));
 }
 
 #[test]
@@ -279,7 +275,10 @@ fn yields_lists_the_inbox_oldest_first() {
     let requests = api.requests();
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/v1/epochs/demo/yields");
-    assert_eq!(bearer(&requests[0])["scope"], "read");
+    assert_eq!(
+        bearer(&requests[0])["scopes"],
+        crate::common::scopes("read")
+    );
 }
 
 #[test]
@@ -529,8 +528,8 @@ fn decide_sends_the_why_with_its_provenance() {
     assert_eq!(sent.path, "/v1/epochs/demo/yields/a~bug~1/moves");
     let claims = bearer(sent);
     assert_eq!(
-        (claims["scope"].as_str(), claims["epoch"].as_str()),
-        (Some("adjudicate"), Some("demo"))
+        (&claims["scopes"], claims["epoch"].as_str()),
+        (&crate::common::scopes("adjudicate"), Some("demo"))
     );
     let body = sent.json();
     assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
@@ -640,12 +639,12 @@ fn replace_sends_the_published_front_child_and_why_after_one_refusal() {
     assert_eq!(first[..2], ["/v1/epochs/demo/cards/a~bug~1", LINE]);
     for read in &requests[before..requests.len() - 1] {
         assert_eq!(read.method, "GET");
-        assert_eq!(bearer(read)["scope"], "read");
+        assert_eq!(bearer(read)["scopes"], crate::common::scopes("read"));
     }
     let sent = requests.last().unwrap();
     assert_eq!(sent.method, "POST");
     assert_eq!(sent.path, "/v1/epochs/demo/yields/a~bug~1/moves");
-    assert_eq!(bearer(sent)["scope"], "adjudicate");
+    assert_eq!(bearer(sent)["scopes"], crate::common::scopes("adjudicate"));
     let body = sent.json();
     assert_eq!(
         body["card"],

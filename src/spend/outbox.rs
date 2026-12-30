@@ -91,11 +91,11 @@ impl Record {
         append(path, self)
     }
 
-    pub(crate) async fn enqueue(self, signer: Option<Signer<'_>>) -> Result<Self, Error> {
+    pub(crate) async fn enqueue(self, slot: tokens::Slot<'_>) -> Result<Self, Error> {
         let path = super::path()?;
         self.append(&path)?;
         let run = self.clone().into_run(0)?;
-        if let Err(error) = post(&path, &run, signer).await {
+        if let Err(error) = post(&path, &run, Delivery::Immediate(slot)).await {
             diagnostic!("cm: run {} kept in outbox: {error}", run.id.as_str());
         }
         Ok(self)
@@ -420,33 +420,43 @@ pub(crate) struct Signer<'a> {
     pub preceptor: bool,
 }
 
-async fn post(path: &Path, run: &Run, signer: Option<Signer<'_>>) -> Result<Posted, Error> {
+enum Delivery<'a> {
+    Immediate(tokens::Slot<'a>),
+    Retry(Option<Signer<'a>>),
+}
+
+async fn post(path: &Path, run: &Run, delivery: Delivery<'_>) -> Result<Posted, Error> {
     let epoch: Id = run.epoch.parse().map_err(Error::Input)?;
     let folder = tokens::folder(&epoch)?;
     if !folder.try_exists().map_err(|e| Error::io(&folder, e))? {
         return Ok(Posted::NoFolder);
     }
     let lane: Id = run.stage.parse().map_err(Error::Input)?;
-    let client = match with(&epoch, lane.as_str()) {
-        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => {
-            if let Some(signer) = signer.filter(|s| *s.epoch == epoch)
-                && let Some(grant) = match lane.as_str() {
-                    "adjudicate" if signer.adjudicate => Some(tokens::Grant::Adjudicate {
-                        epoch: epoch.clone(),
-                    }),
-                    "preceptor" if signer.preceptor => Some(tokens::Grant::Work {
-                        epoch: epoch.clone(),
-                        lane,
-                    }),
-                    _ => None,
+    let client = match delivery {
+        Delivery::Immediate(slot) => with(&epoch, slot)?,
+        Delivery::Retry(signer) => match (lane.as_str(), signer.filter(|s| *s.epoch == epoch)) {
+            ("adjudicate", Some(s)) if s.adjudicate => api::client(Some(&tokens::Token::short(
+                s.key,
+                &epoch,
+                None,
+                "adjudicate",
+                "run:record-decision:epoch",
+            )?))?,
+            ("adjudicate", _) => with(&epoch, "adjudicate")?,
+            ("preceptor", Some(s)) if s.preceptor => api::client(Some(&tokens::Token::short(
+                s.key,
+                &epoch,
+                Some("preceptor"),
+                "preceptor",
+                "run:record:lane",
+            )?))?,
+            _ => match with(&epoch, &lane) {
+                Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => {
+                    with(&epoch, "run")?
                 }
-            {
-                api::client(Some(&tokens::Token::for_run(&grant, signer.key)?))?
-            } else {
-                with(&epoch, "run")?
-            }
-        }
-        result => result?,
+                result => result?,
+            },
+        },
     };
     store(client, &epoch, run).await?;
     acknowledge(path, run, Answer::Stored)?;
@@ -512,7 +522,7 @@ pub(super) fn admin_token(epoch: &str, refused: Option<&Error>) -> String {
     let refused = refused.map_or_else(String::new, |why| format!(" ({why})"));
     format!(
         "an admin token of epoch {epoch}{refused}: run cm --epoch {epoch} \
-         token mint --key <file> --scope admin --for 10m, then cm spend push"
+         token mint --key <file> --template run:record:all --slot admin --for 10m, then cm spend push"
     )
 }
 
@@ -550,7 +560,7 @@ async fn send(path: &Path, pending: Vec<Run>, signer: Option<Signer<'_>>) -> Pus
                 }
             })
         } else {
-            (post(path, &run, signer).await).map(|posted| match posted {
+            (post(path, &run, Delivery::Retry(signer)).await).map(|posted| match posted {
                 Posted::Stored => Some(Answer::Stored),
                 Posted::NoFolder => None,
             })

@@ -286,7 +286,7 @@ fn a_push_without_a_plan_token_reaches_the_sole_builder_or_the_named_person() {
     assert!(requests(&api, "/starts").is_empty());
     assert!(requests(&api, "/claims").is_empty());
     assert_eq!(checkout(), before_push);
-    assert!(!rig.path("tokens/demo/plan.jwt").exists());
+    assert!(!rig.path("tokens/demo/@plan.jwt").exists());
     assert!(
         requests(&api, UNREGISTERED)
             .iter()
@@ -301,8 +301,14 @@ fn cancelled_and_changed_cards_are_left_alone_after_restart() {
         &rig,
         &[
             ("ended", &card("ended", "o/r", "")),
-            ("other", "broken after registration"),
-            ("live", &card("live", "o/shared", "")),
+            (
+                "other",
+                "broken after registration, mentions owner-question",
+            ),
+            (
+                "live",
+                &card("live", "o/shared", "").replace("Work.", "An owner-question example."),
+            ),
             (
                 "replacement",
                 &card("replacement", "o/r", "replaces = ['live']"),
@@ -394,7 +400,7 @@ fn board_replaces_failures_and_the_loop_respects_a_stopped_line() {
         ("missing", "no lane lists o/other. Set lane"),
         (
             "retry",
-            "line of previous was refused twice. If no stop card is waiting, run cm card create with --follows previous",
+            "line of previous was refused twice. could not file previous-stopped",
         ),
         ("timeout", "github_timeout: read timed out"),
     ] {
@@ -623,3 +629,195 @@ fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
 }
 
 mod studies;
+
+#[test]
+fn racing_and_already_taken_questions_require_the_same_file_and_destination() {
+    for (destination, other) in [("disputes", false), ("disputes", true), ("build", false)] {
+        let rig = planning();
+        let text =
+            card("question", "o/r", "lane = 'disputes'").replace("'change'", "'owner-question'");
+        push(&rig, &[("question", &text)]);
+        let commit = sh(&rig.path("cards/work"), &["rev-parse", "HEAD"]);
+        let hash = sha256(if other { "a different question" } else { &text });
+        let service = rig.basic(vec![]);
+        let taken = Cell::new(false);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/question/register") {
+                assert!(!taken.replace(true));
+                assert_eq!(req.json(), json!({"lane":"disputes"}));
+                quota::assert_scope(req, "run");
+                return (409, problem("card_exists", "already filed"));
+            }
+            if events_read(req) && taken.get() {
+                return (200,json!({"lineage":"l-1","page":"all","entries":[{
+                    "seq":1,"at":1,"verb":"create","actor":"run","receipt":{"kind":"created","card":"question"},
+                    "event":{"verb":"create","lane":destination,"file":{"reference":format!("cmrn:demo:card/question@{commit}"),"hash":hash}}
+                }]}).to_string());
+            }
+            service.answer(req)
+        });
+        for _ in 0..2 {
+            let files = pass(&rig, &api);
+            if other || destination != "disputes" {
+                assert_eq!(files[0]["file"], "question.md", "{files}");
+                assert!(
+                    files[0]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("different file or destination"),
+                    "{files}"
+                );
+            } else {
+                assert_eq!(files, json!([]));
+            }
+        }
+        if !other && destination == "disputes" {
+            push(
+                &rig,
+                &[(
+                    "question",
+                    &text.replace("Work.", "Edited after registration."),
+                )],
+            );
+            assert_eq!(pass(&rig, &api), json!([]));
+        }
+        assert_eq!(requests(&api, "/question/register").len(), 1);
+    }
+}
+
+fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
+    let repo = rig.path("cards/origin.git");
+    let tip = sh(&repo, &["rev-parse", "main"]);
+    let mut view = expired_view(&json!("first"), 10);
+    view["detail"]["role"]["file"] =
+        json!({"reference":format!("cmrn:demo:card/older@{tip}"), "hash":sha256(older)});
+    let mut service = rig.basic(vec![]);
+    service.events = vec![json!({"seq":1,"at":1,"actor":"t","verb":"create","opened":["older"]})];
+    let closed = Cell::new(!fail_once);
+    let origin = repo;
+    let events = RefCell::new(service.events.clone());
+    StandIn::start(move |req, _| {
+        let path = req.path.split('?').next().unwrap();
+        if path == BOARD && !closed.get() {
+            return named::live(json!([named::card("bug", "triage")]));
+        }
+        if events_read(req) {
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":*events.borrow()}).to_string(),
+            );
+        }
+        if path.ends_with("/older/line") {
+            let refused: Vec<_> = (2..=3)
+                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":"older","bug":"bug"}))
+                .collect();
+            return (200,json!({"line":"older","answers":[], "refusals_since":refused,
+                "cards":[{"card":"older","seq":1,"version":1,"lane":"build","state":"planned","refusals":refused}]}).to_string());
+        }
+        if path.ends_with("/cards/older") {
+            return (200, view.to_string());
+        }
+        if path.ends_with("/older-stopped/register") {
+            quota::assert_scope(req, "run");
+            assert_eq!(req.json(), json!({"lane":"disputes"}));
+            if !closed.replace(true) {
+                return (503, problem("github_timeout", "read timed out"));
+            }
+            let commit = sh(&origin, &["rev-parse", "main"]);
+            let text = sh(
+                &origin,
+                &["show", &format!("main:{CARDS}/older-stopped.md")],
+            ) + "\n";
+            events
+                .borrow_mut()
+                .push(question_created("older-stopped", &commit, &text));
+            return created("older-stopped");
+        }
+        service.answer(req)
+    })
+}
+
+#[test]
+fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
+    let rig = planning();
+    let older = card("older", "o/r", "");
+    push(
+        &rig,
+        &[
+            ("older", &older),
+            ("retry", &card("retry", "o/r", "follows = 'older'")),
+        ],
+    );
+    let repo = rig.path("cards/origin.git");
+    let api = stopped_line(&rig, &older, true);
+    let failed = pass(&rig, &api);
+    let reason = failed[0]["reason"].as_str().unwrap();
+    for phrase in [
+        "line of older was refused twice",
+        "queued older-stopped on main",
+        "read timed out",
+    ] {
+        assert!(reason.contains(phrase), "{failed}");
+    }
+    assert!(requests(&api, "/retry/register").is_empty());
+    assert!(!rig.path("tokens/demo/@plan.jwt").exists());
+    let file = sh(&repo, &["show", &format!("main:{CARDS}/older-stopped.md")]);
+    assert!(file.contains("lane = \"disputes\""));
+    assert!(
+        !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
+    );
+    assert!(file.contains("bug card bug is open"));
+    let next = pass(&rig, &api);
+    assert_eq!(next.as_array().unwrap().len(), 1, "{next}");
+    assert_eq!(next[0]["file"], "retry.md");
+    assert!(
+        next[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("refused twice")
+    );
+    assert_eq!(requests(&api, "/older-stopped/register").len(), 2);
+    assert_eq!(requests(&api, "/register").len(), 2);
+    assert!(!sh(&repo, &["ls-tree", "-r", "--name-only", "main"]).contains("stopped-2"));
+}
+
+fn question_created(id: &str, commit: &str, text: &str) -> Value {
+    json!({"seq":2,"at":2,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
+        "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
+}
+
+#[test]
+fn the_next_pass_registers_a_childs_stop_question_from_another_folder() {
+    let rig = planning();
+    let work = rig.path("cards/work");
+    let older = card("older", "o/r", "");
+    commit(&work, &[("cards/demo/older.md", &older)], "First version");
+    let api = stopped_line(&rig, &older, false);
+    let file = work.join("cards/demo/next.md");
+    fs::write(&file, card("next", "o/r", "")).unwrap();
+    let out = rig
+        .cmd(&api)
+        .args([
+            "child",
+            "--lane",
+            "build",
+            "--claim",
+            "claim-1",
+            "--on",
+            "second",
+            "--follows",
+            "older",
+            "--file",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        text(&out).1.contains("queued older-stopped"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(requests(&api, "/register").is_empty());
+    assert_eq!(pass(&rig, &api), json!([]));
+    assert_eq!(requests(&api, "/older-stopped/register").len(), 1);
+}

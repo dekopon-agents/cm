@@ -100,7 +100,7 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted.
-    /// Use read to send local gauges and ask the API which login may start each job.
+    /// Use read to list logins and run to request admission for each job.
     /// Each pass fetches planning main and uses run to register new card files.
     /// The API reads the head and file from GitHub. See cm board for files needing attention.
     /// Once a day, archive eligible cards that finished more than a week ago.
@@ -1193,7 +1193,11 @@ async fn claim_ship(
     let trace = telemetry::Claim::new(start);
     let reply = trace
         .scope(api::patiently(|| {
-            let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
+            let (ship, epoch, body) = (
+                with(epoch, crate::tokens::Slot::Lane(SHIP))?,
+                epoch.clone(),
+                body.clone(),
+            );
             Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
         }))
         .await;

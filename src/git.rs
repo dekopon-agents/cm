@@ -1245,7 +1245,7 @@ pub(crate) fn pinned_card(
     if let Some(Ok((_, body))) = called {
         return Ok(body);
     }
-    let naming = naming(root, &commit, name)?;
+    let naming = naming(root, &commit, name, None)?;
     match (naming.is_empty(), called) {
         (false, _) => pinned(root, pin, naming).map(|(_, body)| body),
         (true, Some(Err(why))) => Err(why),
@@ -1263,8 +1263,13 @@ fn paths(listed: &[u8]) -> impl Iterator<Item = &str> {
 }
 
 /// The files of `commit` that hold the words `name`, in any case.
-fn naming(root: &Path, commit: &Oid, name: &str) -> Result<Vec<String>, Error> {
-    let args = [
+pub(crate) fn naming(
+    root: &Path,
+    commit: &Oid,
+    name: &str,
+    prefix: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let mut args = vec![
         "grep",
         "--no-color",
         "--no-recurse-submodules",
@@ -1273,6 +1278,9 @@ fn naming(root: &Path, commit: &Oid, name: &str) -> Result<Vec<String>, Error> {
         name,
         commit.as_str(),
     ];
+    if let Some(prefix) = prefix {
+        args.extend(["--", prefix]);
+    }
     let out = run(root, &args)?;
     match out.status.code() {
         Some(0) => {
@@ -1493,7 +1501,14 @@ pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
         text,
     } = draft;
     on_main(root)?;
-    land(root, path, text.as_bytes(), mode, Checkout::Follows)
+    land(
+        root,
+        path,
+        text.as_bytes(),
+        mode,
+        Checkout::Follows,
+        Filing::Explicit(None),
+    )
 }
 
 /// As [`publish`], for a child's card file, without moving the checkout, which may be detached
@@ -1506,6 +1521,7 @@ pub fn publish_child(draft: &Draft) -> Result<FileBody, Error> {
         bytes,
         draft.mode,
         Checkout::StaysInFolder,
+        Filing::Explicit(None),
     )
 }
 
@@ -1524,7 +1540,43 @@ enum Checkout {
 /// `text` as `path` alone on origin's main, as [`publish`] puts a card file there, without
 /// moving the checkout at `root`, which may be detached or on any branch.
 pub fn put_on_main(root: &Path, path: &str, text: &str) -> Result<FileBody, Error> {
-    land(root, path, text.as_bytes(), "100644", Checkout::Stays)
+    land(
+        root,
+        path,
+        text.as_bytes(),
+        "100644",
+        Checkout::Stays,
+        Filing::Explicit(None),
+    )
+}
+
+/// Automatic questions must remain discoverable if registration is interrupted.
+pub(crate) fn queue_question(root: &Path, path: &str, text: &str) -> Result<FileBody, Error> {
+    land(
+        root,
+        path,
+        text.as_bytes(),
+        "100644",
+        Checkout::Stays,
+        Filing::Scan { remove: &[] },
+    )
+}
+
+/// The configured draft folder can differ from the scanner's folder. In that
+/// case leave the local checkout alone, as for a question from a child.
+pub(crate) fn queue_draft(draft: &Draft, path: &str) -> Result<FileBody, Error> {
+    on_main(&draft.root)?;
+    if draft.path != path {
+        return queue_question(&draft.root, path, &draft.text);
+    }
+    land(
+        &draft.root,
+        &draft.path,
+        draft.text.as_bytes(),
+        draft.mode,
+        Checkout::Follows,
+        Filing::Scan { remove: &[] },
+    )
 }
 
 /// The one-file commit on main's fetched tip, pushed, and pushed once more on the new tip
@@ -1535,6 +1587,7 @@ fn land(
     bytes: &[u8],
     mode: &str,
     checkout: Checkout,
+    filing: Filing<'_>,
 ) -> Result<FileBody, Error> {
     for retry in [false, true] {
         let tip = main_tip(root)?;
@@ -1565,13 +1618,7 @@ fn land(
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = commit_files(
-            root,
-            &tip,
-            &format!("Add {path}"),
-            &[&entry],
-            Filing::Explicit(None),
-        )?;
+        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], filing)?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
                 if checkout == Checkout::Follows {
@@ -1726,6 +1773,7 @@ fn on_main(root: &Path) -> Result<(), Error> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Filing<'a> {
     Explicit(Option<&'a str>),
     Scan { remove: &'a [String] },

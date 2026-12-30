@@ -1,4 +1,4 @@
-//! Connectors: one read-only secret each for a hosted client, made, revoked and listed with
+//! Connectors: one scoped secret each for a hosted client, made, revoked and listed with
 //! an admin token. The secret the API hands back once goes into
 //! `<token folder>/connectors/<name>.secret`, mode 0600 in a 0700 folder, and as
 //! `src/tokens.rs` has it for a token, it is never printed, never an argument and never in
@@ -25,6 +25,12 @@ pub enum Command {
         /// How long its secret is taken, such as 30d or 365d.
         #[arg(long = "for", value_parser = lifetime)]
         good_for: i64,
+        /// Combine chat scopes or templates. Use chat_control explicitly for control.
+        #[arg(long = "template", default_value = "chat")]
+        choices: Vec<String>,
+        /// Local TOML [templates] definitions.
+        #[arg(long)]
+        templates: Option<PathBuf>,
     },
     /// Revoke a connector, then delete its secret file if there is one (admin).
     Revoke {
@@ -38,7 +44,20 @@ pub enum Command {
 
 pub async fn run(ctx: &Ctx, command: Command) -> Result<(), Error> {
     match command {
-        Command::Add { name, good_for } => add(ctx, &name, good_for).await,
+        Command::Add {
+            name,
+            good_for,
+            choices,
+            templates,
+        } => {
+            add(
+                ctx,
+                &name,
+                good_for,
+                tokens::Selection { choices, templates }.resolve()?,
+            )
+            .await
+        }
         Command::Revoke { name, reason } => revoke(ctx, &name, reason).await,
         Command::List => list(ctx).await,
     }
@@ -62,7 +81,7 @@ fn lifetime(text: &str) -> Result<i64, String> {
     }
 }
 
-async fn add(ctx: &Ctx, name: &Id, good_for: i64) -> Result<(), Error> {
+async fn add(ctx: &Ctx, name: &Id, good_for: i64, scopes: Vec<String>) -> Result<(), Error> {
     let path = secret_file(name.as_str())?;
     match std::fs::symlink_metadata(&path) {
         Ok(_) => return Err(Error::SecretExists(path)),
@@ -82,16 +101,14 @@ async fn add(ctx: &Ctx, name: &Id, good_for: i64) -> Result<(), Error> {
         admin,
         make_connector,
         name.as_str(),
-        &types::ConnectorBody {
-            ends,
-            operate: None,
-        }
+        &types::ConnectorBody { ends, scopes }
     );
     let types::ConnectorMade {
         connector,
         secret,
         made,
         ends,
+        scopes,
     } = match made {
         Ok(made) => made,
         Err(e) => {
@@ -101,7 +118,7 @@ async fn add(ctx: &Ctx, name: &Id, good_for: i64) -> Result<(), Error> {
     };
     side.keep(&connector, &path, secret.as_bytes())?;
     ctx.show(
-        &serde_json::json!({"connector": connector, "made": made, "ends": ends, "file": path}),
+        &serde_json::json!({"connector": connector, "made": made, "ends": ends, "file": path, "scopes": scopes}),
         || {
             format!(
                 "connector {connector} ends at {ends}; its secret is in {}",
@@ -254,7 +271,13 @@ async fn list(ctx: &Ctx) -> Result<(), Error> {
                     Some(r) => format!("revoked at {} by {}: {}", r.at, r.by, r.reason),
                     None => "standing".to_owned(),
                 };
-                format!("{} made {} ends {} {state}", c.connector, c.made, c.ends)
+                format!(
+                    "{} made {} ends {} {state}  {}",
+                    c.connector,
+                    c.made,
+                    c.ends,
+                    c.scopes.join(" ")
+                )
             })
             .collect::<Vec<_>>()
             .join("\n")

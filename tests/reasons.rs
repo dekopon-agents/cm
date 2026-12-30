@@ -173,7 +173,7 @@ const MODEL: &[&str] = &["card", "edit", "--card", "card-9", "--model"];
 #[test]
 fn a_model_edit_names_the_model_or_none_with_the_admin_token() {
     let tokens = tokens();
-    let admin = std::fs::read_to_string(tokens.path().join("demo/admin.jwt")).unwrap();
+    let admin = std::fs::read_to_string(tokens.path().join("demo/@admin.jwt")).unwrap();
     for (name, sent) in [("model-b", json!("model-b")), ("default", Value::Null)] {
         let api = api(view(), receipt("edited"));
         let args = [MODEL, &[name]].concat();

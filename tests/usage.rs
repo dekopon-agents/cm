@@ -14,6 +14,7 @@ fn gauge(home: &std::path::Path, account: &str, api: &StandIn) -> Command {
     fs::create_dir(home.join(".claude-example")).unwrap();
     fs::create_dir(home.join("cm")).unwrap();
     token(home, "demo", "read", None);
+    token(home, "demo", "admit", None);
     api.quota();
     tool(
         home,
@@ -75,7 +76,7 @@ fn check(cmd: &mut Command, success: bool, reads: usize) -> String {
 }
 
 #[test]
-fn usage_asks_only_for_the_named_account_with_read() {
+fn usage_asks_only_for_the_named_account_with_read_and_admit() {
     for name in ["codex", "claude:example"] {
         let home = tempfile::tempdir().unwrap();
         let api = StandIn::start::<String>(|r, _| panic!("unexpected {}", r.path));
@@ -98,7 +99,14 @@ fn usage_asks_only_for_the_named_account_with_read() {
             assert_eq!(pair[0].path, "/v1/quota/accounts");
             assert_eq!(pair[1].path, "/v1/epochs/demo/quota/admit");
             for req in pair {
-                quota::assert_scope(req, "read");
+                quota::assert_scope(
+                    req,
+                    if req.method == "POST" {
+                        "admit"
+                    } else {
+                        "read"
+                    },
+                );
             }
             let body = pair[1].json();
             assert_eq!(body["logins"].as_array().unwrap().len(), 1);
@@ -353,4 +361,18 @@ echo 'Logged in' >&2"#,
         api.admissions().last().unwrap().json()["logins"][0],
         json!({"account":"codex","signed_out":true})
     );
+}
+
+#[test]
+fn a_reader_alone_cannot_request_quota_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let api = StandIn::start::<String>(|r, _| panic!("unexpected {}", r.path));
+    let mut cmd = gauge(home.path(), "codex", &api);
+    fs::remove_file(home.path().join("demo/@admit.jwt")).unwrap();
+    let line = check(cmd.env("USED", "5"), false, 1);
+    assert!(
+        line.contains("@admit.jwt") && line.contains("--template quota:admit:epoch"),
+        "{line}"
+    );
+    assert!(api.admissions().is_empty());
 }

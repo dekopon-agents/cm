@@ -159,7 +159,7 @@ impl Held {
 
     fn client(&self, signer: Signer) -> Result<Client, Error> {
         match signer {
-            Signer::Lane => with(self.epoch(), self.lane().as_str()),
+            Signer::Lane => with(self.epoch(), self.lane()),
             Signer::Run => with(self.epoch(), "run"),
         }
     }
@@ -443,9 +443,23 @@ async fn answered(
     trace: &Reserved,
     patience: Duration,
 ) -> Result<types::Written, Error> {
+    use types::ProblemPlainCode as Code;
+    // A refusal of the current grant says nothing about the report. Keep it
+    // through remints, including on restart and explicit resend.
     let result = trace
         .scope(send_report(held, signer, report, patience, launch.card))
-        .await;
+        .await
+        .map_err(|error| match error {
+            Error::Refused(types::Problem::Plain(problem))
+                if matches!(
+                    problem.code,
+                    Code::WrongScope | Code::WrongEpoch | Code::WrongLane
+                ) =>
+            {
+                Error::Token(types::Problem::Plain(problem))
+            }
+            other => other,
+        });
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
             types::Receipt::Released(receipt) => Some(receipt.card.as_str()),
@@ -889,7 +903,7 @@ impl Launch {
         };
         let mut first = true;
         let started = api::patiently(|| {
-            let work = with(epoch, lane.as_str())?;
+            let work = with(epoch, lane)?;
             let body = &body;
             let first = std::mem::replace(&mut first, false);
             let gate = gate.take();
@@ -1088,7 +1102,7 @@ impl ClaimRequest<'_> {
         let reply = self
             .trace
             .scope(api::patiently(|| {
-                let work = with(epoch, lane.as_str())?;
+                let work = with(epoch, lane)?;
                 let body = &body;
                 let gate = gate.take();
                 Ok(async move {
@@ -2689,7 +2703,13 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     };
     let follows = args.said.child(&args.on, source.content().1)?;
     if let Some(follows) = &follows {
-        crate::line::check(held.epoch(), follows, &args.file).await?;
+        crate::line::check(
+            held.epoch(),
+            follows,
+            &args.file,
+            crate::line::Source::Child,
+        )
+        .await?;
     }
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
@@ -2793,7 +2813,7 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
-    /// Model starts need read for API admission in provider-wide order, plus the lane's work token.
+    /// Model starts list accounts with read and ask for admission with the lane token.
     /// A supplied Claude command keeps the login named by CLAUDE_CONFIG_DIR.
     #[arg(long)]
     settings: Option<PathBuf>,

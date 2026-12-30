@@ -259,16 +259,14 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
     };
     let (argo, turn) = (scene.argo.clone(), scene.turns.clone());
     let health = scene.health.clone();
+    let questions = questions(rig);
     let api = StandIn::start_with(move |req, _| {
         let path = req.path.as_str();
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
         }
-        if req.method == "PUT" && path.starts_with("/v1/epochs/demo/cards/") {
-            let card = path.rsplit('/').next().unwrap();
-            let written = json!({"repeated": false, "receipt": {"kind": "created", "card": card},
-                "opened": []});
-            return Reply::Answer(200, written.to_string());
+        if let Some((status, body)) = questions(req) {
+            return Reply::Answer(status, body);
         }
         if path == "/webhooks/check" {
             if let Err(status) = verified(req) {
@@ -2365,7 +2363,7 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     assert_eq!(checks(&api), 1);
 }
 
-/// A deploy failing step 5, its turn failing, with an owner card folder and a plan token, and
+/// A deploy failing step 5, its turn failing, with an owner card folder and no editor grant, and
 /// the previous release declaring `was`.
 fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
     let rig = Rig::new();
@@ -2380,7 +2378,6 @@ fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
         ("older/w.md", "w\n"),
     ];
     let ledger = repository(&rig.path("ledger"), &files);
-    token(&rig.path("tokens"), "demo", "plan", None);
     let cards = ledger.join("cards");
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&text.replace(
@@ -2403,12 +2400,12 @@ fn stays_up(was: Option<&str>, declared: &str) {
     let (rig, api, merge, _) = across_a_schema_move(was);
     let log = passes(&rig, &api, 6);
     assert_eq!(deploy_writes(&rig), vec![dispatch(&sha(40))]);
-    let created = requests(&api, &format!("/v1/epochs/demo/cards/{CARD}"));
+    let created = requests(&api, &format!("/v1/epochs/demo/cards/{CARD}/register"));
     assert_eq!(created.len(), 1, "{log}");
     assert_eq!(created[0].json()["lane"], "disputes");
     let file = sh(
         &rig.path("ledger/origin.git"),
-        &["show", &format!("main:cards/{CARD}.md")],
+        &["show", &format!("main:store/factory/cards/demo/{CARD}.md")],
     );
     names_itself(&file, CARD);
     let moved = format!("v0.122.0 declares store schema {declared} and v0.123.0 declares \"4\"");
@@ -2431,7 +2428,7 @@ fn stays_up(was: Option<&str>, declared: &str) {
     passes(&rig, &api, 2);
     assert_eq!(deploy_writes(&rig).len(), 1);
     assert_eq!(
-        requests(&api, &format!("/v1/epochs/demo/cards/{CARD}")).len(),
+        requests(&api, &format!("/v1/epochs/demo/cards/{CARD}/register")).len(),
         1
     );
     assert_eq!(deploy_told(&api).len(), 1);
@@ -2620,7 +2617,7 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
         &format!("the owner card {CARD} was not filed, trying again next pass"),
     );
     assert_eq!(deploy_told(&api), vec![line]);
-    let card = format!("/v1/epochs/demo/cards/{CARD}");
+    let card = format!("/v1/epochs/demo/cards/{CARD}/register");
     assert_eq!(requests(&api, &card).len(), 0);
     // The next release, v0.124.0, waits for the settings to go past v0.123.0, and not for the card.
     next_released(&rig);
@@ -2636,9 +2633,8 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     // The text waits as cm 0.25.0 also kept it, with no name.
     let waiting = &journal(&rig, "deploy")["dekopon"]["cards"][0]["text"];
     assert!(!waiting.as_str().unwrap().contains("name = "), "{waiting}");
-    // Once the folder and the token are there, the card is filed, once.
+    // Once the folder is there, the card is filed, once.
     let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
-    token(&rig.path("tokens"), "demo", "plan", None);
     let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&text.replace(
         "webhook_file = \"hook-url\"",
@@ -2651,7 +2647,10 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     has(&log, &format!("filed the owner card {CARD}"));
     let filed = requests(&api, &card);
     assert_eq!(filed.len(), 1);
-    names_itself(filed[0].json()["file"]["text"].as_str().unwrap(), CARD);
+    names_itself(
+        &fs::read_to_string(ledger.join(format!("cards/{CARD}.md"))).unwrap(),
+        CARD,
+    );
     assert_eq!(deploy_told(&api).len(), 1);
 }
 
@@ -3218,7 +3217,7 @@ fn api_document(routes: &[&str]) -> String {
             ((*route).to_owned(), get)
         })
         .collect();
-    json!({"openapi": "3.1.0", "paths": paths}).to_string()
+    json!({"openapi": "3.1.0", "paths": paths, "x-cm-grants":{"format":1}}).to_string()
 }
 
 /// Has the deploy wait for the row `client`, which has no ready release yet, and v0.123.0 serve
@@ -4112,4 +4111,19 @@ fn a_client_hold_keeps_its_clock_while_a_sibling_deploys() {
             .any(|e| e["state"] == "stalled"
                 && e["what"].as_str().unwrap().contains("a released client"))
     );
+}
+
+#[test]
+fn a_deploy_waits_on_grant_format_alone() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    wait_for_client(&rig, &forge);
+    client_released(&rig, &forge, "0.4.0", &["/v1/old"]);
+    let mut doc: Value = serde_json::from_str(&api_document(&["/v1/old"])).unwrap();
+    doc["x-cm-grants"]["format"] = json!(2);
+    forge.contents(REPO, SERVES, "v0.123.0", &doc.to_string());
+    let log = passes(&rig, &api, 3);
+    has(&log, "x-cm-grants.format");
+    assert!(deploy_writes(&rig).is_empty());
 }

@@ -1471,7 +1471,7 @@ fn card_show_forwards_only_a_valid_enabled_trace_without_a_collector() {
 #[test]
 fn card_show_traces_the_route_and_size_without_the_path_headers_or_text() {
     let rig = Rig::new();
-    fs::write(rig.path("tokens/demo/read.jwt"), "token-marker").unwrap();
+    let token = fs::read_to_string(rig.path("tokens/demo/@read.jwt")).unwrap();
     let mut view: Value =
         serde_json::from_str(&repositories::filed(&rig, "path-marker", "o/r")).unwrap();
     view["detail"]["notes"] =
@@ -1490,7 +1490,12 @@ fn card_show_traces_the_route_and_size_without_the_path_headers_or_text() {
     assert!(out.status.success(), "{:?}", text(&out));
     let request = &api.requests()[0];
     assert!(request.path.ends_with("/cards/path-marker"));
-    assert_eq!(request.header("authorization"), Some("Bearer token-marker"));
+    assert!(request.header("authorization") == Some(&format!("Bearer {token}")));
+    assert!(
+        otlp.requests()
+            .iter()
+            .all(|req| !std::str::from_utf8(&req.body).unwrap().contains(&token))
+    );
     assert_eq!(request.header("cm-session"), Some("session-marker"));
     let all = spans(&otlp, TRACE_PATH, "-marker");
     assert_eq!(all.len(), 1);

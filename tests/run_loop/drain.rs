@@ -85,19 +85,41 @@ fn a_drain_starts_nothing_and_keeps_passing_until_the_worker_ends() {
     // A token due within six hours is renewed, so the worker's report still has one.
     let key = rig.key.to_str().unwrap();
     let mint = [
-        "--epoch", "demo", "token", "mint", "--key", key, "--scope", "run", "--for", "330m",
+        "--epoch",
+        "demo",
+        "token",
+        "mint",
+        "--key",
+        key,
+        "--template",
+        "builder",
+        "--lane",
+        "build",
+        "--sub",
+        "night",
+        "--for",
+        "330m",
     ];
     let out = cm("http://127.0.0.1:1", &rig.path("tokens"), &mint);
     assert!(out.status.success(), "{:?}", text(&out));
-    let run = rig.path("tokens/demo/run.jwt");
-    let due = fs::read(&run).unwrap();
-    until(|| (fs::read(&run).unwrap() != due).then_some(()));
+    let run = rig.path("tokens/demo/build.jwt");
+    until(|| {
+        let claims = adjudicate::claims(&fs::read_to_string(&run).unwrap());
+        (claims["exp"].as_u64().unwrap() >= rig.now + 86400).then_some(())
+    });
     more_passes(&api, 3);
     assert!(runner.running());
     let_go(&rig);
     let log = text(&runner.finish()).1;
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
     assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
+    let report = requests(&api, "/asks").remove(0);
+    assert_eq!(report.claims()["sub"], "night");
+    assert_eq!(report.claims()["scopes"], crate::common::scopes("work"));
+    assert!(
+        report.header("authorization")
+            == Some(&format!("Bearer {}", fs::read_to_string(run).unwrap()))
+    );
     once(&log, DRAINING);
     once(&log, DRAINED);
 }

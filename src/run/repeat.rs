@@ -233,9 +233,9 @@ pub(super) async fn run(
         } else {
             None
         };
-        // Even an unreadable table must not prevent renewal of existing tokens.
+        // An unreadable table still allows service renewal.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
-        if let Err(error) = renew(key, epoch, rows) {
+        if let Err(error) = renew(key, epoch, rows, &mut notices.status.remint) {
             if matches!(scope, Scope::Named(_)) {
                 return Err(Error::Input(format!("cm run: renewal: {error}")));
             }
@@ -575,36 +575,18 @@ pub(super) fn check_start(ctx: &Ctx, epoch: &Id, inputs: &super::LoopInputs) -> 
     ctx.show(&answer, || lines.join("\n"))
 }
 
-fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
+fn renew(
+    key: &Path,
+    epoch: &Id,
+    rows: &[types::LaneRow],
+    remint: &mut BTreeSet<String>,
+) -> Result<(), Error> {
     let key = tokens::read_key(key)?;
-    tokens::renew(&key, epoch, 6 * 3600)?;
-    let dir = tokens::folder(epoch)?;
-    // A person row takes precedence even if it follows a model or script with the same ID.
-    let mut excluded = BTreeSet::from([crate::lanes::DISPUTES, "mac", "admin"].map(String::from));
-    for row in rows {
-        if let types::LaneRow::PersonLane(row) = row {
-            excluded.insert(row.lane.name.to_ascii_lowercase());
-        }
+    let result = tokens::renew(&key, epoch, rows, true, tokens::WINDOW)?;
+    for warning in result.warnings.difference(remint) {
+        tracing::warn!("cm run: {warning}");
     }
-    for row in rows {
-        let name = match row {
-            types::LaneRow::ModelLane(row) => row.lane.name.as_str(),
-            types::LaneRow::ScriptLane(row) if same(&row.lane.name, SHIP) => SHIP,
-            _ => continue,
-        };
-        if excluded.contains(&name.to_ascii_lowercase()) {
-            continue;
-        }
-        let grant = tokens::Grant::Work {
-            epoch: epoch.clone(),
-            lane: name.parse().map_err(Error::Input)?,
-        };
-        let path = dir.join(format!("{name}.jwt"));
-        if !path.try_exists().map_err(|e| Error::io(&path, e))? {
-            tokens::mint(&key, epoch, &grant, name, tokens::RENEWED)?;
-            tracing::info!(lane = name, "work token minted");
-        }
-    }
+    *remint = result.warnings;
     Ok(())
 }
 
@@ -2192,6 +2174,7 @@ pub(crate) async fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Res
     let settings = settings.map_or_else(|| ctx.config()?.settings(), |p| Ok(p.to_owned()))?;
     let decision = admission::standalone(
         ctx.epoch()?,
+        "admit".into(),
         account.provider(),
         Some(name),
         &settings,
@@ -2239,6 +2222,7 @@ impl ReviewPlan {
         admission::worker(
             epoch,
             lane,
+            lane.into(),
             self.provider,
             None,
             settings,
@@ -2451,8 +2435,16 @@ impl WorkerPlan {
             return Ok(None);
         };
         let name = only.as_ref().map(|l| l.account().to_string());
-        let permission =
-            admission::worker(epoch, lane, *provider, name.as_deref(), settings, history).await?;
+        let permission = admission::worker(
+            epoch,
+            lane,
+            lane.into(),
+            *provider,
+            name.as_deref(),
+            settings,
+            history,
+        )
+        .await?;
         Ok(Some(picked.get_or_init(|| Box::new(permission))))
     }
 

@@ -669,7 +669,7 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert_eq!(api.admissions().len(), 1);
-    common::quota::assert_scope(&api.admissions()[0], "read");
+    common::quota::assert_scope(&api.admissions()[0], "work");
     let seen = api.workflow();
     assert_eq!(seen.len(), 4);
     assert!(seen[0].path.ends_with("/starts"));

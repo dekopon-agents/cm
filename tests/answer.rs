@@ -156,7 +156,7 @@ fn conversation(api: &StandIn, tokens: &Path, card: &str, steps: &[&str]) -> Vec
         } else {
             ("POST", "disputes")
         };
-        let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
+        let token = std::fs::read_to_string(tokens.join(crate::common::filename(name))).unwrap();
         assert_eq!((req.method.as_str(), req.path.as_str()), (method, path));
         assert!(
             req.header("authorization")

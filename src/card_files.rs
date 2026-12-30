@@ -10,6 +10,15 @@ use crate::line::card_name;
 use crate::plan::Header;
 use crate::run;
 
+/// Only direct children of this folder are eligible for registration from main.
+pub(crate) fn prefix(epoch: &Id) -> String {
+    format!("store/factory/cards/{epoch}/")
+}
+
+pub(crate) fn card_path(epoch: &Id, card: &str) -> String {
+    format!("{}{card}.md", prefix(epoch))
+}
+
 pub(crate) struct CardFiles {
     pub(crate) root: PathBuf,
     /// The lane table's path from the checkout root.

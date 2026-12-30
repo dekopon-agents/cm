@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{CardFiles, Client, Ctx, Error, Id, api, call, git, same, types, with};
+use crate::card_files::card_path;
 use crate::line::card_name;
 
 const LOOP_PREFIX: &str = "study-run-";
@@ -22,10 +23,6 @@ fn path(epoch: &Id, study: &Id) -> String {
         prefix(epoch),
         study.as_str().to_ascii_lowercase()
     )
-}
-
-fn card_path(epoch: &Id, card: &str) -> String {
-    format!("store/factory/cards/{epoch}/{card}.md")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,7 +205,7 @@ fn slots(
     epoch: &Id,
     studies: &types::Studies,
 ) -> Result<usize, Error> {
-    let prefix = format!("store/factory/cards/{epoch}/");
+    let prefix = crate::card_files::prefix(epoch);
     let mut waiting: BTreeSet<_> = git::files(root, tip, &prefix)?
         .into_iter()
         .filter_map(|file| {

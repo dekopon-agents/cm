@@ -11,7 +11,7 @@ fn frequent(rig: &Rig, api: &StandIn) -> Runner {
 #[test]
 fn one_run_token_and_cutoff_cover_all_1001_cards() {
     let rig = Rig::new();
-    let plan = rig.path("tokens/demo/plan.jwt");
+    let plan = rig.path("tokens/demo/@plan.jwt");
     assert!(!plan.exists());
     let state = rig.basic(vec![]);
     let batch = Cell::new(0);
@@ -42,7 +42,7 @@ fn one_run_token_and_cutoff_cover_all_1001_cards() {
     hold.send(()).unwrap();
     drain::more_passes(&api, 2);
     let log = text(&runner.stop()).1;
-    let token = fs::read_to_string(rig.path("tokens/demo/run.jwt")).unwrap();
+    let token = fs::read_to_string(rig.path("tokens/demo/@run.jwt")).unwrap();
     let sent = requests(&api, ARCHIVE);
     assert_eq!(sent.len(), 3, "{log}");
     for req in sent {
@@ -220,4 +220,23 @@ fn archive_and_unarchive_leave_both_stall_clocks_alone() {
         assert_eq!(stalls.len(), 1, "{verb}: {log}");
         assert_eq!(stalls[0].json()["card"], "older");
     }
+}
+
+#[test]
+fn one_eligible_card_then_an_empty_repeat_use_only_the_loop_grant() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        ARCHIVE if first.replace(false) => (200, json!({"cards":["old"],"left":0}).to_string()),
+        _ => state.answer(req),
+    });
+    for n in 1..=2 {
+        let runner = rig.run(&api, "60");
+        calls(&api, LOOP, n);
+        let log = text(&runner.stop()).1;
+        assert_eq!(log.contains("1 confirmed archived"), n == 1, "{log}");
+        quota::assert_scope(&requests(&api, ARCHIVE)[n - 1], "run");
+    }
+    assert!(!rig.path("tokens/demo/@plan.jwt").exists());
 }

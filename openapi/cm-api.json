@@ -384,7 +384,7 @@
       },
       "CardNoteBody": {
         "additionalProperties": false,
-        "description": "An admin may record the owner's answer by naming the commit holding it.",
+        "description": "With card:answer:all, record the owner's answer by naming its commit.",
         "properties": {
           "answer": {
             "description": "40 hex characters. The API does not fetch the commit.",
@@ -1496,12 +1496,16 @@
             "format": "uint64",
             "type": "integer"
           },
-          "operate": {
-            "description": "Grant operator controls in addition to reads. Defaults to false.",
-            "type": "boolean"
+          "scopes": {
+            "description": "The exact nonempty list of unique chat scopes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
+          "scopes",
           "ends"
         ],
         "title": "ConnectorBody",
@@ -1522,11 +1526,18 @@
             "format": "uint64",
             "type": "integer"
           },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "secret": {
             "type": "string"
           }
         },
         "required": [
+          "scopes",
           "connector",
           "secret",
           "made",
@@ -1573,15 +1584,19 @@
             "format": "uint64",
             "type": "integer"
           },
-          "operate": {
-            "description": "Present and true only for a connector granted operator controls.",
-            "type": "boolean"
-          },
           "revoked": {
             "$ref": "#/components/schemas/ConnectorRevoked"
+          },
+          "scopes": {
+            "description": "The exact nonempty list of unique chat scopes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
+          "scopes",
           "connector",
           "made",
           "ends"
@@ -5461,6 +5476,10 @@
           },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
+          },
+          "scope": {
+            "description": "The token grant that authorized this write. Absent for older events.",
+            "type": "string"
           },
           "seq": {
             "format": "uint64",
@@ -10916,10 +10935,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled, the age of the newest copy and the epochs that have not\nclosed. 200 whenever the store opens.",
-        "tags": [
-          "Open"
-        ]
+        "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled, the age of the newest copy and the epochs that have not\nclosed. 200 whenever the store opens."
       }
     },
     "/v1/connectors": {
@@ -10947,10 +10963,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Every connector, in the order they were made: its name, when it was made, when it\nends and its revocation. Never a secret or a secret's hash.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Every connector, in the order they were made: its name, when it was made, when it\nends and its revocation. Never a secret or a secret's hash."
       }
     },
     "/v1/connectors/{connector}": {
@@ -11000,10 +11013,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Make a connector: one secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route of this\ndocument: it calls `/mcp`, and opens the owner's page at `/progress`.\nOnly an explicit operate grant at creation enables operator controls.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Make a connector: one secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route of this\ndocument: it calls `/mcp`, and opens the owner's page at `/progress`.\nOnly connector:delegate-control permits issuing operator:change."
       }
     },
     "/v1/connectors/{connector}/revoke": {
@@ -11053,10 +11063,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Revoke a connector: from the next request on, its secret is `token_revoked`. A\nconnector revoked before keeps the first revocation, and is answered as it stands.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Revoke a connector: from the next request on, its secret is `token_revoked`. A\nconnector revoked before keeps the first revocation, and is answered as it stands."
       }
     },
     "/v1/copies": {
@@ -11084,10 +11091,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Write the daily copy. Asked again on a day that has a copy of what the store holds\nnow, it is that copy.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Write the daily copy. Asked again on a day that has a copy of what the store holds\nnow, it is that copy."
       }
     },
     "/v1/epochs/{epoch}": {
@@ -11138,10 +11142,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Start an epoch or update its lane table.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Start an epoch or update its lane table."
       }
     },
     "/v1/epochs/{epoch}/archive": {
@@ -11191,10 +11192,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Archive finished work cards and lane bugs, including their gates and bugs.\nSend {\"cards\":[\"work\"],\"reason\":\"complete\"} or replace cards with\nended_before (Unix seconds) for the oldest 500 eligible cards. Age selection\nskips parked cards, returned cards and cards with live gates or bugs.\nA plan token may use either form. A run token may only send ended_before\nin its own epoch, at least seven days ago by the API's clock. For example,\n{\"ended_before\":1700000000,\"reason\":\"old work\"} selects cards that ended\nstrictly before that second. Archive events credit the token's sub.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Archive finished work cards and lane bugs, including their gates and bugs.\nSend {\"cards\":[\"work\"],\"reason\":\"complete\"} or replace cards with\nended_before (Unix seconds) for the oldest 500 eligible cards. Age selection\nskips parked cards, returned cards and cards with live gates or bugs.\ncard:archive:all permits either form. card:archive-aged:epoch requires ended_before\nin its own epoch, at least seven days ago by the API's clock. For example,\n{\"ended_before\":1700000000,\"reason\":\"old work\"} selects cards that ended\nstrictly before that second. Archive events credit the token's sub."
       }
     },
     "/v1/epochs/{epoch}/board": {
@@ -11244,10 +11242,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Every live card, the lanes, the cost lines, the forces, the preflight rejections\nand the oldest card on `disputes`.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Every live card, the lanes, the cost lines, the forces, the preflight rejections\nand the oldest card on `disputes`."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}": {
@@ -11297,10 +11292,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "One card, with the write that opened it and the writes whose receipts name it.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "One card, with the write that opened it and the writes whose receipts name it."
       },
       "put": {
         "operationId": "create_card",
@@ -11358,10 +11350,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`)."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/bugs": {
@@ -11421,10 +11410,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "File a bug card on a card by hand.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "File a bug card on a card by hand."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/cancel": {
@@ -11484,10 +11470,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Cancel a card, saying what becomes of the cards that rely on it.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Cancel a card, saying what becomes of the cards that rely on it."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet": {
@@ -11558,10 +11541,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The packet of a card's claim of that generation. A `work` token names that claim in\n`claim`. After a restore a card and generation can name another claim than the one\na reader read: one holding the `hash` its claim's reply or a touched claim gave\nreads its own packet only when this `hash` is that one.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The packet of a card's claim of that generation. packet:read:claim requires the claim in\n`claim`. After a restore a card and generation can name another claim than the one\na reader read: one holding the `hash` its claim's reply or a touched claim gave\nreads its own packet only when this `hash` is that one."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/parts": {
@@ -11632,15 +11612,12 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Read the whole saved packet and its ordered parts. As on `packet`, a\n`work` token must name its own claim in `claim`.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Read the whole saved packet and its ordered parts. As on `packet`, a\nclaim-bound token must name its own claim in `claim`."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/rebuild": {
       "post": {
-        "description": "Read only, up to 1 MiB per request. The packet may grow by up to 8 MiB.\nA work token must name its own claim in `claim` and may only reuse slots\nfrom the original template. Use a read token to add slots.\nFirst reproduce the saved bytes from the original pins and events.\nPruned events (history_unavailable), a missing revision (unregistered) or a\nchanged compiler (other_packet) stop the rebuild. GET the saved packet instead.\nFor an unknown name, bad_request lists the available names by kind.",
+        "description": "Read only, up to 1 MiB per request. The packet may grow by up to 8 MiB.\nA claim-bound token must name its own claim in `claim` and may only reuse slots\nfrom the original template. Use packet:rebuild:all to add slots.\nFirst reproduce the saved bytes from the original pins and events.\nPruned events (history_unavailable), a missing revision (unregistered) or a\nchanged compiler (other_packet) stop the rebuild. GET the saved packet instead.\nFor an unknown name, bad_request lists the available names by kind.",
         "operationId": "rebuild_packet",
         "parameters": [
           {
@@ -11717,10 +11694,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Rebuild one claim with replacement texts and return its packet and ordered parts.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Rebuild one claim with replacement texts and return its packet and ordered parts."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/edit": {
@@ -11781,10 +11755,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Move a planned card to another lane, or swap it with a card on its belt.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Move a planned card to another lane, or swap it with a card on its belt."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/force": {
@@ -11844,10 +11815,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Release, ship, cancel, reset a counter of, resume or continue a card, with a\nreason and what its caller read of the card. One read before a restore, or a\nrelease, ship, resume or continue read before the card was claimed again or its\nclaim submitted, is `stale_edit`. A resume of a card with no live bug card is\n`not_stopped`. A continue of anything but a planned work card that waits on nothing\nelse, its preflight accepted, is `not_ready`, and one whose last submission no gate\njudged with the card pinned and on the lane where it is now is `not_judged`.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Release, ship, cancel, reset a counter of, resume or continue a card, with a\nreason and what its caller read of the card. One read before a restore, or a\nrelease, ship, resume or continue read before the card was claimed again or its\nclaim submitted, is `stale_edit`. A resume of a card with no live bug card is\n`not_stopped`. A continue of anything but a planned work card that waits on nothing\nelse, its preflight accepted, is `not_ready`, and one whose last submission no gate\njudged with the card pinned and on the lane where it is now is `not_judged`."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/forecast": {
@@ -11907,10 +11875,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Seal one forecast per registered card file hash while the card is live.\nRetry the identical body even after the card ends. Different bytes return 409 key_reused.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Seal one forecast per registered card file hash while the card is live.\nRetry the identical body even after the card ends. Different bytes return 409 key_reused."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/landing/clear": {
@@ -11970,10 +11935,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Clear a work card's landing mark with the plan token after verifying the code\nis neither queued nor on main, or its revert is on main. An empty queue does\nnot settle an unanswered enqueue. Give a reason and the read before that check.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Clear a work card's landing mark after verifying the code\nis neither queued nor on main, or its revert is on main. An empty queue does\nnot settle an unanswered enqueue. Give a reason and the read before that check."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/line": {
@@ -12023,10 +11985,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The line of a work card includes every version, its refusals and the owner's\nanswers. `refusals_since` lists only builds that ran out of review rounds since\nthe newest ship or answer. Any card of the line reads the same. An epoch whose\nevents were pruned has none.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The line of a work card includes every version, its refusals and the owner's\nanswers. `refusals_since` lists only builds that ran out of review rounds since\nthe newest ship or answer. Any card of the line reads the same. An epoch whose\nevents were pruned has none."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/model": {
@@ -12086,10 +12045,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Give a planned work card another of its lane's models, or none, in place of the\none its file names. The card is neither replaced nor re-pinned, and a re-pin puts\nback the file's.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Give a planned work card another of its lane's models, or none, in place of the\none its file names. The card is neither replaced nor re-pinned, and a re-pin puts\nback the file's."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/notes": {
@@ -12149,10 +12105,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Leave a note on any card of an open epoch without a claim. Plan, admin,\nadjudicate, run and work (any lane) may write. The same actor, words and answer\non this card return the first receipt, including its time. With `answer` the note\nis the owner's answer on a work card's line: admin alone.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Leave a note on any card of an open epoch without a claim. The same actor, words and answer\non this card return the first receipt, including its time. With `answer` the note\nis the owner's answer on a work card's line and requires card:answer:all."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/preview": {
@@ -12212,10 +12165,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nfollowed by the merge's script gates and only the reviews named in `merge.after`.\nThe supplied table need not be applied. The card and epoch need not exist.\nEach draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and the named idea or study. A\nrefusal is the one the table, a draft, the card or a claim would have met.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nfollowed by the merge's script gates and only the reviews named in `merge.after`.\nThe supplied table need not be applied. The card and epoch need not exist.\nEach draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and the named idea or study. A\nrefusal is the one the table, a draft, the card or a claim would have met."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/preview/parts": {
@@ -12275,10 +12225,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Preview as on `preview`, including each packet's ordered parts. Drafts apply\nto this preview alone.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Preview as on `preview`, including each packet's ordered parts. Drafts apply\nto this preview alone."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/register": {
@@ -12339,10 +12286,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a fresh card from the planning repository's main.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Register a fresh card from the planning repository's main."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/repin": {
@@ -12402,15 +12346,12 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Move a card to a newer revision of its file, registered only if the move is allowed.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Move a card to a newer revision of its file, registered only if the move is allowed."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/supersede": {
       "post": {
-        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
+        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nWith `card:combine:epoch`, replace at least two cards on the new card's lane\nin the bound epoch. Omit `follows` from both the request and the file.\nWith `card:supersede:all`, the ordinary placement rules apply.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
         "operationId": "supersede_cards",
         "parameters": [
           {
@@ -12466,10 +12407,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a card in the place of one or more planned cards, in one write.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Create a card in the place of one or more planned cards, in one write."
       }
     },
     "/v1/epochs/{epoch}/checks": {
@@ -12519,10 +12457,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Every check of the epoch's drafts in its line, or those of one line, with their\nverdicts and findings.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Every check of the epoch's drafts in its line, or those of one line, with their\nverdicts and findings."
       },
       "post": {
         "operationId": "check_draft",
@@ -12570,10 +12505,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Compile the preflight packet a draft's card would be handed going down `lane` of the\nepoch's applied table, with `base` as its claim's base, and keep the check. The card\nis not registered, and a refusal is the one its create would meet. A line with as\nmany checks judged `fix` as the API allows is refused `check_limit`, naming them. A\nlater root create with the same bytes on any lane that names a preflight starts\npast that preflight, with the check's base and findings, if the newest check\nis accepted and every recipe revision its packet carried is still accepted.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Compile the preflight packet a draft's card would be handed going down `lane` of the\nepoch's applied table, with `base` as its claim's base, and keep the check. The card\nis not registered, and a refusal is the one its create would meet. A line with as\nmany checks judged `fix` as the API allows is refused `check_limit`, naming them. A\nlater root create with the same bytes on any lane that names a preflight starts\npast that preflight, with the check's base and findings, if the newest check\nis accepted and every recipe revision its packet carried is still accepted."
       }
     },
     "/v1/epochs/{epoch}/checks/lines/{line}/reset": {
@@ -12633,10 +12565,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Start a line's count of checks judged `fix` over, with the reason. A line with none\ncounted is `already_zero`.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Start a line's count of checks judged `fix` over, with the reason. A line with none\ncounted is `already_zero`."
       }
     },
     "/v1/epochs/{epoch}/checks/{check}/verdict": {
@@ -12696,10 +12625,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Send a check its judge's verdict, once. Answers with the check's line as it then\nstands.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Send a check its judge's verdict, once. Answers with the check's line as it then\nstands."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/asks": {
@@ -12759,10 +12685,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The worker cannot go on: a bug card is filed and the card waits on it.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "The worker cannot go on: a bug card is filed and the card waits on it."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/cards/{card}/landing": {
@@ -12832,10 +12755,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Under the work card's ship claim, set before enqueue or push and clear only\nafter confirming the code is off the queue and main or reverted on main.\nUnder a bug claim on this work, use checked with the same read as clear_landing.\nRepeating the current value writes nothing. Cancel and replace return landing\n(409) and name the marked cards they would end.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Under the work card's ship claim, set before enqueue or push and clear only\nafter confirming the code is off the queue and main or reverted on main.\nUnder a bug claim on this work, use checked with the same read as clear_landing.\nRepeating the current value writes nothing. Cancel and replace return landing\n(409) and name the marked cards they would end."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/children/{card}": {
@@ -12905,10 +12825,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Write a child card under the claim's card. The file is registered first.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Write a child card under the claim's card. The file is registered first."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/lapse": {
@@ -12958,10 +12875,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Cut the claim's lease short: its card is claimable as if the lease had run out,\nand the holder's report still counts until another claim takes the card. For a\ncaller that wants the card handed on but cannot rule out a report still on its\nway; one that can gives the card back instead.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Cut the claim's lease short: its card is claimable as if the lease had run out,\nand the holder's report still counts until another claim takes the card. For a\ncaller that wants the card handed on but cannot rule out a report still on its\nway; one that can gives the card back instead."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/notes": {
@@ -13021,10 +12935,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A note for the card's next worker. The same words again from the claim are that\nnote.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "A note for the card's next worker. The same words again from the claim are that\nnote."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/release": {
@@ -13084,10 +12995,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Give the card back.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Give the card back."
       }
     },
     "/v1/epochs/{epoch}/claims/{claim}/result": {
@@ -13147,10 +13055,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A work card's submission, a gate card's verdict, or a bug card's result.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "A work card's submission, a gate card's verdict, or a bug card's result."
       }
     },
     "/v1/epochs/{epoch}/clobbers": {
@@ -13210,10 +13115,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "List candidates in id order, optionally by card and judgment state. A\nlabel token sees only unjudged candidates, even without a state filter.\nWith state=judged that token gets an empty list.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "List candidates in id order, optionally by card and judgment state. A\nclobber:read-open:epoch token sees only unjudged candidates, even without a state filter.\nWith state=judged that token gets an empty list."
       },
       "put": {
         "operationId": "put_clobbers",
@@ -13261,10 +13163,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Record a scan atomically. A repeat of (epoch, card, clobbering_commit)\nreturns held with the original id and changes nothing. A card other than\nshipped work of this epoch is bad_candidate.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Record a scan atomically. A repeat of (epoch, card, clobbering_commit)\nreturns held with the original id and changes nothing. A card other than\nshipped work of this epoch is bad_candidate."
       }
     },
     "/v1/epochs/{epoch}/clobbers/{id}/correction": {
@@ -13325,10 +13224,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Append a reasoned correction overriding the current verdict. Refuses\nno_such_candidate for an unknown id, no_verdict before the first judgment\nand blank for an empty reason.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Append a reasoned correction overriding the current verdict. Refuses\nno_such_candidate for an unknown id, no_verdict before the first judgment\nand blank for an empty reason."
       }
     },
     "/v1/epochs/{epoch}/clobbers/{id}/verdict": {
@@ -13389,10 +13285,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Label one candidate. Refuses bad_why for an incomplete why or one naming\nanother candidate, no_such_candidate for an unknown id in this epoch and\nverdict_exists if a verdict is already held.",
-        "tags": [
-          "Label"
-        ]
+        "summary": "Label one candidate. Refuses bad_why for an incomplete why or one naming\nanother candidate, no_such_candidate for an unknown id in this epoch and\nverdict_exists if a verdict is already held."
       }
     },
     "/v1/epochs/{epoch}/close": {
@@ -13432,10 +13325,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Close the epoch once every card in it has shipped or been cancelled. It files no\ncard. Closed again, it answers with the time it closed.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Close the epoch once every card in it has shipped or been cancelled. It files no\ncard. Closed again, it answers with the time it closed."
       }
     },
     "/v1/epochs/{epoch}/dataset/gates": {
@@ -13506,10 +13396,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Up to 200 retained work gates in seq order, create before its checked preflight.\nUse the latest store sequence or supply an inclusive `as_of`. A prune removes\nthe gates. Continue with `after` from `next` and the original `lineage` and\n`as_of`. A malformed or unknown cursor, missing or inconsistent parameters\nor a future cutoff returns 400 bad_request. A changed lineage returns\n409 history_unavailable. Start a new export in either case.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Up to 200 retained work gates in seq order, create before its checked preflight.\nUse the latest store sequence or supply an inclusive `as_of`. A prune removes\nthe gates. Continue with `after` from `next` and the original `lineage` and\n`as_of`. A malformed or unknown cursor, missing or inconsistent parameters\nor a future cutoff returns 400 bad_request. A changed lineage returns\n409 history_unavailable. Start a new export in either case."
       }
     },
     "/v1/epochs/{epoch}/demand": {
@@ -13549,10 +13436,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Per lane: the claimable cards, the capacity left and the starts not yet claimed.\nA start counts here for ten minutes.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Per lane: the claimable cards, the capacity left and the starts not yet claimed.\nA start counts here for ten minutes."
       }
     },
     "/v1/epochs/{epoch}/ended": {
@@ -13602,10 +13486,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Finished work cards and lane bugs, including archived ones, newest first.\nWhile left_out is positive, send the last card name as after for the next 50.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Finished work cards and lane bugs, including archived ones, newest first.\nWhile left_out is positive, send the last card name as after for the next 50."
       }
     },
     "/v1/epochs/{epoch}/events": {
@@ -13666,10 +13547,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's."
       }
     },
     "/v1/epochs/{epoch}/forecasts": {
@@ -13720,10 +13598,7 @@
             "description": ""
           }
         },
-        "summary": "Up to 32 receipts in seal order. Send next as after to continue.\nOnly shipped, cancelled or replaced cards reveal the forecast and its provenance.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Up to 32 receipts in seal order. Send next as after to continue.\nOnly shipped, cancelled or replaced cards reveal the forecast and its provenance."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/claims": {
@@ -13784,10 +13659,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Claim the first claimable card on the lane within the requested scope.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Claim the first claimable card on the lane within the requested scope."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/claims/parts": {
@@ -13847,10 +13719,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Claim as on `claims`, including the ordered parts alongside the whole packet.\nRetrying the same launch on either route reads the same saved claim.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Claim as on `claims`, including the ordered parts alongside the whole packet.\nRetrying the same launch on either route reads the same saved claim."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/faults": {
@@ -13910,10 +13779,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Pause the lane and file its bug card on `disputes`.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Pause the lane and file its bug card on `disputes`."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/queue": {
@@ -13963,10 +13829,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/stalls": {
@@ -14026,10 +13889,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "File a stall's bug card on `disputes`: the card has sat claimable on the lane.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "File a stall's bug card on `disputes`: the card has sat claimable on the lane."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/starts": {
@@ -14089,10 +13949,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Record a worker start with its launch id: the runner's, or a work token's on its own\nlane, so `cm claim` records its start and claims under one token.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Record a worker start with its launch id: for the epoch or a single\nlane, so `cm claim` records its start and claims under one token."
       }
     },
     "/v1/epochs/{epoch}/loop": {
@@ -14142,10 +13999,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Say what only the loop knows: where each release stands, and the cards that wait for\na machine. It takes the place of what the loop said of this epoch before, and is kept\nin memory: after the API restarts, the owner's page has none until the next one.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Say what only the loop knows: where each release stands, and the cards that wait for\na machine. It takes the place of what the loop said of this epoch before, and is kept\nin memory: after the API restarts, the owner's page has none until the next one."
       }
     },
     "/v1/epochs/{epoch}/prune": {
@@ -14185,10 +14039,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes."
       }
     },
     "/v1/epochs/{epoch}/quota/admit": {
@@ -14238,10 +14089,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Ask which account may start work now (a read token, or a run, work or adjudicate\ntoken of the epoch). For example,\n{\"provider\":\"anthropic-subscription\",\"machine\":\"builder\",\"logins\":[{\"account\":\"claude:demo\",\"signed_out\":false}]}.\nNew readings are shared across machines. Signed-out logins are held on this machine.\nUsage over five minutes old is read again first, so an answer can wait on the\nprovider. The first login with room in the API order gets the start. One with\npast_full gets it only when none may start without. Admission reserves nothing, so\nask again just before each start.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Ask which account may start work now. For example,\n{\"provider\":\"anthropic-subscription\",\"machine\":\"builder\",\"logins\":[{\"account\":\"claude:demo\",\"signed_out\":false}]}.\nNew readings are shared across machines. Signed-out logins are held on this machine.\nUsage over five minutes old is read again first, so an answer can wait on the\nprovider. The first login with room in the API order gets the start. One with\npast_full gets it only when none may start without. Admission reserves nothing, so\nask again just before each start."
       }
     },
     "/v1/epochs/{epoch}/runs": {
@@ -14322,10 +14170,7 @@
             "description": ""
           }
         },
-        "summary": "Up to 32 runs ordered by end time then id. Filter by card, stage and\ninclusive Unix seconds since. Pass next as after to continue. Totals\ncover all matching runs across pages, grouped by stage and requested model.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Up to 32 runs ordered by end time then id. Filter by card, stage and\ninclusive Unix seconds since. Pass next as after to continue. Totals\ncover all matching runs across pages, grouped by stage and requested model."
       },
       "post": {
         "operationId": "record_run",
@@ -14373,10 +14218,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Store one run of up to 1 MiB. Work records its own lane, run its own starts,\nadjudicate the adjudicate stage, and admin any run. Retrying the same run\nreturns its id again. A different body under that id is run_exists.",
-        "tags": [
-          "Work"
-        ]
+        "summary": "Store one run of up to 1 MiB. Scope limits capture to a lane, own starts,\nthe adjudicate stage or any run. Retrying the same run\nreturns its id again. A different body under that id is run_exists."
       }
     },
     "/v1/epochs/{epoch}/runs/{id}/provenance": {
@@ -14426,10 +14268,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "One run's kit request and harness observations. The id is 32 hex digits.\nA missing run or a run outside this epoch returns no_such_run (404).",
-        "tags": [
-          "Read"
-        ]
+        "summary": "One run's kit request and harness observations. The id is 32 hex digits.\nA missing run or a run outside this epoch returns no_such_run (404)."
       }
     },
     "/v1/epochs/{epoch}/tables": {
@@ -14469,10 +14308,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "List complete lane tables in apply order, including who applied each, when\n(Unix seconds) and why. GET /v1/epochs/demo/tables reads the whole history.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "List complete lane tables in apply order, including who applied each, when\n(Unix seconds) and why. GET /v1/epochs/demo/tables reads the whole history."
       }
     },
     "/v1/epochs/{epoch}/unarchive": {
@@ -14522,10 +14358,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nOnly a plan token can unarchive cards. A card already visible stays as it was.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Bring back named cards. Send {\"cards\":[\"work\"],\"reason\":\"keep visible\"}.\nA card already visible stays as it was."
       }
     },
     "/v1/epochs/{epoch}/unregistered": {
@@ -14576,10 +14409,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Replace the board's list of files the loop couldn't register.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Replace the board's list of files the loop couldn't register."
       }
     },
     "/v1/epochs/{epoch}/yields": {
@@ -14619,10 +14449,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card on `disputes`, a triage worker's ask, another bug card on `disputes`,\nor a lane's fault. One escalated, asked about, claimed, under review, shipped\nor cancelled is not waiting.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card on `disputes`, a triage worker's ask, another bug card on `disputes`,\nor a lane's fault. One escalated, asked about, claimed, under review, shipped\nor cancelled is not waiting."
       }
     },
     "/v1/epochs/{epoch}/yields/{card}/moves": {
@@ -14672,10 +14499,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back. For `replace`, `card` names the subject and `writes`\nshows the claim after a fresh start. If the claim cannot take this yield,\n`replace` is in neither list. The file is checked when the move is taken.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back. For `replace`, `card` names the subject and `writes`\nshows the claim after a fresh start. If the claim cannot take this yield,\n`replace` is in neither list. The file is checked when the move is taken."
       },
       "post": {
         "operationId": "take_move",
@@ -14733,10 +14557,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on `disputes` and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. Only `replace` takes `card`, a required\nchild with `front` true. In one transaction it starts and claims the yield on\n`disputes`, registers the file, creates the child in front of the subject and ships\nthe yield by force with `replace`. It returns the ship receipt. A missing or\nmisplaced `card` or false `card.front` is `bad_why`. A non-yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
-        "tags": [
-          "Adjudicate"
-        ]
+        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on `disputes` and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. Only `replace` takes `card`, a required\nchild with `front` true. In one transaction it starts and claims the yield on\n`disputes`, registers the file, creates the child in front of the subject and ships\nthe yield by force with `replace`. It returns the ship receipt. A missing or\nmisplaced `card` or false `card.front` is `bad_why`. A non-yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before."
       }
     },
     "/v1/ideas": {
@@ -14776,10 +14597,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Every idea by id, or those of one `maturity`: what its newest revision says, who\nregistered that and when, and the cards carded from it in every epoch.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Every idea by id, or those of one `maturity`: what its newest revision says, who\nregistered that and when, and the cards carded from it in every epoch."
       }
     },
     "/v1/ideas/{idea}": {
@@ -14819,10 +14637,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "One idea, with every revision of it in the order they were registered. An idea the\nstore was not given is `unregistered`.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "One idea, with every revision of it in the order they were registered. An idea the\nstore was not given is `unregistered`."
       },
       "put": {
         "operationId": "register_idea",
@@ -14870,10 +14685,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register an idea's revision. The newest registered is the idea's newest. Its file\nstarts with a TOML header between two `+++` lines: `id`, the idea's in the path;\n`title`; `summary`; `maturity`, one of `captured`, `build`, `waiting`, `finished`,\n`folded` and `dropped`; `sources`; `depends_on`, a list of ideas; and `waits_for`,\n`into` or `reason` for a waiting, folded or dropped idea. A header that is not so\nis `bad_idea`; an idea it names and the store was not given is `unregistered`; one\nthat would wait on itself is `cycle`. A fold into a folded or dropped idea, and\nthe folding or dropping of an idea another is folded into, is `idea_closed`.\nFinishing, folding or dropping an idea with a live card is `idea_in_use`.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Register an idea's revision. The newest registered is the idea's newest. Its file\nstarts with a TOML header between two `+++` lines: `id`, the idea's in the path;\n`title`; `summary`; `maturity`, one of `captured`, `build`, `waiting`, `finished`,\n`folded` and `dropped`; `sources`; `depends_on`, a list of ideas; and `waits_for`,\n`into` or `reason` for a waiting, folded or dropped idea. A header that is not so\nis `bad_idea`; an idea it names and the store was not given is `unregistered`; one\nthat would wait on itself is `cycle`. A fold into a folded or dropped idea, and\nthe folding or dropping of an idea another is folded into, is `idea_closed`.\nFinishing, folding or dropping an idea with a live card is `idea_in_use`."
       }
     },
     "/v1/limbo": {
@@ -14913,10 +14725,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Arrivals in order, including entries that moved on. Send archived=true\nto include archived cards too.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Arrivals in order, including entries that moved on. Send archived=true\nto include archived cards too."
       }
     },
     "/v1/moves": {
@@ -14954,10 +14763,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Move planned cards atomically. Prior submissions require admin.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Move planned cards atomically. Prior submissions require card:move-submitted:all."
       }
     },
     "/v1/operators": {
@@ -14985,10 +14791,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "List operator names, instructions and recent reports. Read, operate or run.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "List operator names, instructions and recent reports."
       }
     },
     "/v1/operators/{operator}": {
@@ -15028,10 +14831,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Show one operator and its recent requests. Read, operate or run.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "Show one operator and its recent requests."
       },
       "post": {
         "operationId": "change_operator",
@@ -15079,10 +14879,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Ask for a change. Start cancels a pending stop. Otherwise it leaves\na running chat alone. Use restart to retry on the same profile.",
-        "tags": [
-          "Operate"
-        ]
+        "summary": "Ask for a change. Start cancels a pending stop. Otherwise it leaves\na running chat alone. Use restart to retry on the same profile."
       }
     },
     "/v1/operators/{operator}/report": {
@@ -15132,10 +14929,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Replace the machine's report in memory and return current instructions.\nUse a local label like a profile name. The API holds up to 64 operator names.",
-        "tags": [
-          "Run"
-        ]
+        "summary": "Replace the machine's report in memory and return current instructions.\nUse a local label like a profile name. The API holds up to 64 operator names."
       }
     },
     "/v1/packet-faults": {
@@ -15173,10 +14967,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `disputes` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `disputes` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing."
       }
     },
     "/v1/quota/accounts": {
@@ -15204,10 +14995,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "List subscription accounts, their credential state and their latest stored usage\n(read or admin).\nThis never polls a provider.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "List subscription accounts, their credential state and their latest stored usage\nRequires quota:read.\nThis never polls a provider."
       },
       "put": {
         "operationId": "put_quota_account",
@@ -15243,10 +15031,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a subscription or update its reserves (admin). For example,\n{\"account\":\"claude:demo\",\"provider\":\"anthropic-subscription\",\"reason\":\"reserve time\"}.\nNew accounts reserve 0% of five hours and 10% (Claude) or 5% (Codex)\nof the week. Registration makes no provider call. Where logins are\nkept in a vault, an account registered since the API started is `vault_unreachable`,\n`pending`, until its login is reloaded.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Register a subscription or update its reserves. For example,\n{\"account\":\"claude:demo\",\"provider\":\"anthropic-subscription\",\"reason\":\"reserve time\"}.\nNew accounts reserve 0% of five hours and 10% (Claude) or 5% (Codex)\nof the week. Registration makes no provider call. Where logins are\nkept in a vault, an account registered since the API started is `vault_unreachable`,\n`pending`, until its login is reloaded."
       }
     },
     "/v1/quota/credentials/reload": {
@@ -15284,10 +15069,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Read an account's login from its 1Password item again and refresh it once (admin).\nFor example, {\"account\":\"claude:demo\",\"reason\":\"a new login\"}. Send it after putting\na login in the item, or after emptying it to take the login away. `state` is `live`\nonce the vendor has refreshed the login and the item holds the new one. An answer can\ntake a minute. It waits for no usage read.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Read an account's login from its 1Password item again and refresh it once.\nFor example, {\"account\":\"claude:demo\",\"reason\":\"a new login\"}. Send it after putting\na login in the item, or after emptying it to take the login away. `state` is `live`\nonce the vendor has refreshed the login and the item holds the new one. An answer can\ntake a minute. It waits for no usage read."
       }
     },
     "/v1/quota/set": {
@@ -15325,10 +15107,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Change a subscription account's place or reserves (admin). For example,\n{\"account\":\"claude:demo\",\"place\":\"first\",\"reserves\":{\"weekly\":3},\"until\":\"reset\",\"reason\":\"finish the week\"}.\nOmit until for a standing change. A temporary change replaces the previous one.\nUse until now to clear it. A reserve only applies when the reading includes\nthat window. To keep a login idle, reserve 100 in both windows and leave past_full off.\nOnly use past_full on the owner's word. It can cost money beyond the subscription.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Change a subscription account's place or reserves. For example,\n{\"account\":\"claude:demo\",\"place\":\"first\",\"reserves\":{\"weekly\":3},\"until\":\"reset\",\"reason\":\"finish the week\"}.\nOmit until for a standing change. A temporary change replaces the previous one.\nUse until now to clear it. A reserve only applies when the reading includes\nthat window. To keep a login idle, reserve 100 in both windows and leave past_full off.\nOnly use past_full on the owner's word. It can cost money beyond the subscription."
       }
     },
     "/v1/restore": {
@@ -15366,10 +15145,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Put a daily copy back. Every live claim is closed before anything is served. A\nmanifest in the copy, or a restore record in the copy or in this store's own, that\ndoes not read back refuses the restore with `store` and changes nothing. This\nstore's own manifests are replaced by the copy's before any is read, so a damaged\none refuses nothing. When this store's own restore records are damaged, the way out\nis a new, empty store restored from the copy, keeping the damaged store's file,\nwhose own restore records are not carried over.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Put a daily copy back. Every live claim is closed before anything is served. A\nmanifest in the copy, or a restore record in the copy or in this store's own, that\ndoes not read back refuses the restore with `store` and changes nothing. This\nstore's own manifests are replaced by the copy's before any is read, so a damaged\none refuses nothing. When this store's own restore records are damaged, the way out\nis a new, empty store restored from the copy, keeping the damaged store's file,\nwhose own restore records are not carried over."
       }
     },
     "/v1/revisions": {
@@ -15400,10 +15176,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Read all accepted recipes and their current marks, including ordinary uploads.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Read all accepted recipes and their current marks, including ordinary uploads."
       }
     },
     "/v1/revisions/{kind}/{id}": {
@@ -15473,10 +15246,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a template, rule or skill revision. A `work` token names in `claim` its\nopen claim on a card of a lane that sets `adopts`.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Register a template, rule or skill revision. revision:write:claim names in `claim` its\nopen claim on a card of a lane that sets `adopts`."
       }
     },
     "/v1/revisions/{kind}/{id}/accept": {
@@ -15536,10 +15306,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Make a registered template, rule or skill revision the accepted one by hand.\n`replaces` is the mark the caller read, none when the name had none: an accept\nnaming a mark the name no longer holds is `stale_accept`. The same body resent by\nthe same caller is answered as before and writes nothing; another caller sending\nthat body is `stale_accept`, and records its own accept by naming the current mark.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Make a registered template, rule or skill revision the accepted one by hand.\n`replaces` is the mark the caller read, none when the name had none: an accept\nnaming a mark the name no longer holds is `stale_accept`. The same body resent by\nthe same caller is answered as before and writes nothing; another caller sending\nthat body is `stale_accept`, and records its own accept by naming the current mark."
       }
     },
     "/v1/sources": {
@@ -15580,10 +15347,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Accept all files of a public source together. Include every name previously\naccepted from this repository. Read GET /v1/revisions after stale_accept.\nOnly a complete retry by the same actor returns the original marks.\nA cache miss fetches the exact commit from GitHub before the transaction.",
-        "tags": [
-          "Admin"
-        ]
+        "summary": "Accept all files of a public source together. Include every name previously\naccepted from this repository. Read GET /v1/revisions after stale_accept.\nOnly a complete retry by the same actor returns the original marks.\nA cache miss fetches the exact commit from GitHub before the transaction."
       }
     },
     "/v1/studies": {
@@ -15611,10 +15375,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The newest revision of each study, by id, with its cards and comparisons.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The newest revision of each study, by id, with its cards and comparisons."
       }
     },
     "/v1/studies/{study}": {
@@ -15654,10 +15415,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A study, its cards and every revision with its comparison, newest last.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "A study, its cards and every revision with its comparison, newest last."
       },
       "put": {
         "operationId": "register_study",
@@ -15705,10 +15463,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register a study file at a commit. Between two +++ lines give TOML id,\nasks, steers (e.g. [\"lane review: effort\"]) and rests_on (e.g. [\"rule/read\"]).\nUse an empty steers list with a due date for an external question. Give answered\nand answer together. Each answered date fixes one answer and its comparison\nsettings and accepted commits. Use a new date for a different answer.\nProgress skips the first registration, then shows new answers until the owner\ndecides. Record their words in the commit and add e.g. decided = \"kept at high, 2026-12-30\"\nto that answer. Register each pending date separately, even for an older answer.\nRemove decided for the next answer. Registration never changes settings.\nOptional fields also include enough (e.g. { lane = \"review\",\nruns = 40 }), share, worth and changes. A bad_study response lists the corrections.",
-        "tags": [
-          "Plan"
-        ]
+        "summary": "Register a study file at a commit. Between two +++ lines give TOML id,\nasks, steers (e.g. [\"lane review: effort\"]) and rests_on (e.g. [\"rule/read\"]).\nUse an empty steers list with a due date for an external question. Give answered\nand answer together. Each answered date fixes one answer and its comparison\nsettings and accepted commits. Use a new date for a different answer.\nProgress skips the first registration, then shows new answers until the owner\ndecides. Record their words in the commit and add e.g. decided = \"kept at high, 2026-12-30\"\nto that answer. Register each pending date separately, even for an older answer.\nRemove decided for the next answer. Registration never changes settings.\nOptional fields also include enough (e.g. { lane = \"review\",\nruns = 40 }), share, worth and changes. A bad_study response lists the corrections."
       }
     },
     "/v1/tainted": {
@@ -15758,49 +15513,876 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The claims packet faults touched: those one fault's bug card records, named by its\nCMRN in `bug`, or every touched claim of the epoch `epoch`'s, wherever its fault\nwas filed. Each with where it stands and its triage card. One of the two is sent.",
-        "tags": [
-          "Read"
-        ]
+        "summary": "The claims packet faults touched: those one fault's bug card records, named by its\nCMRN in `bug`, or every touched claim of the epoch `epoch`'s, wherever its fault\nwas filed. Each with where it stands and its triage card. One of the two is sent."
       }
     }
   },
   "servers": [],
-  "tags": [
-    {
-      "description": "A session the owner delegated one decision to.",
-      "name": "Adjudicate"
+  "tags": [],
+  "x-cm-grants": {
+    "format": 1,
+    "operations": {
+      "GET /.well-known/oauth-authorization-server": {
+        "public": true
+      },
+      "GET /.well-known/oauth-protected-resource": {
+        "public": true
+      },
+      "GET /.well-known/oauth-protected-resource/mcp": {
+        "public": true
+      },
+      "GET /health": {
+        "public": true
+      },
+      "GET /metrics": {
+        "public": true
+      },
+      "GET /oauth/authorize": {
+        "proof": "client_redirect_challenge"
+      },
+      "GET /openapi.json": {
+        "public": true
+      },
+      "GET /progress": {
+        "all_of": [
+          "progress:read:all",
+          "quota:read"
+        ],
+        "audience": [
+          "connector_cookie"
+        ],
+        "public": "login"
+      },
+      "GET /v1/connectors": {
+        "any_of": [
+          "connector:read"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/board": {
+        "any_of": [
+          "board:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/cards/{card}": {
+        "any_of": [
+          "card:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet": {
+        "any_of": [
+          "packet:read:all",
+          "packet:read:claim"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/parts": {
+        "any_of": [
+          "packet:read:all",
+          "packet:read:claim"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/cards/{card}/line": {
+        "any_of": [
+          "card:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/checks": {
+        "any_of": [
+          "check:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/clobbers": {
+        "any_of": [
+          "clobber:read:all",
+          "clobber:read-open:epoch"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/dataset/gates": {
+        "any_of": [
+          "dataset:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/demand": {
+        "any_of": [
+          "demand:read:epoch"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/ended": {
+        "any_of": [
+          "board:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/events": {
+        "any_of": [
+          "event:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/forecasts": {
+        "any_of": [
+          "forecast:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/lanes/{lane}/queue": {
+        "any_of": [
+          "queue:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/runs": {
+        "any_of": [
+          "run:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/runs/{id}/provenance": {
+        "any_of": [
+          "run:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/tables": {
+        "any_of": [
+          "table:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/yields": {
+        "any_of": [
+          "yield:read:all",
+          "yield:read:epoch"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/yields/{card}/moves": {
+        "any_of": [
+          "yield:read:all",
+          "yield:read:epoch"
+        ]
+      },
+      "GET /v1/ideas": {
+        "any_of": [
+          "catalog:read"
+        ]
+      },
+      "GET /v1/ideas/{idea}": {
+        "any_of": [
+          "catalog:read"
+        ]
+      },
+      "GET /v1/limbo": {
+        "any_of": [
+          "limbo:read"
+        ]
+      },
+      "GET /v1/operators": {
+        "any_of": [
+          "operator:read"
+        ]
+      },
+      "GET /v1/operators/{operator}": {
+        "any_of": [
+          "operator:read"
+        ]
+      },
+      "GET /v1/quota/accounts": {
+        "any_of": [
+          "quota:read"
+        ]
+      },
+      "GET /v1/revisions": {
+        "any_of": [
+          "revision:read"
+        ]
+      },
+      "GET /v1/studies": {
+        "any_of": [
+          "catalog:read"
+        ]
+      },
+      "GET /v1/studies/{study}": {
+        "any_of": [
+          "catalog:read"
+        ]
+      },
+      "GET /v1/tainted": {
+        "any_of": [
+          "taint:read"
+        ]
+      },
+      "POST /mcp": {
+        "any_of": [
+          "mcp:use"
+        ],
+        "audience": [
+          "signed",
+          "connector",
+          "access"
+        ]
+      },
+      "POST /oauth/authorize": {
+        "all_of": [
+          "mcp:use"
+        ],
+        "audience": [
+          "connector"
+        ],
+        "proof": "client_redirect_challenge"
+      },
+      "POST /oauth/register": {
+        "public": true
+      },
+      "POST /oauth/token": {
+        "proof": "bound_code_or_refresh"
+      },
+      "POST /progress": {
+        "all_of": [
+          "progress:read:all",
+          "quota:read"
+        ],
+        "audience": [
+          "connector"
+        ]
+      },
+      "POST /v1/connectors/{connector}/revoke": {
+        "any_of": [
+          "connector:revoke"
+        ]
+      },
+      "POST /v1/copies": {
+        "any_of": [
+          "store:copy"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/archive": {
+        "any_of": [
+          "card:archive:all",
+          "card:archive-aged:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/bugs": {
+        "any_of": [
+          "card:bug:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/cancel": {
+        "any_of": [
+          "card:cancel:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet/rebuild": {
+        "any_of": [
+          "packet:rebuild:all",
+          "packet:rebuild:claim"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/edit": {
+        "any_of": [
+          "card:edit:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/force": {
+        "any_of": [
+          "card:force:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/landing/clear": {
+        "any_of": [
+          "landing:clear:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/model": {
+        "any_of": [
+          "card:model:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/notes": {
+        "any_of": [
+          "card:note:all",
+          "card:note:epoch",
+          "card:answer:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/preview": {
+        "any_of": [
+          "packet:preview:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/preview/parts": {
+        "any_of": [
+          "packet:preview:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/register": {
+        "any_of": [
+          "card:register:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/repin": {
+        "any_of": [
+          "card:repin:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/cards/{card}/supersede": {
+        "any_of": [
+          "card:supersede:all",
+          "card:combine:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/checks": {
+        "any_of": [
+          "check:start:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/checks/lines/{line}/reset": {
+        "any_of": [
+          "check:reset:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/checks/{check}/verdict": {
+        "any_of": [
+          "check:judge:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/asks": {
+        "any_of": [
+          "work:report:claim"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/cards/{card}/landing": {
+        "any_of": [
+          "landing:edit:claim"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/lapse": {
+        "any_of": [
+          "work:return:claim",
+          "work:return:started"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/notes": {
+        "any_of": [
+          "work:note:claim"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/release": {
+        "any_of": [
+          "work:return:claim",
+          "work:return:started"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/claims/{claim}/result": {
+        "any_of": [
+          "work:report:claim"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/clobbers/{id}/correction": {
+        "any_of": [
+          "clobber:correct:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/clobbers/{id}/verdict": {
+        "any_of": [
+          "clobber:judge:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/close": {
+        "any_of": [
+          "epoch:close:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/lanes/{lane}/claims": {
+        "any_of": [
+          "work:claim:lane"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/lanes/{lane}/claims/parts": {
+        "any_of": [
+          "work:claim:lane"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/lanes/{lane}/faults": {
+        "any_of": [
+          "lane:fault:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/lanes/{lane}/stalls": {
+        "any_of": [
+          "lane:stall:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/lanes/{lane}/starts": {
+        "any_of": [
+          "launch:start:epoch",
+          "launch:start:lane"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/prune": {
+        "any_of": [
+          "epoch:prune:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/quota/admit": {
+        "any_of": [
+          "quota:admit:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/runs": {
+        "any_of": [
+          "run:record:all",
+          "run:record:lane",
+          "run:record:started",
+          "run:record-decision:epoch"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/unarchive": {
+        "any_of": [
+          "card:unarchive:all"
+        ]
+      },
+      "POST /v1/epochs/{epoch}/yields/{card}/moves": {
+        "any_of": [
+          "yield:decide:epoch"
+        ]
+      },
+      "POST /v1/moves": {
+        "any_of": [
+          "card:move-submitted:all",
+          "card:move:all"
+        ]
+      },
+      "POST /v1/operators/{operator}": {
+        "any_of": [
+          "operator:change"
+        ]
+      },
+      "POST /v1/packet-faults": {
+        "any_of": [
+          "packet:fault"
+        ]
+      },
+      "POST /v1/quota/credentials/reload": {
+        "any_of": [
+          "quota:reload"
+        ]
+      },
+      "POST /v1/quota/set": {
+        "any_of": [
+          "quota:set"
+        ]
+      },
+      "POST /v1/restore": {
+        "any_of": [
+          "store:restore"
+        ]
+      },
+      "POST /v1/revisions/{kind}/{id}/accept": {
+        "any_of": [
+          "revision:accept"
+        ]
+      },
+      "POST /v1/sources": {
+        "any_of": [
+          "source:accept"
+        ]
+      },
+      "PUT /v1/connectors/{connector}": {
+        "any_of": [
+          "connector:create"
+        ],
+        "if_granting": {
+          "operator:change": "connector:delegate-control"
+        }
+      },
+      "PUT /v1/epochs/{epoch}": {
+        "any_of": [
+          "epoch:apply:all"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/cards/{card}": {
+        "any_of": [
+          "card:create:all"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/cards/{card}/forecast": {
+        "any_of": [
+          "forecast:seal:epoch"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/claims/{claim}/children/{card}": {
+        "any_of": [
+          "card:child:claim"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/clobbers": {
+        "any_of": [
+          "clobber:scan:epoch"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/loop": {
+        "any_of": [
+          "loop:report:epoch"
+        ]
+      },
+      "PUT /v1/epochs/{epoch}/unregistered": {
+        "any_of": [
+          "loop:report:epoch"
+        ]
+      },
+      "PUT /v1/ideas/{idea}": {
+        "any_of": [
+          "idea:write"
+        ]
+      },
+      "PUT /v1/operators/{operator}/report": {
+        "any_of": [
+          "operator:report"
+        ]
+      },
+      "PUT /v1/quota/accounts": {
+        "any_of": [
+          "quota:register"
+        ]
+      },
+      "PUT /v1/revisions/{kind}/{id}": {
+        "any_of": [
+          "revision:write",
+          "revision:write:claim"
+        ]
+      },
+      "PUT /v1/studies/{study}": {
+        "any_of": [
+          "study:write"
+        ]
+      }
     },
-    {
-      "description": "The owner's.",
-      "name": "Admin"
+    "scopes": {
+      "board:read:all": [],
+      "card:answer:all": [],
+      "card:archive-aged:epoch": [
+        "epoch"
+      ],
+      "card:archive:all": [],
+      "card:bug:all": [],
+      "card:cancel:all": [],
+      "card:child:claim": [
+        "epoch",
+        "lane"
+      ],
+      "card:combine:epoch": [
+        "epoch"
+      ],
+      "card:create:all": [],
+      "card:edit:all": [],
+      "card:force:all": [],
+      "card:model:all": [],
+      "card:move-submitted:all": [],
+      "card:move:all": [],
+      "card:note:all": [],
+      "card:note:epoch": [
+        "epoch"
+      ],
+      "card:read:all": [],
+      "card:register:epoch": [
+        "epoch"
+      ],
+      "card:repin:all": [],
+      "card:supersede:all": [],
+      "card:unarchive:all": [],
+      "catalog:read": [],
+      "check:judge:all": [],
+      "check:read:all": [],
+      "check:reset:all": [],
+      "check:start:all": [],
+      "clobber:correct:all": [],
+      "clobber:judge:epoch": [
+        "epoch"
+      ],
+      "clobber:read-open:epoch": [
+        "epoch"
+      ],
+      "clobber:read:all": [],
+      "clobber:scan:epoch": [
+        "epoch"
+      ],
+      "connector:create": [],
+      "connector:delegate-control": [],
+      "connector:read": [],
+      "connector:revoke": [],
+      "dataset:read:all": [],
+      "demand:read:epoch": [
+        "epoch"
+      ],
+      "epoch:apply:all": [],
+      "epoch:close:all": [],
+      "epoch:prune:all": [],
+      "epoch:read:all": [],
+      "event:read:all": [],
+      "forecast:read:all": [],
+      "forecast:seal:epoch": [
+        "epoch"
+      ],
+      "idea:write": [],
+      "landing:clear:all": [],
+      "landing:edit:claim": [
+        "epoch",
+        "lane"
+      ],
+      "lane:fault:epoch": [
+        "epoch"
+      ],
+      "lane:stall:epoch": [
+        "epoch"
+      ],
+      "launch:start:epoch": [
+        "epoch"
+      ],
+      "launch:start:lane": [
+        "epoch",
+        "lane"
+      ],
+      "limbo:read": [],
+      "loop:report:epoch": [
+        "epoch"
+      ],
+      "mcp:use": [],
+      "operator:change": [],
+      "operator:read": [],
+      "operator:report": [],
+      "packet:fault": [],
+      "packet:preview:all": [],
+      "packet:read:all": [],
+      "packet:read:claim": [
+        "epoch",
+        "lane"
+      ],
+      "packet:rebuild:all": [],
+      "packet:rebuild:claim": [
+        "epoch",
+        "lane"
+      ],
+      "progress:read:all": [],
+      "queue:read:all": [],
+      "quota:admit:epoch": [
+        "epoch"
+      ],
+      "quota:read": [],
+      "quota:register": [],
+      "quota:reload": [],
+      "quota:set": [],
+      "revision:accept": [],
+      "revision:read": [],
+      "revision:write": [],
+      "revision:write:claim": [
+        "epoch",
+        "lane"
+      ],
+      "run:read:all": [],
+      "run:record-decision:epoch": [
+        "epoch"
+      ],
+      "run:record:all": [],
+      "run:record:lane": [
+        "epoch",
+        "lane"
+      ],
+      "run:record:started": [
+        "epoch"
+      ],
+      "source:accept": [],
+      "store:copy": [],
+      "store:restore": [],
+      "study:write": [],
+      "table:read:all": [],
+      "taint:read": [],
+      "work:claim:lane": [
+        "epoch",
+        "lane"
+      ],
+      "work:note:claim": [
+        "epoch",
+        "lane"
+      ],
+      "work:report:claim": [
+        "epoch",
+        "lane"
+      ],
+      "work:return:claim": [
+        "epoch",
+        "lane"
+      ],
+      "work:return:started": [
+        "epoch"
+      ],
+      "yield:decide:epoch": [
+        "epoch"
+      ],
+      "yield:read:all": [],
+      "yield:read:epoch": [
+        "epoch"
+      ]
     },
-    {
-      "description": "An epoch-bound clobber judge.",
-      "name": "Label"
+    "templates": {
+      "adjudicator": [
+        "card:note:epoch",
+        "quota:admit:epoch",
+        "run:record-decision:epoch",
+        "yield:decide:epoch",
+        "yield:read:epoch"
+      ],
+      "builder": [
+        "card:child:claim",
+        "card:note:epoch",
+        "landing:edit:claim",
+        "launch:start:lane",
+        "packet:read:claim",
+        "packet:rebuild:claim",
+        "quota:admit:epoch",
+        "revision:write:claim",
+        "run:record:lane",
+        "work:claim:lane",
+        "work:note:claim",
+        "work:report:claim",
+        "work:return:claim"
+      ],
+      "chat": [
+        "board:read:all",
+        "card:read:all",
+        "epoch:read:all",
+        "event:read:all",
+        "mcp:use",
+        "operator:read",
+        "packet:read:all",
+        "progress:read:all",
+        "queue:read:all",
+        "quota:read",
+        "yield:read:all"
+      ],
+      "chat_control": [
+        "board:read:all",
+        "card:read:all",
+        "epoch:read:all",
+        "event:read:all",
+        "mcp:use",
+        "operator:change",
+        "operator:read",
+        "packet:read:all",
+        "progress:read:all",
+        "queue:read:all",
+        "quota:read",
+        "yield:read:all"
+      ],
+      "combinator": [
+        "card:combine:epoch"
+      ],
+      "editor": [
+        "card:archive:all",
+        "card:bug:all",
+        "card:cancel:all",
+        "card:create:all",
+        "card:edit:all",
+        "card:move:all",
+        "card:note:all",
+        "card:repin:all",
+        "card:supersede:all",
+        "card:unarchive:all",
+        "check:judge:all",
+        "check:start:all",
+        "idea:write",
+        "landing:clear:all",
+        "revision:write",
+        "study:write"
+      ],
+      "judge": [
+        "clobber:judge:epoch",
+        "clobber:read-open:epoch"
+      ],
+      "loop": [
+        "card:archive-aged:epoch",
+        "card:note:epoch",
+        "card:register:epoch",
+        "clobber:scan:epoch",
+        "demand:read:epoch",
+        "forecast:seal:epoch",
+        "lane:fault:epoch",
+        "lane:stall:epoch",
+        "launch:start:epoch",
+        "loop:report:epoch",
+        "quota:admit:epoch",
+        "run:record:started",
+        "store:copy",
+        "work:return:started"
+      ],
+      "operator": [
+        "mcp:use",
+        "operator:change",
+        "operator:read"
+      ],
+      "owner": [
+        "card:answer:all",
+        "card:force:all",
+        "card:model:all",
+        "card:move-submitted:all",
+        "card:note:all",
+        "check:reset:all",
+        "clobber:correct:all",
+        "connector:create",
+        "connector:delegate-control",
+        "connector:read",
+        "connector:revoke",
+        "epoch:apply:all",
+        "epoch:close:all",
+        "epoch:prune:all",
+        "packet:fault",
+        "packet:preview:all",
+        "quota:read",
+        "quota:register",
+        "quota:reload",
+        "quota:set",
+        "revision:accept",
+        "revision:read",
+        "run:record:all",
+        "source:accept",
+        "store:restore"
+      ],
+      "reader": [
+        "board:read:all",
+        "card:read:all",
+        "catalog:read",
+        "check:read:all",
+        "clobber:read:all",
+        "dataset:read:all",
+        "epoch:read:all",
+        "event:read:all",
+        "forecast:read:all",
+        "limbo:read",
+        "mcp:use",
+        "operator:read",
+        "packet:preview:all",
+        "packet:read:all",
+        "packet:rebuild:all",
+        "progress:read:all",
+        "queue:read:all",
+        "quota:read",
+        "run:read:all",
+        "table:read:all",
+        "taint:read",
+        "yield:read:all"
+      ],
+      "supervisor": [
+        "operator:read",
+        "operator:report",
+        "quota:admit:epoch"
+      ]
     },
-    {
-      "description": "No token.",
-      "name": "Open"
-    },
-    {
-      "description": "Operator controls.",
-      "name": "Operate"
-    },
-    {
-      "description": "Ideas, studies, cards and recipe revisions.",
-      "name": "Plan"
-    },
-    {
-      "name": "Read"
-    },
-    {
-      "description": "The runner's calls.",
-      "name": "Run"
-    },
-    {
-      "description": "A worker's calls under its claim.",
-      "name": "Work"
+    "tools": {
+      "board": "board:read:all",
+      "card": "card:read:all",
+      "epochs": "epoch:read:all",
+      "events": "event:read:all",
+      "operator_fresh": "operator:change",
+      "operator_restart": "operator:change",
+      "operator_start": "operator:change",
+      "operator_stop": "operator:change",
+      "operators": "operator:read",
+      "packet": "packet:read:all",
+      "progress": "progress:read:all",
+      "queue": "queue:read:all",
+      "quota": "quota:read",
+      "yields": "yield:read:all"
     }
-  ]
+  }
 }

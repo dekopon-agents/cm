@@ -60,7 +60,6 @@ impl Table {
 pub(super) struct Task {
     pub(super) file: types::Pin,
     pub(super) generation: u64,
-    pub(super) key: PathBuf,
     lanes: PathBuf,
     origins: Origins,
 }
@@ -210,7 +209,6 @@ impl Pass<'_> {
             let task = Task {
                 file: work.file,
                 generation: view.detail.generation,
-                key: absolute(self.key)?,
                 lanes: absolute(&config.lanes)?,
                 origins: config.origins.clone(),
             };
