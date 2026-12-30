@@ -338,6 +338,10 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(crate) fn drain(&mut self, mut observe: impl FnMut(&[u8])) -> io::Result<()> {
         let mut bytes = [0; 8192];
         // Give the supervisor a turn even if output never stops.

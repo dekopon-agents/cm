@@ -18,7 +18,7 @@ test -t 0 && test -t 1 && test -t 2 || exit 32
 test -f instructions
 test "$1 $2" = "--remote-control desk"
 printf '%s\n' "$(printf '%s\t' "$$" "$CLAUDE_CONFIG_DIR" "$@")" >> launches
-printf 'private-chat https://claude.ai/code/session_Old\n'
+if ! test -f bridge; then printf 'private-chat https://claude.ai/code/session_Old\n'; fi
 project=$(pwd -P | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')
 dir="$CLAUDE_CONFIG_DIR/projects/$project"
 while test "$1" != --session-id && test "$1" != --resume; do shift; done
@@ -44,7 +44,12 @@ else
         echo 'private-message' > "$dir/$2.jsonl"
     fi
     while test -f delay; do sleep .05; done
-    printf 'Activity: working · Context: 23%% · \033]8;;https://claude.ai/code/session_%s\033\\/rc\033]8;;\033\\\n' "$$"
+    if test -f bridge; then
+        mkdir -p "$CLAUDE_CONFIG_DIR/sessions"
+        printf '{"sessionId":"%s","bridgeSessionId":"session_%s","updatedAt":1,"detail":"private-session"}' "$2" "$$" > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+    else
+        printf 'Activity: working · Context: 23%% · \033]8;;https://claude.ai/code/session_%s\033\\/rc\033]8;;\033\\\n' "$$"
+    fi
 fi
 while true; do
     if test -f reply; then
@@ -693,6 +698,57 @@ fn outage_keeps_the_child_and_stop_supersedes_a_pending_retry() {
     thread::sleep(Duration::from_secs(2));
     assert_eq!(launches(&rig).len(), 1);
     runner.stop();
+}
+
+#[test]
+fn operator_links_only_the_live_process_session() {
+    let (rig, api) = setup();
+    fs::write(rig.path("bridge"), "").unwrap();
+    let runner = service(&rig, &api, true);
+    seen(&api, |_| true);
+    let start = control(&rig, &api, &["start", "desk"]);
+    let first = &launches(&rig)[0];
+    let id = arg(first, "--session-id");
+    let link = format!("https://claude.ai/code/session_{}", first[0]);
+    assert!(start.contains(&link), "{start}");
+    assert_eq!(linked(&api, 0)["link"], link);
+    assert!(control(&rig, &api, &["list"]).contains(&link));
+
+    // The old process leaves a matching sessionId in the same profile.
+    fs::write(rig.path("delay"), "").unwrap();
+    kill(&first[0]);
+    assert!(seen(&api, |r| event(r, "retry_scheduled"))["link"].is_null());
+    seen(&api, |r| r["state"] == "running" && r["restarts"] == 1);
+    let before = requests(&api, REPORT).len();
+    for req in &calls(&api, REPORT, before + 2)[before..] {
+        assert!(req.json()["link"].is_null());
+    }
+    let retry = &launches(&rig)[1];
+    assert_eq!(arg(retry, "--resume"), id);
+    fs::remove_file(rig.path("delay")).unwrap();
+    assert_eq!(
+        linked(&api, 1)["link"],
+        format!("https://claude.ai/code/session_{}", retry[0])
+    );
+
+    control(&rig, &api, &["stop", "desk"]);
+    assert!(seen(&api, |r| r["state"] == "stopped")["link"].is_null());
+    control(&rig, &api, &["restart", "desk", "--profile", "gold"]);
+    let switched = linked(&api, 2);
+    let next = &launches(&rig)[2];
+    assert_ne!(arg(next, "--session-id"), id);
+    assert_eq!(
+        switched["link"],
+        format!("https://claude.ai/code/session_{}", next[0])
+    );
+    let out = runner.stop();
+    for req in requests(&api, REPORT) {
+        let body = String::from_utf8(req.body).unwrap();
+        assert!(!body.contains("private-") && !body.contains(id));
+    }
+    for output in [text(&out).0, text(&out).1] {
+        assert!(!output.contains("private-") && !output.contains(id));
+    }
 }
 
 #[test]

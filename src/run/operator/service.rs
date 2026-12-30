@@ -1,5 +1,6 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
-use super::{Event, Login, Profile, Report, Settings, State, terminal::Screen};
+use super::{
+    Event, Login, Profile, Report, Settings, State,
+    terminal::{Screen, bridge_link},
+};
 use crate::api::{
     self,
     types::{
@@ -114,12 +118,66 @@ enum Phase {
     Live {
         terminal: Terminal,
         screen: Screen,
+        session: SessionFile,
     },
     Stopping {
         terminal: Terminal,
         deadline: Instant,
     },
     Blocked,
+}
+
+struct SessionFile {
+    path: PathBuf,
+    last: Option<Session>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    session_id: String,
+    bridge_session_id: String,
+    #[serde(default)]
+    updated_at: serde_json::Value,
+}
+
+impl SessionFile {
+    fn read(&self) -> io::Result<Session> {
+        const LIMIT: u64 = 64 * 1024;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn observe(&mut self, id: &str, screen: &mut Screen, report: &mut Report) {
+        if report.link.is_some() || report.login != Some(Login::Ready) || screen.missing_session {
+            return;
+        }
+        // Claude may be rewriting this private file. Retry silently on the next turn.
+        if let Ok(session) = self.read()
+            && session.session_id == id
+            && self.last.as_ref() != Some(&session)
+            && let Some(link) = bridge_link(&session.bridge_session_id)
+        {
+            // A prompt without a newline may still be waiting for the idle check.
+            screen.idle(report);
+            if !screen.missing_session && report.login == Some(Login::Ready) {
+                // Remember the file at disconnect even if we never had a link.
+                self.last = Some(session);
+                if !screen.disconnected {
+                    screen.link(report, link);
+                }
+            }
+        }
+        screen.disconnected = false;
+    }
 }
 
 #[derive(Clone, Default)]
@@ -613,6 +671,13 @@ impl Service {
         }
         self.launched = Some(Instant::now());
         self.phase = Phase::Live {
+            session: SessionFile {
+                path: profile
+                    .config_dir
+                    .join("sessions")
+                    .join(format!("{}.json", terminal.pid())),
+                last: None,
+            },
             terminal,
             screen: Screen::default(),
         };
@@ -851,7 +916,11 @@ impl Service {
                     self.event(Event::Stopped, None);
                 }
             }
-            Phase::Live { terminal, screen } => {
+            Phase::Live {
+                terminal,
+                screen,
+                session,
+            } => {
                 let before = (self.report.link.clone(), self.report.login);
                 let mut quiet = true;
                 terminal
@@ -863,6 +932,11 @@ impl Service {
                 let exit = terminal.finish(false).map_err(terminal_error)?;
                 if quiet || exit.is_some() {
                     screen.idle(&mut self.report);
+                }
+                if exit.is_none()
+                    && let Some(chat) = &self.saved.chat
+                {
+                    session.observe(&chat.id, screen, &mut self.report);
                 }
                 let missing = screen.missing_session;
                 if std::mem::take(&mut screen.check_login)
@@ -1131,6 +1205,94 @@ mod tests {
         screen.observe(b"Select\x1b[8Glogin\x1b[14Gmethod:\r", report);
         assert_eq!(report.login, Some(Login::SignInRequired));
         assert!(!serde_json::to_string(report).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn session_file_ignores_unusable_data_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = &mut desk(dir.path()).report;
+        report.login = Some(Login::Ready);
+        let mut screen = Screen::default();
+        let mut file = SessionFile {
+            path: dir.path().join("session.json"),
+            last: None,
+        };
+        file.observe("chat", &mut screen, report);
+        assert!(report.link.is_none());
+        for data in [
+            r#"{"sessionId":"other","bridgeSessionId":"session_A"}"#,
+            r#"{"sessionId":"chat"}"#,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_A""#,
+            r#"{"sessionId":"chat","bridgeSessionId":"A"}"#,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_"}"#,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_é"}"#,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_A?private"}"#,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_123456789012345678901234567890123"}"#,
+        ] {
+            fs::write(&file.path, data).unwrap();
+            file.observe("chat", &mut screen, report);
+            assert!(report.link.is_none(), "{data}");
+        }
+        fs::write(
+            &file.path,
+            r#"{"sessionId":"chat","bridgeSessionId":"session_123456789012345678901234567890ab"}"#,
+        )
+        .unwrap();
+        for (prompt, login) in [
+            ("Trust this folder?", Login::ApprovalRequired),
+            ("Please run /login", Login::SignInRequired),
+        ] {
+            report.login = Some(Login::Ready);
+            let mut pending = Screen::default();
+            pending.observe(prompt.as_bytes(), report);
+            file.observe("chat", &mut pending, report);
+            assert_eq!(report.login, Some(login));
+            assert!(report.link.is_none());
+        }
+        report.login = Some(Login::Ready);
+        file.observe("chat", &mut screen, report);
+        assert!(report.link.is_some());
+        screen.observe(b"Trust this folder?\nPlease run /login\n", report);
+        assert_eq!(report.login, Some(Login::Ready));
+        assert!(screen.check_login);
+    }
+
+    #[test]
+    fn disconnect_suppresses_the_same_bridge_until_its_id_or_update_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = &mut desk(dir.path()).report;
+        report.login = Some(Login::Ready);
+        let mut screen = Screen::default();
+        let mut file = SessionFile {
+            path: dir.path().join("session.json"),
+            last: None,
+        };
+        let disconnect = b"\rRemote Control disconnected\r";
+        // The first disconnect can precede the first link.
+        screen.observe(disconnect, report);
+        for (id, updated, linked) in [
+            ("A", 1, false),
+            ("A", 1, false),
+            ("B", 1, true),
+            ("B", 1, false),
+            ("B", 2, true),
+        ] {
+            let data = serde_json::json!({
+                "sessionId":"chat", "bridgeSessionId": format!("session_{id}"), "updatedAt":updated,
+                "private": linked
+            });
+            fs::write(&file.path, data.to_string()).unwrap();
+            file.observe("chat", &mut screen, report);
+            assert_eq!(
+                report.link,
+                linked.then(|| format!("https://claude.ai/code/session_{id}"))
+            );
+            if linked {
+                screen.observe(disconnect, report);
+                file.observe("chat", &mut screen, report);
+                assert!(report.link.is_none());
+            }
+        }
     }
 
     #[test]

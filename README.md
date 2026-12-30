@@ -839,7 +839,7 @@ or first approval prompt, the service prints the command to run locally for that
 Log shows up to 50 supervisor events. Claude's terminal and chat stay private.
 
 Restart and start after stop use Claude's saved session ID. Until Claude writes the first
-message, cm reuses the reserved ID with the instructions file. It checks the session
+message, cm reuses the reserved ID with the instructions file. It checks the transcript
 file's size without opening it. Once cm sees a saved chat it only asks Claude to resume
 that chat, even if the file disappears. Fresh and changes of profile use a new ID and
 the instructions file. Start, restart and fresh accept `--profile`. Keep the
@@ -861,6 +861,10 @@ Reusing `--session-id` reached the `Not logged in · run /login` footer. Using
 `--resume` reported `No conversation found with session ID`. Neither probe produced
 a link. cm looks for the linked `/rc` indicator
 described in the [Remote Control guide](https://code.claude.com/docs/en/remote-control).
+If the terminal gives no link, cm checks `sessions/<pid>.json` in the selected profile
+for the running Claude process. It uses `bridgeSessionId` only when `sessionId` matches
+the launched chat. After a disconnect, cm ignores the same bridge until its ID or
+`updatedAt` changes or the terminal shows a link again.
 A process, terminal activity, a plain URL and a resume ID cannot establish connectivity.
 After linking, cm confirms sign-out with `claude auth status` and only accepts activity
 and context fields on the linked status row. The terminal signals after login have
