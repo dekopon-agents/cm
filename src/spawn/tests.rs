@@ -11,11 +11,27 @@ const BRIEF: Duration = Duration::from_millis(200);
 /// handler starts no process: there, that alone can take longer.
 const HANDLED: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy)]
+enum DelayKill {
+    Once,
+    Always,
+}
+
 thread_local! {
     /// The grace of the runs a test starts on this thread. A test that checks that a run did not
     /// wait for the grace leaves the real one, so that waiting would show.
     pub(super) static GRACE_HERE: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+    static DELAY_KILL: std::cell::Cell<Option<DelayKill>> = const { std::cell::Cell::new(None) };
+}
+
+// Signal zero gives the caller a successful kill while a real group member still runs.
+pub(super) fn delay_kill() -> bool {
+    let delay = DELAY_KILL.get();
+    if matches!(delay, Some(DelayKill::Once)) {
+        DELAY_KILL.set(None);
+    }
+    delay.is_some()
 }
 
 fn brief_grace() {
@@ -154,6 +170,75 @@ fn timeout_kills_the_child_and_its_grandchild() {
     let leader = std::fs::read_to_string(tree.path().join("leader")).unwrap();
     assert!(!alive(leader.trim()));
     assert!(!alive(&tree.grandchild()));
+}
+
+#[test]
+fn timeout_waits_for_a_member_still_live_after_kill() {
+    brief_grace();
+    DELAY_KILL.set(Some(DelayKill::Once));
+    let tree = Tree::new();
+    let start = Instant::now();
+    let error = tree
+        .run(
+            "trap '' TERM; sleep 30 & echo $! > grandchild; echo before >&2; exit 7",
+            options(SHORT, None),
+        )
+        .unwrap_err();
+    check_elapsed(start, SHORT);
+    assert!(!alive(&tree.grandchild()));
+    assert!(
+        matches!(&error, Failure::TimedOut { stderr, cleanup, .. }
+        if stderr == b"before\n" && cleanup.is_empty()),
+        "{error:?}"
+    );
+    check_timeout(error, SHORT, Some(7));
+}
+
+#[test]
+fn failure_shares_one_deadline_for_group_cleanup_and_reaping() {
+    brief_grace();
+    DELAY_KILL.set(Some(DelayKill::Always));
+    let tree = Tree::new();
+    let mut child = tree.started("trap '' TERM; : > ready; exec sleep 30");
+    let start = Instant::now();
+    let error = failed(
+        &mut child,
+        "fixture shell",
+        Step::ReadingStdout,
+        io::Error::from_raw_os_error(libc::EIO),
+    );
+    let elapsed = start.elapsed();
+    DELAY_KILL.set(None);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(
+        (grace() + REAP..grace() + 2 * REAP).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let Failure::Broke {
+        step: Step::ReadingStdout,
+        cause,
+        cleanup,
+        ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(cause.raw_os_error(), Some(libc::EIO));
+    assert!(
+        matches!(cleanup.as_slice(),
+            [CleanupError::Sweeping(sweep), CleanupError::Reaping(reap)]
+                if sweep.kind() == io::ErrorKind::TimedOut && reap.kind() == io::ErrorKind::TimedOut
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("live processes remained after group KILL"),
+        "{error}"
+    );
 }
 
 impl Spec {
