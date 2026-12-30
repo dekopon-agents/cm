@@ -52,6 +52,7 @@ const PASS_LOCK: &str = "adjudicate.lock";
 /// How long a session may run before its harness is stopped: an hour. Its tokens end when
 /// the harness's grace after that does.
 const SESSION: u64 = 60 * 60;
+const SESSION_WITH_GRACE: u64 = SESSION + harness::LEFT;
 
 const HOUR: u64 = 60 * 60;
 
@@ -555,7 +556,7 @@ fn start(
     fs::create_dir_all(&duty.logs).map_err(|e| Error::io(&duty.logs, e))?;
     let mut command = worker_command(epoch, cm)?;
     let key = tokens::read_key(key)?;
-    let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
+    let good_for = i64::try_from(SESSION_WITH_GRACE).unwrap_or(i64::MAX);
     let grants = tempfile::Builder::new()
         .prefix(&format!("{launch}.tokens"))
         .rand_bytes(0)
@@ -851,7 +852,7 @@ impl AdjudicateWorker {
         pins: &[types::Pin],
         finish: Finish<'_>,
     ) -> Result<(), Error> {
-        let until = tokens::now() + SESSION + harness::LEFT;
+        let until = tokens::now() + SESSION_WITH_GRACE;
         let kit = &self.kit;
         let (stage, span, ends) = match &finish {
             Finish::Adjudicate { opened, .. } => (

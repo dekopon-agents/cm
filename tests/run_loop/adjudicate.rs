@@ -293,6 +293,68 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
     until(|| (!tokens.exists()).then_some(()));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn an_adjudicator_runs_for_an_hour_and_no_longer() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\necho $$ > pid\ntouch session-ready\nexec sleep 15",
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let clock = rig.path("home/clock");
+    let mut command = rig.cmd(&api);
+    command
+        .env("CM_TEST_LEASE_CUTOFF", &clock)
+        .env("CM_TEST_GRACE_MS", "100");
+    let runner = rig.run_with(command, "60");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    let folder = rig.path(&format!("adjudicate/sessions/{launch}"));
+    until(|| folder.join("session-ready").exists().then_some(()));
+    runner.stop();
+
+    let pid = read(&folder, "pid");
+    let running = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let log = rig.path(&format!("adjudicate/logs/{launch}.log"));
+    let tokens = rig.path(&format!("adjudicate/sessions/{launch}.tokens"));
+    let start = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let advance = |minutes: u64| {
+        let at = start + minutes * 60;
+        // Publish the time in one step. An empty file forces a cutoff.
+        let next = clock.with_extension("next");
+        fs::write(&next, at.to_string()).unwrap();
+        fs::rename(next, &clock).unwrap();
+        at
+    };
+
+    let at = advance(55);
+    until(|| {
+        let out = fs::read_to_string(&log).unwrap();
+        assert!(tokens.exists(), "stopped by 55 minutes: {out}");
+        out.contains(&format!("checked lease at {at}"))
+            .then_some(())
+    });
+    assert!(running(), "judge gone at 55 minutes");
+
+    advance(61);
+    until(|| (!tokens.exists()).then_some(()));
+    let out = fs::read_to_string(log).unwrap();
+    assert!(!running(), "{out}");
+    assert!(
+        out.contains("cm adjudicate: the session was stopped after 60 minutes"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_drain_waits_for_a_session_and_starts_none() {
     let rig = Rig::new();
