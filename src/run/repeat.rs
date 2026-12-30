@@ -140,6 +140,12 @@ pub(super) async fn run(
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
     let mut traces = Traces::open(&dir, settings)?;
+    #[cfg(target_os = "linux")]
+    let _host = if matches!(scope, Scope::Standing) {
+        telemetry::host::start(epoch, &dir)
+    } else {
+        None
+    };
     let mut history = History::open(epoch)?;
     let mut events = None;
     let status = super::Status::path(settings);

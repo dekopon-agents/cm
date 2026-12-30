@@ -198,7 +198,7 @@ fn with_collector(command: &mut Command, otlp: &StandIn) -> String {
 
 fn launch_spans(all: &[Value]) -> Vec<&Value> {
     all.iter()
-        .filter(|s| s["name"] != "cm.api" && s["name"] != "cm.pass")
+        .filter(|s| !matches!(s["name"].as_str(), Some("cm.api" | "cm.pass" | "cm.host")))
         .collect()
 }
 
@@ -783,7 +783,7 @@ echo '{"ask":"finished"}' > .cm/result.json
         }
         assert!(matches!(
             first.name.as_str(),
-            "cm.start" | "cm.claim" | "cm.api" | "cm.pass"
+            "cm.start" | "cm.claim" | "cm.api" | "cm.pass" | "cm.host"
         ));
     };
     assert!(received.metadata().get("x-worker").is_none());
@@ -1706,6 +1706,125 @@ fn a_motorcade_traces_its_calls_without_a_standing_pass() {
     for request in api.requests() {
         api_span(&request, &all);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn byte_count(span: &Value, key: &str) -> u64 {
+    attribute(span, key)["intValue"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing {key} on {span}"))
+        .parse()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_spans_arrive_while_the_first_pass_waits_for_demand() {
+    let rig = Rig::new();
+    let api = rig.basic(Vec::new()).serve();
+    let release = api.hold(1, |r| r.path == DEMAND);
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    command
+        .env("CM_TEST_HOST_MS", "100")
+        .env("OTEL_BSP_SCHEDULE_DELAY", "25");
+    let runner = rig.run_with(command, "60");
+    calls(&api, DEMAND, 1);
+    let hosts = until(|| {
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        assert!(all.iter().all(|s| s["name"] != "cm.pass"));
+        let hosts: Vec<_> = all.into_iter().filter(|s| s["name"] == "cm.host").collect();
+        (hosts.len() >= 3).then_some(hosts)
+    });
+    release.send(()).unwrap();
+    runner.stop();
+    let first = &hosts[0];
+    assert_eq!(attribute(first, "cm.epoch")["stringValue"], "demo");
+    assert!(attribute(first, "cm.load1")["doubleValue"].is_number());
+    for key in [
+        "cm.memory.available_bytes",
+        "cm.disk.free_bytes",
+        "cm.disk.total_bytes",
+    ] {
+        assert!(byte_count(first, key) > 0);
+    }
+    for resource in ["io", "cpu", "memory"] {
+        if let Ok(text) = fs::read_to_string(format!("/proc/pressure/{resource}")) {
+            for kind in ["some", "full"] {
+                let key = format!("cm.pressure.{resource}.{kind}.avg60");
+                assert_eq!(
+                    attribute(first, &key)["doubleValue"].is_number(),
+                    text.lines().any(|line| line.starts_with(kind)),
+                    "{key}"
+                );
+            }
+        }
+    }
+    let device = rig.path("state/cm/demo").metadata().unwrap().dev();
+    let id = [
+        libc::major(device).to_string(),
+        libc::minor(device).to_string(),
+    ];
+    let listed = fs::read_to_string("/proc/diskstats").is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.split_whitespace().take(2).eq(&id))
+    });
+    for (field, kind) in [
+        ("read_bytes", "intValue"),
+        ("write_bytes", "intValue"),
+        ("wait_ms", "doubleValue"),
+        ("queue", "doubleValue"),
+    ] {
+        let key = format!("cm.disk.{field}");
+        assert!(attribute(first, &key).is_null());
+        assert_eq!(!attribute(&hosts[1], &key)[kind].is_null(), listed, "{key}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_counts_a_childs_synced_writes_only_on_its_own_attempt() {
+    // Rig uses the binary's build directory when the temporary folder is on another device.
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+cat > /dev/null
+if [ ! -f .cm/data ]; then
+    dd if=/dev/zero of=.cm/data bs=1000000 count=100 conv=fsync
+    echo '{"type":"turn.failed","error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}'
+else
+    echo '{"ask":"finished"}' > .cm/result.json
+fi
+"#,
+    );
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let workers = until(|| {
+        let workers: Vec<_> = spans(&otlp, TRACE_PATH, PACKET)
+            .into_iter()
+            .filter(|s| s["name"] == "cm.worker")
+            .collect();
+        (workers.len() == 2).then_some(workers)
+    });
+    let writes = |outcome: &str| {
+        let worker = workers
+            .iter()
+            .find(|s| attribute(s, "cm.outcome")["stringValue"] == outcome)
+            .unwrap();
+        byte_count(worker, "cm.disk.read_bytes");
+        byte_count(worker, "cm.disk.write_bytes")
+    };
+    assert!(writes("provider_refused") >= 100_000_000);
+    assert!(writes("ask") < 100_000_000);
 }
 
 #[test]
