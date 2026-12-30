@@ -153,7 +153,7 @@ fn no_queue() -> String {
 pub(super) fn hand_merge<'a>(
     events: &'a [types::Logged],
     bug: &str,
-) -> Option<(&'a str, Forge<'static>)> {
+) -> Option<(&'a str, Forge<'static>, &'a str)> {
     let (gate, reason) = events
         .iter()
         .rev()
@@ -178,6 +178,7 @@ pub(super) fn hand_merge<'a>(
     {
         return None;
     }
+    let (_, cause) = why.split_once(BY_HAND)?;
     Some((
         gate,
         Forge {
@@ -185,6 +186,7 @@ pub(super) fn hand_merge<'a>(
             repo: repo.to_owned(),
             number: number.parse().ok()?,
         },
+        cause,
     ))
 }
 

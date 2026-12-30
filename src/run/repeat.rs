@@ -1078,7 +1078,7 @@ impl<'p> Pass<'p> {
         (events, board): (&types::Events, &[types::CardLine]),
         budget: &mut Budget,
     ) -> Triage {
-        let Some((gate, forge)) = super::ship::hand_merge(&events.entries, bug) else {
+        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
             return Triage::Agent;
         };
         // The board is newer than demand. A worker can already have taken
@@ -1136,7 +1136,11 @@ impl<'p> Pass<'p> {
                     return Ok(());
                 }
                 confirm_start(epoch, lane, &launch, |at| budget.reserve(at), run, &start).await?;
-                crate::work::resume_merge(ctx, lane, bug, merge, launch).await?;
+                let reason = format!(
+                    "Ship asked for a hand merge because {cause}. The maintainer merged {}#{} as {merge}. Ship can now check its tree.",
+                    forge.repo, forge.number
+                );
+                crate::work::resume_merge(ctx, lane, bug, merge, reason, launch).await?;
             }
             Ok::<_, Error>(())
         };

@@ -2534,6 +2534,7 @@ pub(crate) async fn resume_merge(
     lane: &str,
     bug: &str,
     merge: Oid,
+    reason: String,
     launch: Id,
 ) -> Result<(), Error> {
     let mut request = ClaimRequest {
@@ -2556,9 +2557,6 @@ pub(crate) async fn resume_merge(
     let held = request.held(&claimed);
     // A named claim can return a descendant. Never resume one on this evidence.
     let report = if same(bug, &claimed.card) && claimed.card_kind == CardKind::Bug {
-        let reason = format!(
-            "The maintainer merged the pull request as {merge}. Ship can now check its tree."
-        );
         let resume = Decision {
             word: types::RemedyWord::Resume,
             reason: Reason::given(Flag::Reason, Some(reason))?,
