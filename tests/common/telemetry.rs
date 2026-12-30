@@ -74,20 +74,39 @@ pub fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
     value
 }
 
-/// The request carries exactly this exported span, and its tracestate if it has one.
-pub fn sent_in(request: &Request, span: &Value) {
-    let id = |key: &str| span[key].as_str().unwrap();
+/// The exported API attempt named by the request, including its trace state.
+pub fn api_span<'a>(request: &Request, all: &'a [Value]) -> &'a Value {
+    let parent = request.header("traceparent").expect(&request.path);
+    let span = all
+        .iter()
+        .find(|span| {
+            span["name"] == "cm.api"
+                && parent
+                    == format!(
+                        "00-{}-{}-01",
+                        span["traceId"].as_str().unwrap(),
+                        span["spanId"].as_str().unwrap()
+                    )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no cm.api for {} {} ({parent})",
+                request.method, request.path
+            )
+        });
     assert_eq!(
-        request.header("traceparent").map(str::to_owned),
-        Some(format!("00-{}-{}-01", id("traceId"), id("spanId"))),
-        "{} {}",
-        request.method,
-        request.path
+        attribute(span, "http.request.method")["stringValue"],
+        request.method
     );
     let state = span["traceState"]
         .as_str()
         .filter(|state| !state.is_empty());
     assert_eq!(request.header("tracestate"), state, "{}", request.path);
+    span
+}
+
+pub fn sent_in(request: &Request, all: &[Value], parent: &Value) {
+    child_of(api_span(request, all), parent);
 }
 
 pub fn untraced(request: &Request) {

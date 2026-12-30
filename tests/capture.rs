@@ -588,7 +588,7 @@ fn a_wrapped_command_has_a_span_of_its_own() {
     assert_eq!(attribute(span, "cm.lane")["stringValue"], "second-opinion");
     assert_eq!(attribute(span, "cm.outcome")["stringValue"], "succeeded");
     assert!(!attribute(span, "gen_ai.usage.input_tokens").is_null());
-    common::telemetry::sent_in(&posts[0], span);
+    common::telemetry::sent_in(&posts[0], &spans, span);
 }
 
 #[test]

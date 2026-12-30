@@ -55,6 +55,8 @@ struct Held {
 pub enum Reply<B> {
     Answer(u16, B),
     Redirect(u16, String),
+    /// Close after sending headers that promise a body.
+    Truncated,
     Disconnect,
     Stop,
 }
@@ -146,6 +148,7 @@ impl StandIn {
                     match answer(&request, n) {
                         Reply::Answer(status, body) => Reply::Answer(status, body.into()),
                         Reply::Redirect(status, to) => Reply::Redirect(status, to),
+                        Reply::Truncated => Reply::Truncated,
                         Reply::Disconnect => Reply::Disconnect,
                         Reply::Stop => Reply::Stop,
                     }
@@ -154,6 +157,12 @@ impl StandIn {
                     Reply::Answer(status, body) => (status, body, String::new()),
                     Reply::Redirect(status, to) => {
                         (status, Vec::new(), format!("location: {to}\r\n"))
+                    }
+                    Reply::Truncated => {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")
+                            .unwrap();
+                        continue;
                     }
                     Reply::Disconnect => continue,
                     Reply::Stop => return,
