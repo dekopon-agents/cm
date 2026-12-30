@@ -27,6 +27,7 @@ A `cm` release reuses a passing run on `main` when it can. Otherwise it runs all
 
 While the repository variable `CI_BOX` is `on`, a pull request from a branch of this repository runs
 all of it in the first job, on our own runner: `.github/scripts/own-runner.sh`. The other three skip.
+A test that fails there runs once more alone, and a warning on the run names it.
 A check added to `ci.yml` goes into that script too.
 
 `.github/workflows/mac.yml` (job "macOS tests") runs the tests of the code only a Mac runs, on pull

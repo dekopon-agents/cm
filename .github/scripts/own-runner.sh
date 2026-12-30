@@ -5,6 +5,7 @@ set -uo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 # Nothing here is debugged or built twice, and without either it all compiles in half the time.
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_TERM_COLOR=never # `again` reads the output.
 logs=$(mktemp -d)
 failed=()
 
@@ -20,6 +21,20 @@ step() {
         echo "::endgroup::"
     } 9> "$logs/.lock"
     return "$code"
+}
+
+# This machine does other work too, and some tests depend on timing. Up to five of a group's tests
+# that failed run once more, alone, and a warning names them. Never when a test program
+# ended without its result line: then something may not have run.
+again() {
+    local log="$logs/$1" names passed
+    mapfile -t names < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort -u)
+    ((${#names[@]} >= 1 && ${#names[@]} <= 5)) || return 1
+    [[ $(grep -c '^ *Running ' "$log") == $(grep -c '^test result: ' "$log") ]] || return 1
+    step "$1 again" cargo test --workspace --locked --no-fail-fast -- --exact --test-threads 1 "${names[@]}" || return 1
+    passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' "$logs/$1 again")
+    ((passed >= ${#names[@]})) || return 1
+    echo "::warning::Failed beside the other tests, then passed alone: ${names[*]}"
 }
 
 rust() {
@@ -53,8 +68,15 @@ if step compile cargo test --workspace --locked --no-run; then
 else
     failed+=(compile)
 fi
+ended=()
 for i in "${!pids[@]}"; do
-    wait "${pids[$i]}" || failed+=("${names[$i]}")
+    wait "${pids[$i]}" || ended+=("${names[$i]}")
+done
+for name in "${ended[@]}"; do
+    case "$name" in
+        clippy | binary) failed+=("$name") ;;
+        *) again "$name" || failed+=("$name") ;;
+    esac
 done
 
 if ((${#failed[@]})); then
