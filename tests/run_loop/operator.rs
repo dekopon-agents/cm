@@ -10,6 +10,10 @@ auth)
         echo '{"loggedIn":false,"detail":"private-login"}'
         exit 1
     fi
+    if test -f "$CLAUDE_CONFIG_DIR/auth.json"; then
+        cat "$CLAUDE_CONFIG_DIR/auth.json"
+        exit
+    fi
     echo '{"loggedIn":true,"authMethod":"claude.ai","detail":"private-login"}'
     exit ;;
 --version) echo '2.1.358 (Claude Code)'; exit ;;
@@ -600,6 +604,55 @@ fn retries_the_same_chat_five_times_then_fails_until_requested() {
     control(&rig, &api, &["restart", "desk"]);
     linked(&api, 6);
     assert_eq!(arg(&launches(&rig)[6], "--resume"), id);
+    runner.stop();
+}
+
+#[test]
+fn operator_starts_only_with_a_first_party_subscription() {
+    for (method, provider, allowed) in [
+        ("claude.ai", "firstParty", true),
+        ("api_key", "firstParty", false),
+        ("claude.ai", "bedrock", false),
+    ] {
+        let (rig, api) = setup();
+        let auth = json!({"loggedIn": true, "authMethod": method, "apiProvider": provider});
+        fs::write(rig.path("blue/auth.json"), auth.to_string()).unwrap();
+        let runner = service(&rig, &api, true);
+        seen(&api, |r| r["state"] == "stopped");
+        control(&rig, &api, &["start", "desk"]);
+        let report = seen(&api, |r| r["link"].is_string() || r["state"] == "failing");
+        let log = text(&runner.stop()).1;
+        assert_eq!(rig.path("launches").exists(), allowed, "{auth}: {log}");
+        if allowed {
+            assert_eq!(report["state"], "running", "{auth}");
+            assert_eq!(report["login"], "ready", "{auth}");
+        } else {
+            assert!(log.contains("use a subscription login"), "{auth}: {log}");
+        }
+    }
+}
+
+#[test]
+fn operator_starts_automatically_when_weekly_usage_drops_below_the_limit() {
+    let (rig, api) = setup();
+    reserve(&api, "weekly", 80.);
+    fs::write(rig.path("blue/high"), "").unwrap();
+    let mut command = rig.cmd(&api);
+    command
+        .env("CM_OPERATOR_POLL_MS", "200")
+        .env("CM_OPERATOR_FAST_RETRY", "1");
+    let runner = start_service(command);
+    seen(&api, |r| r["state"] == "stopped");
+    control(&rig, &api, &["start", "desk"]);
+    let held = seen(&api, |r| event(r, "weekly_limit"));
+    assert_eq!(held["weekly"]["used_percent"], 80.);
+    assert!(!rig.path("launches").exists());
+
+    fs::remove_file(rig.path("blue/high")).unwrap();
+    let running = linked(&api, 0);
+    assert_eq!(running["profile"], "blue");
+    assert_eq!(running["weekly"]["used_percent"], 0.);
+    assert_eq!(launches(&rig).len(), 1);
     runner.stop();
 }
 

@@ -876,7 +876,7 @@ impl Service {
         };
         // Keep polling for a new instruction, but give a held account the
         // same minute between gauge probes as the loop's default pass.
-        self.saved.retry = Retry::After(now() + 60);
+        self.saved.retry = Retry::After(now() + hold_retry_seconds());
         if !rechecking || self.report.last_restart_reason != Some(hold) {
             self.state(State::Failing);
             self.report.last_restart_reason = Some(hold);
@@ -1081,6 +1081,14 @@ fn terminal_error(e: io::Error) -> Error {
         command: "operator supervision".into(),
         why: e.to_string(),
     }
+}
+
+fn hold_retry_seconds() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CM_OPERATOR_FAST_RETRY").is_some() {
+        return 2;
+    }
+    60
 }
 
 fn poll_interval() -> Duration {
