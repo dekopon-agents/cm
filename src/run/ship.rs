@@ -613,7 +613,7 @@ impl<'a> Queue<'a> {
             return Whose::Noted;
         }
         match self.arming() {
-            Some((_, false)) if entry.enqueuer.login == viewer => Whose::Unnoted,
+            Some((_, false)) if entry.enqueuer.is_viewer(viewer) => Whose::Unnoted,
             _ => Whose::Other,
         }
     }

@@ -36,7 +36,7 @@ repository(owner: $owner, name: $name) { pullRequest(number: $number) { id title
 baseRefName baseRef { branchProtectionRule { requiredStatusCheckContexts } \
 refUpdateRule { requiredStatusCheckContexts } } \
 headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
-headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
+headCommit { oid } enqueuer { __typename login } } timelineItems(last: 1, itemTypes: \
 [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
 actor { login } beforeCommit { statusCheckRollup { contexts(first: 100, after: $cursor) { \
 pageInfo { hasNextPage endCursor } nodes { __typename \
@@ -72,6 +72,16 @@ pub enum Mergeable {
 #[derive(Deserialize, Serialize)]
 pub struct Login {
     pub login: String,
+    #[serde(rename = "__typename")]
+    kind: Option<String>,
+}
+
+impl Login {
+    pub(super) fn is_viewer(&self, viewer: &str) -> bool {
+        self.login == viewer
+            || (self.kind.as_deref() == Some("Bot")
+                && viewer.strip_suffix("[bot]") == Some(self.login.as_str()))
+    }
 }
 
 #[derive(Deserialize, Serialize)]

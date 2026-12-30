@@ -427,6 +427,25 @@ fn merge_on_readback_failed_dequeue_and_uncertain_reads_keep_the_mark() {
 }
 
 #[test]
+fn cancel_and_replace_dequeue_the_apps_entry_after_a_lost_reply() {
+    for args in [CANCEL, REPLACE] {
+        let w = world();
+        let mut scene = Scene::queued();
+        scene.notes = vec![arming(HEAD, "none")];
+        let calls = [
+            (READ, vec![ok(queued_by_app(HEAD)), ok(pr(HEAD))]),
+            (DEQUEUE, vec![ok(json!({}))]),
+        ];
+        let (out, _) = scene.run(&w, args, &calls);
+        assert!(out.status.success(), "{args:?} {:?}", text(&out));
+        assert_eq!(
+            w.log("log"),
+            ["refused", READ, DEQUEUE, READ, "clear", "accepted"]
+        );
+    }
+}
+
+#[test]
 fn cancel_dequeues_the_new_entry_on_a_resubmitted_pull() {
     let w = world();
     let mut scene = Scene::resubmitted_after_drop(&w.r);
