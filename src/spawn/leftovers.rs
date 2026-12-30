@@ -409,31 +409,19 @@ impl Family {
             }
         }
         owner.shared = live;
-        let tmp = dir.join(TEMP);
         if owner.shared.is_empty() {
             // Keep the marker until all the worker's files have gone.
-            if let Err(error) = fs::remove_dir_all(&tmp)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(error);
-            }
+            clean_temp(dir, |tmp| match fs::remove_dir_all(tmp) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            })?;
             return fs::remove_dir_all(dir);
         }
         // Later passes leave anything the daemon has created since cleanup alone.
         if matches!(owner.contents, Contents::Emptied) {
             return Ok(());
         }
-        if !tmp.symlink_metadata()?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        for entry in fs::read_dir(tmp)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        clean_temp(dir, empty)?;
         owner.contents = Contents::Emptied;
         owner.save(dir)
     }
@@ -471,6 +459,80 @@ impl Family {
             trouble,
         }
     }
+}
+
+fn empty(tmp: &Path) -> io::Result<()> {
+    if !tmp.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    for entry in fs::read_dir(tmp)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// An interrupted test may leave nonempty read-only directories. Repair the remaining
+/// tree once, keeping the marker and its parent outside both the repair and the retry.
+fn clean_temp(dir: &Path, clean: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let tmp = dir.join(TEMP);
+    match clean(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            allow_removal(dir)?;
+            clean(&tmp)
+        }
+        result => result,
+    }
+}
+
+fn allow_removal(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, open, openat, statat};
+
+    // Open each child relative to its parent. Check ownership and change permissions
+    // on the same descriptor, even if a daemon replaces an entry with a link.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let uid = rustix::process::geteuid().as_raw();
+    let visit = |fd| -> io::Result<Option<Dir>> {
+        let stat = fstat(&fd)?;
+        if stat.st_uid != uid {
+            return Ok(None);
+        }
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        if !mode.contains(Mode::RWXU) {
+            fchmod(&fd, mode | Mode::RWXU)?;
+        }
+        Ok(Some(Dir::new(fd)?))
+    };
+    let parent = open(dir, flags, Mode::empty())?;
+    let mut stack = Vec::new();
+    stack.extend(visit(openat(parent, TEMP, flags, Mode::empty())?)?);
+    while let Some(dir) = stack.last_mut() {
+        let Some(entry) = dir.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => {
+                let stat = statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                FileType::from_raw_mode(stat.st_mode)
+            }
+            kind => kind,
+        };
+        if kind == FileType::Directory {
+            let child = openat(dir.fd()?, name, flags, Mode::empty())?;
+            stack.extend(visit(child)?);
+        }
+    }
+    Ok(())
 }
 
 /// What was ended, by program name only: arguments can be private.
