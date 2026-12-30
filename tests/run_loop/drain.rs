@@ -231,7 +231,7 @@ fn a_motorcade_drains_names_the_card_it_left_and_frees_its_lock() {
 }
 
 /// A motorcade for A that never finishes: its lane has no room.
-fn motorcade(rig: &Rig) -> (StandIn, Runner) {
+pub(super) fn motorcade(rig: &Rig) -> (StandIn, Runner) {
     let state = rig.basic(vec![lane("build", &["A"], 0, 0)]);
     let api = named::serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),

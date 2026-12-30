@@ -693,13 +693,14 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
         json!({"reference":format!("cmrn:demo:card/older@{tip}"), "hash":sha256(older)});
     let mut service = rig.basic(vec![]);
     service.events = vec![json!({"seq":1,"at":1,"actor":"t","verb":"create","opened":["older"]})];
-    let closed = Cell::new(!fail_once);
+    let closed = rig.path("bug-closed");
+    let cancelled = rig.path("version-cancelled");
     let origin = repo;
     let events = RefCell::new(service.events.clone());
     StandIn::start(move |req, _| {
         let path = req.path.split('?').next().unwrap();
-        if path == BOARD && !closed.get() {
-            return named::live(json!([named::card("bug", "triage")]));
+        if path == BOARD && !closed.exists() {
+            return named::live(json!([named::card("bug-3", "triage")]));
         }
         if events_read(req) {
             return (
@@ -708,19 +709,37 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
             );
         }
         if path.ends_with("/older/line") {
-            let refused: Vec<_> = (2..=3)
-                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":"older","bug":"bug"}))
+            let (lane, state) = if cancelled.exists() {
+                ("second", "cancelled")
+            } else {
+                ("build", "planned")
+            };
+            let mut seqs = vec![2, 3];
+            if events.borrow().len() > 1 {
+                // The owner answered the question filed at 4, then two more refusals.
+                seqs.extend([6, 7]);
+            }
+            let refused: Vec<_> = seqs.into_iter()
+                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":"older","bug":format!("bug-{seq}")}))
                 .collect();
             return (200,json!({"line":"older","answers":[], "refusals_since":refused,
-                "cards":[{"card":"older","seq":1,"version":1,"lane":"build","state":"planned","refusals":refused}]}).to_string());
+                "cards":[{"card":"older","seq":1,"version":1,"lane":lane,"state":state,"refusals":refused}]}).to_string());
         }
         if path.ends_with("/cards/older") {
             return (200, view.to_string());
         }
+        if path.ends_with("/cards/older-stopped") {
+            let mut answered = view.clone();
+            answered["line"] = named::card("older-stopped", "disputes");
+            answered["line"]["state"] = json!("shipped");
+            answered["detail"]["standing"] = json!({"kind":"done","submission":{"adopts":[]}});
+            return (200, answered.to_string());
+        }
         if path.ends_with("/older-stopped/register") {
             quota::assert_scope(req, "run");
             assert_eq!(req.json(), json!({"lane":"disputes"}));
-            if !closed.replace(true) {
+            if fail_once && !closed.exists() {
+                fs::write(&closed, "").unwrap();
                 return (503, problem("github_timeout", "read timed out"));
             }
             let commit = sh(&origin, &["rev-parse", "main"]);
@@ -766,7 +785,7 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
     assert!(
         !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
     );
-    assert!(file.contains("bug card bug is open"));
+    assert!(file.contains("v1 older; preflight, bug-2; preflight, bug-3"));
     let next = pass(&rig, &api);
     assert_eq!(next.as_array().unwrap().len(), 1, "{next}");
     assert_eq!(next[0]["file"], "retry.md");
@@ -782,42 +801,104 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
 }
 
 fn question_created(id: &str, commit: &str, text: &str) -> Value {
-    json!({"seq":2,"at":2,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
+    json!({"seq":4,"at":4,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
         "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
 }
 
 #[test]
-fn the_next_pass_registers_a_childs_stop_question_from_another_folder() {
-    let rig = planning();
-    let work = rig.path("cards/work");
-    let older = card("older", "o/r", "");
-    commit(&work, &[("cards/demo/older.md", &older)], "First version");
-    let api = stopped_line(&rig, &older, false);
-    let file = work.join("cards/demo/next.md");
-    fs::write(&file, card("next", "o/r", "")).unwrap();
-    let out = rig
-        .cmd(&api)
-        .args([
-            "child",
-            "--lane",
-            "build",
-            "--claim",
-            "claim-1",
-            "--on",
-            "second",
+fn a_child_reuses_the_queued_question_until_the_next_pass() {
+    retry_question(&[
+        "child", "--lane", "build", "--claim", "claim-1", "--on", "second",
+    ]);
+}
+
+#[test]
+fn card_create_reuses_the_queued_question_until_the_next_pass() {
+    retry_question(&["card", "create", "--lane", "second"]);
+}
+
+fn retry_question(args: &[&str]) {
+    for named in [false, true] {
+        let rig = planning();
+        let work = rig.path("cards/work");
+        let repo = rig.path("cards/origin.git");
+        let older = card("older", "o/r", "");
+        let before = commit(
+            &work,
+            &[
+                ("cards/demo/older.md", &older),
+                ("cards/demo/next.md", &card("next", "o/r", "")),
+            ],
+            "First version",
+        );
+        let api = stopped_line(&rig, &older, false);
+        token(&rig.path("planner"), "demo", "read", None);
+        token(&rig.path("planner"), "demo", "plan", None);
+        let mut command = rig.cmd(&api);
+        command.env("CM_TOKEN_DIR", "planner").args(args).args([
             "--follows",
             "older",
             "--file",
-        ])
-        .arg(&file)
-        .output()
-        .unwrap();
-    assert!(
-        text(&out).1.contains("queued older-stopped"),
-        "{:?}",
-        text(&out)
-    );
-    assert!(requests(&api, "/register").is_empty());
-    assert_eq!(pass(&rig, &api), json!([]));
-    assert_eq!(requests(&api, "/older-stopped/register").len(), 1);
+            "cards/work/cards/demo/next.md",
+        ]);
+
+        let active = named.then(|| drain::motorcade(&rig));
+        let mut attempt = |id: &str| {
+            let out = command.output().unwrap();
+            let err = text(&out).1;
+            assert!(
+                !out.status.success() && err.contains("refused twice"),
+                "{err}"
+            );
+            assert!(err.contains(&format!("queued {id} on main")), "{err}");
+            assert!(err.contains(&format!("owner answers {id}.")), "{err}");
+            err
+        };
+        assert!(attempt("older-stopped").contains("v1 older build planned"));
+        let tip = sh(&repo, &["rev-parse", "main"]);
+        assert_eq!(
+            sh(&repo, &["diff", "--name-only", &before, "main"]),
+            format!("{CARDS}/older-stopped.md")
+        );
+        fs::write(rig.path("bug-closed"), "").unwrap();
+        assert!(attempt("older-stopped").contains("v1 older build planned"));
+        fs::write(rig.path("version-cancelled"), "").unwrap();
+        assert!(attempt("older-stopped").contains("v1 older second cancelled"));
+        assert_eq!(sh(&repo, &["rev-parse", "main"]), tip);
+        if let Some((motorcade, runner)) = active {
+            drain::more_passes(&motorcade, 1);
+            runner.stop();
+            assert!(requests(&motorcade, UNREGISTERED).is_empty());
+            assert!(requests(&motorcade, "/register").is_empty());
+        }
+        assert!(requests(&api, "/register").is_empty());
+        assert_eq!(pass(&rig, &api), json!([]));
+        assert_eq!(requests(&api, "/register").len(), 1);
+        assert_eq!(requests(&api, "/older-stopped/register").len(), 1);
+
+        attempt("older-stopped-2");
+        let second = format!("{CARDS}/older-stopped-2.md");
+        let question = sh(&repo, &["show", &format!("main:{second}")]) + "\n";
+        assert!(question.contains("bug-7"), "{question}");
+        assert!(
+            question.contains("refusals since older-stopped was filed: 2"),
+            "{question}"
+        );
+
+        // Occupy both paths with near matches, even down to the name.
+        sh(&work, &["pull", "-q", "--ff-only", "origin", "main"]);
+        let edited = question.replace("An answer from the owner.", "Something else.");
+        let other = question
+            .replace("older-stopped-2", "older-stopped-3")
+            .replace("lane = \"disputes\"", "lane = \"build\"");
+        commit(
+            &work,
+            &[
+                (&second, &edited),
+                (&format!("{CARDS}/older-stopped-3.md"), &other),
+            ],
+            "Other files",
+        );
+        attempt("older-stopped-4");
+    }
 }
