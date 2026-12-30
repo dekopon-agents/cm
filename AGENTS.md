@@ -69,19 +69,16 @@ edits the version in `Cargo.toml` by hand: a release puts it on the tag's own co
 comes from the floor CI uploads on `main`: `cm api floor` asks for a minor when the newest release
 could not read every answer the vendored document allows, and otherwise for a patch.
 
-A person cuts a release with the same workflow, **Dispatch release**, in two runs:
+A person cuts a release with the same workflow, **Dispatch release**, in one run:
 
 ```sh
-gh workflow run dispatch-release.yml -f sha=<full SHA on main> -f version=X.Y.Z
-gh run download <run id> -n release-preview   # its "commit" is what the tag would go on
-gh workflow run dispatch-release.yml -f sha=<the same SHA> -f version=X.Y.Z -f publish_commit=<commit>
+gh workflow run dispatch-release.yml -f sha=<full SHA on main> -f version=X.Y.Z -f publish_commit=now
 ```
 
-The first run, the preview, pushes nothing. But a loop with a row for this workflow takes up a
-preview of the newest release's version, its next patch or its next minor, and publishes it itself,
-however few cards have landed: while that loop runs, preview only what may be released. The preview
-refuses a version below `Cargo.toml`'s at that commit. The second makes the same commit again,
-refuses if it differs, and pushes the tag `cm-X.Y.Z`. `release.yml` then checks that the tag is on
+The workflow refuses a version below `Cargo.toml`'s at that commit and pushes the tag
+`cm-X.Y.Z`. For older loops, an empty `publish_commit` still previews the commit in
+`release-preview` and a full SHA requires the computed commit to match before pushing.
+An older loop may publish a preview it finds. `release.yml` checks that the tag is on
 `main` or on a commit that changes only `Cargo.toml` and `Cargo.lock` on top of one that is.
 
 `cm-ci release-ci` uses the tagged commit on `main`, or its parent when the tag's tree is exactly

@@ -73,34 +73,28 @@ pub(super) fn watched_once(rig: &Rig, what: &str) {
 #[test]
 fn a_failed_release_is_told_in_the_same_pass_until_a_later_one_succeeds() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, Some("failure"))]);
+    let (forge, source) = due(&rig);
+    forge.runs(&[publish_run(801, &source, Some("failure"))]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
     let failed = entry(
         "release",
         "failed",
         "0.123.0",
-        "the preview run 801 ended failure",
+        "the publish run 801 ended failure",
     );
     assert_eq!(told_stuck(&rig), std::slice::from_ref(&failed));
     let first = status(&rig)["releases"].clone();
     // A restarted loop keeps it as it was, its time too.
     passes(&rig, &api, 1);
     assert_eq!(status(&rig)["releases"], first);
-    watched_once(&rig, "the preview run 801 ended failure");
+    watched_once(&rig, "the publish run 801 ended failure");
 
     // The next version, from a newer source: still failed while it is in flight.
     let newer = sha(21);
     let publish = |conclusion| {
         [
-            preview_run(801, &source, Some("failure")),
-            run(
-                803,
-                &format!("Release v0.123.1 preview {newer}"),
-                Some("success"),
-                1,
-            ),
+            publish_run(801, &source, Some("failure")),
             run(
                 804,
                 &format!("Release v0.123.1 publish {newer}"),
@@ -111,13 +105,12 @@ fn a_failed_release_is_told_in_the_same_pass_until_a_later_one_succeeds() {
     };
     let tagged = sha(31);
     forge.tags("v", &[("v0.123.0", &sha(10))]);
-    fs::write(
-        forge.0.join("preview.json"),
-        json!({"version": "0.123.1", "chart_version": "1.4.1", "source": newer,
-            "commit": tagged})
-        .to_string(),
-    )
-    .unwrap();
+    forge.history(
+        "",
+        &newer,
+        line(&[(newer.clone(), "card/demo/new")], &source),
+        None,
+    );
     forge.runs(&publish(None));
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), [failed]);
@@ -137,9 +130,9 @@ fn a_failed_release_is_told_in_the_same_pass_until_a_later_one_succeeds() {
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
 }
 
-/// A person tags the same source after the preview failed. The loop has nothing new to cut.
+/// A person tags the same source after the publish failed. The loop has nothing new to cut.
 fn newer_tag_after_failure(rig: &Rig, forge: &Forge, source: &str) -> (StandIn, Vec<Value>) {
-    forge.runs(&[preview_run(801, source, Some("failure"))]);
+    forge.runs(&[publish_run(801, source, Some("failure"))]);
     let api = serve(rig, vec![]);
     passes(rig, &api, 1);
     let failed = told_stuck(rig);
@@ -155,7 +148,7 @@ fn newer_tag_after_failure(rig: &Rig, forge: &Forge, source: &str) -> (StandIn, 
 #[test]
 fn a_newer_tag_made_by_hand_clears_a_failed_release_once_its_jobs_passed() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
+    let (forge, source) = due(&rig);
     let (api, failed) = newer_tag_after_failure(&rig, &forge, &source);
     // The tag alone, then its runs with a job going, failed or missing, are no release.
     let attest = ("attest", Some("success"));
@@ -181,7 +174,7 @@ fn a_newer_tag_made_by_hand_clears_a_failed_release_once_its_jobs_passed() {
 
 fn check_later_release_jobs(listed: &[&str]) {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
+    let (forge, source) = due(&rig);
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&settings.replace(
         r#"jobs = ["attest", "publish-image"]"#,
@@ -223,15 +216,15 @@ fn an_unlisted_failure_does_not_count_against_two_passing_listed_jobs() {
 #[test]
 fn a_release_two_hours_on_one_run_is_told_until_the_run_ends() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, None)]);
+    let (forge, source) = due(&rig);
+    forge.runs(&[publish_run(801, &source, None)]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
     two_hours_on(&rig, 0, "step");
     // The clock goes on across the restart.
     passes(&rig, &api, 1);
-    let what = "waiting for the preview run 801 of 0.123.0";
+    let what = "waiting for the publish run 801 of 0.123.0";
     assert_eq!(
         told_stuck(&rig),
         [entry("release", "stalled", "0.123.0", what)]
@@ -239,7 +232,7 @@ fn a_release_two_hours_on_one_run_is_told_until_the_run_ends() {
     watched_once(&rig, what);
 
     // It ends, and the clock with it.
-    forge.runs(&[preview_run(801, &source, Some("success"))]);
+    forge.runs(&[publish_run(801, &source, Some("success"))]);
     passes(&rig, &api, 1);
     assert_eq!(told_stuck(&rig), Vec::<Value>::new());
 }
@@ -247,13 +240,13 @@ fn a_release_two_hours_on_one_run_is_told_until_the_run_ends() {
 #[test]
 fn an_outage_after_a_told_step_wakes_once_more() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, None)]);
+    let (forge, source) = due(&rig);
+    forge.runs(&[publish_run(801, &source, None)]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
     two_hours_on(&rig, 0, "step");
     passes(&rig, &api, 1);
-    let step = "waiting for the preview run 801 of 0.123.0";
+    let step = "waiting for the publish run 801 of 0.123.0";
     watched_once(&rig, step);
     // The forge now refuses every read.
     fs::remove_dir_all(&forge.0).unwrap();
@@ -270,8 +263,8 @@ fn an_outage_after_a_told_step_wakes_once_more() {
 #[test]
 fn a_journal_that_does_not_read_for_two_hours_is_told() {
     let rig = Rig::new();
-    let (forge, source, _) = previewed(&rig);
-    forge.runs(&[preview_run(801, &source, None)]);
+    let (forge, source) = due(&rig);
+    forge.runs(&[publish_run(801, &source, None)]);
     let api = serve(&rig, vec![]);
     passes(&rig, &api, 1);
     let journal = rig.path("state/cm/demo/release.json");
