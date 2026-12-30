@@ -682,6 +682,10 @@ fn status(said: &str) -> Option<u16> {
         .find_map(|rest| rest.get(..3)?.parse().ok())
 }
 
+fn rate_limited(code: u16, said: &str) -> bool {
+    code == 429 || (code == 403 && said.to_ascii_lowercase().contains("rate limit"))
+}
+
 /// How the forge answered a write that did not succeed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
@@ -700,8 +704,7 @@ impl Answer {
             Failed::Other(said) => said,
         };
         match status(said) {
-            Some(408 | 429) => Self::Unmade,
-            Some(403) if said.to_ascii_lowercase().contains("rate limit") => Self::Unmade,
+            Some(code) if code == 408 || rate_limited(code, said) => Self::Unmade,
             Some(400..=499) => Self::Refused,
             _ => Self::Unclear,
         }
@@ -1374,7 +1377,7 @@ struct Gh<'a> {
 
 /// Why a read of the forge's REST API gave nothing.
 enum Unread {
-    /// `gh` ended with no HTTP status to show: the forge did not answer at all.
+    /// No HTTP status, a server error or a spent rate limit.
     Silent(String),
     /// The forge refused the read, or answered what does not read.
     Failed(Failed),
@@ -1412,7 +1415,12 @@ impl Gh<'_> {
         class: Class,
     ) -> Result<T, Unread> {
         let text = forge::call(self.dir, class, &["api", path]).map_err(|failed| match failed {
-            Failed::Other(why) if status(&why).is_none() => Unread::Silent(why),
+            Failed::Other(why)
+                if status(&why)
+                    .is_none_or(|code| (500..600).contains(&code) || rate_limited(code, &why)) =>
+            {
+                Unread::Silent(why)
+            }
             failed => Unread::Failed(failed),
         })?;
         Ok(forge::read(&text, path)?)
