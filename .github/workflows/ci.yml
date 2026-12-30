@@ -20,8 +20,8 @@ jobs:
   #
   # Our own runner has more cores. While the repository variable CI_BOX is "on", a pull request
   # from a branch of this repository runs all of it there, in the first job, and skips the other
-  # three. Turning it off is the way back: `gh variable set CI_BOX --body off`, then `gh run rerun`
-  # for a run that's waiting. Forks, the merge queue, main and releases stay on GitHub's.
+  # three. The way back is `gh variable set CI_BOX --body off`. Then cancel a run that's still waiting
+  # and re-run all of it, not only its failed jobs. Forks, the merge queue, main and releases stay on GitHub's.
   checks:
     name: checks and small tests
     runs-on: >-

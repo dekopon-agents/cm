@@ -365,13 +365,14 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     assert_eq!(alternatives[0]["move"].as_str(), Some("drop"));
     assert_eq!(alternatives[0]["dependents"].as_str(), Some("cancel"));
     assert!(why["provenance"]["packet_sha256"].is_str(), "{why:?}");
-    assert!(
-        log.contains(&format!(
-            "cm run: adjudicate: escalated {YIELD} after 2 starts ended without a move: {}",
-            launches.join(" ")
-        )),
-        "{log}"
-    );
+    // Both starts can fall in one second, so `sessions` may give them in either order.
+    let escalated = [[0, 1], [1, 0]].map(|[a, b]| {
+        format!(
+            "cm run: adjudicate: escalated {YIELD} after 2 starts ended without a move: {} {}",
+            launches[a], launches[b]
+        )
+    });
+    assert!(escalated.iter().any(|line| log.contains(line)), "{log}");
 }
 
 /// An adjudicator has no claim, so its yield record is what leads the loop to its log.
