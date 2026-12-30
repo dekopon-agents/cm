@@ -654,6 +654,11 @@ enum Failure {
         minutes: u64,
     },
     MissingChart(String),
+    WrongCommit {
+        tag: String,
+        commit: String,
+        sent: String,
+    },
     Elsewhere {
         tag: String,
         commit: String,
@@ -681,6 +686,10 @@ impl fmt::Display for Failure {
                 "{write} got no clear answer, and the forge did not show it in {minutes} minutes"
             ),
             Self::MissingChart(tag) => write!(f, "the release has no chart tag {tag}"),
+            Self::WrongCommit { tag, commit, sent } => write!(
+                f,
+                "{tag} is at {commit}, not the commit the publish dispatch sent {sent}"
+            ),
             Self::Elsewhere {
                 tag,
                 commit,
@@ -789,6 +798,8 @@ fn chart_label(chart: Option<Version>) -> String {
 enum Step {
     First,
     MissingRelease(Version),
+    MissingChart(Version),
+    WaitingTags(u64),
     Counting {
         head: String,
         cards: usize,
@@ -855,6 +866,12 @@ impl fmt::Display for Step {
             Self::First => f.write_str("waiting for its first release"),
             Self::MissingRelease(version) => {
                 write!(f, "waiting for the tags to show release {version} or newer")
+            }
+            Self::MissingChart(version) => {
+                write!(f, "waiting for the tags to show chart {version} or newer")
+            }
+            Self::WaitingTags(run) => {
+                write!(f, "waiting to see the tags for publish run {run} again")
             }
             Self::Counting {
                 cards,
@@ -1628,8 +1645,10 @@ struct Kept {
 #[derive(Clone, Deserialize, Serialize)]
 struct Untagged {
     run: u64,
+    version: Option<Version>,
     source: String,
     chart: Option<Version>,
+    commit: Option<String>,
 }
 
 /// What the loop asked for and saw of one attempt that the forge's reads may not carry, kept
@@ -1641,6 +1660,8 @@ struct Flight {
     chart: Option<Version>,
     #[serde(default)]
     sent: Option<Sent>,
+    /// Once the tags agreed, a stale listing cannot turn this publish into an empty one.
+    checking: Option<u64>,
     /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
     #[serde(default)]
     attempts: BTreeMap<u64, u32>,
@@ -1659,6 +1680,20 @@ enum Sent {
         commit: String,
         preview: u64,
     },
+}
+
+impl Flight {
+    fn checking_jobs(&self) -> bool {
+        // Older journals record only the retries.
+        self.checking.is_some() || !self.attempts.is_empty()
+    }
+
+    fn expected_commit(&self) -> Option<&str> {
+        match &self.sent {
+            Some(Sent::Legacy { commit, .. }) => Some(commit),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1709,6 +1744,18 @@ impl Kept {
     fn ready(&self) -> Option<&Tags> {
         self.ended.iter().rev().find_map(|e| e.tags.as_ref())
     }
+
+    fn newest_chart(&self, prefix: &str) -> Option<Version> {
+        self.ended
+            .iter()
+            .filter_map(|e| {
+                let Tags::WithChart([_, tag]) = e.tags.as_ref()? else {
+                    return None;
+                };
+                Version::parse(tag.strip_prefix(prefix)?)
+            })
+            .max()
+    }
 }
 
 impl Store<'_> {
@@ -1719,10 +1766,15 @@ impl Store<'_> {
     }
 
     fn follow(&mut self, attempt: &Attempt, tagged: bool) -> Result<bool, Problem> {
-        let retry = tagged
-            && self
-                .failed()
-                .is_some_and(|e| attempt.of(e.version, &e.source));
+        if self
+            .flight(attempt.version, attempt.source)
+            .is_some_and(Flight::checking_jobs)
+        {
+            return Ok(true);
+        }
+        let failed = self
+            .failed()
+            .is_some_and(|e| attempt.of(e.version, &e.source));
         if let Some(last) = &mut self.kept.untagged {
             // A stale listing must not replace the source we are waiting to move past.
             if attempt.run.id <= last.run {
@@ -1730,7 +1782,10 @@ impl Store<'_> {
             }
             // A manual retry can supply the missing tags. Keep the requested
             // chart and follow the newer run even across a restart between job reads.
-            if retry && last.source == attempt.source {
+            if tagged
+                && last.source == attempt.source
+                && (last.version == Some(attempt.version) || failed)
+            {
                 last.run = attempt.run.id;
                 self.save()?;
                 return Ok(true);
@@ -1752,12 +1807,10 @@ impl Store<'_> {
     ) -> Result<(), Problem> {
         let run = attempt.run.id;
         let source = attempt.source;
-        if self
-            .kept
-            .untagged
-            .as_ref()
-            .is_some_and(|last| last.run == run)
+        if let Some(last) = &mut self.kept.untagged
+            && (last.run == run || (last.version == Some(attempt.version) && last.source == source))
         {
+            last.run = run;
             // The core tag is now visible but the chart is still missing.
             if self
                 .failed()
@@ -1768,8 +1821,15 @@ impl Store<'_> {
         } else {
             self.kept.untagged = Some(Untagged {
                 run,
+                version: Some(attempt.version),
                 source: source.to_owned(),
                 chart: self.kept.flight.as_ref().and_then(|f| f.chart),
+                commit: self
+                    .kept
+                    .flight
+                    .as_ref()
+                    .and_then(Flight::expected_commit)
+                    .map(str::to_owned),
             });
         }
         if let Some(why) = failure {
@@ -1798,20 +1858,22 @@ impl Store<'_> {
             .filter(|e| e.ending == Ending::Failed && !e.superseded)
     }
 
+    /// Adopt a manual publish when we start checking its jobs.
+    fn track(&mut self, version: Version, source: &str) -> &mut Flight {
+        self.kept.flight.get_or_insert_with(|| Flight {
+            version,
+            source: source.to_owned(),
+            chart: None,
+            sent: None,
+            checking: None,
+            attempts: BTreeMap::new(),
+            basis: None,
+        })
+    }
+
     /// Keeps that a re-run of `run` took, reaching `attempt`; saved with the next save.
     fn seen(&mut self, version: Version, source: &str, run: u64, attempt: u32) {
-        let flight = match &mut self.kept.flight {
-            Some(f) if f.version == version && f.source == source => f,
-            other => other.insert(Flight {
-                version,
-                source: source.to_owned(),
-                chart: None,
-                sent: Some(Sent::Now),
-                attempts: BTreeMap::new(),
-                basis: None,
-            }),
-        };
-        let kept = flight.attempts.entry(run).or_default();
+        let kept = self.track(version, source).attempts.entry(run).or_default();
         *kept = (*kept).max(attempt);
     }
 
@@ -2270,11 +2332,17 @@ impl Releaser {
                 None => BTreeMap::new(),
             };
             let charted = chart.keys().next_back().copied();
+            if let Some(prefix) = &s.chart_tag_prefix
+                && let Some(released) = store.kept.newest_chart(prefix)
+                && charted < Some(released)
+            {
+                return Ok(Step::MissingChart(released));
+            }
             let named: Vec<_> = runs
                 .iter()
                 .filter_map(|run| Attempt::read(run, &s.tag_prefix))
                 .collect();
-            if let Some(step) = reconcile(s, gh, store, &named)? {
+            if let Some(step) = reconcile(s, gh, store, &named, &core)? {
                 return Ok(step);
             }
             match &store.kept.held {
@@ -2291,6 +2359,7 @@ impl Releaser {
                     let listed = named
                         .iter()
                         .filter(|n| n.of(f.version, &f.source))
+                        .filter(|n| f.checking.is_none_or(|run| n.run.id >= run))
                         .max_by_key(|n| n.run.id);
                     if listed.is_none() {
                         return Ok(Step::Missing {
@@ -2309,6 +2378,7 @@ impl Releaser {
                     })
                     .max_by_key(|n| n.run.id),
             };
+            let mut missing_tag = false;
             if let Some(attempt) = attempt
                 && store.follow(attempt, core.contains_key(&attempt.version))?
             {
@@ -2319,7 +2389,10 @@ impl Releaser {
                         store.kept.untagged = None;
                         store.end(s, attempt.version, attempt.source, &outcome)?;
                     }
-                    Progress::Untagged(failure) => store.untagged(s, attempt, failure)?,
+                    Progress::Untagged(failure) => {
+                        missing_tag = !core.contains_key(&attempt.version);
+                        store.untagged(s, attempt, failure)?;
+                    }
                 }
             }
             *version = None;
@@ -2373,8 +2446,14 @@ impl Releaser {
                 });
             }
             let untagged = store.kept.untagged.as_ref().map(|last| &last.source);
+            // A merge may have landed during a publish. Give its tag another
+            // pass to appear before reusing the version for that newer source.
             let source = match source {
-                Some(source) if cards >= s.every.get() as usize && untagged != Some(source) => {
+                Some(source)
+                    if !missing_tag
+                        && cards >= s.every.get() as usize
+                        && untagged != Some(source) =>
+                {
                     source.clone()
                 }
                 _ => {
@@ -2476,6 +2555,7 @@ impl Releaser {
             source: source.clone(),
             chart: chart_next,
             sent: Some(Sent::Now),
+            checking: None,
             attempts: BTreeMap::new(),
             basis: Some(basis.clone()),
         };
@@ -2512,7 +2592,13 @@ fn progress(
     let Some(conclusion) = attempt.run.ended() else {
         return Ok(Progress::Step(Step::Running { version, run }));
     };
+    let flight = store.flight(version, attempt.source);
+    let checking = flight.is_some_and(Flight::checking_jobs);
+    let waiting = || Ok(Progress::Step(Step::WaitingTags(run)));
     let Some(tag) = core.get(&version) else {
+        if checking {
+            return waiting();
+        }
         return if conclusion == "success" {
             Ok(Progress::Untagged(None))
         } else {
@@ -2522,15 +2608,29 @@ fn progress(
             })
         };
     };
-    let tags = if let Some(prefix) = &s.chart_tag_prefix {
+    let last = store.kept.untagged.as_ref().filter(|last| last.run == run);
+    if let Some(sent) = flight
+        .and_then(Flight::expected_commit)
+        .or_else(|| last.and_then(|last| last.commit.as_deref()))
+        && let commit = gh.peel(&tag.object)?
+        && commit != sent
+    {
+        return Ok(Progress::Done(Outcome::Failed(Failure::WrongCommit {
+            tag: tag.name.clone(),
+            commit,
+            sent: sent.to_owned(),
+        })));
+    }
+    let (tags, chart_version) = if let Some(prefix) = &s.chart_tag_prefix {
         // For a manual publish, the chart at the same commit is the evidence.
-        let last = store.kept.untagged.as_ref().filter(|last| last.run == run);
-        let asked = store
-            .flight(version, attempt.source)
+        let asked = flight
             .and_then(|f| f.chart)
             .or_else(|| last.and_then(|last| last.chart))
             .or_else(|| chart.keys().next_back().copied());
         let Some(other) = asked.and_then(|v| chart.get(&v)) else {
+            if checking {
+                return waiting();
+            }
             return failed(Failure::MissingChart(format!(
                 "{prefix}{}",
                 asked.unwrap_or(FIRST)
@@ -2539,6 +2639,9 @@ fn progress(
         let wanted = gh.peel(&tag.object)?;
         let commit = gh.peel(&other.object)?;
         if commit != wanted {
+            if checking {
+                return waiting();
+            }
             return failed(Failure::Elsewhere {
                 tag: other.name.clone(),
                 commit,
@@ -2546,10 +2649,19 @@ fn progress(
                 wanted,
             });
         }
-        Tags::WithChart([tag.name.clone(), other.name.clone()])
+        (
+            Tags::WithChart([tag.name.clone(), other.name.clone()]),
+            asked,
+        )
     } else {
-        Tags::Core([tag.name.clone()])
+        (Tags::Core([tag.name.clone()]), None)
     };
+    if flight.and_then(|f| f.checking) != Some(run) {
+        let flight = store.track(version, attempt.source);
+        flight.checking = Some(run);
+        flight.chart = chart_version;
+        store.save()?;
+    }
     ready(s, gh, store, attempt, tags)
 }
 
@@ -2622,6 +2734,7 @@ fn reconcile(
     gh: &Gh,
     store: &mut Store<'_>,
     named: &[Attempt],
+    core: &BTreeMap<Version, Tag>,
 ) -> Result<Option<Step>, Problem> {
     // Drop an old preview before counting again. Keep publishes and job retries,
     // including retries on releases an older loop adopted.
@@ -2632,11 +2745,20 @@ fn reconcile(
             .kept
             .flight
             .as_ref()
-            .is_some_and(|f| f.sent.is_none() && f.attempts.is_empty()),
+            .is_some_and(|f| f.sent.is_none() && !f.checking_jobs()),
     };
     if preview {
         store.kept.pending = None;
-        store.kept.flight = None;
+        // A matching publish already tagged during the upgrade still has
+        // to satisfy the chart request in the old journal.
+        if let Some(f) = &mut store.kept.flight
+            && core.contains_key(&f.version)
+            && named.iter().any(|n| n.of(f.version, &f.source))
+        {
+            f.sent = Some(Sent::Now);
+        } else {
+            store.kept.flight = None;
+        }
         store.save()?;
     }
     let Some(pending) = store.kept.pending.clone() else {

@@ -639,7 +639,11 @@ fn stale_tags_after_release_without_chart() {
 }
 
 fn one_publish(chart: bool) -> (Rig, Forge, String, StandIn) {
-    let (rig, forge, head) = counted(1, &SIX[..1]);
+    publish_batch(chart, 1)
+}
+
+fn publish_batch(chart: bool, every: u32) -> (Rig, Forge, String, StandIn) {
+    let (rig, forge, head) = counted(every, &SIX[..every as usize]);
     if !chart {
         let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
         rig.settings(&text.replace("chart_tag_prefix = \"chart-\"", ""));
@@ -648,6 +652,84 @@ fn one_publish(chart: bool) -> (Rig, Forge, String, StandIn) {
     one_pass(&rig, &api);
     assert_eq!(writes(&rig).len(), 1);
     (rig, forge, head, api)
+}
+
+#[test]
+fn a_merge_during_publish_waits_for_a_missing_tag_with_chart() {
+    merge_during_publish(true);
+}
+
+#[test]
+fn a_merge_during_publish_waits_for_a_missing_tag_without_chart() {
+    merge_during_publish(false);
+}
+
+fn merge_during_publish(chart: bool) {
+    for checking_jobs in [false, true] {
+        let (rig, forge, source, api) = publish_batch(chart, 2);
+        if checking_jobs {
+            tagged(&forge, &source, "success");
+            forge.jobs(900, &[("attest", None), ("publish-image", Some("success"))]);
+            has_line(&one_pass(&rig, &api), "waiting for attest");
+        } else {
+            forge.runs(&[publish_run(802, &source, None)]);
+            has_line(&one_pass(&rig, &api), "waiting for the publish run 802");
+        }
+
+        // 103 landed during the publish of 102. Only the old tags are listed.
+        forge.runs(&[publish_run(802, &source, Some("success"))]);
+        forge.released(&sha(10));
+        forge.history("", &sha(9), line(&merges(100, &SIX[..3]), &sha(10)), None);
+        forge.ci(&sha(103), &[]);
+        let log = one_pass(&rig, &api);
+        assert_eq!(writes(&rig).len(), 1, "{log}");
+        if checking_jobs {
+            // Once the tags were seen, even a longer omission cannot undo that.
+            passes(&rig, &api, 2);
+            assert_eq!(kept(&rig)["flight"]["source"], source);
+        }
+        tagged(&forge, &source, "success");
+        forge.history("", &source, line(&merges(100, &SIX[..3]), &sha(10)), None);
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "1 of 2 card merges since v0.123.0");
+        assert_eq!(writes(&rig).len(), 1);
+        assert_eq!(told(&api).len(), 1);
+        assert!(told(&api)[0].ends_with(&format!(
+            "released v0.123.0{} from {source}",
+            if chart { " and chart-1.4.1" } else { "" }
+        )));
+        let row = kept(&rig);
+        assert!(row["pending"].is_null() && row["flight"].is_null());
+    }
+}
+
+#[test]
+fn a_new_cut_waits_for_the_recorded_chart() {
+    let (rig, forge, source, api) = one_publish(true);
+    tagged(&forge, &source, "success");
+    one_pass(&rig, &api);
+    assert_eq!(
+        kept(&rig)["ended"][0]["tags"],
+        json!(["v0.123.0", "chart-1.4.1"])
+    );
+
+    forge.history("", &source, line(&merges(100, &SIX[..2]), &sha(10)), None);
+    forge.ci(&sha(102), &[]);
+    forge.tags("chart-", &[("chart-1.4.0", &sha(10))]);
+    one_pass(&rig, &api);
+    forge.tags("chart-", &[]);
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [publish_dispatch(&source)]);
+    forge.tags("chart-", &[("chart-1.4.1", &sha(30))]);
+    one_pass(&rig, &api);
+    assert_eq!(
+        writes(&rig),
+        [
+            publish_dispatch(&source),
+            dispatch_of(&sha(102), "0.124.0").replace("1.4.1", "1.4.2")
+        ]
+    );
+    assert_eq!(told(&api).len(), 1);
 }
 
 fn stale_tags_after_release(chart: bool) {
@@ -1035,6 +1117,74 @@ fn upgrading_replaces_only_an_untagged_preview_and_keeps_a_sent_publish() {
 }
 
 #[test]
+fn a_tagged_retry_keeps_the_chart_from_an_empty_publish_or_legacy_preview() {
+    for preview in [false, true] {
+        let (rig, forge, head) = counted(1, &SIX[..1]);
+        let api = serve(&rig, vec![]);
+        if preview {
+            let dir = rig.path("state/cm/demo");
+            create(&dir);
+            fs::write(
+                dir.join("release.json"),
+                json!({"releases":{"dekopon":{
+                    "repository":REPO,"ended":[],"flight":{
+                        "version":"0.123.0","source":head,"chart":"1.4.1","sent":null
+                    }
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        } else {
+            one_pass(&rig, &api);
+            forge.runs(&[publish_run(801, &head, Some("success"))]);
+            one_pass(&rig, &api);
+        }
+        tagged(&forge, &head, "success");
+        forge.tags("chart-", &[("chart-1.4.2", &sha(30))]);
+        forge.tag_runs("chart-1.4.2", &[]);
+        let log = one_pass(&rig, &api);
+        has_line(&log, "the release has no chart tag chart-1.4.1");
+        tagged(&forge, &head, "success");
+        passes(&rig, &api, 2);
+        assert_eq!(
+            kept(&rig)["ended"][1]["tags"],
+            json!(["v0.123.0", "chart-1.4.1"])
+        );
+        assert_eq!(writes(&rig).len(), usize::from(!preview));
+    }
+}
+
+#[test]
+fn tags_at_a_newer_previews_commit_fail_a_publish_the_loop_sent() {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    let dir = rig.path("state/cm/demo");
+    create(&dir);
+    fs::write(
+        dir.join("release.json"),
+        json!({"releases":{"dekopon":{
+            "repository":REPO,"ended":[],"flight":{
+                "version":"0.123.0","source":head,"chart":"1.4.1",
+                "sent":{"commit":sha(31),"preview":801}
+            }
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    tagged(&forge, &head, "success");
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 2);
+    assert_eq!(
+        told(&api),
+        [format!(
+            "{REPO}: the release of 0.123.0 from {head} failed: v0.123.0 is at {}, not the commit the publish dispatch sent {}",
+            sha(30),
+            sha(31)
+        )]
+    );
+    assert!(writes(&rig).is_empty());
+}
+
+#[test]
 fn upgrading_keeps_a_pending_or_observed_job_retry_without_a_sent_publish() {
     for pending in [true, false] {
         let rig = Rig::new();
@@ -1075,6 +1225,8 @@ fn upgrading_keeps_a_pending_or_observed_job_retry_without_a_sent_publish() {
                 run(900, "Build", None, 2),
             );
         }
+        // The first listing after upgrade is missing one of the tags.
+        omit_tag(&rig, &api, &forge, pending);
         for _ in 0..2 {
             has_line(
                 &passes(&rig, &api, 1),
@@ -1226,8 +1378,9 @@ jobs = ["build"]
 
 /// Stop after the loop reports this pass and before it begins another.
 fn one_pass(rig: &Rig, api: &StandIn) -> String {
+    let before = requests(api, LOOP).len();
     let runner = rig.run(api, "60");
-    calls(api, LOOP, 1);
+    calls(api, LOOP, before + 1);
     text(&runner.stop()).1
 }
 
@@ -2487,6 +2640,38 @@ fn rerun_listed_behind(rig: &Rig) -> (Forge, String) {
         run(900, "Build", None, 2),
     );
     (forge, source)
+}
+
+#[test]
+fn a_missing_tag_cannot_repeat_an_observed_job_retry() {
+    for core in [true, false] {
+        let rig = Rig::new();
+        let (forge, source) = rerun_listed_behind(&rig);
+        let api = serve(&rig, vec![]);
+        has_line(&passes(&rig, &api, 2), "its own read showed attempt 2");
+        omit_tag(&rig, &api, &forge, core);
+        let log = one_pass(&rig, &api);
+        assert_eq!(writes(&rig), [format!("run rerun 900 -R {REPO} --failed")]);
+        has_line(&log, "its own read showed attempt 2");
+        assert!(told(&api).is_empty());
+        tagged(&forge, &source, "success");
+        forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 2)]);
+        passes(&rig, &api, 2);
+        assert_eq!(kept(&rig)["ended"][0]["ending"], "released");
+        assert_eq!(told(&api).len(), 1);
+        assert_eq!(writes(&rig).len(), 1);
+    }
+}
+
+fn omit_tag(rig: &Rig, api: &StandIn, forge: &Forge, core: bool) {
+    if core {
+        forge.tags("v", &[("v0.122.0", &sha(10))]);
+    } else {
+        forge.tags("chart-", &[("chart-1.4.0", &sha(10))]);
+    }
+    one_pass(rig, api);
+    forge.tags("v", &[("v0.123.0", &sha(30))]);
+    forge.tags("chart-", &[("chart-1.4.1", &sha(30))]);
 }
 
 #[test]

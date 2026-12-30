@@ -1718,7 +1718,9 @@ fallback and why, or the settings' `bump`.
 - One run makes the release commit and pushes the core tag and any chart tag together
   at that commit. If there is nothing to release, the run succeeds without tagging.
   The loop keeps counting from the last tag and waits for a new source before trying
-  again. A tag starts the usual job checks even if the dispatch run ended red.
+  again. If a merge landed during the publish, the loop checks for the missing tag
+  again next pass before reusing the version. A tag starts the usual job checks even
+  if the dispatch run ended red.
   Every job named in `jobs` must run and succeed before the release is ready.
 - Only for deploys, the core tag's GitHub release must list the exact configured `image`
   under "Container images" with its `sha256:` digest beside or after it on the same line.
@@ -1726,10 +1728,11 @@ fallback and why, or the settings' `bump`.
 A failed listed job is re-run, at most twice. Any other job that did
 not pass is named in the notice. A failed run without a tag, a missing or
 mismatched chart tag, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
-a listed job still failing ends the release as failed. If the missing tags appear later, even
-on a manual retry of the same version and source, the loop checks their jobs. It still requires
-the requested chart version at the core tag's commit. A new dispatch waits until `main` moves
-past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
+a listed job still failing ends the release as failed. When a publish run ends without its
+tags, the loop checks their jobs if the tags appear later, including on a manual retry of
+the same version and source. It still requires the requested chart version at the core
+tag's commit. A new dispatch waits until `main` moves past the failed attempt's source,
+with a commit that changes the row's `paths` if it has them.
 
 Each release makes at most one write per pass and logs a `cm run: release:` line saying
 where it stopped. The loop reads the workflow runs, tags and tag runs again after a restart.
@@ -1737,9 +1740,11 @@ It records each write in `release.json` before making it. Until the forge shows 
 the loop waits on that release. A write still unconfirmed after 30 minutes fails the attempt.
 
 The loop follows the dispatch by its version and source until it ends. If a listing
-omits that run, shows an older attempt of a re-run or falls behind a release already
-recorded in `release.json`, the loop waits and checks again next pass. A finished or failed
-release is logged once and posted as one line to the webhook. `release.json` keeps the line until
+omits that run, shows an older attempt of a re-run or falls behind a recorded core or
+chart version, the loop waits and checks again next pass. Once job checks start, the
+loop remembers the tags and any retries even if the tags disappear from a listing.
+A finished or failed release is logged once and posted as one line to the webhook.
+`release.json` keeps the line until
 the webhook takes it, trying again each pass. With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is
 out while a job not in `jobs` failed did not fail.
