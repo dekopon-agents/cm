@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::{Account, Login, Logins, Pass, Probe, Refusals, gauge};
+use super::{Account, Login, Logins, Pass, Probe, Refusals, gauge, start_read};
 use crate::api::{
     self,
     types::{AdmitWord, CandidateWord, HeldByWord, QuotaAccounts, QuotaAdmitBody, QuotaLogin},
@@ -105,7 +105,7 @@ impl Account<'_> {
 }
 
 pub(super) async fn accounts(epoch: &Id) -> Result<QuotaAccounts, Error> {
-    call!(with(epoch, "read")?, list_quota_accounts)
+    start_read(async || call!(with(epoch, "read")?, list_quota_accounts)).await
 }
 
 enum Observation {
@@ -327,7 +327,10 @@ async fn ask(
         })
         .collect();
     let body = provider.request(logins);
-    let answer = call!(with(epoch, "read")?, admit_quota, epoch.as_str(), &body)?;
+    // Admission reserves nothing. Only the decision we receive can authorize a start.
+    let answer =
+        start_read(async || call!(with(epoch, "read")?, admit_quota, epoch.as_str(), &body))
+            .await?;
     if matches!(answer.permission, AdmitWord::Hold) {
         let ceiling = !answer.candidates.is_empty()
             && answer

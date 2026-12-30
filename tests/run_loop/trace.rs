@@ -1305,14 +1305,13 @@ fn interrupted_reads_do_not_export_an_idle_pass() {
     for path in [DEMAND, EVENTS, BOARD] {
         let rig = Rig::new();
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
-        let (release, held) = mpsc::channel();
         let api = StandIn::start(move |req, _| {
             if req.path.split('?').next() == Some(path) {
-                held.recv_timeout(WAIT).unwrap();
                 return (503, problem("store", "private read failure"));
             }
             api.answer(req)
         });
+        let release = api.hold(1, move |req| req.path.split('?').next() == Some(path));
         let otlp = collector();
         let mut command = rig.cmd(&api);
         with_collector(&mut command, &otlp);
@@ -1321,7 +1320,8 @@ fn interrupted_reads_do_not_export_an_idle_pass() {
         runner.interrupt();
         release.send(()).unwrap();
         let stderr = text(&runner.finish()).1;
-        assert!(stderr.contains("Skipping starts"), "{stderr}");
+        assert_eq!(requests(&api, path).len(), 2);
+        assert_eq!(stderr.matches("Skipping starts").count(), 1, "{stderr}");
         assert!(requests(&api, "/health").is_empty());
         assert!(otlp.requests().is_empty());
     }

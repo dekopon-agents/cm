@@ -55,6 +55,7 @@ tracing-subscriber = { version = "=0.3.24", default-features = false, features =
 [dev-dependencies]
 h2 = "=0.4.21"
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "=1.55.0", features = ["test-util"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 [build-dependencies]

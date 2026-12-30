@@ -1035,6 +1035,26 @@ fn a_session_starts_on_the_second_account_while_the_first_is_held() {
 }
 
 #[test]
+fn an_adjudicator_retries_accounts_and_admission_in_the_same_pass() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let first = Cell::new(true);
+    api.on_quota(move |req, n| match req.method.as_str() {
+        "GET" if first.replace(false) => (503, problem("store", "accounts offline")),
+        "POST" if n == 0 => (503, problem("store", "admission offline")),
+        _ => quota::after_grant(req, n, false),
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, YIELDS).len(), 1);
+    assert_eq!(requests(&api, "/quota/accounts").len(), 2);
+    assert_eq!(api.admissions().len(), 2);
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+}
+
+#[test]
 fn a_worker_and_adjudicator_share_readings_but_need_separate_permissions() {
     for hold in [true, false] {
         let rig = Rig::new();

@@ -7,7 +7,7 @@ const SECOND: &str = "echo 'the second command'\n";
 
 impl Rig {
     /// `build` on Codex with a Claude second engine.
-    fn two_engines(&self) {
+    pub(super) fn two_engines(&self) {
         let table = self.path(LANES);
         let text = fs::read_to_string(&table).unwrap();
         let first = r#"effort = "high", "#;
@@ -294,6 +294,7 @@ fn a_card_that_cannot_be_read_waits_and_the_next_one_goes() {
     });
     let (started, log) = one_pass(&rig, &api, 1);
     assert_eq!(started, ["plain-1"], "{log}");
+    assert_eq!(requests(&api, "/cards/named-1").len(), 2);
     assert!(log.contains("cannot read the model named-1 names"), "{log}");
 }
 

@@ -262,7 +262,8 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
         );
         // The stop can come before or after the loop says where the releases stand.
         let calls = log.lines().filter(|line| !line.contains("{epoch}/loop"));
-        assert_eq!(calls.count(), 3, "{log}");
+        assert_eq!(log.matches("sending again").count(), 1, "{log}");
+        assert_eq!(calls.count(), 5, "{log}");
     }
 }
 
