@@ -1961,20 +1961,120 @@ fn a_turn_cut_off_by_a_restart_is_asked_again_and_deploys() {
     let (api, _, settings, kept) = cut_off(&rig);
     has(&passes(&rig, &api, 3), "waiting for the check's answer");
     assert_eq!(kept.lock().unwrap().len(), 2);
+    // The loop was down longer than a turn can stay open.
+    restage(&rig, |stage| {
+        stage["asked"]["started"]["sent"] = json!(unix_now() - 660);
+    });
     rig.settings(&settings);
     let log = passes(&rig, &api, 3);
     has(&log, &format!("{REPO}: deployed v0.123.0"));
     assert_eq!(checks(&api), 1);
 }
 
+/// Five seconds of the turn's own ten minutes remain.
+fn nearly_out_of_turn_time(rig: &Rig) -> u64 {
+    let first = unix_now() - 595;
+    restage(rig, |stage| {
+        let turn = &mut stage["asked"]["started"];
+        turn["sent"] = json!(first);
+        turn["spent"] = json!(Duration::from_secs(595));
+    });
+    first
+}
+
+#[test]
+fn a_drain_after_a_502_leaves_the_retry_to_the_next_loop() {
+    let rig = Rig::new();
+    let _cut = cut_off(&rig);
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, scene) = serve_deploy_beside(&rig, live(&sha(42)), vec![build]);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    runner.signal("TERM");
+    drop(reply);
+    until(|| (unix_now() >= first + 601).then_some(()));
+    drain::more_passes(&api, 3);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    has(&log, "waiting at step 5 (one real turn): HTTP 502");
+    has(&log, "this loop is stopping, so the next one asks the turn");
+    assert_eq!(checks(&api), 1);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))], "{log}");
+    has(&passes(&rig, &api, 3), "deployed v0.123.0");
+    assert_eq!(checks(&api), 2);
+}
+
+#[test]
+fn argo_and_forge_outages_between_turn_attempts_pause_the_retry() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    scene.argo.lock().unwrap().fault = Some(Fault::Refused(502));
+    drop(reply);
+    drain::more_passes(&api, 3);
+    let forge = Forge(rig.path("home/gh"));
+    let error = forge.file(&probe_runs(&sha(42)), "error");
+    fs::write(&error, "HTTP 403: API rate limit exceeded").unwrap();
+    scene.argo.lock().unwrap().fault = None;
+    until(|| (unix_now() >= first + 601).then_some(()));
+    drain::more_passes(&api, 3);
+    assert_eq!(checks(&api), 1);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+    assert!(stands(&rig)[4][2].contains("HTTP 502, outcome failed"));
+    fs::remove_file(error).unwrap();
+    drain::more_passes(&api, 4);
+    let log = text(&runner.stop()).1;
+    has(&log, "waiting at step 5 (one real turn): HTTP 502");
+    has(&log, "no answer at step 1");
+    has(&log, "no answer at step 4");
+    has(&log, "deployed v0.123.0");
+    assert_eq!(checks(&api), 2);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+}
+
+#[test]
+fn the_turn_clock_runs_between_attempts_and_reports_the_last_reply() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    // The checks hold, but reading the probe takes the remaining time.
+    Forge(rig.path("home/gh")).slow(&probe_runs(&sha(42)), 6);
+    drop(reply);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    assert!(unix_now() >= first + 600);
+    let log = text(&runner.stop()).1;
+    let failed = has(&log, "failed at step 5 (one real turn)");
+    assert!(
+        failed.contains("HTTP 502, outcome failed, errorType model"),
+        "{failed}"
+    );
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&sha(42))]
+    );
+}
+
 #[test]
 fn a_hanging_turn_reverts_once_ten_minutes_from_the_first_send() {
     let rig = Rig::new();
     let (api, _, _, kept) = cut_off(&rig);
-    let first = unix_now() - 595;
-    restage(&rig, |stage| {
-        stage["asked"]["started"]["sent"] = json!(first)
-    });
+    let first = nearly_out_of_turn_time(&rig);
     let runner = start(&rig, &api);
     until(|| (kept.lock().unwrap().len() == 2).then_some(()));
     assert!(unix_now() < first + 600);

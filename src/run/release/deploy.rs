@@ -690,9 +690,15 @@ enum Asked {
     #[default]
     #[serde(alias = "cut")]
     No,
-    /// When first sent, in Unix seconds. Older journals kept the last send.
     #[serde(alias = "once", alias = "again")]
-    Started { sent: u64 },
+    Started {
+        /// When first sent, in Unix seconds. Older journals kept the last send.
+        sent: u64,
+        /// Time spent waiting for the gateway and checking between attempts.
+        /// Older journals cannot distinguish downtime from time spent asking.
+        #[serde(default)]
+        spent: Duration,
+    },
     /// Only the final pin check on main remains.
     Answered,
 }
@@ -710,10 +716,11 @@ impl Live {
         }
     }
 
-    /// Keeps where each check stands: as `looks` found those looked at, and `unknown` for the
-    /// rest of the settings' own, which wait for these.
+    /// Keep the last gateway result while earlier checks delay a retry. Other checks
+    /// not reached on this pass are unknown.
     fn stand(&mut self, s: &Settings, looks: &[(Check, Read)]) {
         let was = std::mem::take(&mut self.checks);
+        let pending = s.turn(self.answered).map(|(check, _)| check);
         self.checks = s
             .steps()
             .map(|check| {
@@ -721,6 +728,12 @@ impl Live {
                 let was = was.iter().find(|was| was.is(&name));
                 match looks.iter().find(|(looked, _)| *looked == check) {
                     Some((_, read)) => Condition::new(was, name, read),
+                    None if Some(check) == pending
+                        && matches!(self.asked, Asked::Started { .. })
+                        && let Some(previous) = was =>
+                    {
+                        previous.clone()
+                    }
                     None => {
                         let waits = "not looked at: it waits for the checks before it";
                         Condition::new(was, name, &Read::Unread(waits.to_owned()))
@@ -758,13 +771,6 @@ impl Live {
     fn left(&self, watch: &Watch) -> Duration {
         DEADLINE.saturating_sub(self.with(watch.time()))
     }
-}
-
-fn turn_timeout() -> String {
-    format!(
-        "no answer within {} minutes of the first request",
-        turn::LIMIT.as_secs() / 60
-    )
 }
 
 /// Why a live check fails with nothing left to wait for.
@@ -2096,8 +2102,34 @@ impl Watch {
 /// The turn this loop asked. An answer stays until `deploy.json` holds what it changed, so a
 /// write that fails is made again and the turn is not.
 enum Turn {
-    Open(JoinHandle<Heard>),
-    Ended(Heard),
+    Open {
+        handle: JoinHandle<(Heard, Instant)>,
+        deadline: Instant,
+    },
+    Ended(Heard, Duration),
+}
+
+impl Turn {
+    /// An open request uses its whole wait, even across a slow pass. During a drain
+    /// count only up to the reply, since the loop cannot ask again.
+    async fn poll(&mut self, halted: bool) {
+        let Self::Open { handle, deadline } = self else {
+            return;
+        };
+        let now = Instant::now();
+        let (heard, ended) = if handle.is_finished() {
+            handle
+                .await
+                .unwrap_or_else(|e| (Heard::NoAnswer(format!("the turn's task ended: {e}")), now))
+        } else if now >= *deadline {
+            handle.abort();
+            (Heard::NoAnswer("the turn ran out of time".into()), now)
+        } else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(if halted { ended } else { now });
+        *self = Self::Ended(heard, turn::LIMIT.saturating_sub(left));
+    }
 }
 
 /// What the loop keeps between passes besides `deploy.json`: the turn it asked, for the
@@ -2121,7 +2153,7 @@ type Pair = [[String; 3]; 2];
 impl Deployer {
     /// Whether the turn was asked and has no answer yet.
     pub(super) fn asking(&self) -> bool {
-        matches!(&self.turn, Some((_, Turn::Open(handle))) if !handle.is_finished())
+        matches!(&self.turn, Some((_, Turn::Open { handle, .. })) if !handle.is_finished())
     }
 
     /// Whether the turn was asked and `deploy.json` does not hold how it ended.
@@ -2251,29 +2283,29 @@ impl Deployer {
         mut live: Live,
     ) -> Result<Step, Problem> {
         let tag = flight.pin.core.clone();
-        if let Some((turn, Turn::Open(handle))) = &mut self.turn
-            && *turn == tag
-            && handle.is_finished()
-        {
-            let heard = handle
-                .await
-                .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
-            self.turn = Some((tag.clone(), Turn::Ended(heard)));
-        }
         let next = s.turn(live.answered);
-        // The thirty minutes gate the first send. Retries share a separate wall clock.
-        let first = match live.asked {
+        let retry = match live.asked {
             Asked::Answered => return passed(release, gh, store, flight, &live),
-            Asked::Started { sent } if next.is_some() => Some(sent),
+            Asked::Started { sent, spent } if next.is_some() => Some((sent, spent)),
             Asked::No | Asked::Started { .. } => None,
         };
-        if let (Some(sent), Some((check, _))) = (first, next) {
-            let elapsed = now().saturating_sub(sent);
-            let expired = elapsed >= turn::LIMIT.as_secs();
-            let fail = |why| Failure::Live(Unmet::one(check, why));
-            let turn = self.turn.as_ref().filter(|(turn, _)| *turn == tag);
-            match turn.map(|(_, turn)| turn) {
-                Some(Turn::Ended(Heard::Answered)) => {
+        if let (Some((sent, _)), Some((check, _))) = (retry, next)
+            && let Some((_, turn)) = self.turn.as_mut().filter(|(turn, _)| *turn == tag)
+        {
+            turn.poll(store.interrupt.halted().await).await;
+            match turn {
+                Turn::Open { deadline, .. } => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    live.asked = Asked::Started {
+                        sent,
+                        spent: turn::LIMIT.saturating_sub(left),
+                    };
+                    store.keep_live(&flight, &live)?;
+                    return Ok(Step::Answering {
+                        seconds: now().saturating_sub(sent),
+                    });
+                }
+                Turn::Ended(Heard::Answered, _) => {
                     live.note(check, &Read::Met(Heard::Answered.to_string()));
                     live.answered += 1;
                     if s.turn(live.answered).is_some() {
@@ -2292,11 +2324,15 @@ impl Deployer {
                     self.turn = None;
                     return Ok(step);
                 }
-                Some(Turn::Ended(heard)) => {
+                Turn::Ended(heard, spent) => {
                     let why = heard.to_string();
-                    let step = if expired || matches!(heard, Heard::Refused(_)) {
-                        store.fail(release, &tag, fail(why))?
+                    let step = if *spent >= turn::LIMIT || matches!(heard, Heard::Refused(_)) {
+                        store.fail(release, &tag, Failure::Live(Unmet::one(check, why)))?
                     } else {
+                        live.asked = Asked::Started {
+                            sent,
+                            spent: *spent,
+                        };
                         live.note(check, &Read::Unmet(why.clone()));
                         store.keep_live(&flight, &live)?;
                         Step::Waiting(Unmet::one(check, why))
@@ -2304,16 +2340,6 @@ impl Deployer {
                     self.turn = None;
                     return Ok(step);
                 }
-                Some(Turn::Open(handle)) => {
-                    if !expired {
-                        return Ok(Step::Answering { seconds: elapsed });
-                    }
-                    handle.abort();
-                    self.turn = None;
-                    return store.fail(release, &tag, fail(turn_timeout()));
-                }
-                None if expired => return store.fail(release, &tag, fail(turn_timeout())),
-                None => {} // Retry on a later pass, including after a restart.
             }
         }
         let mut looks: Vec<(Check, Read)> = Vec::new();
@@ -2338,15 +2364,40 @@ impl Deployer {
             }
             Err(Unheld::State(problem)) => Some(problem),
         };
-        let before = live.spent;
-        // The minutes are read after the checks, so a slow read carries nothing past them, and
-        // stay as they were when Argo CD or the forge did not answer.
-        if first.is_none()
-            && !looks
-                .iter()
-                .any(|(_, read)| matches!(read, Read::Silent(_)))
+        // A silent read pauses either clock. Between attempts a drain leaves the
+        // retry to the next loop, without using up the time left for it.
+        let halted = next.is_some() && store.interrupt.halted().await;
+        let silent = looks
+            .iter()
+            .any(|(_, read)| matches!(read, Read::Silent(_)));
+        let sent = now();
+        let (first, spent) = if let Some((first, mut spent)) = retry {
+            if !silent && !halted {
+                spent += self.watch.take();
+                live.asked = Asked::Started { sent: first, spent };
+            }
+            (first, spent)
+        } else {
+            if !silent && (!halted || key.is_none()) {
+                live.spent = live.with(self.watch.take());
+            }
+            (sent, Duration::ZERO)
+        };
+        let limit = turn::LIMIT.saturating_sub(spent);
+        let expired = !halted && limit.is_zero();
+        if expired
+            && key.is_some()
+            && let Some((check, _)) = next
         {
-            live.spent = live.with(self.watch.take());
+            let name = check.to_string();
+            let mut why = format!(
+                "the {} minutes for the turn ran out",
+                turn::LIMIT.as_secs() / 60
+            );
+            if let Some(last) = live.checks.iter().find(|c| c.is(&name)) {
+                why.push_str(&format!(", last result: {}", last.reason()));
+            }
+            looks.push((check, Read::Ended(why)));
         }
         // The saved list survives a restart. It can still include the pods if the settings
         // changed while this live check was waiting.
@@ -2381,7 +2432,7 @@ impl Deployer {
             .iter()
             .map(|(check, read)| (*check, read.reason()))
             .collect();
-        let late = live.spent >= DEADLINE && first.is_none();
+        let late = live.spent >= DEADLINE && retry.is_none();
         if let Some(ended) = ended {
             let ended = unmet.remove(ended);
             unmet.insert(0, ended);
@@ -2392,21 +2443,9 @@ impl Deployer {
             let others = Unmet(unmet);
             return Ok(Step::Unanswered { check, saw, others });
         }
-        let sent = now();
-        let first = first.unwrap_or(sent);
-        let limit = turn::LIMIT.saturating_sub(Duration::from_secs(sent.saturating_sub(first)));
-        if limit.is_zero()
-            && let Some((check, _)) = next
-        {
-            return store.fail(
-                release,
-                &tag,
-                Failure::Live(Unmet::one(check, turn_timeout())),
-            );
-        }
         if !unmet.is_empty() {
             let unmet = Unmet(unmet);
-            return if late {
+            return if late || expired {
                 store.fail(release, &tag, Failure::Live(unmet))
             } else {
                 Ok(Step::Waiting(unmet))
@@ -2425,22 +2464,16 @@ impl Deployer {
         let Some(((check, turn), key)) = next.zip(key) else {
             return passed(release, gh, store, flight, &live);
         };
-        if store.interrupt.halted().await {
-            live.spent = before;
-            store.keep_live(&flight, &live)?;
+        if halted {
             return Ok(Step::Unasked);
         }
-        live.asked = Asked::Started { sent: first };
+        live.asked = Asked::Started { sent: first, spent };
         live.note(check, &Read::Unread("sent; no answer yet".to_owned()));
         store.keep_live(&flight, &live)?;
-        let handle = tokio::spawn(turn::ask(
-            turn.url.clone(),
-            key,
-            turn.text.clone(),
-            sent,
-            limit,
-        ));
-        self.turn = Some((tag, Turn::Open(handle)));
+        let deadline = Instant::now() + limit;
+        let request = turn::ask(turn.url.clone(), key, turn.text.clone(), sent, limit);
+        let handle = tokio::spawn(async move { (request.await, Instant::now()) });
+        self.turn = Some((tag, Turn::Open { handle, deadline }));
         Ok(Step::Sent)
     }
 

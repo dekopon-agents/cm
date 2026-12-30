@@ -9,7 +9,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
-/// Time from the first request, including retries and time spent waiting for an answer.
+/// Time spent checking from the first request, including retries and open requests.
 pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The most of an unknown body a notice quotes.
 const QUOTED: usize = 200;

@@ -1916,7 +1916,7 @@ An `http` check asks the app being deployed, so its silence counts.
    commit that meets step 1's pin check. A chart can live in a folder in Git.
    With a parent, one matching revision suffices and the operation must have used the new
    chart version when the release has one. In an app of several charts, the release's is the
-   one whose version in the spec is the release's. An app with only chart sources shows no
+   one whose version in the spec is the release's. A child with only chart sources shows no
    commit. Its spec and synced revision must both name the release's chart version (its core
    version for a release without a chart), and `status.sync.comparedTo` must hold the sources
    the spec names now, values included.
@@ -1945,10 +1945,11 @@ values. Each kind, what makes it `true`, and what else it can be:
   `200 {"outcome":"answered"}` passes. A 400, 401, 408 or 413 fails at once. Anything else,
   including a 502, `busy`, a redirect or a lost connection, is tried again on a later pass
   when the earlier checks hold. Redirects are never followed.
-  Each distinct turn has ten minutes from its first request, including time open and across
-  loop restarts. Only one request is open at a time for the deploy. A stopped loop can lose an
-  answer and ask again. **Each retry can spend another turn.** Each row may list at most one
-  turn and it must come last.
+  Each distinct turn gets ten minutes starting with its first request. An open request counts.
+  Between attempts the clock pauses while the loop is stopped or draining, or when Argo CD
+  or the forge gives no answer. The next loop resumes with the time left. Only one request
+  is open at a time for the deploy. A stopped loop can lose an answer and ask again.
+  **Each retry can spend another turn.** Each row may list at most one turn and it must come last.
 
 `deploy.json` keeps where each condition stands: its `status` (`true`, `false` or `unknown`), a
 one-line `reason` and `since`, when the status last changed. The live check's are the `checks` of the
