@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::git::{Oid, git, holds};
 use crate::id::{Id, same};
 use crate::spawn::{Class, Mode, Spec};
@@ -252,14 +253,14 @@ const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
 
 /// A pending clone may still be discarded by its creator. Lock the directory
 /// itself so a crash releases it without leaving a lock file for the retry.
-pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
+pub(crate) fn lock_pending(dir: &Path) -> Result<FileLock, Error> {
     let io = |error| Error::io(dir, error);
     let file = std::fs::File::open(dir).map_err(io)?;
-    match file.try_lock() {
-        Ok(()) => {
+    match FileLock::try_lock(file) {
+        Ok(lock) => {
             // Cleanup may have moved the directory between open and lock.
-            check_locked(dir, &file, dir.metadata().map_err(io)?)?;
-            Ok(file)
+            check_locked(dir, &lock, dir.metadata().map_err(io)?)?;
+            Ok(lock)
         }
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::Input(format!(
             "{} is in use by another agent. Retry when it finishes",
@@ -271,11 +272,14 @@ pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
 
 pub(crate) fn check_locked(
     dir: &Path,
-    lock: &std::fs::File,
+    lock: &FileLock,
     current: std::fs::Metadata,
 ) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
-    let held = lock.metadata().map_err(|error| Error::io(dir, error))?;
+    let held = lock
+        .file()
+        .metadata()
+        .map_err(|error| Error::io(dir, error))?;
     if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
         return Err(Error::Input(format!("{} was replaced", dir.display())));
     }
@@ -315,7 +319,7 @@ pub(crate) fn clone_claimed(
 /// leaves the clone for a retry, even while it still has a pending checkout.
 pub(crate) struct NewClone {
     dir: PathBuf,
-    lock: std::fs::File,
+    lock: FileLock,
 }
 
 impl NewClone {

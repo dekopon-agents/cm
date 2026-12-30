@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{Logged, VerbWord};
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::setup::{self, Alert, Outcome, Stage};
 use crate::worktree::MERGE;
@@ -260,7 +261,7 @@ impl History {
 
     // After a restart there may be copies in several registered log directories.
     // Require at least one log, and hold every copy through cleanup.
-    pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<fs::File>, Error> {
+    pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<FileLock>, Error> {
         let mut locks = Vec::new();
         for dir in self.directories(lane)? {
             match lock_log(&log_path(&dir, launch)) {
@@ -570,14 +571,14 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-pub(super) fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+pub(super) fn lock_log(log: &Path) -> Result<Option<FileLock>, Error> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(log)
         .map_err(|error| Error::io(log, error))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+    match FileLock::try_lock(file) {
+        Ok(lock) => Ok(Some(lock)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
     }
@@ -610,18 +611,16 @@ enum Worker {
     Unknown,
 }
 
-fn exit_time(probe: fs::File) -> std::io::Result<SystemTime> {
-    let at = probe.metadata().and_then(|meta| meta.modified());
-    // A concurrent fork can keep a copy open until exec. Release the probe
-    // now so the next pass cannot mistake that copy for a live worker.
+fn exit_time(probe: FileLock) -> std::io::Result<SystemTime> {
+    let at = probe.file().metadata()?.modified()?;
     probe.unlock()?;
-    at
+    Ok(at)
 }
 
 fn worker_state(log: &Path, lane: &str, launch: &str) -> Worker {
     let state = lock_log(log).and_then(|lock| match lock {
         None => Ok(Worker::Running),
-        Some(file) => exit_time(file)
+        Some(probe) => exit_time(probe)
             .map(Worker::Exited)
             .map_err(|error| Error::io(log, error)),
     });
@@ -1009,7 +1008,7 @@ mod tests {
         let log = dir.path().join("ship-start.log");
         fs::File::create(&log).unwrap();
         let probe = lock_log(&log).unwrap().unwrap();
-        let _inherited = probe.try_clone().unwrap();
+        let _inherited = probe.file().try_clone().unwrap();
         let at = exit_time(probe).unwrap();
         assert!(matches!(
             worker_state(&log, "ship", "ship-start"),
@@ -1068,6 +1067,28 @@ mod tests {
             lanes.starts(&history, "ship", next + every),
             Starts::Retry
         ));
+    }
+
+    #[test]
+    fn a_free_log_stays_free_while_other_threads_start_programs() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        const THREADS: usize = 3;
+        let start = std::sync::Barrier::new(THREADS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..32 {
+                        let status = std::process::Command::new("true").status().unwrap();
+                        assert!(status.success());
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..20_000 {
+                assert!(!worker_running(log.path(), "build", "launch-1"));
+            }
+        });
     }
 
     #[test]

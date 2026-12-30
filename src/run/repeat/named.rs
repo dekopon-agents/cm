@@ -14,6 +14,7 @@ use crate::api::{
     types::{CardLine, LaneDemand, StateView, StateWord},
 };
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::plan::call;
 
@@ -31,10 +32,10 @@ pub(in crate::run) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
         .map_err(|e| Error::io(&path, e))
 }
 
-pub(super) fn hold_pass(dir: &Path, name: &str) -> Result<Option<File>, Error> {
+pub(super) fn hold_pass(dir: &Path, name: &str) -> Result<Option<FileLock>, Error> {
     let file = lock_file(dir, name)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+    match FileLock::try_lock(file) {
+        Ok(lock) => Ok(Some(lock)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(Error::io(&dir.join(name), error)),
     }
@@ -98,9 +99,14 @@ impl Waiting {
 
 // Reserve the named run first, so a second one is refused even while we
 // wait for a standing pass already recording starts to finish.
-async fn hold(dir: &Path, epoch: &Id, cards: &[Id], word: &str) -> Result<(File, File), Error> {
+async fn hold(
+    dir: &Path,
+    epoch: &Id,
+    cards: &[Id],
+    word: &str,
+) -> Result<(FileLock, FileLock), Error> {
     let path = dir.join(OWNER);
-    let Some(mut owner) = hold_pass(dir, OWNER)? else {
+    let Some(owner) = hold_pass(dir, OWNER)? else {
         let by = holder(dir)?.unwrap_or_else(|| "another process".to_owned());
         return Err(Error::Input(format!(
             "named run for {epoch} already held by {by}. Run this again once that one has ended"
@@ -112,11 +118,12 @@ async fn hold(dir: &Path, epoch: &Id, cards: &[Id], word: &str) -> Result<(File,
         names(cards)
     );
     owner
+        .file()
         .write_all(by.as_bytes())
-        .and_then(|()| owner.set_len(by.len() as u64))
+        .and_then(|()| owner.file().set_len(by.len() as u64))
         .map_err(|e| Error::io(&path, e))?;
     let passes = lock_file(dir, PASSES)?;
-    passes.lock().map_err(|e| Error::io(&dir.join(PASSES), e))?;
+    let passes = FileLock::lock(passes).map_err(|e| Error::io(&dir.join(PASSES), e))?;
     let health = call!(api::client(None)?, get_health)?;
     if Version::parse(&health.version) < Some(NAMED_CLAIMS) {
         return Err(Error::Input(format!(
@@ -127,10 +134,10 @@ async fn hold(dir: &Path, epoch: &Id, cards: &[Id], word: &str) -> Result<(File,
     Ok((passes, owner))
 }
 
-pub(super) fn standing_pass(dir: &Path) -> Result<Option<File>, Error> {
+pub(super) fn standing_pass(dir: &Path) -> Result<Option<FileLock>, Error> {
     let file = lock_file(dir, PASSES)?;
-    match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
+    match FileLock::try_lock_shared(file) {
+        Ok(lock) => Ok(Some(lock)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(Error::io(&dir.join(PASSES), e)),
     }
@@ -143,7 +150,7 @@ pub(super) enum Scope {
 }
 
 pub(super) struct Family {
-    _hold: (File, File),
+    _hold: (FileLock, FileLock),
     roots: Vec<Id>,
     /// Every card under the roots that the last whole read found live, as the board names it.
     /// None before one.

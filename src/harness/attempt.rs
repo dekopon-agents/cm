@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Ends, Launch, Ran, evidence::Evidence};
 use crate::api::types::{CardKind, EngineRow, Pin, RecipePin};
+use crate::file_lock::FileLock;
 use crate::spend::Kit;
 use crate::{Ctx, Error, Id, setup, tokens};
 
@@ -98,7 +99,7 @@ struct Receipt {
 pub(super) struct Attempt {
     pub(super) id: Id,
     root: PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 
 fn root() -> Result<PathBuf, Error> {
@@ -200,10 +201,9 @@ impl Start {
             .create(&root)
             .map_err(|e| Error::io(&root, e))?;
         let path = root.join(format!("{}.start", self.attempt));
-        let temp = setup::prepared(&root, &self)?;
-        temp.as_file().lock().map_err(|e| Error::io(&path, e))?;
-        let lock = temp
-            .persist_noclobber(&path)
+        let (file, temp) = setup::prepared(&root, &self)?.into_parts();
+        let lock = FileLock::lock(file).map_err(|e| Error::io(&path, e))?;
+        temp.persist_noclobber(&path)
             .map_err(|e| Error::io(&path, e.error))?;
         Ok(Attempt {
             id: self.attempt,
@@ -276,14 +276,14 @@ fn rows(root: &Path) -> Result<Vec<Row>, Error> {
         let start: Start = serde_json::from_reader(&file)
             .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
         // Check liveness first so a concurrent finish cannot look interrupted.
-        let active = match file.try_lock_shared() {
-            Ok(()) => false,
-            Err(TryLockError::WouldBlock) => true,
+        let lock = match FileLock::try_lock_shared(file) {
+            Ok(lock) => Some(lock),
+            Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Error(e)) => return Err(Error::io(&path, e)),
         };
         let (ended_at, status) = match setup::read::<Receipt>(&path.with_extension("end"))? {
             Some((_, receipt)) => (Some(receipt.ended_at), receipt.status),
-            None if active => (None, Status::Running),
+            None if lock.is_none() => (None, Status::Running),
             None => (None, Status::Interrupted),
         };
         rows.push(Row {

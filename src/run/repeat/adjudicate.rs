@@ -31,6 +31,7 @@ use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
 use crate::lanes;
@@ -278,7 +279,7 @@ fn locked(log: &Path) -> Result<bool, Error> {
 }
 
 /// The card of a launch recorded here whose session has ended, and its log's lock.
-pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, fs::File)>, Error> {
+pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, FileLock)>, Error> {
     // It comes from a process's environment, and becomes a path component.
     let launch: Id = launch.parse().map_err(Error::Input)?;
     for logs in [
@@ -330,7 +331,7 @@ pub(in crate::run) struct Sessions<'a> {
     starts: Vec<u64>,
     due: Vec<Due>,
     /// Held until every record the pass writes is there.
-    _pass: fs::File,
+    _pass: FileLock,
 }
 
 /// The starts that still hold a slot of the hourly ceiling.

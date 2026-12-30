@@ -1,7 +1,6 @@
 //! A worker that dies leaves processes running, and one that dies or loses the API leaves its
 //! claim open. The next pass ends the processes and closes the claim.
 
-use std::fs::File;
 use std::time::Duration;
 
 use tracing::Instrument;
@@ -9,6 +8,7 @@ use tracing::Instrument;
 use super::{Config, History, Pass, SHIP, adjudicate, history};
 use crate::api::types::StateView;
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::run::setup::log_path;
 use crate::setup;
@@ -48,7 +48,7 @@ impl Pass<'_> {
 
     /// The card of a launch whose worker has ended here, and its logs' locks, which keep other
     /// loops off it. A launch with no log here may still run on another machine.
-    fn ended(&self, launch: &str) -> Result<Option<(String, Vec<File>)>, Error> {
+    fn ended(&self, launch: &str) -> Result<Option<(String, Vec<FileLock>)>, Error> {
         if let Some((lane, id)) = self.history.started(launch) {
             let locks = self.history.lock_logs(lane, id)?;
             let card = self.history.target(&launch.to_ascii_lowercase());
