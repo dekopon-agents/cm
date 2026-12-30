@@ -435,7 +435,7 @@ fn turn_open(rig: &Rig) -> bool {
         releases.values().any(|release| {
             ["live", "earlier"].iter().any(|stage| {
                 let asked = &release["flight"]["stage"][*stage]["asked"];
-                asked["once"].is_object() || asked["again"].is_object()
+                asked["started"].is_object()
             })
         })
     })

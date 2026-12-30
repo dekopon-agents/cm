@@ -55,6 +55,8 @@ pub(crate) struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_at: Option<u64>,
     pub running: Vec<Running>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preceptor: Option<Preceptor>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
     #[serde(default)]
@@ -63,6 +65,19 @@ pub(crate) struct Status {
     pub setup_holds: BTreeMap<String, String>,
     #[serde(flatten)]
     pub releases: Releases,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Preceptor {
+    pub active: Option<Reader>,
+    pub last_completed: Option<Reader>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Reader {
+    pub card: String,
+    pub launch: String,
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +130,7 @@ impl Notices {
                 demand_at,
                 waiting_at: None,
                 running: Vec::new(),
+                preceptor: None,
                 held_since_reset: None,
                 unread: BTreeSet::new(),
                 signed_out: Vec::new(),

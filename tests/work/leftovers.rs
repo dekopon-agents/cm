@@ -1,6 +1,7 @@
 //! What a worker leaves running ends with it, and nothing else does.
 
 use super::*;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
@@ -187,6 +188,71 @@ fn check_worker(last: &str, shared: bool) {
         )
         .unwrap_or_else(|| panic!("{line}"));
     assert!(names.split(", ").any(|name| name == "sleep"), "{line}");
+}
+
+#[test]
+fn read_only_fixtures_are_cleaned_only_for_the_matching_run() {
+    let run = |last: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let script = format!(
+            r#"
+set -eu
+printf %s "$TMPDIR" > .cm/temp
+mkdir -p "$TMPDIR/build/cache"
+touch "$TMPDIR/build/cache/output" "$TMPDIR/build/sibling"
+chmod 555 "$TMPDIR/build/cache"
+{last}
+echo '{{"ask":"decision"}}' > .cm/result.json
+"#
+        );
+        let mut worker = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+            .env("TMPDIR", dir.path())
+            .args(["sh", "-c", &script])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while worker.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(60) {
+                worker.kill().unwrap();
+                worker.wait().unwrap();
+                panic!("worker stuck in cleanup");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = worker.wait_with_output().unwrap();
+        let stderr = text(&out).1;
+        assert!(out.status.success(), "{stderr}");
+        let tmp = PathBuf::from(fs::read_to_string(work.join(".cm/temp")).unwrap());
+        (dir, tmp, stderr)
+    };
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+
+    let (_dir, tmp, _) = run(
+        r#"echo '{"mark":"other","shared":[],"contents":"Worker"}' > "$TMPDIR/../cm-harness-run""#,
+    );
+    let cache = tmp.join("build/cache");
+    assert_eq!(mode(&cache), 0o555);
+    assert!(cache.join("output").is_file() && tmp.join("build/sibling").is_file());
+    fs::set_permissions(cache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Removing t needs write access outside it. Leave that for a later pass.
+    let (_dir, tmp, stderr) = run(r#"chmod 500 "$TMPDIR/..""#);
+    let root = tmp.parent().unwrap();
+    assert_eq!(mode(root), 0o500);
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = fs::read(root.join("cm-harness-run")).unwrap();
+    let owner: Value = serde_json::from_slice(&marker).unwrap();
+    assert_eq!(owner["contents"], "Worker");
+    assert!(
+        stderr.contains("cleaning ") && stderr.contains("Permission denied"),
+        "{stderr}"
+    );
+
+    let (_dir, tmp, stderr) = run(":");
+    assert!(!tmp.parent().unwrap().try_exists().unwrap(), "{stderr}");
 }
 
 #[test]

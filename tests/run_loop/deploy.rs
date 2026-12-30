@@ -3,6 +3,7 @@
 //! transport checks the signature, headers and body as the gateway does. A failed live check
 //! puts back the release before it, v0.122.0 on chart 1.4.0 and the old digest.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -44,8 +45,8 @@ fn old() -> String {
 }
 
 /// How the check transport answers a request it verified.
-#[derive(Clone)]
 enum Turn {
+    Refused(u16),
     Answered,
     /// `200` with `outcome` answered and an `errorType` beside it.
     AnsweredWithError,
@@ -71,8 +72,6 @@ struct Argo {
     /// The parent once refreshed, if that changes it.
     refreshed: Option<Value>,
     app: Value,
-    /// The deployed app once its operation was terminated.
-    terminated: Option<Value>,
     /// `null` when the resource tree cannot be read.
     tree: Value,
     /// Another origin every application read is redirected to.
@@ -82,7 +81,7 @@ struct Argo {
 
 struct Scene {
     argo: Arc<Mutex<Argo>>,
-    turn: Arc<Mutex<Turn>>,
+    turns: Arc<Mutex<VecDeque<Turn>>>,
     /// What the app answers `/health/<core>` with the right header: none is no answer at all.
     health: Arc<Mutex<Option<(u16, Value)>>>,
 }
@@ -147,7 +146,6 @@ fn put_back(merge: &str) -> Argo {
         parent: parent(merge),
         refreshed: None,
         app: app_on("1.4.0", "Synced", merge, "Healthy", "Succeeded", "1.4.0"),
-        terminated: None,
         tree: tree(&old(), &old()),
         moved: None,
         fault: None,
@@ -160,7 +158,6 @@ fn live(merge: &str) -> Argo {
         parent: parent(merge),
         refreshed: None,
         app: deployed(merge),
-        terminated: None,
         tree: tree(&new(), &new()),
         moved: None,
         fault: None,
@@ -257,10 +254,10 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
     let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
-        turn: Arc::new(Mutex::new(Turn::Answered)),
+        turns: Arc::default(),
         health: Arc::new(Mutex::new(Some((200, json!({"version": "0.123.0"}))))),
     };
-    let (argo, turn) = (scene.argo.clone(), scene.turn.clone());
+    let (argo, turn) = (scene.argo.clone(), scene.turns.clone());
     let health = scene.health.clone();
     let api = StandIn::start_with(move |req, _| {
         let path = req.path.as_str();
@@ -278,7 +275,8 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
                 return Reply::Answer(status, String::new());
             }
             let body = |outcome: &str| json!({"outcome": outcome}).to_string();
-            return match turn.lock().unwrap().clone() {
+            return match turn.lock().unwrap().pop_front().unwrap_or(Turn::Answered) {
+                Turn::Refused(status) => Reply::Answer(status, "refused".into()),
                 Turn::Answered => Reply::Answer(200, body("answered")),
                 Turn::AnsweredWithError => Reply::Answer(
                     200,
@@ -330,12 +328,6 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
                 ("GET", "example-parent") => argo.parent.clone(),
                 ("GET", "example") => argo.app.clone(),
                 ("GET", "example/resource-tree") => argo.tree.clone(),
-                ("DELETE", "example/operation") => {
-                    if let Some(terminated) = argo.terminated.take() {
-                        argo.app = terminated;
-                    }
-                    json!({})
-                }
                 _ => return Reply::Answer(404, String::new()),
             };
             return Reply::Answer(200, shown.to_string());
@@ -813,8 +805,7 @@ fn a_drain_waits_for_the_answer_of_a_turn_it_asked() {
     let log = text(&runner.finish()).1;
     has(&log, &format!("{REPO}: deployed v0.123.0"));
     assert!(log.contains("cm run: drained"), "{log}");
-    let log = passes(&rig, &api, 2);
-    assert!(!log.contains(AGAIN), "{log}");
+    passes(&rig, &api, 2);
     assert_eq!(kept.lock().unwrap().len(), 1);
 }
 
@@ -1057,36 +1048,178 @@ fn a_parent_not_synced_after_a_minute_is_refreshed_once() {
     );
 }
 
+fn one_app(rig: &Rig) {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace(r#"["example-parent", "example"]"#, r#"["example"]"#));
+}
+
+fn folder(chart: &str, values: &str) -> Value {
+    json!({
+        "spec": {"sources": [
+            {"path": "charts/example", "helm": {"valueFiles": ["$values/apps/example/pins.yaml"]}},
+            {"ref": "values", "targetRevision": "main"}
+        ]},
+        "status": {
+            "sync": {"status": "Synced", "revisions": [chart, values]},
+            "health": {"status": "Healthy"},
+            "operationState": {"phase": "Succeeded"}
+        }
+    })
+}
+
 #[test]
-fn an_operation_stuck_on_the_old_chart_is_terminated_once_then_deployed() {
+fn a_chart_folder_and_its_values_must_both_be_live() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
     let mut argo = live(&merge);
-    // Retrying on chart 1.4.0, its config check failing, while the spec names 1.4.1.
-    argo.app = app("OutOfSync", &merge, "Degraded", "Running", "1.4.0");
-    argo.terminated = Some(deployed(&merge));
-    let (api, _) = serve_deploy(&rig, argo);
+    argo.app = folder(&merge, &merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    declare(&rig, &turn_table(&api.url));
+    one_app(&rig);
     let log = passes(&rig, &api, 4);
-    has(
-        &log,
-        "waiting at step 2 (the deployed app): example is OutOfSync",
+    has(&log, "waiting at step 3 (the pods)");
+    assert_eq!(stands(&rig)[0][0], "step 2 (the deployed app)");
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    let good = folder(&merge, &merge);
+    let mut missing = good.clone();
+    missing["status"]["sync"]["revisions"] = json!([merge]);
+    let mut failed = good.clone();
+    failed["status"]["operationState"]["phase"] = json!("Failed");
+    let mut unhealthy = good.clone();
+    unhealthy["status"]["health"]["status"] = json!("Progressing");
+    let mut unsynced = good.clone();
+    unsynced["status"]["sync"]["status"] = json!("OutOfSync");
+    waits_then_deploys(
+        &rig,
+        &api,
+        &scene,
+        &[
+            folder(&sha(40), &merge),
+            folder(&merge, &sha(40)),
+            missing,
+            failed,
+            unhealthy,
+            unsynced,
+        ],
+        good,
     );
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        argo_calls(&api, "GET", "/api/v1/applications/example-parent"),
+        0
+    );
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+}
+
+#[test]
+fn a_single_git_source_uses_its_synced_revision() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    one_app(&rig);
+    let at = |revision: &str| {
+        let mut app = folder(revision, revision);
+        app["spec"] = json!({"source": {"path": "charts/example"}});
+        app["status"]["sync"] = json!({"status": "Synced", "revision": revision});
+        app
+    };
+    waits_then_deploys(&rig, &api, &scene, &[at(&sha(40))], at(&merge));
+}
+
+#[test]
+fn every_later_git_source_must_hold_the_whole_ship_on_main() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (other, changed, restored, head) = (sha(43), sha(44), sha(45), sha(46));
+    let all = together(BOTH, false).join("\n");
+    forge.pins_at(&merge, &all);
+    merged.main_at(&head);
+    for (at, parent) in [
+        (&other, &merge),
+        (&changed, &merge),
+        (&restored, &changed),
+        (&head, &restored),
+    ] {
+        merged.parent_of(at, parent);
+        merged.pins_at(at, &all);
+    }
+    merged.pins_at(
+        &changed,
+        &all.replace("rain-chartVersion: 1.4.1", "rain-chartVersion: 1.4.0"),
+    );
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    one_app(&rig);
+    beside(&rig, &forge, BOTH);
+    waits_then_deploys(
+        &rig,
+        &api,
+        &scene,
+        &[
+            folder(&other, &merge),
+            folder(&changed, &head),
+            folder(&head, &changed),
+        ],
+        folder(&restored, &head),
+    );
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        [expected(&sha(40), together(BOTH, false), &[], None)]
+    );
+}
+
+#[test]
+fn only_a_new_pod_unhealthy_for_ten_minutes_ends_the_wait() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.app = app("OutOfSync", &merge, "Degraded", "Running", "1.4.0");
+    let old_time = rfc3339(unix_now() - 600);
+    let pod = |name: &str, digest: String| {
+        json!({
+            "kind": "Pod", "name": name, "images": [format!("ghcr.io/example-org/example-app@{digest}")],
+            "createdAt": old_time, "health": {"status": "Degraded", "message": "CrashLoopBackOff"}
+        })
+    };
+    argo.tree = json!({"nodes": [pod("draining", old()), pod("starting", new())]});
+    argo.tree["nodes"][1]["createdAt"] = json!(rfc3339(unix_now() - 540));
+    let (api, scene) = serve_deploy(&rig, argo);
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 2 (the deployed app)");
+    restage(&rig, |stage| {
+        stage["stuck"] = json!(unix_now() - 121);
+        stage["terminated"] = json!(false);
+    });
+    for (health, time) in [
+        (Value::Null, json!(old_time)),
+        (json!({"status":"Progressing"}), Value::Null),
+    ] {
+        {
+            let mut argo = scene.argo.lock().unwrap();
+            let starting = &mut argo.tree["nodes"][1];
+            starting["health"] = health;
+            starting["createdAt"] = time;
+        }
+        has(&passes(&rig, &api, 2), "waiting at step 2");
+    }
     assert_eq!(
         argo_calls(&api, "DELETE", "/api/v1/applications/example/operation"),
         0
     );
-    backdate(&rig, "stuck", 121);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+    scene.argo.lock().unwrap().tree["nodes"][1] = pod("starting", new());
     let log = passes(&rig, &api, 4);
-    has(
-        &log,
-        "terminated the operation of example stuck on chart 1.4.0",
+    let failed = has(&log, "failed at step 3 (the pods): pod starting runs");
+    assert!(
+        failed.contains("Degraded at least 10 minutes after creation"),
+        "{failed}"
     );
-    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(checks(&api), 0);
     assert_eq!(
-        argo_calls(&api, "DELETE", "/api/v1/applications/example/operation"),
-        1
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&merge)]
     );
-    assert_eq!(checks(&api), 1);
 }
 
 #[test]
@@ -1344,11 +1477,11 @@ fn a_failed_probe_fails_at_step_4() {
 }
 
 /// The live check through step 4 and the turn as the transport answers it: the deploy's line.
-fn turn(answer: Turn, secret: &str) -> (String, StandIn) {
+fn turn(answer: Turn, secret: &str) -> String {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
     let (api, scene) = serve_deploy(&rig, live(&merge));
-    *scene.turn.lock().unwrap() = answer;
+    scene.turns.lock().unwrap().push_back(answer);
     fs::write(rig.path("check-secret"), secret).unwrap();
     let log = passes(&rig, &api, 5);
     let line = deploy_lines(&log)
@@ -1357,40 +1490,44 @@ fn turn(answer: Turn, secret: &str) -> (String, StandIn) {
         .unwrap_or_else(|| panic!("no outcome in:\n{log}"))
         .to_owned();
     assert_eq!(checks(&api), 1, "{log}");
-    (line, api)
+    line
 }
 
 #[test]
 fn a_turn_that_answered_passes_step_5() {
-    let (line, _) = turn(Turn::Answered, "s3cret\n");
+    let line = turn(Turn::Answered, "s3cret\n");
     assert!(line.contains("deployed v0.123.0"), "{line}");
 }
 
 #[test]
-fn a_failed_turn_fails_step_5_naming_its_outcome_and_error_type() {
-    let (line, api) = turn(Turn::Failed, "s3cret\n");
-    assert!(
-        line.ends_with(
-            "failed at step 5 (one real turn): HTTP 502, outcome failed, errorType model"
-        ),
-        "{line}"
-    );
-    // The owner is told once the rollback the failure starts ends, not before.
-    assert!(!told(&api).iter().any(|t| t.contains("errorType model")));
-}
-
-#[test]
-fn a_busy_gateway_fails_step_5_as_busy() {
-    let (line, _) = turn(Turn::Busy, "s3cret");
-    assert!(
-        line.ends_with("failed at step 5 (one real turn): busy (HTTP 503)"),
-        "{line}"
-    );
+fn a_gateway_reloading_then_busy_then_disconnected_can_answer() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    scene
+        .turns
+        .lock()
+        .unwrap()
+        .extend([Turn::Failed, Turn::Busy, Turn::Never]);
+    let log = passes(&rig, &api, 6);
+    for reason in [
+        "HTTP 502, outcome failed, errorType model",
+        "busy (HTTP 503)",
+        "no answer:",
+    ] {
+        has(
+            &log,
+            &format!("waiting at step 5 (one real turn): {reason}"),
+        );
+    }
+    has(&log, "deployed v0.123.0");
+    assert_eq!(checks(&api), 4);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
 }
 
 #[test]
 fn a_wrong_secret_is_refused_and_fails_step_5() {
-    let (line, _) = turn(Turn::Answered, "not-the-secret\n");
+    let line = turn(Turn::Answered, "not-the-secret\n");
     assert!(
         line.ends_with("failed at step 5 (one real turn): refused (HTTP 401)"),
         "{line}"
@@ -1398,12 +1535,16 @@ fn a_wrong_secret_is_refused_and_fails_step_5() {
 }
 
 #[test]
-fn a_transport_that_never_answers_fails_step_5_as_no_answer() {
-    let (line, _) = turn(Turn::Never, "s3cret");
-    assert!(
-        line.contains("failed at step 5 (one real turn): no answer: "),
-        "{line}"
-    );
+fn a_refusal_with_a_body_ends_the_turn_without_a_retry() {
+    for status in [400, 401, 408, 413] {
+        let line = turn(Turn::Refused(status), "s3cret\n");
+        assert!(
+            line.ends_with(&format!(
+                "failed at step 5 (one real turn): refused (HTTP {status})"
+            )),
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -1465,27 +1606,20 @@ fn a_dispatch_with_no_clear_answer_is_waited_for_then_fails_unseen() {
 }
 
 #[test]
-fn an_answered_turn_with_an_error_type_beside_it_fails_step_5() {
-    let (line, _) = turn(Turn::AnsweredWithError, "s3cret");
-    assert!(
-        line.ends_with(
-            "failed at step 5 (one real turn): HTTP 200, outcome answered, errorType model"
-        ),
-        "{line}"
-    );
-}
-
-#[test]
-fn a_redirected_turn_is_not_followed_and_fails_step_5() {
+fn a_redirect_and_an_extra_key_are_retried_without_following_the_redirect() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
     let elsewhere = StandIn::start(|_, _| (200, r#"{"outcome":"answered"}"#));
-    let (line, _) = turn(
+    scene.turns.lock().unwrap().extend([
         Turn::Moved(format!("{}/webhooks/check", elsewhere.url)),
-        "s3cret",
-    );
-    assert!(
-        line.ends_with("failed at step 5 (one real turn): HTTP 307"),
-        "{line}"
-    );
+        Turn::AnsweredWithError,
+    ]);
+    let log = passes(&rig, &api, 5);
+    has(&log, "waiting at step 5 (one real turn): HTTP 307");
+    has(&log, "HTTP 200, outcome answered, errorType model");
+    has(&log, "deployed v0.123.0");
+    assert_eq!(checks(&api), 3);
     assert_eq!(elsewhere.requests().len(), 0);
 }
 
@@ -1507,7 +1641,7 @@ fn argo_redirects_are_not_followed_and_its_headers_stay_with_its_origin() {
 }
 
 #[test]
-fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
+fn a_server_error_reading_the_resource_tree_pauses_step_3() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
     let mut argo = live(&merge);
@@ -1515,12 +1649,11 @@ fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
     let (api, _) = serve_deploy(&rig, argo);
     let log = passes(&rig, &api, 4);
     let cause = "Argo CD: /api/v1/applications/example/resource-tree answered HTTP 500";
-    has(&log, &format!("waiting at step 3 (the pods): {cause}"));
+    assert!(has(&log, "no answer at step 3 (the pods)").contains(cause));
     ends_in(&rig, 0);
     let log = passes(&rig, &api, 2);
-    let line = format!("{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): {cause}");
-    has(&log, &line);
-    has(&log, "dispatched ship for example-");
+    has(&log, "no answer at step 3 (the pods)");
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
     assert_eq!(checks(&api), 0);
 }
 
@@ -1610,6 +1743,36 @@ fn time_with_no_answer_from_argo_or_the_forge_does_not_count() {
         let log = passes(&rig, &api, 3);
         has(&log, &format!("{REPO}: deployed v0.123.0"));
     }
+}
+
+#[test]
+fn server_errors_and_rate_limits_pause_an_hour_of_live_checks() {
+    let rig = Rig::new();
+    let (api, scene, merge) = waiting_at_the_pods(&rig);
+    backdate(&rig, "since", 3600);
+    ends_in(&rig, 60);
+    let before = spent(&rig);
+    for code in [502, 429] {
+        scene.argo.lock().unwrap().fault = Some(Fault::Refused(code));
+        let log = passes(&rig, &api, 2);
+        assert!(has(&log, "no answer at step 1").contains(&format!("HTTP {code}")));
+        assert_eq!(spent(&rig), before);
+    }
+    *scene.argo.lock().unwrap() = live(&merge);
+    let forge = Forge(rig.path("home/gh"));
+    let error = forge.file(&probe_runs(&merge), "error");
+    for why in ["HTTP 503", "HTTP 429", "HTTP 403: API rate limit exceeded"] {
+        fs::write(&error, why).unwrap();
+        let log = passes(&rig, &api, 2);
+        assert!(has(&log, "no answer at step 4").contains(why));
+        assert_eq!(spent(&rig), before);
+    }
+    fs::write(&error, "HTTP 403: forbidden").unwrap();
+    has(&passes(&rig, &api, 2), "waiting at step 4");
+    assert!(spent(&rig) > before);
+    fs::remove_file(error).unwrap();
+    has(&passes(&rig, &api, 3), "deployed v0.123.0");
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
 }
 
 /// One loop's looks are answered, then Argo CD or the forge falls silent: neither the silent
@@ -1792,34 +1955,167 @@ fn cut_off(rig: &Rig) -> (StandIn, Scene, String, Arc<Mutex<Vec<std::net::TcpStr
     (api, scene, settings, kept)
 }
 
-const AGAIN: &str = "the loop stopped while the turn was open; asking it once more";
-
 #[test]
 fn a_turn_cut_off_by_a_restart_is_asked_again_and_deploys() {
     let rig = Rig::new();
-    let (api, _, settings, _) = cut_off(&rig);
+    let (api, _, settings, kept) = cut_off(&rig);
+    has(&passes(&rig, &api, 3), "waiting for the check's answer");
+    assert_eq!(kept.lock().unwrap().len(), 2);
+    // The loop was down longer than a turn can stay open.
+    restage(&rig, |stage| {
+        stage["asked"]["started"]["sent"] = json!(unix_now() - 660);
+    });
     rig.settings(&settings);
     let log = passes(&rig, &api, 3);
-    has(&log, AGAIN);
     has(&log, &format!("{REPO}: deployed v0.123.0"));
     assert_eq!(checks(&api), 1);
 }
 
+/// Five seconds of the turn's own ten minutes remain.
+fn nearly_out_of_turn_time(rig: &Rig) -> u64 {
+    let first = unix_now() - 595;
+    restage(rig, |stage| {
+        let turn = &mut stage["asked"]["started"];
+        turn["sent"] = json!(first);
+        turn["spent"] = json!(Duration::from_secs(595));
+    });
+    first
+}
+
 #[test]
-fn a_turn_cut_off_twice_fails_step_5() {
+fn a_drain_after_a_502_leaves_the_retry_to_the_next_loop() {
+    let rig = Rig::new();
+    let _cut = cut_off(&rig);
+    drain::hold_workers(&rig);
+    let build = lane("build", &["card-1"], 1, 0);
+    let (api, scene) = serve_deploy_beside(&rig, live(&sha(42)), vec![build]);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    runner.signal("TERM");
+    drop(reply);
+    until(|| (unix_now() >= first + 601).then_some(()));
+    drain::more_passes(&api, 3);
+    drain::let_go(&rig);
+    let log = text(&runner.finish()).1;
+    has(&log, "waiting at step 5 (one real turn): HTTP 502");
+    has(&log, "this loop is stopping, so the next one asks the turn");
+    assert_eq!(checks(&api), 1);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))], "{log}");
+    has(&passes(&rig, &api, 3), "deployed v0.123.0");
+    assert_eq!(checks(&api), 2);
+}
+
+#[test]
+fn argo_and_forge_outages_between_turn_attempts_pause_the_retry() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    scene.argo.lock().unwrap().fault = Some(Fault::Refused(502));
+    drop(reply);
+    drain::more_passes(&api, 3);
+    let forge = Forge(rig.path("home/gh"));
+    let error = forge.file(&probe_runs(&sha(42)), "error");
+    fs::write(&error, "HTTP 403: API rate limit exceeded").unwrap();
+    scene.argo.lock().unwrap().fault = None;
+    until(|| (unix_now() >= first + 601).then_some(()));
+    drain::more_passes(&api, 3);
+    assert_eq!(checks(&api), 1);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+    assert!(stands(&rig)[4][2].contains("HTTP 502, outcome failed"));
+    fs::remove_file(error).unwrap();
+    drain::more_passes(&api, 4);
+    let log = text(&runner.stop()).1;
+    has(&log, "waiting at step 5 (one real turn): HTTP 502");
+    has(&log, "no answer at step 1");
+    has(&log, "no answer at step 4");
+    has(&log, "deployed v0.123.0");
+    assert_eq!(checks(&api), 2);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+}
+
+#[test]
+fn the_turn_clock_runs_between_attempts_and_reports_the_last_reply() {
+    let rig = Rig::new();
+    let (api, scene, settings, _) = cut_off(&rig);
+    rig.settings(&settings);
+    scene.turns.lock().unwrap().push_back(Turn::Failed);
+    let reply = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    calls(&api, "/webhooks/check", 1);
+    // The checks hold, but reading the probe takes the remaining time.
+    Forge(rig.path("home/gh")).slow(&probe_runs(&sha(42)), 6);
+    drop(reply);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    assert!(unix_now() >= first + 600);
+    let log = text(&runner.stop()).1;
+    let failed = has(&log, "failed at step 5 (one real turn)");
+    assert!(
+        failed.contains("HTTP 502, outcome failed, errorType model"),
+        "{failed}"
+    );
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&sha(42))]
+    );
+}
+
+#[test]
+fn a_hanging_turn_reverts_once_ten_minutes_from_the_first_send() {
     let rig = Rig::new();
     let (api, _, _, kept) = cut_off(&rig);
-    let log = passes(&rig, &api, 3);
-    has(&log, AGAIN);
-    has(&log, "waiting for the check's answer");
-    let log = passes(&rig, &api, 2);
-    has(
-        &log,
-        "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: the loop stopped \
-         again while the turn was open",
-    );
-    assert!(!log.contains(AGAIN), "{log}");
+    let first = nearly_out_of_turn_time(&rig);
+    let runner = start(&rig, &api);
+    until(|| (kept.lock().unwrap().len() == 2).then_some(()));
+    assert!(unix_now() < first + 600);
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    assert!(unix_now() >= first + 600);
+    let log = text(&runner.stop()).1;
+    has(&log, "failed at step 5 (one real turn): no answer");
+    passes(&rig, &api, 2);
     assert_eq!(kept.lock().unwrap().len(), 2);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&sha(42))]
+    );
+}
+
+#[test]
+fn an_old_turn_journal_keeps_the_first_send_or_the_answer() {
+    let rig = Rig::new();
+    let (api, _, settings, held) = cut_off(&rig);
+    for legacy in ["once", "again"] {
+        let sent = unix_now() - 400;
+        restage(&rig, |stage| {
+            stage["asked"] = json!({legacy: {"sent":sent}})
+        });
+        has(&passes(&rig, &api, 3), "waiting for the check's answer");
+        restage(&rig, |stage| {
+            assert_eq!(stage["asked"]["started"]["sent"], sent)
+        });
+    }
+    restage(&rig, |stage| stage["asked"] = json!("cut"));
+    let now = unix_now();
+    has(&passes(&rig, &api, 3), "waiting for the check's answer");
+    restage(&rig, |stage| {
+        assert!(stage["asked"]["started"]["sent"].as_u64().unwrap() >= now);
+        stage["asked"] = json!("answered");
+    });
+    assert_eq!(held.lock().unwrap().len(), 4);
+    rig.settings(&settings);
+    has(&passes(&rig, &api, 2), "deployed v0.123.0");
+    assert_eq!(checks(&api), 0);
 }
 
 #[test]
@@ -1833,26 +2129,10 @@ fn a_turn_whose_end_cannot_be_kept_at_once_is_not_asked_again() {
     // Nothing can be written where `deploy.json` is staged while the turn ends.
     let part = rig.path("state/cm/demo/deploy.part");
     until(|| fs::create_dir(&part).ok());
-    kept.lock().unwrap().clear();
+    answer_the_turn(&kept);
     let seen = requests(&api, DEMAND).len();
     calls(&api, DEMAND, seen + 4);
     fs::remove_dir(&part).unwrap();
-    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
-    let log = text(&runner.stop()).1;
-    assert!(!log.contains(AGAIN), "{log}");
-    has(&log, "failed at step 5 (one real turn): no answer: ");
-    assert_eq!(kept.lock().unwrap().len(), 0);
-}
-
-#[test]
-fn a_gateway_still_busy_with_the_turn_cut_off_is_waited_for() {
-    let rig = Rig::new();
-    let (api, scene, settings, _) = cut_off(&rig);
-    rig.settings(&settings);
-    *scene.turn.lock().unwrap() = Turn::Busy;
-    let runner = start(&rig, &api);
-    until(|| (checks(&api) >= 2).then_some(()));
-    *scene.turn.lock().unwrap() = Turn::Answered;
     until(|| {
         told(&api)
             .iter()
@@ -1860,59 +2140,45 @@ fn a_gateway_still_busy_with_the_turn_cut_off_is_waited_for() {
             .then_some(())
     });
     let log = text(&runner.stop()).1;
-    has(
-        &log,
-        "waiting at step 5 (one real turn): busy (HTTP 503) after the loop stopped",
-    );
+    has(&log, "deployed v0.123.0");
+    assert_eq!(kept.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn a_gateway_busy_until_the_minutes_run_out_fails_step_5() {
+fn distinct_turns_get_separate_windows_and_keep_completed_answers() {
     let rig = Rig::new();
-    let (api, scene, settings, _) = cut_off(&rig);
+    let (forge, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    beside(&rig, &forge, &["rain"]);
+    forge.pins_at(&merge, &together(&["rain"], false).join("\n"));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let settings = settings.replacen("check-secret", "another-key", 1);
+    fs::write(rig.path("another-key"), SECRET).unwrap();
     rig.settings(&settings);
-    *scene.turn.lock().unwrap() = Turn::Busy;
-    ends_in(&rig, 6);
-    let runner = rig.run(&api, "1");
-    until(|| (deploy_writes(&rig).len() == 2).then_some(()));
+    let kept = hold_the_turn(&rig, &api);
+    passes(&rig, &api, 5);
+    assert_eq!(kept.lock().unwrap().len(), 1);
+    let first = unix_now() - 400;
+    restage(&rig, |stage| {
+        stage["asked"]["started"]["sent"] = json!(first)
+    });
+    rig.settings(&settings);
+    scene
+        .turns
+        .lock()
+        .unwrap()
+        .extend([Turn::Busy, Turn::Answered]);
+    let _hold = api.hold(3, |req| req.path == "/webhooks/check");
+    let runner = start(&rig, &api);
+    calls(&api, "/webhooks/check", 3);
     let log = text(&runner.stop()).1;
     has(&log, "waiting at step 5 (one real turn): busy (HTTP 503)");
-    has(
-        &log,
-        "the deploy of v0.123.0 failed at step 5 (one real turn): ",
-    );
-    assert!(!log.contains("deployed v0.123.0"), "{log}");
-}
-
-#[test]
-fn the_turn_is_held_no_longer_than_the_minutes_left() {
-    let rig = Rig::new();
-    let (api, scene, _) = waiting_at_the_pods(&rig);
-    let _held = api.hold(1, |req| req.path == "/webhooks/check");
-    // Ten seconds are left when the pods come right.
-    ends_in(&rig, 10);
-    scene.argo.lock().unwrap().tree = tree(&new(), &new());
-    let runner = rig.run(&api, "1");
-    calls(&api, "/webhooks/check", 1);
-    let sent = Instant::now();
-    assert!(turn_open(&rig));
-    let left = Duration::from_secs(LIVE_SECONDS) - spent(&rig);
-    until(|| (!turn_open(&rig)).then_some(()));
-    let elapsed = sent.elapsed();
-    let log = text(&runner.stop()).1;
-    assert_eq!(checks(&api), 1);
-    has(&log, "sent the check's turn; waiting for its answer");
-    has(
-        &log,
-        &format!(
-            "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: none within {left:?}"
-        ),
-    );
-    // We see the request just after it was sent and the timeout on a later pass.
-    assert!(
-        elapsed + Duration::from_millis(500) >= left && elapsed <= left + Duration::from_secs(5),
-        "turn ended after {elapsed:?} with {left:?} left"
-    );
+    restage(&rig, |stage| {
+        assert_eq!(stage["answered"], 1);
+        assert!(stage["asked"]["started"]["sent"].as_u64().unwrap() > first);
+    });
+    has(&passes(&rig, &api, 3), "deployed v0.123.0");
+    assert_eq!(checks(&api), 4);
 }
 
 #[test]
@@ -2107,7 +2373,7 @@ fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
     forge.schema("v0.122.0", was);
     forge.schema("v0.123.0", Some("4"));
     let (api, scene) = serve_deploy(&rig, live(&merge));
-    *scene.turn.lock().unwrap() = Turn::Failed;
+    scene.turns.lock().unwrap().push_back(Turn::Refused(401));
     let files = [
         ("cards/README", "cards\n"),
         ("demo/z.md", "z\n"),
@@ -2155,8 +2421,8 @@ fn stays_up(was: Option<&str>, declared: &str) {
         assert!(file.contains(text), "{text:?} not in {file}");
     }
     let line = format!(
-        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
-         failed, errorType model; it merged as {merge}. No rollback: {moved}, and a release \
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): refused (HTTP 401); \
+         it merged as {merge}. No rollback: {moved}, and a release \
          refuses a newer store at start. v0.123.0 stays up; owner card {CARD}. {UNTIL}"
     );
     has(&log, &line);
@@ -2340,11 +2606,11 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     let (forge, _, merge) = ready(&rig);
     forge.schema("v0.123.0", Some("4"));
     let (api, scene) = serve_deploy(&rig, live(&merge));
-    *scene.turn.lock().unwrap() = Turn::Failed;
+    scene.turns.lock().unwrap().push_back(Turn::Refused(401));
     let log = passes(&rig, &api, 6);
     let line = format!(
-        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
-         failed, errorType model; it merged as {merge}. No rollback: v0.122.0 declares store \
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): refused (HTTP 401); \
+         it merged as {merge}. No rollback: v0.122.0 declares store \
          schema \"3\" and v0.123.0 declares \"4\", and a release refuses a newer store at start. \
          v0.123.0 stays up; owner card {CARD}. {UNTIL}"
     );
@@ -2546,10 +2812,9 @@ fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
     without_a_chart(&rig, &forge, &merge);
     forge.schema("v0.123.0", Some("4"));
     let back = stage_rollback(&forge.after(), &merge);
-    *scene.turn.lock().unwrap() = Turn::Failed;
+    scene.turns.lock().unwrap().push_back(Turn::Refused(401));
     let log = passes(&rig, &api, 6);
     assert_eq!(checks(&api), 1, "{log}");
-    *scene.turn.lock().unwrap() = Turn::Answered;
     *scene.argo.lock().unwrap() = no_chart(&back, &old());
     let log = passes(&rig, &api, 5);
     has(

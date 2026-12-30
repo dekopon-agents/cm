@@ -2301,6 +2301,82 @@ fn manual_clones_follow_the_claimed_repository() {
 }
 
 #[test]
+fn a_queue_502_after_no_base_keeps_the_launch() {
+    retry_base_read(QUEUE);
+}
+
+#[test]
+fn a_card_502_after_no_base_keeps_the_launch() {
+    retry_base_read(VIEW);
+}
+
+fn retry_base_read(path: &'static str) {
+    let op = Operator::new(false, FILES);
+    let view = op.card_files("o/r");
+    let claim = op.claim();
+    let lost = std::cell::Cell::new(false);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        read if read == path && !lost.replace(true) => (502, "bad gateway".to_owned()),
+        QUEUE => (200, queue("lane-a", &["card-1"])),
+        VIEW => (200, view.clone()),
+        path if path.ends_with("/starts") => started(req),
+        path if path.ends_with("/claims") => {
+            if req.json().get("base").is_none() {
+                (409, problem("no_base", "a work card needs a base"))
+            } else {
+                (200, claim.to_string())
+            }
+        }
+        _ => (200, receipt("asked")),
+    });
+    let out = op
+        .work(&api)
+        .env("CM_PATIENCE_SECONDS", "5")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let mut seen = api.workflow();
+    assert_eq!(seen.iter().filter(|req| req.path == path).count(), 2);
+    seen.retain(|req| req.method != "GET");
+    let [start, first, second, ask] = seen.as_slice() else {
+        panic!("expected a start, two claims and an ask: {:?}", text(&out));
+    };
+    assert!(start.path.ends_with("/starts"));
+    assert!(first.path.ends_with("/claims") && second.path == first.path);
+    assert!(first.json().get("base").is_none());
+    assert_eq!(second.json()["base"], op.base);
+    assert_eq!(first.json()["launch"], start.json()["launch"]);
+    assert_eq!(second.json()["launch"], start.json()["launch"]);
+    assert!(ask.path.ends_with("/claim-operator/asks"));
+    assert!(op.clone_of(start).join(".cm/packet-seen").exists());
+}
+
+#[test]
+fn a_refused_card_read_after_no_base_stops_at_once() {
+    let op = Operator::new(false, FILES);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        QUEUE => (200, queue("lane-a", &["card-1"])),
+        VIEW => (404, problem("no_such_card", "the card is gone")),
+        path if path.ends_with("/starts") => started(req),
+        _ => (409, problem("no_base", "a work card needs a base")),
+    });
+    let out = op
+        .work(&api)
+        .env("CM_PATIENCE_SECONDS", "5")
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(
+        !out.status.success() && err.contains("no_such_card: the card is gone"),
+        "{err}"
+    );
+    let seen = api.workflow();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[2].path, QUEUE);
+    assert_eq!(seen[3].path, VIEW);
+}
+
+#[test]
 fn manual_base_retry_releases_a_mismatched_origin_without_running() {
     for args in MANUAL_ARGS {
         let op = Operator::new(false, FILES);
@@ -2473,6 +2549,47 @@ fn a_claim_takes_its_base_from_the_card_it_is_given_not_the_one_it_names() {
 }
 
 #[test]
+fn a_commit_review_keeps_its_claim_across_a_card_502() {
+    let op = Operator::new(false, FILES);
+    tool(&op.path("bin"), "harness", ACCEPT);
+    let claim = reply("review", "claim-operator", &op.base, FAR);
+    let role = json!({"kind":"after","gate":"review","stage":1,"submission":1,"pin":1,
+        "moves":0,"read":{"kind":"commit","commit":op.base}});
+    let card = claim["card"].as_str().unwrap();
+    let view = view_of(card, role, &[("subject", "card-1")]).to_string();
+    let path = format!("/v1/epochs/demo/cards/{card}");
+    let read = path.clone();
+    let lost = std::cell::Cell::new(false);
+    let api = api(claim, move |req, _| match req.path.as_str() {
+        path if path == read && !lost.replace(true) => Some((502, "bad gateway".to_owned())),
+        path if path == read => Some((200, view.clone())),
+        path if path.ends_with("/starts") => Some(started(req)),
+        path if path.ends_with("/result") => Some((200, receipt("judged"))),
+        _ => None,
+    });
+    let out = op
+        .work(&api)
+        .env("CM_PATIENCE_SECONDS", "5")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.workflow();
+    assert!(!seen.iter().any(|req| req.path.ends_with("/release")));
+    let [start, claim, first, second, result] = seen.as_slice() else {
+        panic!(
+            "expected one claim, two reads and a verdict: {:?}",
+            text(&out)
+        );
+    };
+    assert!(claim.path.ends_with("/claims"));
+    assert_eq!(claim.json()["launch"], start.json()["launch"]);
+    assert_eq!(first.path, path);
+    assert_eq!(second.path, first.path);
+    assert!(result.path.ends_with("/claim-operator/result"));
+    assert_eq!(result.json()["verdict"], "accept");
+}
+
+#[test]
 fn a_replace_review_retried_by_hand_checks_its_clone_against_the_card_files_origin() {
     let op = Operator::new(false, FILES);
     op.settings_prefix(&format!(
@@ -2492,7 +2609,9 @@ fn a_replace_review_retried_by_hand_checks_its_clone_against_the_card_files_orig
     claim["judges"] = json!({"kind":"commit","commit":replaced});
     tool(&op.path("bin"), "harness", ACCEPT);
     let lost = std::cell::Cell::new(false);
+    let lost_read = std::cell::Cell::new(false);
     let api = StandIn::start(move |req, _| match req.path.as_str() {
+        VIEW if lost.get() && !lost_read.replace(true) => (502, "bad gateway".to_owned()),
         VIEW => (200, review.clone()),
         QUEUE => (200, queue("lane-a", &["card-1"])),
         path if path.ends_with("/starts") => started(req),

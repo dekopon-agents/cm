@@ -39,6 +39,8 @@ mod named;
 mod operator;
 #[path = "run_loop/permissions.rs"]
 mod permissions;
+#[path = "run_loop/preceptor.rs"]
+mod preceptor;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
 #[path = "run_loop/references.rs"]
@@ -144,7 +146,7 @@ impl Drop for Rig {
         if thread::panicking() {
             return;
         }
-        let mut folders = vec![self.path("adjudicate/logs")];
+        let mut folders = vec![self.path("adjudicate/logs"), self.path("preceptor/logs")];
         let lanes = self.path("logs");
         if lanes.is_dir() {
             folders.extend(

@@ -150,6 +150,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet_sha256: &str) -> 
             Some(requested(kit)),
             ordinary_pins(pins),
         ),
+        Ends::Private { .. } => return None,
         Ends::Review { kit, .. } => (Stage::Review, Some(requested(kit)), Vec::new()),
         Ends::Draft {
             check,

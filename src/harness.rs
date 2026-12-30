@@ -97,6 +97,19 @@ impl Run {
         (event.kind == "turn.failed").then_some(event.error)
     }
 
+    pub(crate) fn failed_turn(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Event {
+            r#type: String,
+            is_error: Option<bool>,
+        }
+        std::str::from_utf8(&self.last_line).is_ok_and(|text| {
+            whole::<Event>(text).is_ok_and(|e| {
+                e.r#type == "turn.failed" || (e.r#type == "result" && e.is_error == Some(true))
+            })
+        })
+    }
+
     pub(crate) fn turn_failure(&self) -> Option<String> {
         self.turn_error()?.message
     }
@@ -196,6 +209,8 @@ pub(crate) enum Ends<'a> {
         pins: &'a [RecipePin],
         engine: &'a EngineRow,
     },
+    /// The harness writes a private file. Only accounting leaves the session.
+    Private { until: u64, kit: &'a Kit },
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
     /// folder that is no Git checkout: Codex is given no result file and skips its checkout
     /// check.
@@ -213,7 +228,9 @@ impl<'a> Ends<'a> {
     fn configured_harness(self) -> Option<&'a str> {
         match self {
             Self::WithResult { kit, .. } => kit.map(|k| k.harness.as_str()),
-            Self::Review { kit, .. } | Self::WithWrite { kit, .. } => Some(&kit.harness),
+            Self::Review { kit, .. } | Self::Private { kit, .. } | Self::WithWrite { kit, .. } => {
+                Some(&kit.harness)
+            }
             Self::Draft { engine, .. } => Some(&engine.harness),
         }
     }
@@ -222,7 +239,10 @@ impl<'a> Ends<'a> {
     fn added(self) -> &'a str {
         match self {
             Self::WithResult { added, .. } => added.unwrap_or_default(),
-            Self::Review { .. } | Self::Draft { .. } | Self::WithWrite { .. } => "",
+            Self::Private { .. }
+            | Self::Review { .. }
+            | Self::Draft { .. }
+            | Self::WithWrite { .. } => "",
         }
     }
 }
@@ -278,12 +298,14 @@ pub fn ran(
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
-            if commands.is_some() && !options_only().any(|arg| arg == "--json") {
+            if (commands.is_some() || matches!(ends, Ends::Private { .. }))
+                && !options_only().any(|arg| arg == "--json")
+            {
                 command.arg("--json");
             }
             match ends {
                 // Review sets both destinations itself.
-                Ends::Review { .. } => {}
+                Ends::Review { .. } | Ends::Private { .. } => {}
                 Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
@@ -316,7 +338,7 @@ pub fn ran(
             cancel,
             ..
         } => (lease_until, cancel),
-        Ends::WithWrite { until, .. } => (Some(until), None),
+        Ends::Private { until, .. } | Ends::WithWrite { until, .. } => (Some(until), None),
         Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let added = ends.added().to_owned();
@@ -335,6 +357,7 @@ pub fn ran(
         commands,
         attempt: attempt::begin(launch, ends, &packet_hash),
         output: match ends {
+            Ends::Private { .. } => Output::Private,
             Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
             Ends::WithResult { out, .. } => Output::Passed(out),
             Ends::WithWrite { .. } => Output::Passed(Out::Stdout),
@@ -426,6 +449,7 @@ pub(crate) fn wrapped(
 /// What becomes of the command's standard output once it is read.
 #[derive(Clone, Copy, PartialEq)]
 enum Output {
+    Private,
     /// cm's own is for what cm prints.
     Kept,
     /// Passed to this one of cm's, whose reader gets [`DRAIN`] to take the end of it.
@@ -484,8 +508,15 @@ fn supervise(
         // outlive it and hold hundreds of megabytes.
         command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
     }
-    let relay = trace.harness_child(&mut command, executable, options, launch);
-    let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
+    let private = output == Output::Private;
+    if private {
+        command.silence_stderr();
+        // An unset token directory would fall back to the operator's.
+        command.env("CM_TOKEN_DIR", "/dev/null");
+    }
+    let relay = trace.harness_child(&mut command, executable, options, launch, private);
+    let mut stream =
+        (!private && trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let since = SystemTime::now();
     // Wrapped commands have no packet. What a person's own command leaves is theirs.
     let mut child = sent
@@ -510,7 +541,7 @@ fn supervise(
     }
     let to = match output {
         Output::Passed(out) => out,
-        Output::Kept | Output::Whole => Out::Stdout,
+        Output::Private | Output::Kept | Output::Whole => Out::Stdout,
     };
     // A slow reader of cm's stdout holds up the writer alone.
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -542,8 +573,10 @@ fn supervise(
             commands.read(line);
         }
         evidence.read(line);
-        items.read(line);
-        refused.read(line);
+        if !private {
+            items.read(line);
+            refused.read(line);
+        }
         if let Ok(text) = std::str::from_utf8(line)
             && let Ok(event) = whole::<Session>(text)
         {
@@ -560,7 +593,7 @@ fn supervise(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if output != Output::Kept
+            if matches!(output, Output::Passed(_) | Output::Whole)
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the agent's stdout: {cause}");
@@ -617,7 +650,9 @@ fn supervise(
     };
     let answer = items.answer.take();
     let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
-    let shape = if codex {
+    let shape = if private {
+        Shape::unseen(handed, &Unseen::Harness, Ok(0))
+    } else if codex {
         Shape::new(handed, model_calls, items.tools(dir), refused.count())
     } else if launch.claude(executable) || session_id.is_some() {
         let transcript = Transcript {
@@ -648,7 +683,11 @@ fn supervise(
         attempt_id,
         status: ran,
         packet_hash: None,
-        record: record.unwrap_or_default(),
+        record: if private {
+            Value::Null
+        } else {
+            record.unwrap_or_default()
+        },
         meter,
         session_id,
         shape,

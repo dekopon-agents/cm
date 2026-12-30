@@ -370,6 +370,14 @@ impl World {
     }
 }
 
+enum Restart {
+    DuringRead,
+    AfterRead,
+    DuringMark,
+    AfterSet,
+    Done,
+}
+
 /// What the stand-in API knows: the demand it gives, the notes on the ship card, how old the
 /// newest copy is, and the events; and what was written to it, kept as the service keeps it.
 struct Api {
@@ -384,6 +392,7 @@ struct Api {
     /// Every note is answered 503.
     notes_fail: bool,
     landing_failure: Option<Reply<String>>,
+    restart: Option<Restart>,
     /// A stall on this card is refused: it is not claimable.
     unstallable: Option<String>,
     /// Every fault is refused with this code.
@@ -460,6 +469,7 @@ impl Api {
             claim_taken: false,
             notes_fail: false,
             landing_failure: None,
+            restart: None,
             unstallable: None,
             unfaultable: None,
             renewal: None,
@@ -471,6 +481,14 @@ impl Api {
         let mut api = Api::ship(&"0".repeat(40), &[]);
         api.demand = demand;
         api
+    }
+
+    fn lineage(&self) -> &'static str {
+        if matches!(self.restart, Some(Restart::Done)) {
+            "l-2"
+        } else {
+            "l-1"
+        }
     }
 
     fn answer(&mut self, req: &Request) -> (u16, String) {
@@ -509,10 +527,21 @@ impl Api {
                 match self.histories.iter().find(|(c, _)| c == card) {
                     Some((_, Value::Null)) => (404, problem("no_such_card", "no such card")),
                     Some((_, v)) => (200, v.to_string()),
-                    None => (
-                        200,
-                        view(card, "ship", ship_role(), &self.notes, now()).to_string(),
-                    ),
+                    None => {
+                        let mut gate = view(card, "ship", ship_role(), &self.notes, now());
+                        gate["lineage"] = json!(self.lineage());
+                        if card == CARD {
+                            match self.restart {
+                                Some(Restart::DuringRead) => {
+                                    self.restart = Some(Restart::Done);
+                                    return (502, "bad gateway".into());
+                                }
+                                Some(Restart::AfterRead) => self.restart = Some(Restart::Done),
+                                _ => {}
+                            }
+                        }
+                        (200, gate.to_string())
+                    }
                 }
             }
             ("POST", "/v1/epochs/demo/lanes/ship/starts") => (
@@ -524,6 +553,17 @@ impl Api {
             }
             ("POST", "/v1/epochs/demo/lanes/ship/claims") => (200, self.claim.to_string()),
             ("POST", "/v1/epochs/demo/claims/claim-1/cards/card-1/landing") => {
+                if req.json()["lineage"] != self.lineage() {
+                    return (409, problem("stale_edit", "the lineage changed"));
+                }
+                match self.restart {
+                    Some(Restart::DuringMark) => {
+                        self.restart = Some(Restart::Done);
+                        return (502, "bad gateway".into());
+                    }
+                    Some(Restart::AfterSet) => self.restart = Some(Restart::Done),
+                    _ => {}
+                }
                 (200, written(json!({"kind":"edited","card":"card-1"})))
             }
             ("POST", p) if p.ends_with("/notes") && self.notes_fail => {
@@ -668,10 +708,15 @@ fn ship_args(
     world.gh(calls);
     let mut api = Api::ship(&world.r, notes);
     change(&mut api);
+    let retry = matches!(api.restart, Some(Restart::DuringRead | Restart::DuringMark));
     let (standin, _) = serve(api, &world.path("tokens"));
     let mut args = vec!["--worktree", world.checkout.to_str().unwrap()];
     args.extend_from_slice(extra);
-    let out = run(world, &standin.url, &args);
+    let mut command = run_command(world, &standin.url, &args);
+    if retry {
+        command.env("CM_PATIENCE_SECONDS", "5");
+    }
+    let out = command.output().unwrap();
     let requests = standin.requests();
     let report = requests
         .iter()
@@ -707,25 +752,52 @@ fn ship_args(
 
 impl Shipped {
     fn marks(&self, expected: &[&str]) {
-        let mut forms = Vec::new();
+        self.marks_at(
+            &expected
+                .iter()
+                .map(|form| (*form, "l-1"))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn marks_at(&self, expected: &[(&str, &str)]) {
+        let mut marks = Vec::new();
         for r in &self.requests {
             if r.path.ends_with("/landing") {
                 assert_eq!(
                     r.path,
                     "/v1/epochs/demo/claims/claim-1/cards/card-1/landing"
                 );
-                let body = r.json();
-                assert_eq!(body["lineage"], "l-1");
-                forms.push(body["form"].as_str().unwrap().to_owned());
+                marks.push(r.json());
             }
             if r.path.ends_with("/result")
                 || r.path.ends_with("/asks")
                 || r.path.ends_with("/release")
             {
-                assert_eq!(forms, expected);
+                assert_eq!(marks.len(), expected.len());
             }
         }
-        assert_eq!(forms, expected);
+        assert_eq!(marks.len(), expected.len());
+        for (body, &(form, lineage)) in marks.iter().zip(expected) {
+            assert_eq!(body["form"], form);
+            assert_eq!(body["lineage"], lineage);
+        }
+    }
+
+    fn same_claim(&self) {
+        let paths: Vec<_> = self
+            .requests
+            .iter()
+            .map(|r| r.path.as_str())
+            .filter(|p| p.ends_with("/claims") || p.ends_with("/release") || p.ends_with("/result"))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/epochs/demo/lanes/ship/claims",
+                "/v1/epochs/demo/claims/claim-1/result",
+            ]
+        );
     }
 
     fn verdict(&self) -> (&str, &str) {
@@ -803,6 +875,67 @@ fn writes(w: &World) -> Vec<String> {
         .into_iter()
         .filter(|l| !reads.contains(&l.as_str()))
         .collect()
+}
+
+#[test]
+fn a_queue_landing_survives_an_api_restart_after_the_first_read() {
+    let w = world();
+    let s = ship_with(&w, &[], &calls(&arms(&w, 0)), |api| {
+        api.restart = Some(Restart::AfterRead);
+    });
+    s.accepted(&w.merge);
+    s.same_claim();
+    s.marks_at(&[("set", "l-2")]);
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+#[test]
+fn a_direct_landing_survives_an_api_restart_after_the_first_read() {
+    let (w, origin, before) = direct_world();
+    let s = direct(&w, &[], &landing_calls(&w.r), |api| {
+        api.restart = Some(Restart::AfterRead);
+    });
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    s.same_claim();
+    s.marks_at(&[("set", "l-2")]);
+    proves(&origin, &landed, &before, &w.r);
+}
+
+#[test]
+fn a_clear_survives_an_api_restart_after_the_mark() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1[2] = ok(removed(&w.r, "M1", Some("merge_conflict"), QUEUE));
+    let s = ship_with(&w, &[], &calls(&c), |api| {
+        api.restart = Some(Restart::AfterSet);
+    });
+    s.finding("conflict", "conflicts with the base");
+    s.same_claim();
+    s.marks_at(&[("set", "l-1"), ("clear", "l-2")]);
+}
+
+#[test]
+fn a_mark_retries_with_the_new_lineage_after_a_502() {
+    let w = world();
+    let s = ship_with(&w, &[], &calls(&arms(&w, 0)), |api| {
+        api.restart = Some(Restart::DuringMark);
+    });
+    s.accepted(&w.merge);
+    s.same_claim();
+    s.marks_at(&[("set", "l-1"), ("set", "l-2")]);
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+#[test]
+fn the_first_ship_read_retries_after_a_502() {
+    let w = world();
+    let s = ship_with(&w, &[], &calls(&arms(&w, 0)), |api| {
+        api.restart = Some(Restart::DuringRead);
+    });
+    s.accepted(&w.merge);
+    s.same_claim();
+    s.marks_at(&[("set", "l-2")]);
 }
 
 #[test]

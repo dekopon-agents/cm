@@ -159,6 +159,10 @@ impl Condition {
         self.name == name
     }
 
+    pub(super) fn reason(&self) -> &str {
+        &self.reason
+    }
+
     pub(super) fn since(&self) -> u64 {
         self.since
     }

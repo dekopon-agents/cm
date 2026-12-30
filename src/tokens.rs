@@ -203,13 +203,9 @@ impl Token {
         })
     }
 
-    /// A loop retry after the adjudicator removed its session directory. Use
-    /// the same epoch grant for this request alone, without another token file.
-    pub(crate) fn adjudication_retry(epoch: &Id, key: &Path) -> Result<Self, Error> {
-        let grant = Grant::Adjudicate {
-            epoch: epoch.clone(),
-        };
-        let claims = Claims::new(&grant, grant.name(), ends(now(), 300)?);
+    /// One detached reader's run request, without another token file.
+    pub(crate) fn for_run(grant: &Grant, key: &Path) -> Result<Self, Error> {
+        let claims = Claims::new(grant, grant.name(), ends(now(), 300)?);
         Ok(Self {
             path: key.to_owned(),
             secret: sign(&read_key(key)?, &claims)?,

@@ -822,8 +822,8 @@ To stop a loop for the night or for maintenance, send its process SIGTERM. It lo
 draining` once and starts nothing more: no agent, ship or merge, no release or
 deploy, and no move to a newer cm. It keeps passing while work it started still runs, renewing
 tokens and recording how each agent ended, and goes on with a release or deploy already under way
-without waiting for its end. A deploy's one real turn is asked by the next loop, unless it was
-already sent: then the drain waits for its answer. Behind a motorcade that wait lasts until the
+without waiting for its end. The drain waits for a deploy turn already sent. The next loop
+makes any new request, including a retry. Behind a motorcade that wait lasts until the
 motorcade ends. A drain still files faults, makes the daily copy and archives finished cards
 when due. Once nothing it started is running it logs `cm run: drained` and exits 0. That can
 take an hour or more. A second SIGTERM, or Ctrl-C at any time, exits at the next step and leaves
@@ -999,6 +999,7 @@ its name in lower case:
 | `trees.noindex/<lane>` | the lane's clones, one for each launch |
 | `logs/<lane>` | the lane's launch logs and setup records |
 | `adjudicate/sessions`, `adjudicate/logs` | [adjudication](#adjudication) sessions and their logs |
+| `preceptor/sessions`, `preceptor/logs` | private [forecast](#sealed-forecasts) checkouts and pending answers, and the readers’ logs |
 
 The settings of an older cm named these, with `worktrees`, `logs` and `sessions`, and gave each
 Claude lane a `profile`. cm refuses those keys, all in one message that says what replaces each.
@@ -1783,7 +1784,7 @@ image = "ghcr.io/example-org/example-app:v{core}"
 argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
-argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
+argo_apps = ["example-parent", "example"]        # or ["example"] for an app without a parent
 store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
 past = "0.123.0"                 # only after a deploy failed live: go on past this version
 config_free = ["apps/example/policy/"]   # optional: config here merges without a person
@@ -1902,40 +1903,38 @@ with no runs, or when all runs have finished and the newest started more than te
 ago. Each pass checks GitHub again, counting every trigger even after a restart. A failed
 lookup or dispatch leaves the deploy on hold and the hold line says why.
 
-The live check has 30 minutes of looking from the merge. A step that does not hold yet, or cannot be read, is read again each pass; once the
-30 minutes are spent, the deploy fails, naming each step that does not hold with what it saw or
-why it could not read it. The loop reads the following steps in order, each once the one before it
-holds, then the `after` checks. It names only checks it has read. Holding too late does not
-count: when the 30 minutes run out before the end of the first look in which every step holds, the
-deploy fails, naming the turn it did not send, or with no turn the steps that held last.
+The live check has 30 minutes of looking from the merge to pass the checks before the turns.
+The loop reads the steps again each pass. If time runs out, even during the last
+read, it names what still waits and why, the turn it did not send or the steps that held last.
 
-Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
-or when Argo CD or the forge gave no answer at all (no connection, or no whole answer in time) is
-left out, and a pass with no answer never fails the deploy. An answer that refuses, such as a 403
-or a 502, or that cannot be read still counts. The wait between two passes counts when both looked
-and were answered, up to `--every`. So a loop held from its deploys, by a named run or by settings
-that do not read, does not use up the time. An `http` check is different: it asks the app being
-deployed, so its silence counts, and fails the deploy once the 30 minutes are spent.
+Only the time the loop spent looking counts. Time when it was stopped or the machine slept is
+left out. A dropped connection, an incomplete answer, a 5xx or a spent rate limit from Argo CD
+or the forge stops the clock too. An ordinary 403 or an answer that cannot be read still counts.
+The wait between two passes counts when both looked and were answered, up to `--every`.
+An `http` check asks the app being deployed, so its silence counts.
 
-1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
-   line whose pin file still holds every pin line of the release. If this step still waits
-   after a minute, the loop refreshes the parent once.
-2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
-   For a chart, that operation must have used the new version. An operation still running on
-   the old chart while the spec names the new one for 2 minutes is terminated once. In an app of
-   several charts, the release's is the one whose version in the spec is the release's.
-   An app that has sources, every one a chart, shows no commit. It must instead be Synced with
-   its spec and its synced revision both at the release's chart version (its core version for a
-   release without a chart), and `status.sync.comparedTo` must hold the sources the spec names
-   now, values included.
-3. For each row with a pod, in the deployed app's resource tree every pod image from the repository that `image` names is
-   the pinned digest, and at least one pod runs it. Images from other repositories, such as an
-   init container's or a scheduled job's, are ignored. Repositories are compared as written.
-   With `no_pod = true` the loop skips this step and logs that once per live check, including
-   on rollback. Steps 1 and 2 still apply. Use `after` for any further check of the provider.
+1. With two names in `argo_apps`, the first is the parent. It must be Synced at the merge or
+   a later commit on the first-parent line of `main` that still holds every pin line shipped
+   together. If this step still waits after a minute, the loop refreshes the parent once.
+   With one name the loop skips this step.
+2. The last name is the deployed app. It must be Synced and Healthy and its last operation
+   must have succeeded. With one name, **every Git source** must be at the merge or a later
+   commit that meets step 1's pin check. A chart can live in a folder in Git.
+   With a parent, one matching revision suffices and the operation must have used the new
+   chart version when the release has one. In an app of several charts, the release's is the
+   one whose version in the spec is the release's. A child with only chart sources shows no
+   commit. Its spec and synced revision must both name the release's chart version (its core
+   version for a release without a chart), and `status.sync.comparedTo` must hold the sources
+   the spec names now, values included.
+3. The loop reads the app's resource tree even while step 2 waits. For each row with a pod,
+   every pod image from the repository that `image` names must be at the pinned digest and at
+   least one pod must run it. A pod on that digest reporting unhealthy waits until ten minutes
+   from its `createdAt`, then fails the deploy. An old image delays success without triggering
+   that failure. Images from other repositories are ignored. Repositories are compared as
+   written. With `no_pod = true` the loop skips this step for that row, including on rollback.
 
 Then the checks in `after`, numbered on from 4. The loop fills each row’s values,
-runs each distinct check once and leaves turns until last. Every `http` and `probe` check is read each pass,
+combines identical checks and leaves turns until last. Every `http` and `probe` check is read each pass,
 whether or not the others hold. A rollback runs the same list, filled with the restored release's
 values. Each kind, what makes it `true`, and what else it can be:
 
@@ -1947,23 +1946,22 @@ values. Each kind, what makes it `true`, and what else it can be:
 - `probe`: the newest push run of `workflow` in the deploy repository for the merge commit
   succeeded. No run yet, or one still going, is `false`; one that ended any other way fails the
   deploy at once. A read the forge refused, or did not answer, is `unknown`.
-- `turn`: one request to `url`, the gateway's check transport, signed with `x-hub-signature-256` by
-  the secret in `secret_file` over the body `{"text": text, "timestamp": <Unix seconds>}`, answers
-  exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. It is sent once,
-  when every other check is `true`, and spends money, so a list holds at most one and it comes last;
-  any other list is refused at startup. Any other answer, a redirect included (neither Argo CD's nor
-  the check's is followed), fails the step, and the notice names the status and the body's `outcome`
-  and `errorType`; the reply's text never comes back. The request runs beside the loop's passes, and
-  the time it is open is not taken from the 30 minutes. A request cut off because the loop stopped or
-  handed over to a newer `cm` is made once more, after the other steps hold again; while the gateway
-  answers that one `busy`, it is tried again within the time left, then fails the step. A second cut
-  fails the step as `no answer`.
+- `turn` sends a request to `url`, the gateway's check transport, signed with `x-hub-signature-256`
+  by the secret in `secret_file` over `{"text": text, "timestamp": <Unix seconds>}`. Only
+  `200 {"outcome":"answered"}` passes. A 400, 401, 408 or 413 fails at once. Anything else,
+  including a 502, `busy`, a redirect or a lost connection, is tried again on a later pass
+  when the earlier checks hold. Redirects are never followed.
+  Each distinct turn gets ten minutes starting with its first request. An open request counts.
+  Between attempts the clock pauses while the loop is stopped or draining, or when Argo CD
+  or the forge gives no answer. The next loop resumes with the time left. Only one request
+  is open at a time for the deploy. A stopped loop can lose an answer and ask again.
+  **Each retry can spend another turn.** Each row may list at most one turn and it must come last.
 
 `deploy.json` keeps where each condition stands: its `status` (`true`, `false` or `unknown`), a
 one-line `reason` and `since`, when the status last changed. The live check's are the `checks` of the
 deploy in flight, and the wait for a client is `client`. A read that fails is `unknown`, never `true`.
 
-Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
+Each deploy makes at most one write per pass (a dispatch, refresh or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made. Each row's outcome goes to its webhook unless
 `tell` leaves it out.
@@ -2708,6 +2706,47 @@ stalls (default 2), the loop escalates the yield itself, with a why naming the s
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
+
+## Sealed forecasts
+
+`cm forecast list` shows receipts for live cards so the people working on them cannot
+see the predictions. After a card ships, is cancelled or is replaced, the row includes
+the forecast and how the card ended. The command uses the read token and starts no agent.
+
+To sample new work cards, add this table to the loop settings. Leave it out to disable
+sampling. The model needs a price and the harness needs a command as for adjudication.
+
+```toml
+[preceptor]
+prompt = "forecast.md"
+harness = "claude-print"
+model = "claude-opus-5-6"
+effort = "high"
+lanes = ["example"]
+per_day = 2
+```
+
+After its other starts, the loop can start one paid reader on the oldest eligible card
+with no prior claim or forecast. Only one reader runs at a time. Each start counts
+towards `per_day` over the last 24 hours and the hourly `[run] ceiling` for this duty.
+A failure, refusal, timeout (one hour) or invalid answer spends the start. The loop
+remembers starts across restarts and never starts another reader for the same card.
+
+The reader gets the prompt file followed by the registered card file, in a detached
+checkout of main with no remote. It gets no cm token or preflight verdict. The prompt
+must tell the reader to write `.cm/result.json` (at most 32768 bytes) in one of these forms:
+
+```json
+{"kind":"forecast","forecast":"…","first_failure":"…","confidence":0.7,"falsifier":"…"}
+{"kind":"abstain"}
+```
+
+Use nonempty prose, confidence from 0 to 1 and an observation that would disprove
+the forecast. The worker saves a valid answer before sending the run. The loop retries
+an unacknowledged seal from that saved copy, even after a restart. Keep the session
+files private. Logs, traces and status carry accounting information only. The status
+file shows the current reader under `preceptor.active` and the last reader and its
+cost under `preceptor.last_completed` while the next session runs.
 
 ## Reviewing rewrites
 

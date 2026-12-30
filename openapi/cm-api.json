@@ -3816,6 +3816,132 @@
         "title": "ForceBody_ForceShip",
         "type": "object"
       },
+      "ForecastBody": {
+        "additionalProperties": false,
+        "description": "hash is the card file's SHA-256, commit the 40-hex revision of the code read.\nforecast is an opaque JSON object of at most 32768 bytes, kept verbatim.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "forecast": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hash",
+          "commit",
+          "model",
+          "effort",
+          "session",
+          "forecast"
+        ],
+        "title": "ForecastBody",
+        "type": "object"
+      },
+      "ForecastPage": {
+        "additionalProperties": false,
+        "properties": {
+          "forecasts": {
+            "items": {
+              "$ref": "#/components/schemas/ForecastRow"
+            },
+            "type": "array"
+          },
+          "next": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "forecasts"
+        ],
+        "title": "ForecastPage",
+        "type": "object"
+      },
+      "ForecastReceipt": {
+        "additionalProperties": false,
+        "description": "at is Unix seconds. seq is the newest event in this epoch at sealing.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "seq": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "card",
+          "file",
+          "at",
+          "seq"
+        ],
+        "title": "ForecastReceipt",
+        "type": "object"
+      },
+      "ForecastRow": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "forecast": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "model": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "file",
+          "at",
+          "seq"
+        ],
+        "title": "ForecastRow",
+        "type": "object"
+      },
       "FormView": {
         "anyOf": [
           {
@@ -11724,6 +11850,69 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/cards/{card}/forecast": {
+      "put": {
+        "operationId": "seal_forecast",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ForecastBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForecastReceipt"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Seal one forecast per registered card file hash while the card is live.\nRetry the identical body even after the card ends. Different bytes return 409 key_reused.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/cards/{card}/landing/clear": {
       "post": {
         "operationId": "clear_landing",
@@ -13478,6 +13667,60 @@
           }
         },
         "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/forecasts": {
+      "get": {
+        "operationId": "list_forecasts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForecastPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "summary": "Up to 32 receipts in seal order. Send next as after to continue.\nOnly shipped, cancelled or replaced cards reveal the forecast and its provenance.",
         "tags": [
           "Read"
         ]
