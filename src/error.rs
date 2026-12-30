@@ -124,6 +124,11 @@ pub enum Error {
         card: String,
         why: Unmovable,
     },
+    /// The card, board and queue could not be reconciled after a fresh read.
+    LaneChanged {
+        lane: String,
+        card: String,
+    },
     MissingEpoch,
     EpochEnvironment(String),
     MissingConfigDirectory,
@@ -304,6 +309,7 @@ impl Error {
             | Self::Registration { .. }
             | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
+            | Self::LaneChanged { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
             | Self::MissingConfigDirectory
@@ -455,6 +461,10 @@ impl fmt::Display for Error {
                     "{card} has finished ({state}): only a waiting work card goes first"
                 ),
             },
+            Self::LaneChanged { lane, card } => write!(
+                f,
+                "reads of {lane} still disagree about {card}. Check cm queue --lane {lane} and try again"
+            ),
             Self::MissingEpoch => {
                 f.write_str("--epoch, CM_EPOCH or an epoch in the user's cm config is needed")
             }
