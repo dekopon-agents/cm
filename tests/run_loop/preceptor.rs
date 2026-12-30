@@ -432,10 +432,14 @@ fn a_quota_hold_after_lane_admission_costs_no_reader_start() {
     let rig = configured(ANSWER, 1);
     let api = serve(&rig, true, false);
     api.on_quota(|req, n| quota::after_grant(req, n, true));
+    // Registration follows the reader decision. Keep the next pass from asking again.
+    let release = api.hold(1, |req| req.path == UNREGISTERED);
     let runner = rig.run(&api, "1");
     calls(&api, "/asks", 1);
     calls(&api, UNREGISTERED, 1);
-    runner.stop();
+    runner.interrupt();
+    release.send(()).unwrap();
+    runner.finish();
     assert_eq!(api.admissions().len(), 2);
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert!(!rig.path("home/starts").exists());

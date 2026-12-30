@@ -710,39 +710,67 @@ if test -f "$HOME/recovered"; then echo '{"loggedIn":true}'; else echo '{"logged
 fn idle_and_backup_logins_warn_when_the_known_end_enters_three_days() {
     let rig = Rig::new();
     rig.listing(&[("review", &["one", "backup"]), ("other", &["two"])]);
-    let boundary = wall_seconds() + 4;
-    let end = boundary + 3 * 86400;
-    let date = stamp(end);
-    tool(
-        &rig.path("bin"),
-        "claude",
-        &format!(
-            r#"
+    let set_expiry = |end: u64| {
+        let date = stamp(end);
+        tool(
+            &rig.path("bin"),
+            "claude",
+            &format!(
+                r#"
 echo "${{CLAUDE_CONFIG_DIR##*/}}" >> "$HOME/status-calls"
 case "$CLAUDE_CONFIG_DIR" in
     */.claude-two) echo '{{"loggedIn":true,"loginExpiresAt":null}}' ;;
     *) echo '{{"loggedIn":true,"loginExpiresAt":"{date}"}}' ;;
 esac"#
-        ),
-    );
-    fs::write(
-        rig.path("home/.claude-two/.credentials.json"),
-        json!({"claudeAiOauth":{"refreshTokenExpiresAt":end*1000}}).to_string(),
-    )
-    .unwrap();
+            ),
+        );
+        fs::write(
+            rig.path("home/.claude-two/.credentials.json"),
+            json!({"claudeAiOauth":{"refreshTokenExpiresAt":end*1000}}).to_string(),
+        )
+        .unwrap();
+    };
+    let later = rig.now + 4 * 86400;
+    set_expiry(later);
     let api = rig
         .basic(vec![lane_demand("review", 1), lane_demand("other", 1)])
         .serve();
-    let runner = rig.run(&api, "1");
+    let release = api.hold(1, |req| req.path == LOOP);
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_TEST_AGAIN_SECONDS", "0");
+    let runner = rig.run_with(cmd, "1");
     calls(&api, "/asks", 2);
-    assert!(wall_seconds() < boundary);
-    until_passes(boundary);
-    refusals::next_pass(&api);
-    refusals::next_pass(&api);
+    calls(&api, LOOP, 1);
+
+    // Between passes, move both the saved ends and the provider's answers a day closer.
+    let path = fs::read_dir(rig.path("state/cm/demo/refusals"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("logins");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let end = wall_seconds() + 3 * 86400;
+    let profiles = ["one", "two", "backup"];
+    for profile in profiles {
+        let notice = &mut saved["notices"][format!("claude:{profile}")];
+        assert_eq!(*notice, json!({"Upcoming": later}));
+        *notice = json!({"Upcoming": end});
+    }
+    fs::write(path, saved.to_string()).unwrap();
+    set_expiry(end);
+    let date = stamp(end);
+    release.send(()).unwrap();
+    calls(&api, LOOP, 3);
     let log = text(&runner.stop()).1;
+    assert!(
+        !log.contains(&format!("login expires at {}", stamp(later))),
+        "{log}"
+    );
     assert_eq!(rig.gauge_calls().len(), 3, "{log}");
     let checks = fs::read_to_string(rig.path("home/status-calls")).unwrap();
-    for profile in ["one", "two", "backup"] {
+    for profile in profiles {
         // One check shared by both lanes, then one idle check at the boundary.
         let dir = format!(".claude-{profile}");
         assert_eq!(

@@ -624,10 +624,15 @@ card_prefix = "card/"
     );
     assert_ne!(fs::read(token).unwrap(), before);
     assert!(!rig.path("home/gh-called").exists());
-    let sent = requests(&api, "/runs");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].method, "POST");
-    assert_eq!(sent[0].json()["card"], "A");
+    // The loop can send the same run again before the worker records its receipt.
+    let mut ids = BTreeSet::new();
+    for req in requests(&api, "/runs") {
+        assert_eq!(req.method, "POST");
+        let run = req.json();
+        assert_eq!(run["card"], "A");
+        ids.insert(run["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids.len(), 1, "{ids:?}");
     // It would replace what the standing loop said of the releases.
     assert!(requests(&api, LOOP).is_empty());
     for req in api.workflow() {

@@ -57,7 +57,13 @@ fn play(scenario: &str, cases: &str, exit: i32) -> Run {
         &root.join("playwright-cli"),
         include_str!("chat_cases/playwright-cli.cjs"),
     );
-    let output = cm_command()
+    let mut command = cm_command();
+    if matches!(scenario, "step_timeout" | "expired") {
+        command
+            .env("CM_TEST_CHAT_START_AFTER_POLL", "1")
+            .env("CM_TEST_GRACE_MS", "200");
+    }
+    let output = command
         .env("SCENARIO", scenario)
         .env(
             "PATH",
@@ -459,7 +465,7 @@ fn a_deadline_inside_a_poll_preserves_the_last_judgment() {
 #[test]
 fn a_deadline_inside_a_step_wait_keeps_the_reason() {
     for (scenario, when, reason) in [
-        ("slow", "begun", "did not begin"),
+        ("step_timeout", "begun", "did not begin"),
         ("expired", "answered", "did not finish"),
     ] {
         let steps = format!("{FIRST}, {{who='second', text='stop', when='{when}'}}");

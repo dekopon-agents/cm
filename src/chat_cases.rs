@@ -97,6 +97,8 @@ pub(super) fn run(ctx: &Ctx, path: &Path) -> Result<ExitCode, Error> {
             suite: &suite,
             case,
             start: Instant::now(),
+            #[cfg(debug_assertions)]
+            start_after_poll: std::env::var_os("CM_TEST_CHAT_START_AFTER_POLL").is_some(),
             root: None,
             seen: HashSet::new(),
         };
@@ -198,17 +200,30 @@ struct Play<'a> {
     suite: &'a Suite,
     case: &'a Case,
     start: Instant,
+    #[cfg(debug_assertions)]
+    start_after_poll: bool,
     root: Option<String>,
     seen: HashSet<String>,
 }
 
 impl Play<'_> {
     fn left(&self) -> Duration {
-        Duration::from_secs((*self.case.limit_seconds.get_ref()).into())
-            .saturating_sub(self.start.elapsed())
+        let limit = Duration::from_secs((*self.case.limit_seconds.get_ref()).into());
+        #[cfg(debug_assertions)]
+        if self.start_after_poll {
+            return limit;
+        }
+        limit.saturating_sub(self.start.elapsed())
     }
 
-    fn poll_again(&self, since: Instant) -> bool {
+    fn poll_again(&mut self, since: Instant) -> bool {
+        // Let the browser fixture complete one poll before starting the case clock.
+        // Each earlier call still has the case limit as its own bound.
+        #[cfg(debug_assertions)]
+        if std::mem::take(&mut self.start_after_poll) {
+            self.start = Instant::now();
+            return true;
+        }
         std::thread::sleep(POLL.saturating_sub(since.elapsed()).min(self.left()));
         !self.left().is_zero()
     }
@@ -256,7 +271,7 @@ impl Play<'_> {
         Ok(())
     }
 
-    fn share(&self, person: &Person, id: &str) -> Result<String, Problem> {
+    fn share(&mut self, person: &Person, id: &str) -> Result<String, Problem> {
         loop {
             let since = Instant::now();
             let request = json!({"action":"share", "id":id});

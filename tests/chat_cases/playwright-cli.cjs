@@ -22,6 +22,7 @@ const prior = fs.existsSync("../calls")
     ? fs.readFileSync("../calls", "utf8").trim().split("\n").map(line => JSON.parse(line))
     : [];
 const count = method => prior.filter(e => e.method === method).length;
+const hang = () => new Promise(resolve => setTimeout(resolve, 30000));
 log({ session, args: process.argv.slice(2) });
 assert(!source.includes(marker));
 if (scenario === "offline") {
@@ -55,6 +56,7 @@ function replies(fields) {
     switch (scenario) {
         case "silent":
         case "slow":
+        case "step_timeout":
         case "expired": return [root];
         case "ordinary": return [root, { ...answer, blocks: [{ type: "markdown", text: "done" }] }];
         case "changing_text": return [root, { ...answer, text: `done ${n}` }];
@@ -119,7 +121,7 @@ global.fetch = async (url, options) => {
             if (fields.text.includes("fault")) return ok({ ok: false, error: scenario });
             if (scenario === "hang") {
                 console.error(marker);
-                await new Promise(resolve => setTimeout(resolve, 30000));
+                await hang();
             }
             if (scenario === "bad_output") {
                 console.log(marker);
@@ -145,6 +147,7 @@ global.fetch = async (url, options) => {
             } } });
         case "conversations.replies":
             if (scenario === "slow") await new Promise(resolve => setTimeout(resolve, 1500));
+            if (scenario === "step_timeout" && count(method)) await hang();
             if (scenario === "expired" && count(method)) {
                 Date.now = () => Infinity;
                 return ok({ messages: [], response_metadata: { next_cursor: "more" } });
