@@ -2519,6 +2519,7 @@ fn an_entry_made_under_an_arming_note_by_another_account_is_left_alone() {
 fn an_unanswered_arming_note_matches_only_the_viewers_login_or_its_bot() {
     for (viewer, kind, login, mine) in [
         ("shipper[bot]", Some("Bot"), "shipper", true),
+        ("shipper[bot]", Some("Bot"), "shipper[bot]", true),
         ("shipper[bot]", Some("User"), "shipper", false),
         ("shipper[bot]", Some("Bot"), "other", false),
         ("shipper[bot]", None, "shipper", false),
