@@ -925,6 +925,7 @@ pub(crate) enum CleanupError {
         signal: Signal,
         cause: io::Error,
     },
+    Sweeping(io::Error),
     Reaping(io::Error),
     Looking(io::Error),
     StillRunning {
@@ -940,6 +941,7 @@ impl fmt::Display for CleanupError {
                 write!(f, "checking group before {signal:?}: {cause}")
             }
             Self::SentSignal { signal, cause } => write!(f, "sending {signal:?} to group: {cause}"),
+            Self::Sweeping(cause) => write!(f, "stopping group with KILL: {cause}"),
             Self::Reaping(cause) => write!(f, "reaping child: {cause}"),
             Self::Looking(cause) => write!(f, "looking for what the agent left: {cause}"),
             Self::StillRunning { left, cause } => {
@@ -1089,45 +1091,44 @@ fn failed(child: &mut Child, command: &str, step: Step, cause: io::Error) -> Fai
 
 fn end_group(child: &mut Child) -> Vec<CleanupError> {
     let mut errors = Vec::new();
-    if signal_owned_group(child, Signal::Term, &mut errors) {
-        std::thread::sleep(grace());
-        if signal_owned_group(child, Signal::Kill, &mut errors) {
-            let until = Instant::now() + REAP;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Err(e) => {
-                        errors.push(CleanupError::Reaping(e));
-                        break;
-                    }
-                    Ok(None) => {}
-                }
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                std::thread::sleep(TICK.min(left));
-            }
-        }
+    let Some(group) = owned_group(child, Signal::Term, &mut errors) else {
+        return errors;
+    };
+    if let Err(cause) = group.reach(Signal::Term) {
+        errors.push(CleanupError::SentSignal {
+            signal: Signal::Term,
+            cause,
+        });
+    }
+    std::thread::sleep(grace());
+    let Some(group) = owned_group(child, Signal::Kill, &mut errors) else {
+        return errors;
+    };
+    let until = Instant::now() + REAP;
+    if let Err(cause) = group.sweep(until) {
+        errors.push(CleanupError::Sweeping(cause));
+    }
+    if let Err(cause) = reap_before(child, until) {
+        errors.push(CleanupError::Reaping(cause));
     }
     errors
 }
 
 /// The leader's unreaped PID reserves the group ID. Even if it is already a zombie,
 /// signal its group before reaping it. SIGCHLD is reset before cm starts any child.
-fn signal_owned_group(child: &Child, signal: Signal, errors: &mut Vec<CleanupError>) -> bool {
+fn owned_group(
+    child: &Child,
+    signal: Signal,
+    errors: &mut Vec<CleanupError>,
+) -> Option<ProcessGroup> {
     if let Err(cause) = peek(child) {
         let owned = cause.raw_os_error() != Some(libc::ECHILD);
         errors.push(CleanupError::CheckedGroup { signal, cause });
         if !owned {
-            return false;
+            return None;
         }
     }
-    // The caller still holds the leader, so this group ID cannot be reused.
-    if let Err(cause) = ProcessGroup(child.id() as libc::pid_t).reach(signal) {
-        errors.push(CleanupError::SentSignal { signal, cause });
-    }
-    true
+    Some(ProcessGroup(child.id() as libc::pid_t))
 }
 
 /// An inherited SIG_IGN lets the kernel reap children before cm can signal their groups.
@@ -1274,6 +1275,8 @@ impl ProcessGroup {
     fn signal(self, signal: Signal) -> io::Result<()> {
         let number = match signal {
             Signal::Term => libc::SIGTERM,
+            #[cfg(test)]
+            Signal::Kill if tests::delay_kill() => 0,
             Signal::Kill => libc::SIGKILL,
         };
         // SAFETY: The group ID is a positive leader PID reserved by its parent.
