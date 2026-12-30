@@ -24,13 +24,17 @@ step() {
 }
 
 # This machine does other work too, and some tests depend on timing. Up to five of a group's tests
-# that failed run once more, alone, and a warning names them. Never when a test program
-# ended without its result line: then something may not have run.
+# that failed run once more, alone, and a warning names them. Never unless every test program
+# ran to its result line and every failure has a name: something else may be wrong then.
 again() {
-    local log="$logs/$1" names passed
+    local log="$logs/$1" names passed programs
     mapfile -t names < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort -u)
     ((${#names[@]} >= 1 && ${#names[@]} <= 5)) || return 1
-    [[ $(grep -c '^ *Running ' "$log") == $(grep -c '^test result: ' "$log") ]] || return 1
+    programs=$(grep -c '^ *Running ' "$log")
+    [[ $programs == $(grep -c '^test result: ' "$log") ]] || return 1
+    # Cargo's last word after all of the small tests. The other groups are two programs each.
+    if [[ $1 == checks ]]; then grep -qE '^error: [0-9]+ targets? failed:' "$log"; else [[ $programs == 2 ]]; fi || return 1
+    [[ $(awk '/^test result: / { n += $6 } END { print n }' "$log") == "${#names[@]}" ]] || return 1
     step "$1 again" cargo test --workspace --locked --no-fail-fast -- --exact --test-threads 1 "${names[@]}" || return 1
     passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' "$logs/$1 again")
     ((passed >= ${#names[@]})) || return 1
