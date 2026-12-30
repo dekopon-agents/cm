@@ -343,7 +343,10 @@ pub(super) async fn run(
         let table = (config.is_ok() && !draining).then_some(&release_table.rows);
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
-            telemetry::unattributed(super::pass(ctx, epoch, &mut events, Mode::Loop(pass))),
+            telemetry::pass(
+                pass.standing().then_some(epoch),
+                super::pass(ctx, epoch, &mut events, Mode::Loop(pass))
+            ),
         );
         passed?;
         traces.refresh();

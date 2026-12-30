@@ -28,6 +28,37 @@ pub fn collector() -> StandIn {
     StandIn::start(|_, _| (200, "{}"))
 }
 
+pub const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+pub fn inherit(command: &mut Command, otlp: Option<&StandIn>) {
+    command.env("TRACEPARENT", TRACEPARENT);
+    if let Some(otlp) = otlp {
+        command
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+    }
+}
+
+/// Requests on a task that inherits the command's context, with and without export.
+pub fn check_inherited(requests: &[Request], otlp: Option<&StandIn>) {
+    let all = otlp.map(|o| spans(o, "/v1/traces", "private-"));
+    assert!(!requests.is_empty());
+    for request in requests {
+        if let Some(all) = &all {
+            let call = api_span(request, all);
+            assert_eq!(call["traceId"], &TRACEPARENT[3..35]);
+            assert_eq!(call["parentSpanId"], &TRACEPARENT[36..52]);
+        } else {
+            assert_eq!(
+                request.header("traceparent"),
+                Some(TRACEPARENT),
+                "{}",
+                request.path
+            );
+        }
+    }
+}
+
 pub fn spans(collector: &StandIn, path: &str, sentinel: &str) -> Vec<Value> {
     let mut spans = Vec::new();
     for request in collector.requests() {
@@ -74,20 +105,39 @@ pub fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
     value
 }
 
-/// The request carries exactly this exported span, and its tracestate if it has one.
-pub fn sent_in(request: &Request, span: &Value) {
-    let id = |key: &str| span[key].as_str().unwrap();
+/// The exported API attempt named by the request, including its trace state.
+pub fn api_span<'a>(request: &Request, all: &'a [Value]) -> &'a Value {
+    let parent = request.header("traceparent").expect(&request.path);
+    let span = all
+        .iter()
+        .find(|span| {
+            span["name"] == "cm.api"
+                && parent
+                    == format!(
+                        "00-{}-{}-01",
+                        span["traceId"].as_str().unwrap(),
+                        span["spanId"].as_str().unwrap()
+                    )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no cm.api for {} {} ({parent})",
+                request.method, request.path
+            )
+        });
     assert_eq!(
-        request.header("traceparent").map(str::to_owned),
-        Some(format!("00-{}-{}-01", id("traceId"), id("spanId"))),
-        "{} {}",
-        request.method,
-        request.path
+        attribute(span, "http.request.method")["stringValue"],
+        request.method
     );
     let state = span["traceState"]
         .as_str()
         .filter(|state| !state.is_empty());
     assert_eq!(request.header("tracestate"), state, "{}", request.path);
+    span
+}
+
+pub fn sent_in(request: &Request, all: &[Value], parent: &Value) {
+    child_of(api_span(request, all), parent);
 }
 
 pub fn untraced(request: &Request) {

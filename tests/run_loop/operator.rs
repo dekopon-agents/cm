@@ -172,6 +172,10 @@ fn service(rig: &Rig, api: &StandIn, fast: bool) -> Runner {
     if fast {
         command.env("CM_OPERATOR_POLL_MS", "200");
     }
+    start_service(command)
+}
+
+fn start_service(mut command: Command) -> Runner {
     Runner(Some(
         command
             .args(["operator", "run", "--settings", "settings.toml"])
@@ -284,6 +288,44 @@ fn hold_report(
         true
     });
     (received, pending)
+}
+
+#[test]
+fn operator_reports_and_admission_inherit_the_commands_trace() {
+    use common::telemetry;
+    for otlp in [None, Some(telemetry::collector())] {
+        let (rig, api) = setup();
+        let mut command = rig.cmd(&api);
+        telemetry::inherit(&mut command, otlp.as_ref());
+        command.env("CM_OPERATOR_POLL_MS", "200");
+        let runner = start_service(command);
+        seen(&api, |r| r["state"] == "stopped");
+        control(&rig, &api, &["start", "desk"]);
+        linked(&api, 0);
+        runner.stop();
+        let mut sent = requests(&api, REPORT);
+        assert!(!api.admissions().is_empty());
+        sent.extend(api.admissions());
+        telemetry::check_inherited(&sent, otlp.as_ref());
+    }
+}
+
+#[test]
+fn stopping_the_operator_marks_an_unanswered_report_as_failed() {
+    use common::telemetry::{api_span, attribute, collector, inherit, spans};
+    let (rig, api) = setup();
+    let _pending = api.hold(1, |r| r.path == REPORT);
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    inherit(&mut command, Some(&otlp));
+    let runner = start_service(command);
+    let first = calls(&api, REPORT, 1);
+    runner.stop();
+    let all = spans(&otlp, "/v1/traces", "private-");
+    let call = api_span(&first[0], &all);
+    assert_eq!(call["status"]["code"], 2);
+    assert_eq!(attribute(call, "error.type")["stringValue"], "request");
+    assert!(attribute(call, "http.response.status_code").is_null());
 }
 
 #[test]

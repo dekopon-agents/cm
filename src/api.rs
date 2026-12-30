@@ -65,41 +65,96 @@ tokio::task_local! {
 impl ClientHooks for Client {
     async fn exec(
         &self,
-        mut request: reqwest::Request,
+        request: reqwest::Request,
         info: &OperationInfo,
     ) -> reqwest::Result<reqwest::Response> {
-        telemetry::add_headers(request.headers_mut());
-        let began = Instant::now();
-        let route = route(info.operation_id);
-        let method = request.method().clone();
-        let answer = self.client().execute(request).await.inspect_err(|error| {
-            let reason = if error.is_timeout() {
-                "timeout"
-            } else if error.is_connect() {
-                "connect"
-            } else {
-                "request"
-            };
-            tracing::debug!(%method, route, status = "no response", reason,
-                duration_ms = began.elapsed().as_millis(), "API call");
-        })?;
-        let (status, headers) = (answer.status(), answer.headers().clone());
-        let body = answer.bytes().await;
-        tracing::debug!(%method, route, status = status.as_u16(),
-            reason = body.as_ref().err().map(|_| "read response body"),
-            duration_ms = began.elapsed().as_millis(), "API call");
-        let body = body?.to_vec();
-        let _ = BODY.try_with(|kept| kept.replace(body.clone()));
-        let problem = crate::strict::from_slice::<types::Problem>(&body).is_ok();
-        let mut kept = http::Response::new(body);
-        *kept.status_mut() = status;
-        *kept.headers_mut() = headers;
+        let kept = send(self.client(), request, route(info.operation_id)).await?;
+        let _ = BODY.try_with(|body| body.replace(kept.body().clone()));
+        let problem = crate::strict::from_slice::<types::Problem>(kept.body()).is_ok();
+        let status = kept.status();
         let kept = reqwest::Response::from(kept);
         match problem || !status.is_server_error() {
             true => Ok(kept),
             false => kept.error_for_status(),
         }
     }
+}
+
+/// A deadline or stop can drop either await without a reqwest error. Keep
+/// the failure for the unfinished operation until the entire body arrives.
+struct Attempt {
+    span: telemetry::Span,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Request,
+    Connect,
+    Timeout,
+    ReadBody,
+    Complete,
+}
+
+impl Outcome {
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Request => Some("request"),
+            Self::Connect => Some("connect"),
+            Self::Timeout => Some("timeout"),
+            Self::ReadBody => Some("read response body"),
+            Self::Complete => None,
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(reason) = self.outcome.reason() {
+            self.span.api_error(reason);
+        }
+    }
+}
+
+/// One attempt, including the body read. Only a document pattern or a fixed
+/// raw route may identify it outside the client.
+async fn send(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    route: &'static str,
+) -> reqwest::Result<http::Response<Vec<u8>>> {
+    let method = request.method().clone();
+    let mut attempt = Attempt {
+        span: telemetry::Span::api(&method, route, request.headers_mut()),
+        outcome: Outcome::Request,
+    };
+    let began = Instant::now();
+    let mut answer = client.execute(request).await.inspect_err(|error| {
+        if error.is_timeout() {
+            attempt.outcome = Outcome::Timeout;
+        } else if error.is_connect() {
+            attempt.outcome = Outcome::Connect;
+        }
+        tracing::debug!(%method, route, status = "no response", reason = attempt.outcome.reason(),
+            duration_ms = began.elapsed().as_millis(), "API call");
+    })?;
+    let status = answer.status();
+    attempt.span.api_status(status);
+    let headers = std::mem::take(answer.headers_mut());
+    attempt.outcome = Outcome::ReadBody;
+    let body = answer.bytes().await;
+    if body.is_ok() {
+        attempt.outcome = Outcome::Complete;
+    }
+    tracing::debug!(%method, route, status = status.as_u16(), reason = attempt.outcome.reason(),
+        duration_ms = began.elapsed().as_millis(), "API call");
+    let body = body?;
+    attempt
+        .span
+        .count("http.response.body.size", body.len() as u64);
+    let mut kept = http::Response::new(body.to_vec());
+    *kept.status_mut() = status;
+    *kept.headers_mut() = headers;
+    Ok(kept)
 }
 
 /// Where the API's address was read.
@@ -231,7 +286,8 @@ pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, E
         Private::Https => reqwest::Client::builder(),
         Private::Loopback => reqwest::Client::builder().no_proxy(),
     };
-    let stay_within_api = telemetry::enabled() || headers.contains_key("cm-session");
+    let stay_within_api =
+        telemetry::api_headers(&mut headers) || headers.contains_key("cm-session");
     let http = http
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
@@ -315,13 +371,15 @@ pub async fn call<T: Serialize>(
 
 /// The body of `path`'s answer as the API sent it, without a token, for a read that must
 /// outlive the document this cm was built from.
-pub async fn raw(operation: &'static str, path: &str) -> Result<Vec<u8>, Error> {
+pub async fn raw(operation: &'static str, path: &'static str) -> Result<Vec<u8>, Error> {
     let client = client(None)?;
     let url = format!("{}{path}", client.baseurl());
     let unreachable = |e: reqwest::Error| Error::Unreachable(e.without_url().to_string());
-    let answer = (client.client().get(url).send().await).map_err(unreachable)?;
+    let request = client.client().get(url).build().map_err(unreachable)?;
+    let answer = send(client.client(), request, path)
+        .await
+        .map_err(unreachable)?;
     let status = answer.status();
-    let body = answer.bytes().await.map_err(unreachable)?;
     if status.is_server_error() {
         return Err(Error::Unavailable(format!("{operation}: status {status}")));
     }
@@ -331,7 +389,7 @@ pub async fn raw(operation: &'static str, path: &str) -> Result<Vec<u8>, Error> 
             why: format!("status {status}"),
         });
     }
-    Ok(body.to_vec())
+    Ok(answer.into_body())
 }
 
 /// Sends the same call again while the API gives no answer or a 5xx, for up to the

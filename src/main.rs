@@ -1418,44 +1418,32 @@ async fn run_main() -> ExitCode {
     }
 }
 
+async fn with_telemetry(cli: Cli) -> Result<ExitCode, Error> {
+    let configured = match &cli.command {
+        // Local commands and vendor login never call the cm API.
+        Command::Auth(_)
+        | Command::Key(_)
+        | Command::Token(_)
+        | Command::ChatCases { .. }
+        | Command::Instructions(_)
+        | Command::Spend {
+            command: Some(SpendCommand::Attempts | SpendCommand::Reset),
+        }
+        | Command::Api(ApiCommand::Floor { .. }) => return Box::pin(run(cli)).await,
+        Command::Run(args) if !args.check => run::traces(args)?,
+        Command::Motorcade(args) => run::motorcade_traces(args)?,
+        _ => None,
+    };
+    // Keep the large loop future off the stack as the trace context wraps it.
+    telemetry::run(configured, Box::pin(run(cli))).await
+}
+
 async fn execute(cli: Cli) -> ExitCode {
     let checking = matches!(
         cli.command,
         Command::Card(CardCommand::Check(_)) | Command::ChatCases { .. }
     );
-    let traced = match &cli.command {
-        // A check of a start is not one.
-        Command::Run(args) => !args.check,
-        Command::Motorcade(_)
-        | Command::ShipWorker(_)
-        | Command::AdjudicateWorker(_)
-        | Command::Work(_)
-        | Command::Review(_)
-        | Command::Capture(_)
-        | Command::Claim(_)
-        | Command::Answer(_)
-        | Command::Submit(_)
-        | Command::BugResult(_)
-        | Command::Ask(_)
-        | Command::Release(_)
-        | Command::Verdict(_) => true,
-        _ => false,
-    };
-    let result = if traced {
-        let configured = match &cli.command {
-            Command::Run(args) => run::traces(args),
-            Command::Motorcade(args) => run::motorcade_traces(args),
-            _ => Ok(None),
-        };
-        match configured {
-            // Keep the large loop future off the stack as the trace context wraps it.
-            Ok(configured) => telemetry::run(configured, Box::pin(run(cli))).await,
-            Err(error) => Err(error),
-        }
-    } else {
-        run(cli).await
-    };
-    match result {
+    match with_telemetry(cli).await {
         Ok(code) => code,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
             eprintln!("{error}");

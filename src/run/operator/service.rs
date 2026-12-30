@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use opentelemetry::trace::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -1036,7 +1037,7 @@ pub(super) async fn run(epoch: &Id, path: &Path) -> Result<(), Error> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut tasks = JoinSet::new();
     for service in services {
-        tasks.spawn(service.supervise(epoch.clone()));
+        tasks.spawn(service.supervise(epoch.clone()).with_current_context());
     }
     while let Some(joined) = tasks.join_next().await {
         joined.map_err(|e| Error::Input(format!("operator service: {e}")))??;

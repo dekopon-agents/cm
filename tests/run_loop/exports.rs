@@ -134,7 +134,8 @@ fn three_refused_exports_of_several_workers_and_one_that_arrives_are_two_lines()
         "{log}"
     );
     let sent = otlp.requests();
-    assert_eq!(sent.len(), 2 * lanes.len());
+    // The loop also flushes its pass and API spans when it stops.
+    assert_eq!(sent.len(), 2 * lanes.len() + 1);
     for request in sent {
         assert_eq!(request.path, "/v1/traces?key=runner-only-query");
         assert_eq!(request.header("x-key"), Some("runner-only-file"));
