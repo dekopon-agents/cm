@@ -109,7 +109,7 @@ fn check(rig: &Rig, api: &StandIn) -> String {
 }
 
 #[test]
-fn editing_the_pattern_threshold_dispatches_a_preview_on_the_next_pass() {
+fn editing_the_pattern_threshold_publishes_on_the_next_pass() {
     let rig = Rig::new();
     let forge = plugins(&rig, &["wind"]);
     let repo = "acme/plugin-wind";
@@ -136,7 +136,7 @@ fn editing_the_pattern_threshold_dispatches_a_preview_on_the_next_pass() {
             assert_eq!(
                 writes(&rig),
                 [format!(
-                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=0.123.1 -f publish_commit=",
+                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=0.123.1 -f publish_commit=now",
                     sha(21)
                 )],
                 "{calls}"

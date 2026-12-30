@@ -1701,7 +1701,7 @@ tip, an edit to the row or a restart prompts a full read. Releases in progress, 
 webhook retries still get a turn every pass. The loop compares ready releases with the
 app's pins even when every release tip is quiet.
 
-A preview or tag the maintainer makes by hand without moving `main` shows up at the
+A manual publish or tag made without moving `main` shows up at the
 next full read. The loop staggers those reads over a half hour, checking each row
 on the first pass at or after its turn.
 
@@ -1752,7 +1752,7 @@ When configured, the chart takes the next patch of the newest chart tag.
 `every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
 released on the next check. Left out, only cards count.
 
-`bump = "minor"`, or `"patch"`, makes every release that bump, from 1.0 on too. The row then reads
+`bump = "minor"`, or `"patch"`, sets the minimum bump, from 1.0 on too. The row then reads
 no floor and waits for no CI run: it cuts on the first pass that finds enough merges and no release
 under way, with `paths` or without. Use it where a merge queue has tested `main` already, and `main`
 moves faster than its CI reports. Merges that land during a release are all in the next one. `bump`
@@ -1791,44 +1791,55 @@ until a newer core tag appears, including when `owner_cards` is missing or filin
 A file already at the card's path is used only when it holds the same text. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
 log line and `release.json` say where the version came from: the floor and its run, the
-fallback and why, or the settings' `bump`.
+fallback and why, or the settings' `bump`. They also name the publish run if it raised
+the version above that bump.
 
 #### Release workflow contract
 
 - CI runs on a commit upload the configured `floor` artifact, one JSON file such as
   `{"bump": "minor"}`. A row with `bump` needs none.
 - The release workflow accepts `workflow_dispatch` inputs `sha` (the source commit),
-  `version`, `chart_version` only for a chart, and `publish_commit` (empty for preview).
-- Each run's `run-name` contains the word `preview` or `publish`, the version as its
-  first `X.Y.Z`, and the full 40-character source SHA. For example,
-  `Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
-- The preview uploads `release-preview`, one JSON file containing the requested `version`
-  and, for a chart, `chart_version`, plus `source` equal to `sha` and `commit`, a
-  40-character SHA. The loop sends that commit as `publish_commit` to publish.
-- Publish pushes the core tag and any chart tag at `commit`. The runs those tags start
-  must include every job named in `jobs`, and all listed jobs must succeed.
+  `version`, `chart_version` only for a chart, and `publish_commit=now`. One run makes
+  the release commit and pushes the core tag and any chart tag together at that commit.
+  Push both tags atomically, without force.
+- Each publish run's `run-name` contains the word `publish`, the version as its first
+  `X.Y.Z`, and the full 40-character source SHA. For example,
+  `Release ${{ inputs.version }} publish ${{ inputs.sha }}`.
+- The runs the tags start must include every job named in `jobs`, and all listed jobs
+  must succeed.
 - Only for deploys, the core tag's GitHub release must list the exact configured `image`
   under "Container images" with its `sha256:` digest beside or after it on the same line.
 
-A failed listed job is re-run, at most twice. Any other job that did
-not pass is named in the notice. Existing tags for the version, a failed run, a missing or
-mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
-a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
-past the failed attempt's source, with a commit that changes the row's `paths` if it has them.
+Before upgrading the loop, check that every configured workflow accepts `now`.
+This repository's `dispatch-release.yml` also accepts an empty `publish_commit` for a
+preview and a full commit SHA to publish only if it matches the computed commit.
+Older loops need both to release their replacement. The new loop ignores previews.
+
+Each full read lists the last 50 workflow dispatches before reading the tags. While
+any publish run is still going, including one started by hand, the row waits. If a
+publish names the newest core tag, the loop follows that tag's jobs until the release
+ends. It takes the source from the tag as above. A chart must peel to the same commit
+within 30 minutes of seeing the core tag. A failed listed job is re-run at most twice.
+Any other job that did not pass is named in the notice.
+
+The loop counts from the newest tag. If the newest publish for the selected source
+ended without a tag for its version, the row waits for a new source. A successful run
+can have nothing to release. The loop reports a failed run once, even if a merge
+landed while it was watching that run. A retry by hand can still
+release that version. A run whose version was tagged from another source neither holds
+the row nor draws a failure notice. The next cut takes at least the highest version
+named by a listed publish, even if the bump would give a lower one.
 
 Each release makes at most one write per pass and logs a `cm run: release:` line saying
-where it stopped. The loop reads the workflow runs, tags and tag runs again after a restart.
-It records each write in `release.json` before making it. Until the forge shows the write,
-the loop waits on that release. A write still unconfirmed after 30 minutes fails the attempt.
+where it stopped. The loop records a write in `release.json` before making it and waits
+for the forge to show it, across restarts too. A write still unconfirmed after 30 minutes
+or refused outright (an HTTP 4xx other than credentials or rate) fails the attempt.
+If the tag runs list an older attempt of a re-run, the pass waits. A missing chart
+after the wait or a listed job still failing ends the release as failed.
 
-The attempt stays in flight until it ends. A newer preview cannot replace it, even at the
-same version and source. The loop remembers the requested chart version, if any, and
-requires the artifact to match even if a publish is already listed. When dispatching a
-publish, it records the commit, any chart version and the preview run that named them.
-All tags must peel to that commit. If a listing omits the preview or dispatched publish,
-or shows an older attempt of a re-run, the pass waits. A finished or failed release is
-logged once and posted as one line to the webhook. `release.json` keeps the line until
-the webhook takes it, trying again each pass. With `tell = "failures"` only a release or deploy that
+A finished or failed release is logged once and posted as one line to the webhook.
+`release.json` keeps the line until the webhook takes it, trying again each pass.
+With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is
 out while a job not in `jobs` failed did not fail.
 

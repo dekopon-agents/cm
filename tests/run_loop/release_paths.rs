@@ -81,7 +81,7 @@ const OURS: &str = "paths = [\"!tool/\"]";
 fn dispatch(source: u32, version: &str) -> String {
     format!(
         "workflow run release.yml -R {REPO} --ref main -f sha={} -f version={version} \
-         -f publish_commit=",
+         -f publish_commit=now",
         sha(source)
     )
 }
@@ -402,18 +402,14 @@ fn merges_during_a_release_are_all_in_the_one_after_it() {
         let landed = [104, 103, 102, 101].map(|n| (n, Did::Merged));
         forge.line_of(&landed[3..]);
         let source = sha(101);
-        forge.after().runs(&[preview_run(801, &source, None)]);
+        forge.after().runs(&[publish_run(801, &source, None)]);
         let api = serve(&rig, vec![]);
         passes(&rig, &api, 2);
         forge.line_of(&landed);
         passes(&rig, &api, 2);
         assert_eq!(writes(&rig), [dispatch(101, "0.123.0")]);
 
-        forge.runs(&[
-            preview_run(801, &source, Some("success")),
-            publish_run(802, &source, Some("success")),
-        ]);
-        forge.preview(&source, &source);
+        forge.runs(&[publish_run(802, &source, Some("success"))]);
         forge.tags("v", &[("v0.122.0", &sha(10)), ("v0.123.0", &source)]);
         forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
         let jobs = [
@@ -488,7 +484,7 @@ fn two_rows_of_one_repository_each_cut_only_on_their_own_cards() {
     let cut = |workflow: &str, source: u32, version: &str| {
         format!(
             "workflow run {workflow} -R {REPO} --ref main -f sha={} -f version={version} \
-             -f publish_commit=",
+             -f publish_commit=now",
             sha(source)
         )
     };

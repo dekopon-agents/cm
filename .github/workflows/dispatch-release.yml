@@ -1,9 +1,7 @@
 name: Dispatch release
 
-# The release loop dispatches this twice for each release: a preview, which shows the commit the
-# release would tag and pushes nothing, then a publish of that commit, which pushes the
-# cm-X.Y.Z tag that release.yml releases. A person dispatches it with the same inputs. The README's
-# "Release workflow contract" says what the loop reads back.
+# The loop sends publish_commit=now. Older loops still preview, then publish
+# the exact commit from the artifact. Both push the tag that starts release.yml.
 run-name: Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}
 
 on:
@@ -18,7 +16,7 @@ on:
         type: string
         required: true
       publish_commit:
-        description: The commit the preview showed, to tag it; empty for a preview
+        description: Use now to publish, a full commit SHA to check before publishing, or leave empty to preview
         type: string
         default: ""
 
@@ -74,8 +72,15 @@ jobs:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}
           save-if: false
-      - name: Make the version commit again
-        run: cargo run --locked --quiet -p cm-ci -- version-commit "$SHA" "$VERSION" --expect "$PUBLISH_COMMIT"
+      - name: Make the version commit
+        shell: bash
+        run: |
+          expect=()
+          if [[ "$PUBLISH_COMMIT" != now ]]; then
+            expect=(--expect "$PUBLISH_COMMIT")
+          fi
+          commit=$(cargo run --locked --quiet -p cm-ci -- version-commit "$SHA" "$VERSION" "${expect[@]}" | jq -er '.commit')
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
       # A tag pushed with this workflow's own token would start no release.yml run. The token is
       # minted once nothing more is built.
       - id: tag-token
@@ -90,4 +95,4 @@ jobs:
           GH_TOKEN: ${{ steps.tag-token.outputs.token }}
         run: |
           gh auth setup-git
-          git push "https://github.com/$GITHUB_REPOSITORY" "$PUBLISH_COMMIT:refs/tags/cm-$VERSION"
+          git push "https://github.com/$GITHUB_REPOSITORY" "$COMMIT:refs/tags/cm-$VERSION"
