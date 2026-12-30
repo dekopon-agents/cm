@@ -46,6 +46,8 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
         if "sh" in a:
             subprocess.run(["sh", "-ec", a["sh"]], check=True)
+        if "enqueuer" in a.get("out", ""):
+            assert "enqueuer{__typenamelogin}" in "".join(sys.argv[4].split())
         if "requiredStatusCheckContexts" in a.get("out", ""):
             query = "".join(sys.argv[4].split())
             assert "baseRef{branchProtectionRule{requiredStatusCheckContexts}refUpdateRule{requiredStatusCheckContexts}}" in query
@@ -122,6 +124,20 @@ fn entry(id: &str, by: &str, head: &str) -> Value {
 
 fn queued(head: &str, id: &str) -> Value {
     set(pr(head), "mergeQueueEntry", entry(id, "shipper", head))
+}
+
+fn queued_by(head: &str, viewer: &str, kind: Option<&str>, login: &str) -> Value {
+    let mut pull = pr(head);
+    pull["data"]["viewer"]["login"] = json!(viewer);
+    let mut queued = entry("E1", login, head);
+    if let Some(kind) = kind {
+        queued["enqueuer"]["__typename"] = json!(kind);
+    }
+    set(pull, "mergeQueueEntry", queued)
+}
+
+fn queued_by_app(head: &str) -> Value {
+    queued_by(head, "shipper[bot]", Some("Bot"), "shipper")
 }
 
 fn merged(head: &str, merge: &str) -> Value {
@@ -1345,11 +1361,7 @@ fn a_head_moved_during_the_wait_takes_out_its_own_entry() {
 #[test]
 fn a_moved_head_takes_out_the_entry_a_killed_pass_made_before_its_note() {
     let w = world();
-    let mine = set(
-        pr(&w.merge),
-        "mergeQueueEntry",
-        entry("E1", "shipper", &w.r),
-    );
+    let mine = set(queued_by_app(&w.r), "headRefOid", json!(w.merge));
     let c = [
         (READ, vec![ok(mine), ok(pr(&w.merge))]),
         (DEQUEUE, vec![ok(json!({}))]),
@@ -2503,16 +2515,42 @@ fn an_entry_made_under_an_arming_note_by_another_account_is_left_alone() {
     assert_eq!(s.notes.len(), 1, "only the closing note: {:?}", s.notes);
 }
 
+#[test]
+fn an_unanswered_arming_note_matches_only_the_viewers_login_or_its_bot() {
+    for (viewer, kind, login, mine) in [
+        ("shipper[bot]", Some("Bot"), "shipper", true),
+        ("shipper[bot]", Some("User"), "shipper", false),
+        ("shipper[bot]", Some("Bot"), "other", false),
+        ("shipper[bot]", None, "shipper", false),
+        ("shipper", Some("User"), "shipper", true),
+        ("shipper", None, "shipper", true),
+    ] {
+        let w = world();
+        let pull = queued_by(&w.r, viewer, kind, login);
+        let reads = vec![ok(pull), ok(merged(&w.r, &w.merge))];
+        let s = ship(&w, &[arming(&w.r, "none")], &[(READ, reads)]);
+        if mine {
+            s.accepted(&w.merge);
+            assert_eq!(s.notes, [armed(&w.r, "E1")]);
+        } else {
+            s.asked("which this script did not make");
+            assert!(!s.notes.contains(&armed(&w.r, "E1")));
+        }
+        assert_eq!(w.count(DEQUEUE) + w.count(&enqueue(&w.r)), 0);
+    }
+}
+
 /// S5.12: the enqueue's reply is lost and it landed; the read after it decides, and adopts.
 #[test]
 fn an_enqueue_whose_reply_is_lost_adopts_the_entry_it_made() {
     let w = world();
     let mut c = arms(&w, 2);
+    let mine = queued_by_app(&w.r);
     c[0].1 = vec![
         ok(pr(&w.r)),
         ok(pr(&w.r)),
-        ok(queued(&w.r, "E1")),
-        ok(queued(&w.r, "E1")),
+        ok(mine.clone()),
+        ok(mine),
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
@@ -3722,11 +3760,7 @@ fn after_a_failed_dequeue_a_gone_or_foreign_entry_is_the_moved_heads_fix() {
 #[test]
 fn step_8_keeps_the_entry_it_set_out_to_take_out() {
     let w = world();
-    let mine = set(
-        pr(&w.merge),
-        "mergeQueueEntry",
-        entry("E1", "shipper", &w.r),
-    );
+    let mine = set(queued_by_app(&w.r), "headRefOid", json!(w.merge));
     let mut c = arms(&w, 0);
     c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r)), ok(mine)];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
