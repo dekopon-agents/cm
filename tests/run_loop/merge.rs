@@ -495,6 +495,26 @@ printf '{"ask":"recovered"}' > .cm/result.json
 }
 
 #[test]
+fn a_build_retry_keeps_work_when_a_new_lane_has_no_folder() {
+    let scene = Scene::new();
+    let first = scene.attempt("build", 1, "echo kept > pending; exit 1", &[]);
+    first.report("/release");
+
+    scene.rig.lane_table(
+        &["merge", "build", "new"].map(|lane| (lane, "codex-exec", "model-a", "high")),
+        &[],
+    );
+    assert!(!scene.rig.path("trees.noindex/new").exists());
+    let retry = scene.attempt(
+        "build",
+        2,
+        r#"printf '{"ask":"%s"}' "$(cat pending)" > .cm/result.json"#,
+        &[],
+    );
+    assert_eq!(retry.report("/asks")["reason"], "kept");
+}
+
+#[test]
 fn a_merge_worker_does_not_start_when_the_accepted_branch_moved() {
     let scene = Scene::new();
     let work = scene.rig.path("work");

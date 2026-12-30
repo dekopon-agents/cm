@@ -579,15 +579,36 @@ fn a_separate_push_for_at_stays_reserved_through_corrections() {
     assert_eq!(requests(&api, "/ordinary/register").len(), 1);
 }
 
+fn after(id: &str, prior: &str) -> String {
+    card(id, "o/r", "").replace(
+        "relies_on = []",
+        &format!("relies_on = ['cmrn:demo:card/{prior}']"),
+    )
+}
+
+#[test]
+fn a_refused_registration_lists_the_file_and_missing_dependency() {
+    let rig = planning();
+    push(&rig, &[("later", &after("later", "first"))]);
+    let service = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/later/register") {
+            return (409, problem("rely_on_missing", "first is missing"));
+        }
+        service.answer(req)
+    });
+    let files = pass(&rig, &api);
+    assert_eq!(files[0]["file"], "later.md", "{files}");
+    let reason = files[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("rely_on_missing: first is missing"),
+        "{reason}"
+    );
+}
+
 #[test]
 fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
     let rig = planning();
-    let after = |id: &str, prior: &str| {
-        card(id, "o/r", "").replace(
-            "relies_on = []",
-            &format!("relies_on = ['cmrn:demo:card/{prior}']"),
-        )
-    };
     push(
         &rig,
         &[

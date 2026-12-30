@@ -200,6 +200,19 @@ pub(super) fn paid_claude() -> String {
 }
 
 #[test]
+fn a_claude_limit_before_any_work_returns_the_card_unspent() {
+    let rig = Rig::new();
+    configure(&rig, "claude:blue");
+    event(&rig, CLAUDE);
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    let body = calls(&api, "/claim-one/release", 1)[0].json();
+    runner.stop();
+    assert_eq!(body["reason"], "claude:blue: Limit reached. Try later.");
+    assert_eq!(body["setup"], true, "{body}");
+}
+
+#[test]
 fn assistant_tokens_before_a_zero_result_still_cost_an_attempt() {
     let rig = Rig::new();
     configure(&rig, "claude:blue");
