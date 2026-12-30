@@ -876,7 +876,7 @@ impl<'p> Pass<'p> {
             return Ok(());
         }
         let board = start_read(async || {
-            let read = with(epoch, "read")?;
+            let read = self.selection_client(epoch, "read")?;
             let board = call!(read, get_board, epoch.as_str(), None)?;
             Ok((board, read))
         })

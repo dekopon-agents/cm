@@ -260,14 +260,31 @@ fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
     }
 }
 
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A client that sends `cm-version`, the caller's session if known and the token's bearer
 /// header when given one. It waits a minute for an answer.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
-    client_within(token, Duration::from_secs(60))
+    client_within(token, TIMEOUT)
 }
 
 /// [`client`], waiting for `limit` instead.
 pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, Error> {
+    build(token, limit, Redirects::Normal)
+}
+
+/// For calls whose result or body belongs only to the configured API. Even a
+/// redirect on the same origin can lead to a different API under another path.
+pub(crate) fn direct(token: &Token) -> Result<Client, Error> {
+    build(Some(token), TIMEOUT, Redirects::None)
+}
+
+enum Redirects {
+    Normal,
+    None,
+}
+
+fn build(token: Option<&Token>, limit: Duration, redirects: Redirects) -> Result<Client, Error> {
     let (base, how) = address()?;
     let mut headers = HeaderMap::new();
     headers.insert("cm-version", HeaderValue::from_static(VERSION));
@@ -292,10 +309,10 @@ pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, E
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
         .timeout(limit)
-        .redirect(if stay_within_api {
-            redirect::Policy::custom(within_the_api)
-        } else {
-            redirect::Policy::default()
+        .redirect(match redirects {
+            Redirects::None => redirect::Policy::none(),
+            Redirects::Normal if stay_within_api => redirect::Policy::custom(within_the_api),
+            Redirects::Normal => redirect::Policy::default(),
         })
         .build()
         .map_err(|e| Error::Unreachable(e.to_string()))?;

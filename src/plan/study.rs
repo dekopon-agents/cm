@@ -171,7 +171,7 @@ fn destination(path: &Path) -> Result<CardFiles, Error> {
         ));
     }
     let files = CardFiles::beside(path)?;
-    check_destination(&files)?;
+    files.check_destination()?;
     let text = std::io::read_to_string(file).map_err(io)?;
     parse_table(&text, &path.display().to_string())?;
     Ok(files)
@@ -184,23 +184,6 @@ fn parse_table(text: &str, name: &str) -> Result<crate::lanes::Lanes, Error> {
         name: name.to_owned(),
         why: Box::new(why),
     })
-}
-
-// Git can push to multiple destinations or redirect pushes away from the
-// planning checkout. A wish contains the caller's reason for commissioning work.
-fn check_destination(files: &CardFiles) -> Result<(), Error> {
-    let fetch = git::git(&files.root, &["remote", "get-url", "origin"])?;
-    let push = git::git(
-        &files.root,
-        &["remote", "get-url", "--push", "--all", "origin"],
-    )?;
-    if fetch != push || crate::run::has_inline_credentials(&fetch) {
-        return Err(Error::Input(
-            "use a planning origin with one shared fetch and push URL and no inline credentials"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 fn setting(name: &str) -> Option<(&str, &str)> {

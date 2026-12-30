@@ -32,7 +32,7 @@ impl Pass<'_> {
         let planning = CardFiles::beside(&config.lanes)?;
         let root = &planning.root;
         let mut tip = git::card_tip(root)?;
-        let read = with(epoch, "read")?;
+        let read = self.selection_client(epoch, "read")?;
         self.restrict_combine_to(&read);
         let run = with(epoch, "run")?;
         let publish = async {

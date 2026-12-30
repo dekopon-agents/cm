@@ -126,6 +126,11 @@ impl Queue {
             if matches!(then, Then::Unavailable(route) if path == route) {
                 return (503, "try again".to_owned()).into();
             }
+            if let Then::Redirect(route, to) = &then
+                && path.ends_with(route)
+            {
+                return Reply::Redirect(307, to.clone());
+            }
             let answer = if path.ends_with(WRITE) {
                 if matches!(then, Then::Claimed) {
                     return (409, problem("not_planned", "a has been claimed")).into();
@@ -168,6 +173,7 @@ enum Then {
     Claimed,
     Lost,
     Unavailable(&'static str),
+    Redirect(&'static str, String),
 }
 
 fn pass(rig: &Rig, api: &StandIn) -> String {
@@ -300,6 +306,127 @@ fn all_queues_cards_and_preflights_use_the_registration_reader() {
     assert!(requests(&other, "/queue").is_empty(), "{log}");
     assert!(requests(&other, WRITE).is_empty(), "{log}");
     assert_eq!(requests(&original, "/z-combo/supersede").len(), 1, "{log}");
+}
+
+fn redirected_read(route: &'static str) {
+    let rig = rig();
+    let scene = Queue::two(&rig);
+    let tip = scene.tip.clone();
+    // A public redirect target can answer even after the client drops authorization.
+    let answer = match route {
+        DEMAND => &scene.service.demand,
+        BOARD => &scene.board,
+        "/build/queue" => &scene.queue,
+        _ => &scene.views[route.strip_prefix("/cards/").unwrap()],
+    }
+    .to_string();
+    let other = StandIn::start(move |_, _| (200, answer.clone()));
+    let api = scene.serve(Then::Redirect(route, other.url.clone()));
+    let runner = rig.run(&api, "60");
+    // Failed demand skips registration. The daily archive still runs.
+    calls(&api, ARCHIVE, 1);
+    let log = text(&runner.stop()).1;
+    let sent = requests(&api, route);
+    assert_eq!(sent.len(), 1, "{log}");
+    assert_eq!(sent[0].header("cm-session"), None);
+    assert_eq!(sent[0].header("traceparent"), None);
+    assert!(requests(&api, WRITE).is_empty(), "{log}");
+    assert!(other.requests().is_empty(), "{log}");
+    assert_eq!(main_tip(&rig), tip);
+    assert!(!pending(&rig, &api).try_exists().unwrap());
+}
+
+#[test]
+fn redirected_demand_skips_join() {
+    redirected_read(DEMAND);
+}
+
+#[test]
+fn redirected_board_skips_join() {
+    redirected_read(BOARD);
+}
+
+#[test]
+fn redirected_queue_skips_join() {
+    redirected_read("/build/queue");
+}
+
+#[test]
+fn redirected_card_skips_join() {
+    redirected_read("/cards/z");
+}
+
+#[test]
+fn redirected_preflight_skips_join() {
+    redirected_read("/cards/z~pre~1");
+}
+
+#[test]
+fn redirected_supersede_keeps_the_body_private_on_send_and_replay() {
+    let rig = rig();
+    let other = StandIn::start(|_, _| (503, "unavailable"));
+    let api = Queue::two(&rig).serve(Then::Redirect(WRITE, other.url.clone()));
+    pass(&rig, &api);
+    let tip = main_tip(&rig);
+    let before = api.requests().len();
+    rig.settings(&default_harnesses());
+    pass(&rig, &api);
+    let sent = requests(&api, WRITE);
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        assert_eq!(request.header("cm-session"), None);
+        assert_eq!(request.header("traceparent"), None);
+    }
+    assert!(api.requests()[before].path.ends_with(WRITE));
+    assert_eq!(sent[0].body, sent[1].body);
+    assert!(other.requests().is_empty());
+    assert!(pending(&rig, &api).try_exists().unwrap());
+    assert_eq!(main_tip(&rig), tip);
+}
+
+#[test]
+fn redirected_push_cannot_publish_to_a_fork() {
+    fork_push(false);
+}
+
+#[test]
+fn redirected_push_cannot_add_a_second_destination() {
+    fork_push(true);
+}
+
+fn fork_push(also_origin: bool) {
+    let rig = rig();
+    let scene = Queue::two(&rig);
+    let tip = scene.tip.clone();
+    let api = scene.serve(Then::Accepted);
+    sh(
+        &rig.path("cards"),
+        &["clone", "--bare", "origin.git", "fork.git"],
+    );
+    let fork = rig.path("cards/fork.git");
+    let work = rig.path("cards/work");
+    if also_origin {
+        let origin = sh(&work, &["remote", "get-url", "origin"]);
+        sh(
+            &work,
+            &["config", "--add", "remote.origin.pushurl", &origin],
+        );
+    }
+    sh(
+        &work,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            fork.to_str().unwrap(),
+        ],
+    );
+    let log = pass(&rig, &api);
+    assert_eq!(sh(&fork, &["rev-parse", "main"]), tip, "{log}");
+    assert_eq!(main_tip(&rig), tip);
+    assert!(requests(&api, WRITE).is_empty());
+    assert!(!pending(&rig, &api).try_exists().unwrap());
+    assert!(log.contains("shared fetch and push URL"), "{log}");
 }
 
 #[test]

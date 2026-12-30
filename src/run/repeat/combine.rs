@@ -18,6 +18,7 @@ use crate::card_files::{CardFiles, card_path};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{self, Header, call, with};
+use crate::tokens::Token;
 use crate::{git, line, setup};
 
 const PENDING: &str = "pending.json";
@@ -38,6 +39,18 @@ struct Request {
 }
 
 impl super::Pass<'_> {
+    pub(in crate::run) fn selection_client(
+        &self,
+        epoch: &Id,
+        role: &str,
+    ) -> Result<api::Client, Error> {
+        if self.combine.is_some() {
+            api::direct(&Token::read(epoch, role)?)
+        } else {
+            with(epoch, role)
+        }
+    }
+
     /// Once a read came from another API, switching back cannot make this pass safe to join.
     pub(in crate::run) fn restrict_combine_to(&mut self, client: &api::Client) {
         self.combine = self
@@ -65,7 +78,7 @@ impl Turn {
                 return Ok(None);
             }
         }
-        let client = with(epoch, "combinator")?;
+        let client = api::direct(&Token::read(epoch, "combinator")?)?;
         // The configured address can change between the check and opening the client.
         let dir = directory(client.baseurl());
         let Some(lock) = named::hold_pass(&dir, "combine.lock")? else {
@@ -312,6 +325,7 @@ async fn accepted(
 }
 
 fn publish(epoch: &Id, lane: &str, files: &CardFiles, a: Part, b: Part) -> Result<Request, Error> {
+    files.check_destination()?;
     let card = format!("{}-combo", a.id)
         .parse::<Id>()
         .map_err(Error::Input)?;

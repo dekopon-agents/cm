@@ -55,6 +55,23 @@ impl CardFiles {
         })
     }
 
+    /// Git can rewrite URLs or push to several destinations. Check the effective
+    /// URLs before publishing private text from the planning checkout.
+    pub(crate) fn check_destination(&self) -> Result<(), Error> {
+        let fetch = git::git(&self.root, &["remote", "get-url", "origin"])?;
+        let push = git::git(
+            &self.root,
+            &["remote", "get-url", "--push", "--all", "origin"],
+        )?;
+        if fetch != push || run::has_inline_credentials(&fetch) {
+            return Err(Error::Input(
+                "use a planning origin with one shared fetch and push URL and no inline credentials"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn registered(
         &self,
         epoch: &Id,

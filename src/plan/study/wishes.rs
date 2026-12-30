@@ -392,7 +392,7 @@ pub(crate) async fn ready(
     if wishes.is_empty() {
         return Ok(None);
     }
-    super::check_destination(files)?;
+    files.check_destination()?;
     let studies = call!(read, list_studies)?;
     let mut remove = Vec::new();
     let mut cards = Vec::new();

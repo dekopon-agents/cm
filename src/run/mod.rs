@@ -477,7 +477,10 @@ async fn pass(
     };
     let result = start_read(async || {
         let requested = SystemTime::now();
-        let run = with(epoch, "run")?;
+        let run = match &mode {
+            Mode::Loop(pass) => pass.selection_client(epoch, RUN)?,
+            Mode::Once { .. } => with(epoch, RUN)?,
+        };
         let demand = call!(run, get_demand, epoch.as_str())?;
         Ok((requested, demand, run))
     })
