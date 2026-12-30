@@ -16,7 +16,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use super::Interrupt;
 use super::named::{hold_pass, lock_file};
 use super::release::Version;
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::git::{self, Oid};
 use crate::id::Id;
 use crate::run::LoopInputs;
@@ -186,7 +187,7 @@ pub(super) fn handed_over() -> bool {
 struct Hold {
     home: PathBuf,
     /// Held until this is dropped or the process is replaced.
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl Hold {
@@ -406,7 +407,7 @@ fn slots(home: &Path) -> [PathBuf; 2] {
 fn claim(dir: &Path) -> Result<PathBuf, Error> {
     let loops = dir.join("loops");
     let lock = lock_file(&loops, "lock")?;
-    lock.lock().map_err(|e| Error::io(&loops.join("lock"), e))?;
+    let _lock = FileLock::lock(lock).map_err(|e| Error::io(&loops.join("lock"), e))?;
     let loops = loops.canonicalize().map_err(|e| Error::io(&loops, e))?;
     let own = std::process::id();
     let mut n = 0;

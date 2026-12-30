@@ -18,6 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::id::Id;
 
 /// What a renewed token is good for.
@@ -480,10 +481,9 @@ fn verified(key: &SigningKey, token: &str) -> Result<Claims, String> {
 }
 
 /// Serialize local mint and renewal across the read, verification and atomic rename.
-fn lock(dir: &Path) -> Result<std::fs::File, Error> {
+fn lock(dir: &Path) -> Result<FileLock, Error> {
     let file = std::fs::File::open(dir).map_err(|e| Error::io(dir, e))?;
-    file.lock().map_err(|e| Error::io(dir, e))?;
-    Ok(file)
+    FileLock::lock(file).map_err(|e| Error::io(dir, e))
 }
 
 pub fn mint_in(

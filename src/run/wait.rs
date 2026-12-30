@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +14,7 @@ use super::stamp;
 use super::stuck::Releases;
 use crate::api::types;
 use crate::error::Error;
+use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::{setup, spend, tokens};
 
@@ -175,12 +175,10 @@ impl Notices {
 
     /// Held from reading the status file to writing it, so neither loop drops what the other
     /// wrote between.
-    fn alone(&self) -> Result<File, Error> {
+    fn alone(&self) -> Result<FileLock, Error> {
         const LOCK: &str = "status.lock";
         let file = lock_file(&self.dir, LOCK)?;
-        file.lock()
-            .map_err(|e| Error::io(&self.dir.join(LOCK), e))?;
-        Ok(file)
+        FileLock::lock(file).map_err(|e| Error::io(&self.dir.join(LOCK), e))
     }
 
     /// The file as it stands, if it is this epoch's.

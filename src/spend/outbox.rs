@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Counts, Price, Record, Reset, Run, RunId};
 use crate::api::types::{Problem, ProblemPlainCode, RunPage};
+use crate::file_lock::FileLock;
 use crate::line::no_such_epoch;
 use crate::plan::{call, with};
 use crate::run::logging::diagnostic;
@@ -53,14 +54,14 @@ fn append(path: &Path, value: &impl Serialize) -> Result<(), Error> {
     let mut bytes =
         serde_json::to_vec(value).map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
     bytes.push(b'\n');
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)
         .map_err(|e| Error::io(path, e))?;
-    file.lock()
-        .and_then(|()| file.write_all(&bytes))
+    FileLock::lock(file)
+        .and_then(|lock| lock.file().write_all(&bytes))
         .map_err(|e| Error::io(path, e))
 }
 
@@ -70,7 +71,7 @@ fn entries(path: &Path) -> Result<BTreeMap<RunId, Entry>, Error> {
     let mut entries = BTreeMap::new();
     match File::open(&journal) {
         Ok(log) => {
-            log.lock_shared().map_err(|e| Error::io(&journal, e))?;
+            let log = FileLock::lock_shared(log).map_err(|e| Error::io(&journal, e))?;
             lines(&journal, log, Position::default(), |_, entry| {
                 let (Entry::Sent { id, .. } | Entry::Import { id, .. }) = &entry;
                 entries.insert(id.clone(), entry);
@@ -181,11 +182,11 @@ struct Position {
 
 fn lines<T: serde::de::DeserializeOwned>(
     path: &Path,
-    file: File,
+    lock: FileLock,
     mut position: Position,
     mut visit: impl FnMut(u64, T) -> Result<(), Error>,
 ) -> Result<Position, Error> {
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(lock.file());
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -247,14 +248,14 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     };
     // Serialize imports so competing pushes agree on the first price. Never hold
     // a file lock across an API request.
-    match scan {
-        Scan::Push(_) => file.lock(),
-        _ => file.lock_shared(),
+    let lock = match scan {
+        Scan::Push(_) => FileLock::lock(file),
+        _ => FileLock::lock_shared(file),
     }
     .map_err(|e| Error::io(path, e))?;
     let journal = path.with_extension("delivery");
     let entries = entries(path)?;
-    let end = lines(path, file, Position::default(), |offset, row: Record| {
+    let end = lines(path, lock, Position::default(), |offset, row: Record| {
         let old = row.delivery.is_none();
         let mut run = row.into_run(offset)?;
         // Even an acknowledged line can set the boundary for both sources.
@@ -361,9 +362,9 @@ pub(super) fn captures(path: &Path) -> Result<Vec<Captured>, Error> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(captures),
         Err(e) => return Err(Error::io(path, e)),
     };
-    file.lock_shared().map_err(|e| Error::io(path, e))?;
+    let lock = FileLock::lock_shared(file).map_err(|e| Error::io(path, e))?;
     let entries = entries(path)?;
-    lines(path, file, Position::default(), |offset, row: Record| {
+    lines(path, lock, Position::default(), |offset, row: Record| {
         let run = row.into_run(offset)?;
         if captured(&run) {
             let settled = match entries.get(&run.id) {
@@ -717,13 +718,14 @@ impl Counter {
     /// have answered before the worker sent it.
     pub(crate) fn update(mut self) -> Result<Self, Error> {
         let path = super::path()?;
-        let mut file = match File::open(&path) {
+        let file = match File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound && self.end.is_none() => return Ok(self),
             Err(e) => return Err(Error::io(&path, e)),
         };
-        file.lock_shared().map_err(|e| Error::io(&path, e))?;
+        let lock = FileLock::lock_shared(file).map_err(|e| Error::io(&path, e))?;
         let start = self.end.take().unwrap_or_default();
+        let mut file = lock.file();
         let length = file.metadata().map_err(|e| Error::io(&path, e))?.len();
         if length == start.offset {
             self.end = Some(start);
@@ -738,7 +740,7 @@ impl Counter {
         }
         file.seek(SeekFrom::Start(start.offset))
             .map_err(|e| Error::io(&path, e))?;
-        self.end = Some(lines(&path, file, start, |offset, row: Record| {
+        self.end = Some(lines(&path, lock, start, |offset, row: Record| {
             self.add(row.into_run(offset)?);
             Ok(())
         })?);

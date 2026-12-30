@@ -30,6 +30,7 @@ mod config;
 mod connector;
 mod dataset;
 mod error;
+mod file_lock;
 mod floor;
 mod forecast;
 mod git;

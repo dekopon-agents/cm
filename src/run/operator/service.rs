@@ -21,6 +21,7 @@ use crate::api::{
         OperatorWindow, QuotaLogin, QuotaWindow,
     },
 };
+use crate::file_lock::FileLock;
 use crate::plan::call;
 use crate::run::{Version, gauge, instructions::Notices, login::Sample, refusal, repeat};
 use crate::spawn::{BaseEnv, Class, Mode, Spec, Terminal};
@@ -192,7 +193,7 @@ struct Service {
     settings: Settings,
     path: PathBuf,
     state: PathBuf,
-    _lock: File,
+    _lock: FileLock,
     saved: Saved,
     report: Report,
     phase: Phase,
@@ -352,7 +353,7 @@ impl Service {
     ) -> Result<Self, Error> {
         let dir = path.with_file_name(".cm-operators");
         let lock = repeat::lock_file(&dir, &format!("{name}.lock"))?;
-        lock.try_lock().map_err(|e| {
+        let lock = FileLock::try_lock(lock).map_err(|e| {
             Error::Input(format!(
                 "cannot own operator {name}: {e}. Check for another service"
             ))
