@@ -396,13 +396,15 @@ where
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
                 on_retry();
+                let delay = jittered(wait);
                 retry_span.in_scope(|| {
                     crate::run::logging::diagnostic!(
-                        "{error}; sending again in {}s",
-                        wait.as_secs()
+                        "{error}; sending again in {}s {}ms",
+                        delay.as_secs(),
+                        delay.subsec_millis()
                     );
                 });
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(delay).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
             }
             answer => return answer,
@@ -410,9 +412,27 @@ where
     }
 }
 
+fn jittered(wait: Duration) -> Duration {
+    let sample = getrandom::u32().unwrap_or_else(|error| {
+        tracing::debug!(%error, "retrying without jitter");
+        0
+    });
+    wait + (wait / 2).mul_f64(f64::from(sample) / f64::from(u32::MAX))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Private, private};
+    use super::{Duration, Private, jittered, private};
+
+    #[test]
+    fn retry_waits_spread_over_the_next_half_step() {
+        let step = Duration::from_secs(8);
+        let waits = [step; 20].map(jittered);
+        for wait in waits {
+            assert!((step..=Duration::from_secs(12)).contains(&wait), "{wait:?}");
+        }
+        assert!(waits.iter().any(|wait| *wait != waits[0]), "{waits:?}");
+    }
 
     /// macOS answers only on 127.0.0.1, so a request to the rest of the range just times out.
     #[test]

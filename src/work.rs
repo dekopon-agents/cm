@@ -1306,7 +1306,8 @@ impl ClaimRequest<'_> {
             }
             reply => return Ok((reply?, None)),
         }
-        let cloned = self.base_origin(origins).await.and_then(|from| {
+        let origin = api::patiently(|| Ok(self.base_origin(origins))).await;
+        let cloned = origin.and_then(|from| {
             let origin = &from.origin;
             let made = mode
                 .clone_into(dir, origin, origins.origins.references.of(origin))
@@ -1402,7 +1403,7 @@ async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Resu
         return Ok(false);
     }
     let card = linked(&claimed.card, "claim")?;
-    let seen = crate::plan::view(epoch, &card).await?;
+    let seen = api::patiently(|| Ok(crate::plan::view(epoch, &card))).await?;
     Ok(reads_replace(&seen.detail.role))
 }
 
