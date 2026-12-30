@@ -2893,25 +2893,42 @@ fn kitless_replay_uses_fetched_main_for_unpinned_direct_work() {
         claim.as_object_mut().unwrap().remove("packet");
         claim["target"].as_object_mut().unwrap().remove("base");
         claim["repeated"] = json!(true);
-        let api = work_api(claim);
         let dir = if missing {
             op.path("new")
         } else {
             op.work.clone()
         };
-        let out = op
-            .work(&api)
-            .args(["--launch", "recorded", "--worktree"])
-            .arg(&dir)
-            .args(["--", "harness"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", text(&out));
+        let replay = |launch: &str, claim| {
+            let api = work_api(claim);
+            let out = op
+                .work(&api)
+                .args(["--launch", launch, "--worktree"])
+                .arg(&dir)
+                .args(["--", "harness"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", text(&out));
+            assert!(api.workflow()[1].path.ends_with("/asks"));
+        };
+        replay("recorded", claim.clone());
         assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), tip);
         assert!(sh(&dir, &["branch", "--show-current"]).is_empty());
         assert_eq!(std::fs::read(dir.join(".cm/packet-seen")).unwrap(), b"");
         assert!(!op.path("gauge-calls").exists());
-        assert!(api.workflow()[1].path.ends_with("/asks"));
+
+        if missing {
+            std::fs::write(dir.join("src.txt"), "left by card-1\n").unwrap();
+            claim["claim"] = json!("claim-2");
+            claim["card"] = json!("card-2");
+            claim["target"]["branch"] = json!("card/demo/card-2");
+            tool(
+                &op.path("bin"),
+                "harness",
+                &format!("set -e\ngit status --porcelain > \"$HOME/status\"\n{ASK}"),
+            );
+            replay("next", claim);
+            assert_eq!(std::fs::read_to_string(op.path("status")).unwrap(), "");
+        }
     }
 }
 
