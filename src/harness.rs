@@ -356,12 +356,7 @@ pub fn ran(
         launch,
         commands,
         attempt: attempt::begin(launch, ends, &packet_hash),
-        output: match ends {
-            Ends::Private { .. } => Output::Private,
-            Ends::Draft { .. } | Ends::Review { .. } => Output::Kept,
-            Ends::WithResult { out, .. } => Output::Passed(out),
-            Ends::WithWrite { .. } => Output::Passed(Out::Stdout),
-        },
+        ends: Some(ends),
         cutoff: lease_until.map(|end| end.saturating_sub(LEFT)),
         cancel,
     };
@@ -422,7 +417,7 @@ pub(crate) fn wrapped(
         launch,
         commands: None,
         attempt: None,
-        output: Output::Whole,
+        ends: None,
         cutoff: None,
         cancel: Some(cancel),
     };
@@ -474,7 +469,7 @@ struct Harness<'a> {
     launch: Launch<'a>,
     commands: Option<commands::Commands>,
     attempt: Option<attempt::Attempt>,
-    output: Output,
+    ends: Option<Ends<'a>>,
     cutoff: Option<u64>,
     cancel: Option<&'a Path>,
 }
@@ -496,7 +491,7 @@ fn supervise(
         launch,
         mut commands,
         attempt,
-        output,
+        ends,
         cutoff,
         cancel,
     } = harness;
@@ -508,6 +503,13 @@ fn supervise(
         // outlive it and hold hundreds of megabytes.
         command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
     }
+    let output = match ends {
+        Some(Ends::Private { .. }) => Output::Private,
+        Some(Ends::Draft { .. } | Ends::Review { .. }) => Output::Kept,
+        Some(Ends::WithResult { out, .. }) => Output::Passed(out),
+        Some(Ends::WithWrite { .. }) => Output::Passed(Out::Stdout),
+        None => Output::Whole,
+    };
     let private = output == Output::Private;
     if private {
         command.silence_stderr();
@@ -518,6 +520,13 @@ fn supervise(
     let mut stream =
         (!private && trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let since = SystemTime::now();
+    #[cfg(target_os = "linux")]
+    let disk = if trace.on() && matches!(ends, Some(Ends::WithResult { .. } | Ends::Review { .. }))
+    {
+        crate::telemetry::host::Bytes::read()
+    } else {
+        None
+    };
     // Wrapped commands have no packet. What a person's own command leaves is theirs.
     let mut child = sent
         .as_ref()
@@ -621,6 +630,11 @@ fn supervise(
             }
         }
     });
+    // Linux includes a child's I/O in our counters once we have reaped it.
+    #[cfg(target_os = "linux")]
+    if let Some(before) = disk {
+        before.record(trace);
+    }
     last = read(&line).or(last);
     if let Some(stream) = stream {
         stream.finish();

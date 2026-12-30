@@ -2556,10 +2556,25 @@ Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original agent account for `cm work --resend`.
 
+On Linux, each `cm.worker` span, including a standalone review, records
+`cm.disk.read_bytes` and `cm.disk.write_bytes` for that attempt. These are the changes
+in cm's storage I/O counters, including children it waited for. A detached server's
+work is left out. Overlapping attempts in one process share its counters.
+
 Each pass of the standing loop has a `cm.pass` span with `cm.epoch`, even when it
 starts nothing. Its reads belong to that pass. Each launch keeps its own trace
 or continues the trace the loop inherited. `cm run --once` and `cm motorcade`
 export API calls without a `cm.pass`.
+
+On Linux, `cm run --loop` also sends a `cm.host` span at startup and every minute,
+even while a pass is stuck. Look for one-minute load (`cm.load1`), available memory
+(`cm.memory.available_bytes`) and pressure percentages such as
+`cm.pressure.io.some.avg60` and `cm.pressure.io.full.avg60` for I/O, CPU and memory.
+For the state folder's filesystem, `cm.disk.free_bytes` and `cm.disk.total_bytes`
+give its free space and size. From the second reading of the same device, the span
+also gives `cm.disk.read_bytes`, `cm.disk.write_bytes`, average request wait
+(`cm.disk.wait_ms`) and average queue length (`cm.disk.queue`) since the previous
+sample. Missing counters are left out.
 
 Each call to the cm API, including each retry, has its own `cm.api` span under the
 span making the call. It lasts through the response body and records the method,

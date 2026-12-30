@@ -3,6 +3,8 @@
 //! spans retain their original attributes except for runner-owned labels.
 
 mod exports;
+#[cfg(target_os = "linux")]
+pub(crate) mod host;
 mod relay;
 
 use std::cell::Cell;
@@ -1180,10 +1182,12 @@ impl Span {
     }
 
     pub fn cost(&self, cost: f64) {
+        self.number("cm.cost_usd", cost);
+    }
+
+    fn number(&self, key: impl Into<Key>, value: f64) {
         if let Some(context) = &self.0 {
-            context
-                .span()
-                .set_attribute(KeyValue::new("cm.cost_usd", cost));
+            context.span().set_attribute(KeyValue::new(key, value));
         }
     }
 

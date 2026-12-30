@@ -579,6 +579,12 @@ fn review_traces_the_kit_and_verdict() {
     assert!(out.status.success(), "{:?}", text(&out));
     let spans = spans(&otlp, "/v1/traces", "Check the new line.");
     let worker = named(&spans, "cm.worker");
+    for key in ["cm.disk.read_bytes", "cm.disk.write_bytes"] {
+        assert_eq!(
+            attribute(worker, key)["intValue"].is_string(),
+            cfg!(target_os = "linux")
+        );
+    }
     for (key, value) in [
         ("gen_ai.request.model", "sample"),
         ("cm.effort", "high"),
