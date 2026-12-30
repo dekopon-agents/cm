@@ -246,23 +246,24 @@ fn a_refusal_saved_during_admission_holds_the_start() {
 fn a_refusal_holds_its_account_while_its_run_is_still_being_sent() {
     let rig = Rig::new();
     event(&rig, CODEX);
-    let state = rig.basic(vec![lane("build", &["one", "two"], 1, 0)]);
-    let (started, ended) = (Cell::new(false), Cell::new(false));
-    let api = StandIn::start(move |req, _| {
-        // The one slot frees as the first worker sends its run.
-        if req.path == DEMAND && started.get() && !ended.get() {
-            return (200, json!({"lanes":[]}).to_string());
-        }
-        started.set(started.get() || req.path.ends_with("/starts"));
-        ended.set(ended.get() || req.path.ends_with("/runs"));
-        state.answer(req)
-    });
-    // Only the worker's own send. The loop sends the same run again at its next pass.
+    let api = rig
+        .basic(vec![lane("build", &["one", "two"], 1, 0)])
+        .serve();
+    // Keep the first pass at health after the start. Otherwise the next pass can
+    // retry the outbox entry before the worker posts it and block before demand.
+    let resume = api.hold(1, |req| req.path == "/health");
     let release = api.hold(1, |req| req.method == "POST" && req.path.ends_with("/runs"));
     let runner = rig.run(&api, "1");
-    calls(&api, "/runs", 1);
+    let run = calls(&api, "/runs", 1)[0].json();
+    resume.send(()).unwrap();
     next_pass(&api);
     next_pass(&api);
+    assert_eq!(requests(&api, "/runs")[1].json(), run);
+    for admission in &api.admissions()[1..3] {
+        let login = &admission.json()["logins"][0];
+        assert_eq!(login["account"], "codex");
+        assert!(login["refused_at"].is_number(), "{login}");
+    }
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert!(requests(&api, "/release").is_empty());
     release.send(()).unwrap();
