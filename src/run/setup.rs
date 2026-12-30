@@ -611,13 +611,16 @@ enum Worker {
     Unknown,
 }
 
+fn exit_time(probe: FileLock) -> std::io::Result<SystemTime> {
+    let at = probe.file().metadata()?.modified()?;
+    probe.unlock()?;
+    Ok(at)
+}
+
 fn worker_state(log: &Path, lane: &str, launch: &str) -> Worker {
     let state = lock_log(log).and_then(|lock| match lock {
         None => Ok(Worker::Running),
-        Some(lock) => lock
-            .file()
-            .metadata()
-            .and_then(|meta| meta.modified())
+        Some(probe) => exit_time(probe)
             .map(Worker::Exited)
             .map_err(|error| Error::io(log, error)),
     });
@@ -1000,6 +1003,20 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_probe_cannot_make_an_exited_worker_look_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ship-start.log");
+        fs::File::create(&log).unwrap();
+        let probe = lock_log(&log).unwrap().unwrap();
+        let _inherited = probe.file().try_clone().unwrap();
+        let at = exit_time(probe).unwrap();
+        assert!(matches!(
+            worker_state(&log, "ship", "ship-start"),
+            Worker::Exited(time) if time == at
+        ));
+    }
+
+    #[test]
     fn first_ship_failure_skips_the_next_pass_even_after_a_slow_pass() {
         let dir = tempfile::tempdir().unwrap();
         let mut history = history(dir.path());
@@ -1029,14 +1046,22 @@ mod tests {
             lanes.starts(&history, "ship", UNIX_EPOCH),
             Starts::Hold
         ));
-        let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
+        let log = log_path(dir.path(), &launch);
+        let skipped = log.with_extension("skipped");
+        let log = fs::File::create(log).unwrap();
         log.try_lock().unwrap();
         assert!(history.skip_ships(&claims, &["gate".into()], next));
+        assert!(!skipped.try_exists().unwrap(), "live worker spent the skip");
         log.unlock().unwrap();
         // The worker may have exited before release was confirmed. An unrelated
         // gate alone cannot spend the skip, even if the retry deadline passed.
         assert!(!history.skip_ships(&claims, &["other".into()], next));
+        assert!(!skipped.try_exists().unwrap(), "other gate spent the skip");
         assert!(history.skip_ships(&claims, &["GATE".into()], next));
+        assert!(
+            skipped.try_exists().unwrap(),
+            "GATE held without spending the skip"
+        );
         assert!(!history.skip_ships(&claims, &["gate".into()], next + every));
         assert!(matches!(
             lanes.starts(&history, "ship", next + every),

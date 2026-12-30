@@ -3,38 +3,56 @@ use std::io;
 
 /// A lock owned by this scope. A child between fork and exec can still have
 /// a copy of the descriptor, so closing our copy alone may leave it locked.
-pub(crate) struct FileLock(File);
+pub(crate) struct FileLock {
+    file: File,
+    unlock_on_drop: bool,
+}
 
 impl FileLock {
+    fn held(file: File) -> Self {
+        Self {
+            file,
+            unlock_on_drop: true,
+        }
+    }
+
     pub(crate) fn lock(file: File) -> io::Result<Self> {
         file.lock()?;
-        Ok(Self(file))
+        Ok(Self::held(file))
     }
 
     pub(crate) fn lock_shared(file: File) -> io::Result<Self> {
         file.lock_shared()?;
-        Ok(Self(file))
+        Ok(Self::held(file))
     }
 
     pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
         file.try_lock()?;
-        Ok(Self(file))
+        Ok(Self::held(file))
     }
 
     pub(crate) fn try_lock_shared(file: File) -> Result<Self, TryLockError> {
         file.try_lock_shared()?;
-        Ok(Self(file))
+        Ok(Self::held(file))
     }
 
     pub(crate) fn file(&self) -> &File {
-        &self.0
+        &self.file
+    }
+
+    /// When the caller needs to know whether releasing the lock succeeded.
+    pub(crate) fn unlock(mut self) -> io::Result<()> {
+        self.unlock_on_drop = false;
+        self.file.unlock()
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        if let Err(error) = self.0.unlock() {
-            tracing::warn!(%error, "could not unlock {:?}", self.0);
+        if self.unlock_on_drop
+            && let Err(error) = self.file.unlock()
+        {
+            tracing::warn!(%error, "could not unlock {:?}", self.file);
         }
     }
 }
