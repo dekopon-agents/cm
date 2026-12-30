@@ -564,6 +564,20 @@ fn a_closed_standard_error_changes_neither_the_record_nor_the_exit() {
 }
 
 #[test]
+fn a_wrapped_cm_cannot_forward_a_disabled_trace() {
+    let rig = Rig::new();
+    let out = rig
+        .capture(&["--", env!("CARGO_BIN_EXE_cm"), "health"])
+        .env("TRACEPARENT", common::telemetry::TRACEPARENT)
+        .env("OTEL_TRACES_EXPORTER", "none")
+        .output()
+        .unwrap();
+    let sent = rig.api.requests();
+    assert!(sent.iter().any(|r| r.path == "/health"), "{:?}", text(&out));
+    sent.iter().for_each(common::telemetry::untraced);
+}
+
+#[test]
 fn a_wrapped_command_has_a_span_of_its_own() {
     let rig = Rig::new();
     let otlp = collector();

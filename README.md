@@ -2558,7 +2558,8 @@ A saved report keeps the original agent account for `cm work --resend`.
 
 Each pass of the standing loop has a `cm.pass` span with `cm.epoch`, even when it
 starts nothing. Its reads belong to that pass. Each launch keeps its own trace
-or continues the trace the loop inherited. A single `cm run --once` has no `cm.pass`.
+or continues the trace the loop inherited. `cm run --once` and `cm motorcade`
+export API calls without a `cm.pass`.
 
 Each call to the cm API, including each retry, has its own `cm.api` span under the
 span making the call. It lasts through the response body and records the method,

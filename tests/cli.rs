@@ -538,7 +538,18 @@ fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
     let dir = tempfile::tempdir().unwrap();
     let tokens = dir.path();
     let key = tokens.join("k.pem");
-    let run = |args: &[&str]| cm("http://127.0.0.1:1", tokens, args);
+    let run = |args: &[&str]| {
+        let out = cm_command()
+            .env("CM_API", "http://127.0.0.1:1")
+            .env("CM_TOKEN_DIR", tokens)
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "none-such")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!text(&out).1.contains("OTLP"));
+        out
+    };
     let out = run(&["key", "new", "--out", key.to_str().unwrap()]);
     assert_eq!(text(&out).0.trim().len(), 43);
     use std::os::unix::fs::PermissionsExt;

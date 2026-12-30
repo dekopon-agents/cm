@@ -844,10 +844,14 @@ fn changing_api(cards: Vec<Value>, queues: Vec<Value>) -> StandIn {
 }
 
 fn read_once(api: &StandIn) -> Value {
+    read_with(api, cm_command())
+}
+
+fn read_with(api: &StandIn, mut command: std::process::Command) -> Value {
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "read", None);
     json_of(
-        &cm_command()
+        &command
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
@@ -855,6 +859,39 @@ fn read_once(api: &StandIn) -> Value {
             .output()
             .unwrap(),
     )
+}
+
+#[test]
+fn the_health_deadline_marks_unfinished_requests_and_bodies_as_errors() {
+    use common::telemetry::{api_span, attribute, collector, spans};
+    for (body_only, reason) in [(false, "request"), (true, "read response body")] {
+        let api = StandIn::start(|req, _| match req.path.as_str() {
+            "/health" => (200, common::HEALTH.to_owned()),
+            "/v1/epochs/demo/cards/a" => (200, work("a", "build", &[]).to_string()),
+            "/v1/epochs/demo/lanes/build/queue" => {
+                (200, queue("build", &[("a", Value::Null)]).to_string())
+            }
+            path => panic!("unexpected read {path}"),
+        });
+        let _pending = api.hold_reply(1, |r| r.path == "/health", body_only);
+        let otlp = collector();
+        let mut command = cm_command();
+        command
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+        assert_eq!(read_with(&api, command)["demand"], "unavailable");
+        let all = spans(&otlp, "/v1/traces", "private");
+        let requests = api.requests();
+        let health = requests.iter().find(|r| r.path == "/health").unwrap();
+        let call = api_span(health, &all);
+        assert_eq!(call["status"]["code"], 2);
+        assert_eq!(attribute(call, "error.type")["stringValue"], reason);
+        assert!(attribute(call, "http.response.body.size").is_null());
+        assert_eq!(
+            attribute(call, "http.response.status_code")["intValue"].as_str(),
+            body_only.then_some("200")
+        );
+    }
 }
 
 #[test]

@@ -344,7 +344,7 @@ pub(super) async fn run(
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
             telemetry::pass(
-                epoch,
+                pass.standing().then_some(epoch),
                 super::pass(ctx, epoch, &mut events, Mode::Loop(pass))
             ),
         );

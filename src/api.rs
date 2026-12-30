@@ -80,6 +80,41 @@ impl ClientHooks for Client {
     }
 }
 
+/// A deadline or stop can drop either await without a reqwest error. Keep
+/// the failure for the unfinished operation until the entire body arrives.
+struct Attempt {
+    span: telemetry::Span,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Request,
+    Connect,
+    Timeout,
+    ReadBody,
+    Complete,
+}
+
+impl Outcome {
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Request => Some("request"),
+            Self::Connect => Some("connect"),
+            Self::Timeout => Some("timeout"),
+            Self::ReadBody => Some("read response body"),
+            Self::Complete => None,
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(reason) = self.outcome.reason() {
+            self.span.api_error(reason);
+        }
+    }
+}
+
 /// One attempt, including the body read. Only a document pattern or a fixed
 /// raw route may identify it outside the client.
 async fn send(
@@ -88,32 +123,34 @@ async fn send(
     route: &'static str,
 ) -> reqwest::Result<http::Response<Vec<u8>>> {
     let method = request.method().clone();
-    let span = telemetry::Span::api(&method, route, request.headers_mut());
+    let mut attempt = Attempt {
+        span: telemetry::Span::api(&method, route, request.headers_mut()),
+        outcome: Outcome::Request,
+    };
     let began = Instant::now();
     let mut answer = client.execute(request).await.inspect_err(|error| {
-        let reason = if error.is_timeout() {
-            "timeout"
+        if error.is_timeout() {
+            attempt.outcome = Outcome::Timeout;
         } else if error.is_connect() {
-            "connect"
-        } else {
-            "request"
-        };
-        span.api_error(reason);
-        tracing::debug!(%method, route, status = "no response", reason,
+            attempt.outcome = Outcome::Connect;
+        }
+        tracing::debug!(%method, route, status = "no response", reason = attempt.outcome.reason(),
             duration_ms = began.elapsed().as_millis(), "API call");
     })?;
     let status = answer.status();
-    span.api_status(status);
+    attempt.span.api_status(status);
     let headers = std::mem::take(answer.headers_mut());
+    attempt.outcome = Outcome::ReadBody;
     let body = answer.bytes().await;
-    let reason = body.as_ref().err().map(|_| "read response body");
-    if let Some(reason) = reason {
-        span.api_error(reason);
+    if body.is_ok() {
+        attempt.outcome = Outcome::Complete;
     }
-    tracing::debug!(%method, route, status = status.as_u16(), reason,
+    tracing::debug!(%method, route, status = status.as_u16(), reason = attempt.outcome.reason(),
         duration_ms = began.elapsed().as_millis(), "API call");
     let body = body?;
-    span.count("http.response.body.size", body.len() as u64);
+    attempt
+        .span
+        .count("http.response.body.size", body.len() as u64);
     let mut kept = http::Response::new(body.to_vec());
     *kept.status_mut() = status;
     *kept.headers_mut() = headers;

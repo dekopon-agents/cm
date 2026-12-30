@@ -47,6 +47,7 @@ pub struct StandIn {
 /// An answer `StandIn::hold` keeps back.
 struct Held {
     which: Box<dyn Fn(&Request) -> bool + Send>,
+    body_only: bool,
     /// How many requests `which` picks are answered first.
     before: usize,
     release: mpsc::Receiver<()>,
@@ -167,11 +168,11 @@ impl StandIn {
                     Reply::Disconnect => continue,
                     Reply::Stop => return,
                 };
-                let head = format!(
+                let mut head = format!(
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
-                let mut send = move || {
+                let send = move |mut stream: std::net::TcpStream, head: String| {
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.write_all(&body);
                 };
@@ -179,16 +180,20 @@ impl StandIn {
                 if let Some(i) = holding.iter().position(|held| (held.which)(&request)) {
                     if holding[i].before == 0 {
                         // Keep accepting requests while the test holds this reply.
-                        let release = holding.remove(i).release;
+                        let held = holding.remove(i);
+                        if held.body_only {
+                            stream.write_all(head.as_bytes()).unwrap();
+                            head.clear();
+                        }
                         std::thread::spawn(move || {
-                            let _ = release.recv_timeout(Duration::from_secs(50));
-                            send();
+                            let _ = held.release.recv_timeout(Duration::from_secs(50));
+                            send(stream, head);
                         });
                         continue;
                     }
                     holding[i].before -= 1;
                 }
-                send();
+                send(stream, head);
             }
         });
         Self {
@@ -206,9 +211,19 @@ impl StandIn {
         nth: usize,
         which: impl Fn(&Request) -> bool + Send + 'static,
     ) -> mpsc::Sender<()> {
+        self.hold_reply(nth, which, false)
+    }
+
+    pub fn hold_reply(
+        &self,
+        nth: usize,
+        which: impl Fn(&Request) -> bool + Send + 'static,
+        body_only: bool,
+    ) -> mpsc::Sender<()> {
         let (sender, release) = mpsc::channel();
         self.held.lock().unwrap().push(Held {
             which: Box::new(which),
+            body_only,
             before: nth - 1,
             release,
         });

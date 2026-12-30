@@ -1,6 +1,6 @@
 use super::*;
 use common::telemetry::{
-    api_span, attribute, child_of, collector, named, sent_in, spans, untraced,
+    TRACEPARENT, api_span, attribute, child_of, collector, named, sent_in, spans, untraced,
 };
 
 use opentelemetry_proto::tonic::collector::trace::v1::{
@@ -10,7 +10,6 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 
 const PACKET: &str = "private packet sentinel used only on stdin";
 const TRACE_PATH: &str = "/worker-traces";
-const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
 /// The two stand-in harnesses export an interaction using the context and metadata they
 /// received. Codex writes its attributes on the span, while Claude writes them on the resource.
@@ -1121,11 +1120,10 @@ fn submit_through_retries(prepare: impl FnOnce(&mut Command)) -> StandIn {
     api
 }
 
-/// Each request has its own span. Each demand starts a pass whose reads
-/// share its parent, even when the loop inherited a single trace.
+/// A pass can retry demand. Its attempts and subsequent reads share a parent,
+/// even when the loop inherited a single trace.
 fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
     let passes: Vec<_> = all.iter().filter(|s| s["name"] == "cm.pass").collect();
-    assert_eq!(passes.len(), requests(api, DEMAND).len());
     assert!(!passes.is_empty());
     let mut ids = BTreeSet::new();
     let mut demands = BTreeSet::new();
@@ -1136,7 +1134,7 @@ fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
         let path = request.path.split('?').next().unwrap();
         if path == DEMAND {
             let id = attempt["parentSpanId"].as_str().unwrap();
-            assert!(demands.insert(id));
+            demands.insert(id);
             pass = passes.iter().find(|p| p["spanId"] == id);
         }
         if matches!(path, DEMAND | EVENTS | BOARD | "/health") {
@@ -1153,6 +1151,7 @@ fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
         ids.len(),
         all.iter().filter(|s| s["name"] == "cm.api").count()
     );
+    assert_eq!(passes.len(), demands.len());
     for pass in &passes {
         assert_eq!(attribute(pass, "cm.epoch")["stringValue"], "demo");
     }
@@ -1524,7 +1523,7 @@ fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
     }
 }
 
-fn check_idle(api: &StandIn, otlp: &StandIn) {
+fn check_idle(api: &StandIn, otlp: &StandIn) -> usize {
     let all = spans(otlp, TRACE_PATH, "private");
     let passes = check_passes(api, &all);
     assert!(launch_spans(&all).is_empty());
@@ -1540,6 +1539,28 @@ fn check_idle(api: &StandIn, otlp: &StandIn) {
             );
         }
     }
+    passes.len()
+}
+
+#[test]
+fn a_motorcade_traces_its_calls_without_a_standing_pass() {
+    let rig = Rig::new();
+    let state = rig.basic(Vec::new());
+    let api = named::serve(move |req| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => named::live(json!([])),
+        _ => state.answer(req),
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    rig.run_with_args(command, "1", &["--card", "A"]).finish();
+    assert!(!requests(&api, DEMAND).is_empty());
+    let all = spans(&otlp, TRACE_PATH, "private");
+    assert_eq!(all.len(), api.requests().len());
+    for request in api.requests() {
+        api_span(&request, &all);
+    }
 }
 
 #[test]
@@ -1553,7 +1574,7 @@ fn an_idle_loop_pass_traces_every_read() {
     calls(&api, "/health", 1);
     runner.stop();
     assert_eq!(requests(&api, DEMAND).len(), 1);
-    check_idle(&api, &otlp);
+    assert_eq!(check_idle(&api, &otlp), 1);
 }
 
 #[test]
@@ -1579,7 +1600,7 @@ fn interrupted_reads_export_the_idle_pass() {
         assert_eq!(requests(&api, path).len(), 2);
         assert_eq!(stderr.matches("Skipping starts").count(), 1, "{stderr}");
         assert!(requests(&api, "/health").is_empty());
-        check_idle(&api, &otlp);
+        assert_eq!(check_idle(&api, &otlp), 1);
     }
 }
 

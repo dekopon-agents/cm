@@ -543,7 +543,7 @@ fn tracing(configured: Option<Configured>) -> Result<(Context, Option<Export>), 
         || setting("OTEL_TRACES_EXPORTER")?
             .is_some_and(|value| !value.split(',').any(|item| item.trim() == "otlp"))
     {
-        return Ok((Context::new(), None));
+        return Ok((Context::new().with_value(TracesDisabled), None));
     }
     let inherited = Carrier::inherited();
     let parent = inherited.context(&Context::new());
@@ -646,9 +646,9 @@ async fn unattributed<T>(future: impl Future<Output = T>) -> T {
     future.with_context(context).await
 }
 
-pub async fn pass<T>(epoch: &Id, future: impl Future<Output = T>) -> T {
+pub async fn pass<T>(standing: Option<&Id>, future: impl Future<Output = T>) -> T {
     let current = Context::current();
-    let Some(tracing) = current.get::<Tracing>() else {
+    let (Some(epoch), Some(tracing)) = (standing, current.get::<Tracing>()) else {
         return future.await;
     };
     let span = tracing.tracer.start_with_context("cm.pass", &current);
@@ -1234,13 +1234,15 @@ impl Span {
             return None;
         }
         disable_content_logging(command);
+        // Removing the exporter setting must not re-enable forwarding in a nested cm.
+        if private || Context::current().get::<TracesDisabled>().is_some() {
+            command.env_remove(TRACEPARENT).env_remove(TRACESTATE);
+        }
         if private {
             command
                 .env("OTEL_SDK_DISABLED", "true")
                 .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
-                .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0")
-                .env_remove(TRACEPARENT)
-                .env_remove(TRACESTATE);
+                .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0");
         }
         let codex = launch.account.or(executable) == Some("codex");
         let claude = launch.claude(executable);
