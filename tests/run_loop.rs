@@ -1828,14 +1828,19 @@ fn missed_claims_file_a_fault_before_another_start() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["card-1"], 2, 0)]);
     api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
-    api.events.push(
-        json!({"seq": 2, "at": rig.now - 1800, "actor": "run", "verb": "file",
-        "event": {"verb": "file", "filing": {"kind": "fault", "lane": "build"},
-            "reason": "an old fault"}, "opened": ["bug-fault"]}),
-    );
-    for seq in 3..6 {
-        api.events.push(start_event(seq, "build", rig.now - 600));
-    }
+    let filed = |seq: u64, age: u64, filing: Value| {
+        json!({"seq": seq, "at": rig.now - age, "actor": "run", "verb": "file",
+            "event": {"verb": "file", "filing": filing, "reason": "needs attention"},
+            "opened": [format!("bug-{seq}")]})
+    };
+    api.events.extend([
+        filed(2, 1800, json!({"kind": "fault", "lane": "build"})),
+        start_event(3, "build", rig.now - 1200),
+        filed(4, 1050, json!({"kind": "fault", "lane": "other"})),
+        start_event(5, "build", rig.now - 900),
+        filed(6, 750, json!({"kind": "hand", "card": "unrelated"})),
+        start_event(7, "build", rig.now - 600),
+    ]);
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
@@ -2886,6 +2891,26 @@ fn ten_reported_starts_leave_room_for_a_new_card() {
     );
     runner.stop();
     assert_eq!(requests(&api, "/claims")[0].json()["card"], "next");
+}
+
+#[test]
+fn an_accepted_review_leaves_room_for_the_next_card() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    let review = "work~review~1";
+    prior_start(&mut api.events, "build", rig.now - 62, review, 1);
+    api.events.push(
+        json!({"seq": 4, "at": rig.now - 60, "actor": "worker", "verb": "verdict",
+        "event": {"verb": "verdict", "card": review, "generation": 1,
+            "verdict": "accept", "findings": []}, "opened": []}),
+    );
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    calls(&api, "/claim-next/asks", 1);
 }
 
 #[test]

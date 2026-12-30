@@ -1290,6 +1290,8 @@ fn held_gate(state: &str, bug: &str) -> (u16, String) {
     b["cards"] = json!([
         {"lane":"ship","card":LAND,"state":"planned","subject":"change","stale":[],
             "waits_on":[{"lane":"triage","card":bug}]},
+        {"lane":"triage","card":"unrelated-bug","subject":"unrelated","state":"working",
+            "stale":[],"waits_on":[]},
         {"lane":"triage","card":bug,"subject":LAND,"state":state,"stale":[],"waits_on":[]}
     ]);
     (200, b.to_string())
