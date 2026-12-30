@@ -4,6 +4,7 @@
 //! tracing on, each request also carries the trace it belongs to.
 
 use std::future::Future;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
@@ -344,13 +345,14 @@ where
     patiently_with(attempt, || {}).await
 }
 
-/// [`patiently`] for up to `patience` instead. With none, the call is sent once.
-pub(crate) async fn within<T, F, Fut>(patience: Duration, attempt: F) -> Result<T, Error>
+/// [`patiently`] until `window.end`. Reserve an attempt at or after `window.start`
+/// if the window fits. Use `Duration::ZERO..patience` for ordinary backoff.
+pub(crate) async fn within<T, F, Fut>(window: Range<Duration>, attempt: F) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    resending(patience, attempt, || {}, &tracing::Span::none()).await
+    resending(window, attempt, || {}, &tracing::Span::none()).await
 }
 
 /// Observe an unanswered attempt before retrying. A refusal on the retry only
@@ -377,11 +379,11 @@ where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    resending(patience(), attempt, on_retry, retry_span).await
+    resending(Duration::ZERO..patience(), attempt, on_retry, retry_span).await
 }
 
 async fn resending<T, F, Fut>(
-    patience: Duration,
+    window: Range<Duration>,
     mut attempt: F,
     mut on_retry: impl FnMut(),
     retry_span: &tracing::Span,
@@ -393,14 +395,23 @@ where
     let start = tokio::time::Instant::now();
     let mut wait = Duration::from_secs(1);
     loop {
+        let sent = start.elapsed();
         match attempt()?.await {
             Err(error) if error.retried() => {
-                let remaining = patience.saturating_sub(start.elapsed());
-                if wait >= remaining {
+                let elapsed = start.elapsed();
+                let remaining = window.end.saturating_sub(elapsed);
+                // A delayed failure can consume the time for the next full wait,
+                // or even arrive after the reserved retry was due.
+                let backoff = if sent < window.start && !window.is_empty() {
+                    wait.min(window.start.saturating_sub(elapsed))
+                } else {
+                    wait
+                };
+                if backoff >= remaining {
                     return Err(error);
                 }
                 on_retry();
-                let delay = jittered(wait, remaining - wait);
+                let delay = jittered(backoff, remaining - backoff);
                 retry_span.in_scope(|| {
                     crate::run::logging::diagnostic!(
                         "{error}; sending again in {}s {}ms",

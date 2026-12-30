@@ -1174,8 +1174,9 @@ It can reuse a reading for five minutes with its original host and time. Every d
 gets a fresh decision. A hold names the API's reasons. Expiry, a new vendor refusal or a sign-out
 during setup also stops the launch.
 
-If the API doesn't answer or returns a server error, the loop retries the failed read for
-about half a minute. This covers each epoch's spend total when a limit is set, demand,
+If the API doesn't answer or returns a server error, the loop logs `sending again` before
+each retry. It allows up to 40 seconds per read so it can try again after half a minute
+offline. This covers each epoch's spend total when a limit is set, demand,
 events, the board, the card read to choose an engine, the account list and admission.
 Each admission retry asks for a fresh decision. If admission still fails, that provider's
 remaining starts wait for the next pass. If the account list stays unreadable, all model
@@ -1232,8 +1233,8 @@ Capacity alone produces no hold line. On a lane with several engines, a card can
 for its own provider while other cards start.
 
 If demand, events or the board cannot be read after retries, lane starts wait for the next
-pass. The loop logs the failed read once until it succeeds and remembers the previous lane
-holds. Preceptors also need demand and events and retry their own board read.
+pass. The loop logs `Skipping starts` once until the read succeeds and remembers the
+previous lane holds. Preceptors also need demand and events and retry their own board read.
 
 After a day without an epoch write, both modes file at most one stall per lane per pass.
 Starts, `archive` and `unarchive` don't count as writes in the epoch or a card's history.

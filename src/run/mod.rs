@@ -429,9 +429,8 @@ impl DemandTime {
 }
 
 pub(crate) async fn start_read<T>(read: impl AsyncFn() -> Result<T, Error>) -> Result<T, Error> {
-    // Leave room for the retry after 1 + 2 + 4 + 8 + 16 seconds of backoff.
     let patience = api::patience().min(Duration::from_secs(40));
-    api::within(patience, || Ok(read())).await
+    api::within(Duration::from_secs(30)..patience, || Ok(read())).await
 }
 
 async fn read_events<'a>(
@@ -1335,6 +1334,25 @@ mod tests {
         .await;
         assert_eq!(answer.unwrap(), "ready");
         assert!(began.elapsed() < Duration::from_secs(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_503s_leave_a_start_read_after_thirty_seconds() {
+        // At 1850ms even minimum jitter puts the fifth failure past 24s, too
+        // late for a full 16s wait. At 39s the first reply crosses recovery.
+        for latency in [Duration::from_millis(1850), Duration::from_secs(39)] {
+            let began = tokio::time::Instant::now();
+            let answer = start_read(async || {
+                if began.elapsed() >= Duration::from_secs(30) {
+                    return Ok("ready");
+                }
+                tokio::time::sleep(latency).await;
+                Err(Error::Unavailable("restarting".into()))
+            })
+            .await;
+            assert_eq!(answer.unwrap(), "ready");
+            assert!(began.elapsed() < Duration::from_secs(40));
+        }
     }
 
     #[test]
