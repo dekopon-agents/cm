@@ -428,6 +428,11 @@ impl DemandTime {
     }
 }
 
+pub(crate) async fn start_read<T>(read: impl AsyncFn() -> Result<T, Error>) -> Result<T, Error> {
+    let patience = api::patience().min(Duration::from_secs(40));
+    api::within(Duration::from_secs(30)..patience, || Ok(read())).await
+}
+
 async fn read_events<'a>(
     epoch: &Id,
     saved: &'a mut Option<types::Events>,
@@ -436,13 +441,16 @@ async fn read_events<'a>(
         let last = log.entries.last().map_or(0, |event| event.seq);
         (Some(last), Some(log.lineage.as_str()))
     });
-    let page = call!(
-        with(epoch, "read")?,
-        list_events,
-        epoch.as_str(),
-        after,
-        lineage
-    )?;
+    let page = start_read(async || {
+        call!(
+            with(epoch, "read")?,
+            list_events,
+            epoch.as_str(),
+            after,
+            lineage
+        )
+    })
+    .await?;
     match (page.page, saved) {
         (types::PageWord::After, Some(log)) => {
             for entry in page.entries {
@@ -467,12 +475,15 @@ async fn pass(
         logging::diagnostic!("cm run: {duty}: {error}");
         failed.push(duty);
     };
-    let read = async { call!(with(epoch, "run")?, get_demand, epoch.as_str()) };
-    let requested = SystemTime::now();
-    let result = read.await;
+    let result = start_read(async || {
+        let requested = SystemTime::now();
+        let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
+        Ok((requested, demand))
+    })
+    .await;
     if let Mode::Loop(pass) = &mut mode {
         pass.read(wait::Read::Demand, &result);
-        if let Ok(demand) = &result {
+        if let Ok((_, demand)) = &result {
             tracing::debug!(lanes = demand.lanes.len(), "demand read");
             for row in &demand.lanes {
                 tracing::debug!(
@@ -486,13 +497,13 @@ async fn pass(
             }
         }
     }
-    let demand = match result {
-        Ok(demand) => Some(demand),
+    let (requested, demand) = match result {
+        Ok((requested, demand)) => (requested, Some(demand)),
         Err(error) => {
             if matches!(mode, Mode::Once { .. }) {
                 fail("demand", error);
             }
-            None
+            (SystemTime::now(), None)
         }
     };
     let now = crate::tokens::now();
@@ -1300,6 +1311,49 @@ fn stamp(at: u64) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_start_read_failure_stops_within_forty_seconds() {
+        let began = tokio::time::Instant::now();
+        let answer: Result<(), _> =
+            start_read(async || Err(Error::Unavailable("offline".into()))).await;
+        assert!(matches!(answer, Err(Error::Unavailable(why)) if why == "offline"));
+        assert!(began.elapsed() < Duration::from_secs(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_read_survives_thirty_seconds_without_the_api() {
+        let began = tokio::time::Instant::now();
+        let answer = start_read(async || {
+            if began.elapsed() < Duration::from_secs(30) {
+                Err(Error::Unavailable("restarting".into()))
+            } else {
+                Ok("ready")
+            }
+        })
+        .await;
+        assert_eq!(answer.unwrap(), "ready");
+        assert!(began.elapsed() < Duration::from_secs(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_503s_leave_a_start_read_after_thirty_seconds() {
+        // At 1850ms even minimum jitter puts the fifth failure past 24s, too
+        // late for a full 16s wait. At 39s the first reply crosses recovery.
+        for latency in [Duration::from_millis(1850), Duration::from_secs(39)] {
+            let began = tokio::time::Instant::now();
+            let answer = start_read(async || {
+                if began.elapsed() >= Duration::from_secs(30) {
+                    return Ok("ready");
+                }
+                tokio::time::sleep(latency).await;
+                Err(Error::Unavailable("restarting".into()))
+            })
+            .await;
+            assert_eq!(answer.unwrap(), "ready");
+            assert!(began.elapsed() < Duration::from_secs(40));
+        }
+    }
 
     #[test]
     fn archive_is_due_at_start_and_a_day_after_each_try() {

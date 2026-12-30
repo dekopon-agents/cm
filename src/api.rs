@@ -4,6 +4,7 @@
 //! tracing on, each request also carries the trace it belongs to.
 
 use std::future::Future;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
@@ -365,13 +366,14 @@ where
     patiently_with(attempt, || {}).await
 }
 
-/// [`patiently`] for up to `patience` instead. With none, the call is sent once.
-pub(crate) async fn within<T, F, Fut>(patience: Duration, attempt: F) -> Result<T, Error>
+/// [`patiently`] until `window.end`. Reserve an attempt at or after `window.start`
+/// if the window fits. Use `Duration::ZERO..patience` for ordinary backoff.
+pub(crate) async fn within<T, F, Fut>(window: Range<Duration>, attempt: F) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    resending(patience, attempt, || {}, &tracing::Span::none()).await
+    resending(window, attempt, || {}, &tracing::Span::none()).await
 }
 
 /// Observe an unanswered attempt before retrying. A refusal on the retry only
@@ -398,11 +400,11 @@ where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    resending(patience(), attempt, on_retry, retry_span).await
+    resending(Duration::ZERO..patience(), attempt, on_retry, retry_span).await
 }
 
 async fn resending<T, F, Fut>(
-    patience: Duration,
+    window: Range<Duration>,
     mut attempt: F,
     mut on_retry: impl FnMut(),
     retry_span: &tracing::Span,
@@ -414,10 +416,23 @@ where
     let start = tokio::time::Instant::now();
     let mut wait = Duration::from_secs(1);
     loop {
+        let sent = start.elapsed();
         match attempt()?.await {
-            Err(error) if error.retried() && start.elapsed() + wait < patience => {
+            Err(error) if error.retried() => {
+                let elapsed = start.elapsed();
+                let remaining = window.end.saturating_sub(elapsed);
+                // A delayed failure can consume the time for the next full wait,
+                // or even arrive after the reserved retry was due.
+                let backoff = if sent < window.start && !window.is_empty() {
+                    wait.min(window.start.saturating_sub(elapsed))
+                } else {
+                    wait
+                };
+                if backoff >= remaining {
+                    return Err(error);
+                }
                 on_retry();
-                let delay = jittered(wait);
+                let delay = jittered(backoff, remaining - backoff);
                 retry_span.in_scope(|| {
                     crate::run::logging::diagnostic!(
                         "{error}; sending again in {}s {}ms",
@@ -433,12 +448,14 @@ where
     }
 }
 
-fn jittered(wait: Duration) -> Duration {
+fn jittered(wait: Duration, spare: Duration) -> Duration {
     let sample = getrandom::u32().unwrap_or_else(|error| {
         tracing::debug!(%error, "retrying without jitter");
         0
     });
-    wait + (wait / 2).mul_f64(f64::from(sample) / f64::from(u32::MAX))
+    // Keep retries spread out even near the deadline, using at most half the time left
+    // after the backoff.
+    wait + (wait.min(spare) / 2).mul_f64(f64::from(sample) / f64::from(u32::MAX))
 }
 
 #[cfg(test)]
@@ -448,11 +465,16 @@ mod tests {
     #[test]
     fn retry_waits_spread_over_the_next_half_step() {
         let step = Duration::from_secs(8);
-        let waits = [step; 20].map(jittered);
-        for wait in waits {
-            assert!((step..=Duration::from_secs(12)).contains(&wait), "{wait:?}");
+        for (spare, upper) in [(20, 12), (2, 9)] {
+            let waits = [step; 20].map(|wait| jittered(wait, Duration::from_secs(spare)));
+            for wait in waits {
+                assert!(
+                    (step..=Duration::from_secs(upper)).contains(&wait),
+                    "{wait:?}"
+                );
+            }
+            assert!(waits.iter().any(|wait| *wait != waits[0]), "{waits:?}");
         }
-        assert!(waits.iter().any(|wait| *wait != waits[0]), "{waits:?}");
     }
 
     /// macOS answers only on 127.0.0.1, so a request to the rest of the range just times out.

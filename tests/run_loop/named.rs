@@ -1390,7 +1390,8 @@ fn missing_provider_registration_or_folder_ends_named_work_after_a_transient_fai
         api.on_quota(move |req, _| {
             assert_eq!(req.method, "GET");
             let n = reads.replace(reads.get() + 1);
-            if n < 2 {
+            if n < 4 {
+                // Two passes, each with a retry.
                 return (503, problem("unavailable", "accounts offline"));
             }
             (
