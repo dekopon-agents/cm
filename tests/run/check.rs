@@ -58,6 +58,29 @@ fn a_green_head_is_accepted_and_nothing_is_enqueued() {
     }
 }
 
+#[test]
+fn an_app_waits_for_a_missing_check_then_judges_it() {
+    for green in [true, false] {
+        let w = world();
+        let reported = if green {
+            passed()
+        } else {
+            status_failed("test")
+        };
+        let calls = [
+            (READ, vec![partial(app_pull(pr(&w.r)))]),
+            (CHECKS, vec![ok(json!([])), reported]),
+        ];
+        let s = check_card(&w, &[], &calls);
+        if green {
+            accepted(&s);
+        } else {
+            s.fixed("the required check test");
+        }
+        assert_eq!(w.count(CHECKS), 2);
+    }
+}
+
 /// Both checks fail, are re-run once together, and fail again: the fix names both.
 #[test]
 fn a_red_head_whose_rerun_is_red_is_a_fix_naming_the_checks() {

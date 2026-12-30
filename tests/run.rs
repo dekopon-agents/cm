@@ -3469,6 +3469,31 @@ fn protected(head: &str) -> Value {
     )
 }
 
+fn app_pull(pull: Value) -> Value {
+    let base = json!({"branchProtectionRule": null,
+                      "refUpdateRule": {"requiredStatusCheckContexts": ["test"]}});
+    let mut pull = set(pull, "baseRef", base);
+    pull["errors"] = json!([{
+        "type": "FORBIDDEN", "message": "Resource not accessible by integration",
+        "path": ["repository", "pullRequest", "baseRef", "branchProtectionRule"]
+    }]);
+    pull
+}
+
+fn partial(pull: Value) -> Value {
+    json!({"code": 1, "err": "gh: Resource not accessible by integration", "out": pull.to_string()})
+}
+
+#[test]
+fn an_app_queues_a_green_head_with_the_update_rule() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1[..2].fill(partial(app_pull(pr(&w.r))));
+    c[0].1[2] = partial(app_pull(merged(&w.r, &w.merge)));
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+}
+
 fn quality(last: Option<(&str, &str)>) -> Value {
     let job = |name: &str, state: &str, bucket: &str| json!({"name": name, "state": state, "bucket": bucket, "link": ""});
     let mut checks: Vec<_> = REQUIRED[..4]
