@@ -30,6 +30,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::forge::{
     self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, Rules, State,
 };
+use super::history::standing;
 use crate::api::{self, types};
 use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{self, Oid};
@@ -647,7 +648,6 @@ struct Pass<'a> {
     card: String,
     subject: Option<String>,
     submission: u32,
-    lineage: String,
     gate: Gate,
     epoch: &'a Id,
     held: &'a Held,
@@ -678,7 +678,7 @@ impl<'a> Pass<'a> {
         let minute = minute();
         let start = Instant::now();
         let deadline = start + minute * MINUTES;
-        let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
+        let view = api::patiently(|| Ok(standing(epoch, card))).await?;
         let notes = gate_notes(&view);
         Ok(Self {
             summary,
@@ -689,7 +689,6 @@ impl<'a> Pass<'a> {
                 types::RoleView::AfterView(after) => after.submission,
                 _ => 0,
             },
-            lineage: view.lineage,
             gate: named.gate,
             epoch,
             held,
@@ -838,8 +837,14 @@ impl<'a> Pass<'a> {
     async fn mark(&self, change: Mark<'_>) -> Result<(), Halt> {
         self.check_cancelled()?;
         let subject = self.subject()?;
-        let lineage = self.lineage.clone();
-        let body = match change {
+        api::patiently(|| Ok(self.try_mark(subject, &change))).await?;
+        Ok(())
+    }
+
+    async fn try_mark(&self, subject: &str, change: &Mark<'_>) -> Result<(), Error> {
+        // The API can restart and change the lineage even between attempts.
+        let lineage = standing(self.epoch, &self.card).await?.lineage;
+        let body = match *change {
             Mark::Set => types::LandingBodySetLanding {
                 form: types::LandingBodySetLandingForm::Set,
                 lineage,
@@ -852,21 +857,14 @@ impl<'a> Pass<'a> {
             }
             .into(),
         };
-        let body = &body;
-        api::patiently(|| {
-            let client = with(self.epoch, "ship")?;
-            Ok(async move {
-                call!(
-                    client,
-                    edit_landing,
-                    self.epoch.as_str(),
-                    self.held.claim(),
-                    subject,
-                    body
-                )
-            })
-        })
-        .await?;
+        call!(
+            with(self.epoch, "ship")?,
+            edit_landing,
+            self.epoch.as_str(),
+            self.held.claim(),
+            subject,
+            &body
+        )?;
         Ok(())
     }
 
