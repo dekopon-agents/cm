@@ -9,7 +9,7 @@ if [[ $group == checks ]]; then
     # Take both binaries and every integration target without a job of its own.
     targets=$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r '[.packages[].targets[] | select(.kind == ["test"]) | .name] | unique[]')
-    args=(--bins)
+    args=(--no-fail-fast --bins)
     while read -r target; do
         case "$target" in
             work|run|chat_cases|run_loop) continue ;;
@@ -34,5 +34,8 @@ case "$group" in
         ;;
     *) echo "Unknown test group: $group" >&2; exit 1 ;;
 esac
-cargo test --workspace --locked --test "$group" -- "$@"
-cargo test --workspace --locked --test run_loop -- "${filters[@]}" "$@"
+# Run both even when the first fails, so one run names every failure.
+code=0
+cargo test --workspace --locked --test "$group" -- "$@" || code=$?
+cargo test --workspace --locked --test run_loop -- "${filters[@]}" "$@" || code=$?
+exit "$code"
