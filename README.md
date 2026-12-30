@@ -1077,6 +1077,8 @@ limit. The default is `false`. Give the loop push access to the card repository 
 mint the separate token with
 `cm --epoch demo token mint --key signing.pem --template combinator --for 24h`.
 It does not renew automatically. A missing token leaves other work running.
+If demand, the board or the reader selecting the pair uses a different API address
+from the combinator, the loop skips combining for that pass.
 
 In queue order, cm pairs two never-claimed cards for the same repository and Importance.
 Each needs a `size: tiny` line in the preflight or draft check that accepted its current

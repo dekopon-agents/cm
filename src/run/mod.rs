@@ -477,13 +477,15 @@ async fn pass(
     };
     let result = start_read(async || {
         let requested = SystemTime::now();
-        let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
-        Ok((requested, demand))
+        let run = with(epoch, "run")?;
+        let demand = call!(run, get_demand, epoch.as_str())?;
+        Ok((requested, demand, run))
     })
     .await;
     if let Mode::Loop(pass) = &mut mode {
         pass.read(wait::Read::Demand, &result);
-        if let Ok((_, demand)) = &result {
+        if let Ok((_, demand, run)) = &result {
+            pass.restrict_combine_to(run);
             tracing::debug!(lanes = demand.lanes.len(), "demand read");
             for row in &demand.lanes {
                 tracing::debug!(
@@ -498,7 +500,7 @@ async fn pass(
         }
     }
     let (requested, demand) = match result {
-        Ok((requested, demand)) => (requested, Some(demand)),
+        Ok((requested, demand, _)) => (requested, Some(demand)),
         Err(error) => {
             if matches!(mode, Mode::Once { .. }) {
                 fail("demand", error);

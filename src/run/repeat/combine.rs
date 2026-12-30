@@ -9,7 +9,7 @@ use progenitor_client::ClientInfo;
 use serde::{Deserialize, Serialize};
 
 use super::{Config, Interrupt, Settings, named};
-use crate::adjudicate::{card_id, lane_queue};
+use crate::adjudicate::card_id;
 use crate::api::{
     self,
     types::{self, EventView, RoleView, StateView, StateWord, VerdictWord},
@@ -35,6 +35,16 @@ pub(super) struct Turn {
 struct Request {
     card: Id,
     body: types::SupersedeBody,
+}
+
+impl super::Pass<'_> {
+    /// Once a read came from another API, switching back cannot make this pass safe to join.
+    pub(in crate::run) fn restrict_combine_to(&mut self, client: &api::Client) {
+        self.combine = self
+            .combine
+            .take()
+            .filter(|turn| turn.client.baseurl() == client.baseurl());
+    }
 }
 
 impl Turn {
@@ -163,7 +173,7 @@ impl Turn {
         files: &CardFiles,
         paths: &BTreeSet<String>,
     ) -> Result<Option<[Part; 2]>, Error> {
-        let queue = lane_queue(epoch, lane).await?;
+        let queue = call!(read, get_queue, epoch.as_str(), lane)?;
         if queue.cards.len() < 2 {
             return Ok(None);
         }

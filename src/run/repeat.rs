@@ -875,14 +875,19 @@ impl<'p> Pass<'p> {
             self.notices.demand(lanes);
             return Ok(());
         }
-        let board =
-            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
+        let board = start_read(async || {
+            let read = with(epoch, "read")?;
+            let board = call!(read, get_board, epoch.as_str(), None)?;
+            Ok((board, read))
+        })
+        .await;
         self.read(Read::Board, &board);
         if self.interrupted().await {
             return Ok(());
         }
         let mut faulted = Vec::new();
-        let in_flight = if let Ok(board) = board {
+        let in_flight = if let Ok((board, read)) = board {
+            self.restrict_combine_to(&read);
             if let (Some(turn), Ok(config)) = (&mut self.combine, self.config) {
                 turn.observe(&config.runner, lanes, &board.cards);
             }

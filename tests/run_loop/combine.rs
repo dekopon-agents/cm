@@ -123,6 +123,9 @@ impl Queue {
         let taken = RefCell::new(None);
         StandIn::start_with(move |req, _| {
             let path = req.path.split('?').next().unwrap();
+            if matches!(then, Then::Unavailable(route) if path == route) {
+                return (503, "try again".to_owned()).into();
+            }
             let answer = if path.ends_with(WRITE) {
                 if matches!(then, Then::Claimed) {
                     return (409, problem("not_planned", "a has been claimed")).into();
@@ -164,6 +167,7 @@ enum Then {
     Accepted,
     Claimed,
     Lost,
+    Unavailable(&'static str),
 }
 
 fn pass(rig: &Rig, api: &StandIn) -> String {
@@ -175,6 +179,127 @@ fn pass(rig: &Rig, api: &StandIn) -> String {
 
 fn main_tip(rig: &Rig) -> String {
     sh(&rig.path("cards/origin.git"), &["rev-parse", "main"])
+}
+
+fn pending(rig: &Rig, api: &StandIn) -> PathBuf {
+    rig.path("state/cm/demo/combine")
+        .join(sha256(&api.url))
+        .join("pending.json")
+}
+
+fn point_to(rig: &Rig, api: &StandIn) {
+    fs::create_dir_all(rig.path("config/cm")).unwrap();
+    fs::write(
+        rig.path("config/cm/config.toml"),
+        format!("api = '{}'", api.url),
+    )
+    .unwrap();
+}
+
+fn configured_loop(rig: &Rig, api: &StandIn) -> Runner {
+    let mut command = rig.cmd(api);
+    command
+        .env_remove("CM_API")
+        .env("XDG_CONFIG_HOME", rig.path("config"));
+    rig.run_with(command, "60")
+}
+
+#[test]
+fn switch_during_demand_skips_join() {
+    switch_during(DEMAND, false);
+}
+
+#[test]
+fn switch_after_the_board_request_skips_join() {
+    switch_during(BOARD, false);
+}
+
+#[test]
+fn switching_back_during_the_demand_retry_skips_join() {
+    switch_during(DEMAND, true);
+}
+
+#[test]
+fn switching_back_during_the_board_retry_skips_join() {
+    switch_during(BOARD, true);
+}
+
+fn switch_during(route: &'static str, retry: bool) {
+    let rig = rig();
+    let response = if retry {
+        Then::Unavailable(route)
+    } else {
+        Then::Claimed
+    };
+    let original = Queue::new(&rig, &["x", "y"], &file("x")).serve(response);
+    let scene = Queue::two(&rig);
+    let tip = scene.tip.clone();
+    let pins = ["z", "a"].map(|id| scene.views[id]["detail"]["role"]["file"].clone());
+    let other = scene.serve(Then::Accepted);
+    other.quota();
+
+    point_to(&rig, &original);
+    let held = original.hold(1, move |r| r.path == route);
+    let runner = configured_loop(&rig, &original);
+    calls(&original, route, 1);
+    point_to(&rig, &other);
+    let second = retry.then(|| other.hold(1, move |r| r.path == route));
+    held.send(()).unwrap();
+    if let Some(second) = second {
+        // Only the successful retry came from the other API.
+        calls(&other, route, 1);
+        point_to(&rig, &original);
+        second.send(()).unwrap();
+        calls(&original, UNREGISTERED, 1);
+    } else {
+        calls(&other, UNREGISTERED, 1);
+    }
+    let log = text(&runner.stop()).1;
+    if route == DEMAND && !retry {
+        assert_eq!(requests(&other, BOARD).len(), 1, "{log}");
+    }
+    for api in [&original, &other] {
+        assert!(requests(api, WRITE).is_empty(), "{log}");
+        assert!(!pending(&rig, api).try_exists().unwrap());
+    }
+    assert_eq!(main_tip(&rig), tip);
+
+    point_to(&rig, &other);
+    let next = requests(&other, UNREGISTERED).len() + 1;
+    let runner = configured_loop(&rig, &other);
+    calls(&other, UNREGISTERED, next);
+    let log = text(&runner.stop()).1;
+    assert!(requests(&original, WRITE).is_empty(), "{log}");
+    let sent = requests(&other, WRITE);
+    assert_eq!(sent.len(), 1, "{log}");
+    assert_eq!(sent[0].json()["replaces"], json!(pins));
+    assert_eq!(sent[0].json()["file"]["commit"], main_tip(&rig));
+}
+
+#[test]
+fn all_queues_cards_and_preflights_use_the_registration_reader() {
+    let rig = rig();
+    rig.settings(
+        &(default_harnesses() + "\n[lanes.build]\ncombine = true\n[lanes.other]\ncombine = true\n"),
+    );
+    let mut scene = Queue::two(&rig);
+    scene.service.demand["lanes"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, lane("other", &[], 0, 0));
+    let original = scene.serve(Then::Accepted);
+    let other = Queue::new(&rig, &["x", "y"], &file("x")).serve(Then::Claimed);
+    point_to(&rig, &original);
+    let held = original.hold(1, |r| r.path.ends_with("/other/queue"));
+    let runner = configured_loop(&rig, &original);
+    calls(&original, "/other/queue", 1);
+    point_to(&rig, &other);
+    held.send(()).unwrap();
+    calls(&original, UNREGISTERED, 1);
+    let log = text(&runner.stop()).1;
+    assert!(requests(&other, "/queue").is_empty(), "{log}");
+    assert!(requests(&other, WRITE).is_empty(), "{log}");
+    assert_eq!(requests(&original, "/z-combo/supersede").len(), 1, "{log}");
 }
 
 #[test]
@@ -454,10 +579,7 @@ fn a_pending_request_is_private_while_awaiting_the_answer() {
     let _held = api.hold(1, |r| r.path.ends_with(WRITE));
     let _runner = rig.run(&api, "60");
     calls(&api, WRITE, 1);
-    let path = rig
-        .path("state/cm/demo/combine")
-        .join(sha256(&api.url))
-        .join("pending.json");
+    let path = pending(&rig, &api);
     let pending: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(pending["body"], requests(&api, WRITE)[0].json());
     assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);

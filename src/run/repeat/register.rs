@@ -33,6 +33,7 @@ impl Pass<'_> {
         let root = &planning.root;
         let mut tip = git::card_tip(root)?;
         let read = with(epoch, "read")?;
+        self.restrict_combine_to(&read);
         let run = with(epoch, "run")?;
         let publish = async {
             let batch = tokio::select! {
