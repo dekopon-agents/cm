@@ -10,15 +10,15 @@ use opentelemetry_proto::tonic::trace::v1::{ScopeSpans, Span};
 use prost::Message;
 use tokio::sync::Mutex;
 
-// In Codex 0.177.4 session_task.turn repeats run_turn and can be missing
-// at shutdown. The request names the model. The dispatch event names the
-// tool, even when the tool's own span has a different name for every tool.
+// In Codex 0.177.4 session_task.turn has turn totals but can be missing at
+// shutdown. Sampling requests name the model, and dispatch events name the
+// tool. Automatic compaction bypasses the sampling request span.
 const REQUEST: &str = "try_run_sampling_request";
 
 fn keep(span: &Span) -> bool {
     matches!(
         span.name.as_str(),
-        "codex.exec" | "run_turn" | REQUEST | "dispatch_tool_call_with_state"
+        "codex.exec" | "run_turn" | REQUEST | "run_auto_compact" | "dispatch_tool_call_with_state"
     )
 }
 

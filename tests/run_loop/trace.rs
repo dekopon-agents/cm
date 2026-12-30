@@ -846,14 +846,15 @@ fn relay_keeps_one_span_per_codex_action_and_all_of_claude() {
 import json, os, sys, tomllib, urllib.request
 from pathlib import Path
 sys.stdin.read()
-_, trace, worker, _ = os.environ["TRACEPARENT"].split("-")
+# The exporter can start its own trace instead of inheriting cm's.
+trace = "0123456789abcdef0123456789abcdef"
 if len(sys.argv) > 3:
     target = tomllib.loads("\n".join(sys.argv[4::2]))["otel"]["trace_exporter"]["otlp-http"]["endpoint"]
 else:
     target = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] + "/v1/traces"
 def span(name, id, parent, **extra):
     return dict(name=name, traceId=trace, spanId=f"{id:016x}",
-                parentSpanId=f"{parent:016x}" if parent else worker, **extra)
+                parentSpanId=f"{parent:016x}" if parent else "", **extra)
 def send(*spans):
     body = {"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}
     with urllib.request.urlopen(target, json.dumps(body).encode(), timeout=5) as reply:
@@ -869,8 +870,14 @@ send(span("dispatch_tool_call_with_state", 9, 8, events=[{"name":"result","attri
          {"key":"tool_name","value":{"stringValue":"exec_command"}}]}]),
      span("exec_command", 8, 7), span("handle_responses", 7, 5),
      span("receiving_stream", 5, 4), span("try_run_sampling_request", 4, 3),
-     span("run_sampling_request", 3, 2), span("run_turn", 2, 14),
-     span("session_task.turn", 14, None), span("codex.exec", 1, None))
+     span("run_sampling_request", 3, 2),
+     span("model_client.stream_responses_api", 22, 24), span("codex.compaction", 23, 24),
+     span("run_auto_compact", 24, 2, startTimeUnixNano="200", endTimeUnixNano="280",
+          attributes=[{"key":"reason","value":{"stringValue":"ContextLimit"}},
+                      {"key":"phase","value":{"stringValue":"MidTurn"}}]),
+     span("run_turn", 2, 14),
+     span("session_task.run", 14, None), span("codex.exec", 1, None),
+     span("session_task.turn", 25, None))
 send(span("handle_responses", 19, 20, attributes=[
          {"key":"gen_ai.usage.input_tokens","value":{"intValue":"102"}}]),
      span("receiving_stream", 20, 16), span("future.name", 15, 2),
@@ -906,12 +913,13 @@ Path(".cm/result.json").write_text('{"ask":"finished"}')
                 [
                     vec![10, 11, 12, 13],
                     vec![21],
-                    vec![9, 8, 7, 5, 4, 3, 2, 14, 1],
+                    vec![9, 8, 7, 5, 4, 3, 22, 23, 24, 2, 14, 1, 25],
                     vec![19, 20, 15, 16, 17],
                     vec![18]
                 ]
             );
             child_of(&batches[2][0], &batches[2][1]);
+            assert_eq!(batches[2][0]["traceId"], "0123456789abcdef0123456789abcdef");
             child_of(&batches[3][4], &batches[4][0]);
             assert_eq!(
                 attribute(&batches[0][2], "gen_ai.usage.input_tokens")["intValue"],
@@ -919,12 +927,17 @@ Path(".cm/result.json").write_text('{"ask":"finished"}')
             );
             continue;
         }
-        assert_eq!(ids, [vec![9, 4, 2, 1], vec![16, 17]]);
-        let [tool, request, turn, run] = batches[0].as_slice() else {
+        assert_eq!(ids, [vec![9, 4, 24, 2, 1], vec![16, 17]]);
+        let [tool, request, compact, turn, run] = batches[0].as_slice() else {
             unreachable!()
         };
         child_of(tool, request);
         child_of(request, turn);
+        child_of(compact, turn);
+        assert_eq!(attribute(compact, "reason")["stringValue"], "ContextLimit");
+        assert_eq!(attribute(compact, "phase")["stringValue"], "MidTurn");
+        assert_eq!(compact["startTimeUnixNano"], "200");
+        assert_eq!(compact["endTimeUnixNano"], "280");
         child_of(turn, worker);
         child_of(run, worker);
         child_of(&batches[1][0], turn);
