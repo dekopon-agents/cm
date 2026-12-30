@@ -1084,7 +1084,8 @@ text. It skips later versions, cards with waits in either direction and headers 
 `follows`, `adopt`, `model` or `replaces`. The new `<first>-combo` keeps both texts and
 acceptance criteria, takes the earlier place and goes through preflight again. If a
 claim wins, the file stays on main and the loop skips it. After a lost reply, the next
-pass repeats the same request before starting workers, even after a restart.
+pass using the same API address repeats the request before starting workers, even
+after a restart.
 
 The loop keeps its folders beside the settings file, and makes them as it needs them. A lane's is
 its name in lower case:

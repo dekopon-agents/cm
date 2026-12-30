@@ -429,6 +429,53 @@ fn a_lost_answer_is_replayed_before_demand_after_restart() {
 }
 
 #[test]
+fn a_lost_answer_is_replayed_only_to_the_original_api() {
+    let rig = rig();
+    let original = Queue::two(&rig).serve(Then::Lost);
+    let other = Queue::new(&rig, &["b", "c"], &file("b")).serve(Then::Claimed);
+    pass(&rig, &original);
+    assert_eq!(requests(&original, WRITE).len(), 1);
+    rig.settings(&default_harnesses());
+    pass(&rig, &other);
+    assert!(requests(&other, WRITE).is_empty());
+
+    let before = original.requests().len();
+    pass(&rig, &original);
+    let sent = requests(&original, WRITE);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
+    assert!(original.requests()[before].path.ends_with(WRITE));
+}
+
+#[test]
+fn a_pending_request_is_private_while_awaiting_the_answer() {
+    let rig = rig();
+    let api = Queue::two(&rig).serve(Then::Accepted);
+    let _held = api.hold(1, |r| r.path.ends_with(WRITE));
+    let _runner = rig.run(&api, "60");
+    calls(&api, WRITE, 1);
+    let path = rig
+        .path("state/cm/demo/combine")
+        .join(sha256(&api.url))
+        .join("pending.json");
+    let pending: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(pending["body"], requests(&api, WRITE)[0].json());
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_pending_request_does_not_lock_another_api() {
+    let rig = rig();
+    let original = Queue::two(&rig).serve(Then::Accepted);
+    let other = Queue::new(&rig, &["b", "c"], &file("b")).serve(Then::Accepted);
+    let _held = original.hold(1, |r| r.path.ends_with(WRITE));
+    let _runner = rig.run(&original, "60");
+    calls(&original, WRITE, 1);
+    let log = pass(&rig, &other);
+    assert_eq!(requests(&other, "/b-combo/supersede").len(), 1, "{log}");
+}
+
+#[test]
 fn killed_after_push_leaves_an_unregistered_file() {
     let rig = rig();
     let api = Queue::two(&rig).serve(Then::Accepted);

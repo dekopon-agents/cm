@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+use progenitor_client::ClientInfo;
 use serde::{Deserialize, Serialize};
 
 use super::{Config, Interrupt, Settings, named};
@@ -19,9 +20,11 @@ use crate::id::{Id, same};
 use crate::plan::{self, Header, call, with};
 use crate::{git, line, setup};
 
+const PENDING: &str = "pending.json";
+
 pub(super) struct Turn {
     _lock: File,
-    pending: PathBuf,
+    dir: PathBuf,
     client: api::Client,
     full: Vec<String>,
     blocked: BTreeSet<String>,
@@ -41,25 +44,31 @@ impl Turn {
         dir: &Path,
         config: Option<&Config>,
     ) -> Result<Option<Self>, Error> {
-        let pending = dir.join("combine.json");
-        if !config.is_some_and(|c| c.runner.lanes.values().any(|l| l.combine))
-            && !pending
+        let directory = |base: &str| dir.join("combine").join(git::sha256(base.as_bytes()));
+        if !config.is_some_and(|c| c.runner.lanes.values().any(|l| l.combine)) {
+            // A disabled loop needs no token unless it owes this API a replay.
+            let pending = directory(&api::base()?).join(PENDING);
+            if !pending
                 .try_exists()
                 .map_err(|why| Error::io(&pending, why))?
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
-        let Some(lock) = named::hold_pass(dir, "combine.lock")? else {
+        let client = with(epoch, "combinator")?;
+        // The configured address can change between the check and opening the client.
+        let dir = directory(client.baseurl());
+        let Some(lock) = named::hold_pass(&dir, "combine.lock")? else {
             return Ok(None);
         };
         let turn = Self {
             _lock: lock,
-            pending,
-            client: with(epoch, "combinator")?,
+            dir,
+            client,
             full: Vec::new(),
             blocked: BTreeSet::new(),
         };
-        if let Some((_, request)) = setup::read(&turn.pending)? {
+        if let Some((_, request)) = setup::read(&turn.dir.join(PENDING))? {
             turn.send(epoch, request).await?;
             return Ok(None);
         }
@@ -94,7 +103,8 @@ impl Turn {
             }
             Err(why) => return Err(why),
         }
-        fs::remove_file(&self.pending).map_err(|why| Error::io(&self.pending, why))
+        let pending = self.dir.join(PENDING);
+        fs::remove_file(&pending).map_err(|why| Error::io(&pending, why))
     }
 
     pub(super) fn observe(
@@ -135,7 +145,10 @@ impl Turn {
                     break;
                 }
                 let request = publish(epoch, lane, files, a, b)?;
-                setup::write(&self.pending, &request)?;
+                let pending = self.dir.join(PENDING);
+                setup::prepared(&self.dir, &request)?
+                    .persist(&pending)
+                    .map_err(|why| Error::io(&pending, why.error))?;
                 return self.send(epoch, request).await;
             }
         }
