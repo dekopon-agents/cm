@@ -392,7 +392,9 @@ fn retry_after_an_immediate_create_does_not_queue_a_new_sample() {
     for created_before_failure in [true, false] {
         let rig = planning();
         token(&rig.path("tokens"), "demo", "plan", None);
-        let line = RefCell::new(study("speed", 0.4));
+        let mut line = study("speed", 0.4);
+        line["cards"] = json!([{"epoch":"demo","card":"study-older","state":"shipped"}]);
+        let line = RefCell::new(line);
         let api = StandIn::start(move |req, _| {
             let mut line = line.borrow_mut();
             if req.path == "/v1/studies/speed" {
@@ -407,7 +409,10 @@ fn retry_after_an_immediate_create_does_not_queue_a_new_sample() {
                 return created(card);
             }
             if created_before_failure {
-                line["cards"] = json!([{"epoch":"demo","card":card,"state":"planned"}]);
+                line["cards"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"epoch":"demo","card":card,"state":"planned"}));
             }
             line["newest"]["enough"] = json!({"lane":"blue","runs":2});
             (503, problem("store", "create reply lost"))
@@ -430,6 +435,13 @@ fn retry_after_an_immediate_create_does_not_queue_a_new_sample() {
         let published = tip();
         let retry: Value = serde_json::from_str(&again(&rig, &api, "speed", &[])).unwrap();
         assert_eq!(tip(), published);
+        let puts: Vec<_> = api
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), if created_before_failure { 1 } else { 2 });
+        assert_eq!(puts.first().unwrap().json(), puts.last().unwrap().json());
         let card = if created_before_failure {
             assert_eq!(retry["published"], "speed");
             &retry["card"]
@@ -440,13 +452,6 @@ fn retry_after_an_immediate_create_does_not_queue_a_new_sample() {
             files(&rig),
             [format!("{CARDS}/{}.md", card.as_str().unwrap())]
         );
-        let puts: Vec<_> = api
-            .requests()
-            .into_iter()
-            .filter(|r| r.method == "PUT")
-            .collect();
-        assert_eq!(puts.len(), if created_before_failure { 1 } else { 2 });
-        assert_eq!(puts.first().unwrap().json(), puts.last().unwrap().json());
     }
 }
 
@@ -471,7 +476,7 @@ fn deferred(rig: &Rig) -> StandIn {
                 line["newest"]["text"] = json!(revised());
                 line["newest"]["changes"] = json!("Walk if shorter, ride if longer");
             }
-            line["cards"] = opened
+            let mut cards: Vec<_> = opened
                 .borrow()
                 .iter()
                 .enumerate()
@@ -484,6 +489,14 @@ fn deferred(rig: &Rig) -> StandIn {
                     json!({"epoch":"demo","card":name,"state":state})
                 })
                 .collect();
+            if has("other-cards") && id == "speed" {
+                // Two studies requested by hand are still waiting on dependencies.
+                cards.extend(
+                    ["study-early", "study-late"]
+                        .map(|card| json!({"epoch":"demo","card":card,"state":"planned"})),
+                );
+            }
+            line["cards"] = Value::Array(cards);
             line
         };
         let body = match path {
@@ -528,9 +541,15 @@ fn deferred(rig: &Rig) -> StandIn {
                     json!({"runs":[run(1,"blue","m",at-1,1.),run(2,"blue","m",at,1.),run(3,"red","m",at+100,1.),run(4,"blue","m",at+200,1.)],"by_stage":{},"by_model":{},"next":"tail"})
                 }
             }
-            EVENTS => json!({"lineage":"l-1","page":"all","entries":[
-                {"seq":1,"at":1,"actor":"t","verb":"create","opened":*opened.borrow()}
-            ]}),
+            EVENTS => {
+                let mut cards = opened.borrow().clone();
+                if has("other-cards") {
+                    cards.extend(["boat".to_owned(), "ferry".to_owned()]);
+                }
+                json!({"lineage":"l-1","page":"all","entries":[
+                    {"seq":1,"at":1,"actor":"t","verb":"create","opened":cards}
+                ]})
+            }
             p if p.ends_with("/register") => {
                 assert_eq!(req.json(), json!({"lane":"study"}));
                 let id = p.split('/').nth(5).unwrap();
@@ -641,12 +660,23 @@ fn archived_cancellation_and_withdrawal_leave_no_card() {
 fn only_two_loop_studies_wait_for_a_start() {
     let rig = planning();
     let api = deferred(&rig);
+    mark(&rig, "other-cards");
+    commit(
+        &rig.path("cards/work"),
+        &[
+            (&format!("{CARDS}/boat.md"), &card("boat", "o/r", "")),
+            (&format!("{CARDS}/ferry.md"), &card("ferry", "o/r", "")),
+            ("notes/boat.json", "{}"),
+        ],
+        "Ordinary files",
+    );
+    let ordinary = files(&rig);
     for id in ["speed", "wind", "distance"] {
         again(&rig, &api, id, &[]);
     }
     assert_eq!(list(&rig, &api).matches("1/2 blue runs").count(), 3);
     assert_eq!(pass(&rig, &api), json!([]));
-    assert!(files(&rig).is_empty());
+    assert_eq!(files(&rig), ordinary);
     mark(&rig, "enough");
     for remaining in [2, 0] {
         let pages = || {
@@ -658,7 +688,7 @@ fn only_two_loop_studies_wait_for_a_start() {
         let before = pages();
         assert_eq!(pass(&rig, &api), json!([]));
         assert_eq!(pages() - before, 2 * remaining);
-        assert_eq!(files(&rig).len(), 2);
+        assert_eq!(files(&rig).len(), ordinary.len() + 2);
         assert_eq!(requests(&api, "/register").len(), 2);
         assert_eq!(
             list(&rig, &api).matches("waiting for a study slot").count(),
