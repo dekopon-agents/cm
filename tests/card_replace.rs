@@ -104,6 +104,12 @@ enum Then {
     Lost,
     /// It is taken, and the board fails from then on.
     BoardDown,
+    /// The queue refuses the read after registration.
+    QueueDown,
+    /// An earlier card leaves and the new card starts between the board and queue reads.
+    ClaimedDuringPlacement,
+    /// Review returns an earlier submitted card for fixes after the board read.
+    FixDuringPlacement,
 }
 
 struct World {
@@ -137,7 +143,12 @@ impl World {
             Then::Claimed(card) => self.get(card).unwrap().state = "working",
             Then::Repinned(card) => self.get(card).unwrap().at = "2".repeat(40),
             Then::Refused(code, sentence) => return (409, problem(code, sentence)),
-            Then::Nothing | Then::Lost | Then::BoardDown => {}
+            Then::Nothing
+            | Then::Lost
+            | Then::BoardDown
+            | Then::QueueDown
+            | Then::ClaimedDuringPlacement
+            | Then::FixDuringPlacement => {}
         }
         let pins = body["replaces"].as_array().unwrap().clone();
         let (mut old, mut position) = (Vec::new(), u64::MAX);
@@ -199,6 +210,28 @@ impl World {
                 let live = self.cards.iter().filter(|c| c.state != "cancelled");
                 board["cards"] = live.map(Card::line).collect();
                 (200, board.to_string()).into()
+            }
+            ("GET", ["lanes", "build", "queue"]) => {
+                match self.then {
+                    Then::QueueDown => {
+                        return (409, problem("no_such_lane", "the lane is gone")).into();
+                    }
+                    Then::ClaimedDuringPlacement => {
+                        self.get("early").unwrap().state = "cancelled";
+                        self.get("card-c").unwrap().state = "working";
+                    }
+                    Then::FixDuringPlacement => self.get("early").unwrap().state = "planned",
+                    _ => {}
+                }
+                let live = self.cards.iter().filter(|c| c.state != "cancelled");
+                let rows: Vec<_> = live
+                    .zip(1..)
+                    .map(|(c, position)| {
+                        json!({"card": c.id.to_ascii_uppercase(), "position": position,
+                        "claimable": c.waits.is_empty(), "seat": c.view()["detail"]["seat"]})
+                    })
+                    .collect();
+                (200, json!({"lane":"build", "cards":rows}).to_string()).into()
             }
             ("GET", ["cards", id]) => match self.get(id) {
                 Some(card) => (200, card.view().to_string()).into(),
@@ -373,6 +406,61 @@ fn two_planned_cards_are_replaced_in_one_request() {
                 {"reference": format!("cmrn:demo:card/card-a@{at}"), "hash": "00"},
                 {"reference": format!("cmrn:demo:card/card-b@{at}"), "hash": "00"}]})
     );
+}
+
+#[test]
+fn placement_reads_the_queue_once_regardless_of_how_many_cards_follow() {
+    for later in [10, 100] {
+        let rig = Rig::new(Then::Nothing);
+        rig.world
+            .lock()
+            .unwrap()
+            .cards
+            .extend((1..later).map(|i| card(&format!("later-{i}"), 4 + i)));
+        assert_eq!(printed(&rig.both()), made());
+        assert_eq!(rig.writes(), [SENT]);
+        let requests = rig.api.requests();
+        let write = requests.iter().position(|r| r.method == "POST").unwrap();
+        let reads = &requests[write + 1..];
+        assert!(reads[0].path.ends_with("/cards/card-c"));
+        assert!(board_read(&reads[1]));
+        assert_eq!(reads.len(), 3, "{later} later cards");
+        assert!(reads[2].path.ends_with("/lanes/build/queue"));
+    }
+}
+
+#[test]
+fn a_missing_peer_refreshes_the_new_cards_state_without_replacing_again() {
+    let rig = Rig::new(Then::ClaimedDuringPlacement);
+    let out = printed(&rig.both());
+    assert!(
+        out.starts_with("card-c is registered on build: working\n"),
+        "{out}"
+    );
+    assert_eq!(rig.writes(), [SENT]);
+}
+
+#[test]
+fn placement_counts_a_peer_returned_for_fixes_without_replacing_again() {
+    let rig = Rig::new(Then::FixDuringPlacement);
+    rig.world.lock().unwrap().get("early").unwrap().state = "submitted";
+    assert_eq!(printed(&rig.both()), made());
+    assert_eq!(rig.writes(), [SENT]);
+}
+
+#[test]
+fn a_refused_queue_read_keeps_the_receipt_and_reports_the_cause() {
+    let rig = Rig::new(Then::QueueDown);
+    let out = rig.create(&["--json", "--replaces", "card-b", "--reason", REASON]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["receipt"]["card"], "card-c");
+    assert_eq!(said["place"], Value::Null);
+    assert_eq!(
+        text(&out).1,
+        "cm: card-c is registered, and its place in line can't be read: refused no_such_lane: the lane is gone\n"
+    );
+    assert_eq!(rig.writes(), [SENT]);
 }
 
 #[test]

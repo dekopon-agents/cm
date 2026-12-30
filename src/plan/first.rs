@@ -2,16 +2,19 @@
 //! one swap at a time with the card just ahead of it, so the cards it passes keep their
 //! order; and says what it passed and what can still hold it up.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 use super::{call, swap_with, view, with};
 use crate::Ctx;
+use crate::adjudicate::lane_queue;
 use crate::api::{
     self,
     types::{self, StateWord},
 };
 use crate::error::{Error, Unmovable};
-use crate::id::Id;
+use crate::id::{Id, same};
 
 /// What `card first` did, or with `--dry-run` would do.
 #[derive(Serialize)]
@@ -37,7 +40,7 @@ struct Relied {
 /// The card's lane as read now: the card's view, the waiting work cards seated ahead of
 /// it in lane order, and the cards being worked on.
 pub(super) struct Lane {
-    seen: types::CardView,
+    pub(super) seen: types::CardView,
     pub(super) ahead: Vec<String>,
     working: Vec<String>,
 }
@@ -90,9 +93,10 @@ pub async fn first(ctx: &Ctx, card: &Id, dry_run: bool) -> Result<(), Error> {
     ctx.show(&out, || plain(&out))
 }
 
-/// Reads the card, refuses it unless it is a waiting work card, then reads its lane.
+/// Only a waiting work card can go first.
 async fn read_lane(epoch: &Id, card: &Id) -> Result<Lane, Error> {
-    let seen = view(epoch, card).await?;
+    let lane = beside(epoch, card).await?;
+    let seen = &lane.seen;
     let made_by_cm = match &seen.detail.role {
         types::RoleView::WorkView(_) => None,
         types::RoleView::PreflightView(_) => Some("preflight"),
@@ -111,45 +115,100 @@ async fn read_lane(epoch: &Id, card: &Id) -> Result<Lane, Error> {
     };
     if let Some(why) = why {
         return Err(Error::Unmovable {
-            card: seen.line.card,
+            card: lane.seen.line.card,
             why,
         });
     }
-    beside(epoch, seen).await
+    Ok(lane)
 }
 
-/// Reads the lane of the card as `seen`.
-pub(super) async fn beside(epoch: &Id, seen: types::CardView) -> Result<Lane, Error> {
+/// A claim, move or replacement can fall between reads. Refresh the target too,
+/// since its state, lane or seat may have changed.
+pub(super) async fn beside(epoch: &Id, card: &Id) -> Result<Lane, Error> {
+    match read_once(epoch, card).await {
+        Err(Error::LaneChanged { .. }) => read_once(epoch, card).await,
+        result => result,
+    }
+}
+
+async fn read_once(epoch: &Id, card: &Id) -> Result<Lane, Error> {
+    let mut lane = Lane {
+        seen: view(epoch, card).await?,
+        ahead: Vec::new(),
+        working: Vec::new(),
+    };
+    let seen = &lane.seen;
+    if seen.line.state != StateWord::Planned
+        || !matches!(seen.detail.role, types::RoleView::WorkView(_))
+    {
+        return Ok(lane);
+    }
+
+    let changed = |card: &str| Error::LaneChanged {
+        lane: seen.line.lane.clone(),
+        card: card.to_owned(),
+    };
     let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
-    let on_lane = board
+    // Keep the board's spelling and working order. Even a claimable card
+    // can still be working if its lease has lapsed.
+    let mut live = HashMap::new();
+    let mut planned = 0;
+    for line in board
         .cards
-        .iter()
-        .filter(|c| c.lane == seen.line.lane && c.card != seen.line.card);
-    let working = on_lane
-        .clone()
-        .filter(|c| c.state == StateWord::Working)
-        .map(|c| c.card.clone())
-        .collect();
-    // The board gives no seats: each waiting card's view does.
+        .into_iter()
+        .filter(|c| same(&c.lane, &seen.line.lane))
+    {
+        if line.state == StateWord::Working {
+            lane.working.push(line.card.clone());
+        } else if line.state == StateWord::Planned {
+            planned += 1;
+        }
+        live.insert(line.card.to_ascii_lowercase(), line);
+    }
+    let id = seen.line.card.to_ascii_lowercase();
+    if live
+        .get(&id)
+        .is_none_or(|line| line.state != StateWord::Planned)
+    {
+        return Err(changed(&seen.line.card));
+    }
+    if planned == 1 {
+        return Ok(lane);
+    }
+
+    // Consume each board entry once so an arrival or a departure forces a fresh read.
+    let queue = lane_queue(epoch, &seen.line.lane).await?;
+    let target = &seen.detail.seat;
     let mut ahead = Vec::new();
-    for line in on_lane.filter(|c| c.state == StateWord::Planned) {
-        let other = call!(
-            with(epoch, "read")?,
-            get_card,
-            epoch.as_str(),
-            line.card.as_str()
-        )?;
-        let seat = &other.detail.seat;
-        if seat.band == seen.detail.seat.band && seat.position < seen.detail.seat.position {
-            ahead.push((seat.position, line.card.clone()));
+    for row in queue.cards {
+        let line = live
+            .remove(&row.card.to_ascii_lowercase())
+            .ok_or_else(|| changed(&row.card))?;
+        // A worker can submit or a review can return a submission for fixes.
+        let submitted = matches!(row.hold, Some(types::HoldView::SubmittedHold(_)));
+        if submitted != (line.state == StateWord::Submitted) {
+            return Err(changed(&line.card));
+        }
+        if line.state != StateWord::Planned {
+            continue;
+        }
+        if matches!(row.hold, Some(types::HoldView::LeasedHold(_))) {
+            return Err(changed(&line.card));
+        }
+        if same(&line.card, &seen.line.card) {
+            if row.seat.band != target.band || row.seat.position != target.position {
+                return Err(changed(&line.card));
+            }
+        } else if row.seat.band == target.band && row.seat.position < target.position {
+            ahead.push((row.seat.position, line.card));
         }
     }
+    if let Some(missing) = live.values().next() {
+        return Err(changed(&missing.card));
+    }
     ahead.sort();
-    Ok(Lane {
-        seen,
-        ahead: ahead.into_iter().map(|(_, card)| card).collect(),
-        working,
-    })
+    lane.ahead = ahead.into_iter().map(|(_, card)| card).collect();
+    Ok(lane)
 }
 
 async fn state(epoch: &Id, card: &str) -> Result<StateWord, Error> {

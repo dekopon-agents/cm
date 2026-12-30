@@ -348,15 +348,13 @@ async fn changed(epoch: &Id, cards: Vec<(Id, types::Pin)>) -> Vec<InTheWay> {
 /// The card's lane and state, and while it waits, the cards ahead of it. On a repeated request
 /// it may have been claimed since.
 async fn place(epoch: &Id, card: &Id) -> Result<Place, Error> {
-    let seen = view(epoch, card).await?;
-    let (lane, state) = (seen.line.lane.clone(), seen.line.state);
-    let ahead = match state {
-        StateWord::Planned => Some(beside(epoch, seen).await?.ahead),
-        StateWord::Working | StateWord::Submitted | StateWord::Shipped | StateWord::Cancelled => {
-            None
-        }
-    };
-    Ok(Place { lane, state, ahead })
+    let read = beside(epoch, card).await?;
+    let line = read.seen.line;
+    Ok(Place {
+        lane: line.lane,
+        state: line.state,
+        ahead: (line.state == StateWord::Planned).then_some(read.ahead),
+    })
 }
 
 /// The id of the card a pin's reference names.

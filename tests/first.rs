@@ -13,22 +13,24 @@ use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct Card {
-    id: &'static str,
+    id: String,
     lane: &'static str,
     position: u64,
     state: &'static str,
+    after_board: Option<&'static str>,
     archived: bool,
     bug: bool,
     relies: Vec<&'static str>,
     edits: u32,
 }
 
-fn card(id: &'static str, lane: &'static str, position: u64, state: &'static str) -> Card {
+fn card(id: &str, lane: &'static str, position: u64, state: &'static str) -> Card {
     Card {
-        id,
+        id: id.to_owned(),
         lane,
         position,
         state,
+        after_board: None,
         archived: false,
         bug: false,
         relies: Vec::new(),
@@ -67,20 +69,54 @@ fn view(c: &Card) -> Value {
 
 /// Serves `cards`. After the first swap it applies, the card `claim` names is claimed.
 fn api(cards: Vec<Card>, claim: Option<&'static str>) -> (StandIn, Arc<Mutex<Vec<Card>>>) {
+    serve(cards, claim, |_, _| {})
+}
+
+fn serve(
+    cards: Vec<Card>,
+    claim: Option<&'static str>,
+    change_queue: impl Fn(&mut Vec<Value>, usize) + Send + 'static,
+) -> (StandIn, Arc<Mutex<Vec<Card>>>) {
     let kept = Arc::new(Mutex::new(cards));
     let cards = kept.clone();
-    let api = StandIn::start(move |req, _| {
+    let api = StandIn::start(move |req, n| {
         let mut cards = cards.lock().unwrap();
         let path = req.path.strip_prefix("/v1/epochs/demo/").unwrap();
         if path.starts_with("board") {
             let line = json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
             // Shipped cards leave the board; the rest come by name, not by seat.
             let mut live: Vec<&Card> = cards.iter().filter(|c| c.state != "shipped").collect();
-            live.sort_by_key(|c| c.id);
+            live.sort_by_key(|c| &c.id);
             let lines: Vec<Value> = live.iter().map(|c| view(c)["line"].clone()).collect();
+            for card in cards.iter_mut() {
+                if let Some(state) = card.after_board.take() {
+                    card.state = state;
+                }
+            }
             return (200, json!({"cards": lines, "lanes": [], "forces": 0, "preflight_rejections": 0,
                 "costs": {"work": line, "gate": line, "preflight": line, "triage": line, "waste": line}})
                 .to_string());
+        }
+        if path == "lanes/lane-a/queue" {
+            let live = cards
+                .iter()
+                .filter(|c| c.lane.eq_ignore_ascii_case("lane-a") && c.state != "shipped");
+            // A working card with a lapsed lease can be claimed again.
+            let mut rows: Vec<_> = live
+                .rev()
+                .zip(1..)
+                .map(|(c, position)| {
+                    let mut row = json!({"card": c.id.to_ascii_uppercase(), "position": position,
+                        "claimable": c.relies.is_empty(), "seat": view(c)["detail"]["seat"]});
+                    if c.state == "submitted" {
+                        row["claimable"] = json!(false);
+                        row["hold"] = json!({"kind": "submitted"});
+                    }
+                    row
+                })
+                .collect();
+            change_queue(&mut rows, n);
+            return (200, json!({"lane":"lane-a", "cards":rows}).to_string());
         }
         let path = path.strip_prefix("cards/").unwrap();
         let Some(moved) = path.strip_suffix("/edit") else {
@@ -102,7 +138,7 @@ fn api(cards: Vec<Card>, claim: Option<&'static str>) -> (StandIn, Arc<Mutex<Vec
         let (a, b) = (cards[i].position, cards[j].position);
         (cards[i].position, cards[j].position) = (b, a);
         cards[i].edits += 1;
-        if let Some(c) = cards.iter_mut().find(|c| Some(c.id) == claim) {
+        if let Some(c) = cards.iter_mut().find(|c| Some(c.id.as_str()) == claim) {
             c.state = "working";
         }
         (
@@ -128,7 +164,7 @@ fn four() -> Vec<Card> {
 }
 
 /// The waiting cards on `lane` in seat order.
-fn order(cards: &Mutex<Vec<Card>>, lane: &str) -> Vec<&'static str> {
+fn order(cards: &Mutex<Vec<Card>>, lane: &str) -> Vec<String> {
     let mut on: Vec<Card> = cards
         .lock()
         .unwrap()
@@ -137,7 +173,7 @@ fn order(cards: &Mutex<Vec<Card>>, lane: &str) -> Vec<&'static str> {
         .cloned()
         .collect();
     on.sort_by_key(|c| c.position);
-    on.iter().map(|c| c.id).collect()
+    on.into_iter().map(|c| c.id).collect()
 }
 
 fn first(api: &StandIn, more: &[&str]) -> (std::process::Output, tempfile::TempDir) {
@@ -185,19 +221,138 @@ fn the_fourth_of_four_waiting_cards_goes_first_and_the_others_keep_their_order()
 }
 
 #[test]
-fn a_dry_run_says_the_same_and_sends_no_write() {
-    let (api, cards) = api(four(), None);
+fn a_dry_run_reads_the_queue_once_regardless_of_how_many_cards_follow() {
+    for later in [10, 100] {
+        let mut cards = four();
+        cards.extend((0..later).map(|i| card(&format!("later-{i}"), "lane-a", 8 + i, "planned")));
+        let (api, _) = api(cards, None);
+        let (out, _dir) = first(&api, &["--card", "c4", "--dry-run"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            text(&out).0,
+            "c4 would go first on lane-a, passing c1 c2 c3\n\
+             being worked on lane-a now: w\n\
+             it relies on no card that has not shipped\n"
+        );
+        let reads = api.requests();
+        assert!(reads.iter().all(|r| r.method == "GET"));
+        assert!(reads[0].path.ends_with("/cards/c4"));
+        assert!(board_read(&reads[1]));
+        assert_eq!(reads.len(), 3, "{later} later cards");
+        assert!(reads[2].path.ends_with("/lanes/lane-a/queue"));
+    }
+}
+
+#[test]
+fn without_planned_peers_the_board_suffices() {
+    let mut cards = four();
+    cards.retain(|c| c.id == "c4" || c.lane == "lane-b" || c.state == "working");
+    let (api, _) = api(cards, None);
     let (out, _dir) = first(&api, &["--card", "c4", "--dry-run"]);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "c4 would go first on lane-a, passing c1 c2 c3\n\
-         being worked on lane-a now: w\n\
-         it relies on no card that has not shipped\n"
+        "c4 is already first on lane-a\n\
+        being worked on lane-a now: w\n\
+        it relies on no card that has not shipped\n"
     );
-    assert!(edits(&api).is_empty());
-    assert!(api.requests().iter().all(|r| r.method == "GET"));
-    assert_eq!(order(&cards, "lane-a"), ["c1", "c2", "c3", "c4"]);
+    let reads = api.requests();
+    assert_eq!(reads.len(), 2);
+    assert!(reads[0].path.ends_with("/cards/c4"));
+    assert!(board_read(&reads[1]));
+}
+
+#[test]
+fn blocked_work_keeps_its_seat_and_lapsed_work_keeps_its_board_order() {
+    let mut cards = four();
+    cards[1].relies.push("elsewhere");
+    cards[1].lane = "LANE-A";
+    let mut bug = card("bug-1", "lane-a", 1, "planned");
+    bug.bug = true;
+    cards.extend([bug, card("z", "lane-a", 6, "working")]);
+    let (api, _) = api(cards, None);
+    let (out, _dir) = first(&api, &["--json", "--card", "c4", "--dry-run"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
+    assert_eq!(said["working"], json!(["w", "z"]));
+    assert_eq!(api.requests().len(), 3);
+}
+
+#[test]
+fn a_submitted_peer_returned_for_fixes_keeps_its_place_before_swaps() {
+    for dry_run in [false, true] {
+        let mut cards = four();
+        cards[1].state = "submitted";
+        cards[1].after_board = Some("planned");
+        let (api, cards) = api(cards, None);
+        let mut args = vec!["--json", "--card", "c4"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (out, _dir) = first(&api, &args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        if dry_run {
+            assert!(api.writes().is_empty());
+        } else {
+            assert_eq!(order(&cards, "lane-a"), ["c4", "c1", "c2", "c3"]);
+        }
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
+    }
+}
+
+#[test]
+fn a_peer_that_submits_between_reads_leaves_the_working_list() {
+    let mut cards = four();
+    cards[4].after_board = Some("submitted");
+    let (api, _) = api(cards, None);
+    let (out, _dir) = first(&api, &["--json", "--card", "c4", "--dry-run"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["working"], json!([]));
+    assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
+    assert_eq!(api.requests().len(), 6);
+}
+
+#[test]
+fn an_inconsistent_queue_stops_after_one_refresh_before_any_swap() {
+    for (change, card) in [
+        ("missing", "c2"),
+        ("claimed", "c2"),
+        ("moved", "c4"),
+        ("new", "extra"),
+    ] {
+        let (api, _) = serve(four(), None, move |rows, n| {
+            assert!(n < 6, "repeated queue refresh");
+            let index = rows
+                .iter()
+                .position(|row| row["card"] == card.to_ascii_uppercase());
+            match change {
+                "missing" => {
+                    rows.remove(index.unwrap());
+                }
+                "claimed" => {
+                    let row = &mut rows[index.unwrap()];
+                    row["claimable"] = json!(false);
+                    row["hold"] = json!({"kind":"leased"});
+                }
+                "moved" => rows[index.unwrap()]["seat"]["position"] = json!(1),
+                _ => rows.push(json!({"card":card, "claimable":true, "position":6,
+                     "seat":{"band":"work","position":8}})),
+            }
+        });
+        let (out, _dir) = first(&api, &["--card", "c4"]);
+        assert!(!out.status.success(), "{change}: {:?}", text(&out));
+        assert_eq!(
+            text(&out).1,
+            format!(
+                "cm: reads of lane-a still disagree about {card}. Check cm queue --lane lane-a and try again\n"
+            )
+        );
+        assert!(api.writes().is_empty());
+        assert_eq!(api.requests().len(), 6);
+    }
 }
 
 #[test]
