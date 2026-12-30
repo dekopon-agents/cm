@@ -2328,6 +2328,8 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
 #[test]
 fn status_keeps_the_last_good_demand_read_across_failures_and_restart() {
     let rig = Rig::new();
+    // Spend reads succeed even when demand is down.
+    spend::limit(&rig, "100");
     let state = rig.basic(vec![]);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {

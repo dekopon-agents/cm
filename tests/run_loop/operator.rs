@@ -898,7 +898,9 @@ fn shared_settings_explain_profile_and_account_conflicts_together() {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&format!(
         "{}\n[reserve]\n'claude:first' = {{ weekly = 101 }}",
-        settings.replace("gold", "blue")
+        settings
+            .replace("[operator.desk]", "[operator.desk-2]")
+            .replace("gold", "blue")
     ));
     let out = rig
         .cmd(&api)
@@ -910,6 +912,7 @@ fn shared_settings_explain_profile_and_account_conflicts_together() {
     for problem in ["distinct label", "same account", "Delete [reserve]"] {
         assert!(errors.contains(problem), "{errors}");
     }
+    assert!(!errors.contains("operator name"), "{errors}");
     assert!(api.requests().is_empty());
 }
 
