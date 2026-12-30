@@ -1702,40 +1702,79 @@ fn a_drain_cuts_nothing() {
     assert_eq!(writes(&rig), vec![publish_dispatch(&head)]);
 }
 
+/// Let the loop see a publish, then change what the forge shows during a drain.
+fn during_drain(rig: &Rig, change: impl FnOnce()) -> (StandIn, String) {
+    drain::hold_workers(rig);
+    let api = serve(rig, vec![lane("build", &["card-1"], 1, 0)]);
+    let runner = start(rig, &api);
+    drain::held(rig, &api);
+    drain::more_passes(&api, 1);
+    drain::drain(&runner, &api);
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    lock.lock().unwrap();
+    change();
+    drop(lock);
+    drain::more_passes(&api, 2);
+    drain::let_go(rig);
+    (api, text(&runner.finish()).1)
+}
+
 /// The release under way goes on through a drain to its end, and the one due after it waits.
 #[test]
 fn a_drain_goes_on_with_the_release_in_flight() {
     let rig = Rig::new();
     let (forge, source) = due(&rig);
     forge.after().runs(&[publish_run(802, &source, None)]);
-    drain::hold_workers(&rig);
-    let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
-    let runner = start(&rig, &api);
-    drain::held(&rig, &api);
-    until(|| (!writes(&rig).is_empty()).then_some(()));
-    drain::drain(&runner, &api);
-    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
-    lock.lock().unwrap();
-    let passed = Some("success");
-    let (forge, source) = published(&rig, 1, &[("attest", passed), ("publish-image", passed)]);
-    configure(&rig, 1);
-    let next = sha(21);
-    let landed = [
-        (next.clone(), "card/demo/next"),
-        (source.clone(), "card/demo/z"),
-    ];
-    forge.history("", &source, line(&landed, &sha(19)), None);
-    forge.ci(&next, &[]);
-    drop(lock);
-    until(|| (!told(&api).is_empty()).then_some(()));
-    drain::more_passes(&api, 2);
-    let publish = publish_dispatch(&source);
-    assert_eq!(writes(&rig), vec![publish]);
-    drain::let_go(&rig);
-    let log = text(&runner.finish()).1;
-    assert_eq!(writes(&rig).len(), 1, "{log}");
+    let (api, log) = during_drain(&rig, || {
+        let passed = Some("success");
+        let (forge, source) = published(&rig, 1, &[("attest", passed), ("publish-image", passed)]);
+        configure(&rig, 1);
+        let next = sha(21);
+        let landed = [
+            (next.clone(), "card/demo/next"),
+            (source.clone(), "card/demo/z"),
+        ];
+        forge.history("", &source, line(&landed, &sha(19)), None);
+        forge.ci(&next, &[]);
+    });
+    assert_eq!(told(&api).len(), 1, "{log}");
+    assert_eq!(writes(&rig), [publish_dispatch(&source)], "{log}");
     passes(&rig, &api, 2);
     assert_eq!(writes(&rig).len(), 2);
+}
+
+#[test]
+fn a_drain_finishes_a_manual_publish_it_already_saw() {
+    for tagged in [false, true] {
+        let rig = Rig::new();
+        if tagged {
+            published(&rig, 1, &[("attest", None)]);
+        } else {
+            let (forge, source) = due(&rig);
+            forge.runs(&[publish_run(802, &source, None)]);
+        }
+        let (api, log) = during_drain(&rig, || {
+            let passed = Some("success");
+            published(&rig, 1, &[("attest", passed), ("publish-image", passed)]);
+        });
+        assert!(writes(&rig).is_empty(), "{log}");
+        assert_eq!(told(&api).len(), 1, "{log}");
+        has_line(&log, "released v0.123.0 and chart-1.4.1");
+    }
+}
+
+#[test]
+fn a_publish_that_ends_red_during_a_drain_is_reported_once() {
+    let rig = Rig::new();
+    let (forge, source) = due(&rig);
+    forge.after().runs(&[publish_run(802, &source, None)]);
+    let (api, log) = during_drain(&rig, || {
+        forge.runs(&[publish_run(802, &source, Some("failure"))]);
+    });
+    has_line(&log, "the publish run 802 ended failure");
+    passes(&rig, &api, 1);
+    assert_eq!(told(&api).len(), 1, "{log}");
+    assert_eq!(writes(&rig), [publish_dispatch(&source)]);
 }
 
 /// v0.123.0 published from `sha(20)` at `sha(30)`; the tag's run 900 has these jobs.

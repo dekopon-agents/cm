@@ -1767,6 +1767,16 @@ impl Store<'_> {
             .get_or_insert_with(|| Flight::new(version, source.to_owned(), None))
     }
 
+    /// A drain keeps checking releases already under way, including a manual
+    /// publish first seen while it or its tag jobs were running.
+    fn waiting(&mut self, version: Version, source: &str, step: Step) -> Result<Step, Problem> {
+        if self.kept.flight.is_none() {
+            self.follow(version, source);
+            self.save()?;
+        }
+        Ok(step)
+    }
+
     fn wait_for_chart(
         &mut self,
         s: &Release,
@@ -1796,7 +1806,7 @@ impl Store<'_> {
     fn untagged(&mut self, s: &Release, n: &Named) -> Result<Step, Problem> {
         let run = n.run.id;
         let source = n.source.to_owned();
-        if let Some(conclusion) = n.run.red() {
+        let step = if let Some(conclusion) = n.run.red() {
             if !self
                 .kept
                 .ended
@@ -1809,15 +1819,17 @@ impl Store<'_> {
                 };
                 self.end(s, n.version, n.source, &Outcome::Failed(failure))?;
             }
-            return Ok(Step::Blocked {
+            Step::Blocked {
                 version: n.version,
                 source,
-            });
-        }
+            }
+        } else {
+            Step::Untagged { run, source }
+        };
         if self.kept.flight.take().is_some() {
             self.save()?;
         }
-        Ok(Step::Untagged { run, source })
+        Ok(step)
     }
 
     /// Keep the attempt shown by the run itself until the listing catches up.
@@ -2286,10 +2298,11 @@ impl Releaser {
             }
             if let Some(active) = named.iter().find(|n| n.run.ended().is_none()) {
                 *version = Some(active.version);
-                return Ok(Step::Running {
+                let step = Step::Running {
                     version: active.version,
                     run: active.run.id,
-                });
+                };
+                return store.waiting(active.version, active.source, step);
             }
             match &store.kept.held {
                 Some(held) if newest > held.after || s.bump.is_some() => {
@@ -2325,14 +2338,11 @@ impl Releaser {
                     }
                 };
                 match ready(s, gh, store, newest, &line.source, tags)? {
-                    Progress::Step(step) => return Ok(step),
+                    Progress::Step(step) => return store.waiting(newest, &line.source, step),
                     Progress::Done(outcome) => store.end(s, newest, &line.source, &outcome)?,
                 }
             }
             *version = None;
-            if store.interrupt.halted().await {
-                return Ok(Step::Stopping);
-            }
             if let Some(failed) = store.failed().map(|e| e.version)
                 && later_released(s, gh, failed, &core, &chart)?
                 && let Some(last) = store.kept.ended.last_mut()
@@ -2384,6 +2394,9 @@ impl Releaser {
             }
             if store.kept.flight.take().is_some() {
                 store.save()?;
+            }
+            if store.interrupt.halted().await {
+                return Ok(Step::Stopping);
             }
             if let Some(failed) = store.kept.ended.iter().rev().find(|e| {
                 e.ending == Ending::Failed
