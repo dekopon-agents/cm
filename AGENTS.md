@@ -25,6 +25,10 @@ New integration targets and modules run automatically. The merge queue skips tes
 the first job's tests. Pull requests, pushes to `main` and `cm-ci` release tags run all four jobs.
 A `cm` release reuses a passing run on `main` when it can. Otherwise it runs all four.
 
+While the repository variable `CI_BOX` is `on`, a pull request from a branch of this repository runs
+all of it in the first job, on our own runner: `.github/scripts/own-runner.sh`. The other three skip.
+A check added to `ci.yml` goes into that script too.
+
 `.github/workflows/mac.yml` (job "macOS tests") runs the tests of the code only a Mac runs, on pull
 requests and on `main`: `cargo test --locked --bin cm --test work`.
 

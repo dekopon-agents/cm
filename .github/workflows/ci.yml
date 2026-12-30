@@ -17,32 +17,51 @@ jobs:
   # Compiling the tests takes about 80s of 900s. Build them in place on four runners
   # and split the longest target (run_loop) across the three test-only jobs.
   # Skip tests only in the merge queue. A skipped job can skip the release that calls CI.
+  #
+  # Our own runner has more cores. While the repository variable CI_BOX is "on", a pull request
+  # from a branch of this repository runs all of it there, in the first job, and skips the other
+  # three. Turning it off is the way back: `gh variable set CI_BOX --body off`, then `gh run rerun`
+  # for a run that's waiting. Forks, the merge queue, main and releases stay on GitHub's.
   checks:
     name: checks and small tests
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && vars.CI_BOX == 'on' &&
+      github.event.pull_request.head.repo.full_name == github.repository && 'ci-box' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    outputs:
+      own: ${{ runner.environment == 'self-hosted' }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Every check, on our own runner
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/own-runner.sh
       - &toolchain
+        if: runner.environment == 'github-hosted'
         run: rustup toolchain install
       - &cache
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.job == 'checks' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
+        if: runner.environment == 'github-hosted'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: runner.environment == 'github-hosted'
       - run: .github/scripts/test-group.sh checks
-        if: &run-tests github.event_name != 'merge_group'
+        if: runner.environment == 'github-hosted' && github.event_name != 'merge_group'
       - name: Check the built binary
+        if: runner.environment == 'github-hosted'
         run: |
           cargo build --locked
           .github/scripts/check-binary.sh target/debug/cm "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
       # The TLS stack's C code needs a musl C compiler; the release's Linux builds install the same.
       - name: Build for a musl target, as the release does
+        if: runner.environment == 'github-hosted'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
@@ -69,7 +88,10 @@ jobs:
 
   work:
     name: work and run_loop release
-    if: *run-tests
+    if: &run-tests >-
+      github.event_name != 'merge_group' &&
+      !(github.event_name == 'pull_request' && vars.CI_BOX == 'on' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -108,7 +130,8 @@ jobs:
           JOBS: ${{ toJSON(needs) }}
         run: |
           jq -e '
+            (.checks.outputs.own == "true") as $own |
             .checks.result == "success" and
             all(.[]; .result == "success" or
-              (env.GITHUB_EVENT_NAME == "merge_group" and .result == "skipped"))
+              ((env.GITHUB_EVENT_NAME == "merge_group" or $own) and .result == "skipped"))
           ' <<< "$JOBS"
