@@ -709,10 +709,10 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
             );
         }
         if path.ends_with("/older/line") {
-            let state = if cancelled.exists() {
-                "cancelled"
+            let (lane, state) = if cancelled.exists() {
+                ("second", "cancelled")
             } else {
-                "planned"
+                ("build", "planned")
             };
             let mut seqs = vec![2, 3];
             if events.borrow().len() > 1 {
@@ -723,7 +723,7 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
                 .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":"older","bug":format!("bug-{seq}")}))
                 .collect();
             return (200,json!({"line":"older","answers":[], "refusals_since":refused,
-                "cards":[{"card":"older","seq":1,"version":1,"lane":"build","state":state,"refusals":refused}]}).to_string());
+                "cards":[{"card":"older","seq":1,"version":1,"lane":lane,"state":state,"refusals":refused}]}).to_string());
         }
         if path.ends_with("/cards/older") {
             return (200, view.to_string());
@@ -785,7 +785,7 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
     assert!(
         !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
     );
-    assert!(file.contains("v1 older build; preflight, bug-2; preflight, bug-3"));
+    assert!(file.contains("v1 older; preflight, bug-2; preflight, bug-3"));
     let next = pass(&rig, &api);
     assert_eq!(next.as_array().unwrap().len(), 1, "{next}");
     assert_eq!(next[0]["file"], "retry.md");
@@ -842,17 +842,7 @@ fn retry_question(args: &[&str]) {
             "cards/work/cards/demo/next.md",
         ]);
 
-        let active = named.then(|| {
-            let state = rig.basic(vec![lane("build", &["A"], 0, 0)]);
-            let motorcade = named::serve(move |req| match req.path.as_str() {
-                "/health" => named::health("0.2.11"),
-                BOARD => named::live(json!([named::card("A", "build")])),
-                _ => state.answer(req),
-            });
-            let runner = rig.run_with_args(rig.cmd(&motorcade), "1", &["--card", "A"]);
-            calls(&motorcade, BOARD, 1);
-            (runner, motorcade)
-        });
+        let active = named.then(|| drain::motorcade(&rig));
         let mut attempt = |id: &str| {
             let out = command.output().unwrap();
             let err = text(&out).1;
@@ -861,21 +851,24 @@ fn retry_question(args: &[&str]) {
                 "{err}"
             );
             assert!(err.contains(&format!("queued {id} on main")), "{err}");
+            assert!(err.contains(&format!("owner answers {id}.")), "{err}");
+            err
         };
-        attempt("older-stopped");
+        assert!(attempt("older-stopped").contains("v1 older build planned"));
         let tip = sh(&repo, &["rev-parse", "main"]);
         assert_eq!(
             sh(&repo, &["diff", "--name-only", &before, "main"]),
             format!("{CARDS}/older-stopped.md")
         );
         fs::write(rig.path("bug-closed"), "").unwrap();
-        attempt("older-stopped");
+        assert!(attempt("older-stopped").contains("v1 older build planned"));
         fs::write(rig.path("version-cancelled"), "").unwrap();
-        attempt("older-stopped");
+        assert!(attempt("older-stopped").contains("v1 older second cancelled"));
         assert_eq!(sh(&repo, &["rev-parse", "main"]), tip);
-        if let Some((runner, motorcade)) = active {
-            calls(&motorcade, BOARD, requests(&motorcade, BOARD).len() + 1);
+        if let Some((motorcade, runner)) = active {
+            drain::more_passes(&motorcade, 1);
             runner.stop();
+            assert!(requests(&motorcade, UNREGISTERED).is_empty());
             assert!(requests(&motorcade, "/register").is_empty());
         }
         assert!(requests(&api, "/register").is_empty());

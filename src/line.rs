@@ -178,8 +178,7 @@ impl fmt::Display for Restart {
 enum Rows {
     /// Every version with its current state, as printed by `cm card show --line`.
     Live,
-    /// Only refusal history, so a bug closing or a version changing state
-    /// leaves the queued question byte for byte the same.
+    /// Keep the queued file identical when a bug closes or a version moves or changes state.
     Question,
 }
 
@@ -194,7 +193,7 @@ impl Counted {
     }
 }
 
-/// A row per version, oldest first, with each answer of the owner's where it falls.
+/// Versions oldest first, with each answer of the owner's where it falls.
 fn rows(line: &LineView, show: Rows) -> String {
     let mut rows: Vec<(u64, String)> = line
         .cards
@@ -211,11 +210,11 @@ fn rows(line: &LineView, show: Rows) -> String {
     rows.join("\n")
 }
 
-/// `v<version> <card> <lane> <state>`, then each refusal: whose it was, its bug card and why.
+/// The version and its refusals, with the current lane and state only in command output.
 fn row(card: &LineCard, show: Rows) -> String {
-    let mut text = format!("v{} {} {}", card.version, card.card, card.lane);
+    let mut text = format!("v{} {}", card.version, card.card);
     if matches!(show, Rows::Live) {
-        text.push_str(&format!(" {}", card.state));
+        text.push_str(&format!(" {} {}", card.lane, card.state));
     }
     for refusal in &card.refusals {
         let by = match refusal.why {
