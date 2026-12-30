@@ -63,6 +63,8 @@ pub(crate) struct Status {
     pub signed_out: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup_holds: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub remint: BTreeSet<String>,
     #[serde(flatten)]
     pub releases: Releases,
 }
@@ -135,6 +137,7 @@ impl Notices {
                 unread: BTreeSet::new(),
                 signed_out: Vec::new(),
                 setup_holds: BTreeMap::new(),
+                remint: BTreeSet::new(),
                 releases,
             },
             unread: BTreeMap::new(),

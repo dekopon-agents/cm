@@ -113,6 +113,14 @@ impl<'a> Slot<'a> {
         }
     }
 
+    /// The runner counts starts by actor, including starts on a lane called run.
+    pub fn subject(self) -> &'a str {
+        match self {
+            Self::Lane("run") => "lane-run",
+            _ => self.name(),
+        }
+    }
+
     fn file(self) -> String {
         match self {
             Self::Service(name) => format!("@{name}.jwt"),
@@ -440,6 +448,18 @@ fn parse(token: &str) -> Result<(Claims, Signature, &str), String> {
     if claims.sub.trim().is_empty() || claims.exp == 0 {
         return Err("empty subject or expiry".into());
     }
+    // A detached worker can outlive its issuer. Only signing and renewal need
+    // this binary's registry. The API checks the permissions of issued grants.
+    templates::check_list(&claims.scopes).map_err(|why| why.to_string())?;
+    Ok((claims, signature, signed))
+}
+
+/// The claims of a token `key` signed, including a token past expiry.
+fn verified(key: &SigningKey, token: &str) -> Result<Claims, String> {
+    let (claims, signature, signed) = parse(token)?;
+    key.verifying_key()
+        .verify(signed.as_bytes(), &signature)
+        .map_err(|_| "not signed by this key".to_owned())?;
     let (epoch, lane) = Templates::defaults()
         .and_then(|lists| lists.bindings(&claims.scopes))
         .map_err(|why| why.to_string())?;
@@ -456,15 +476,6 @@ fn parse(token: &str) -> Result<(Claims, Signature, &str), String> {
             (false, None) => {}
         }
     }
-    Ok((claims, signature, signed))
-}
-
-/// The claims of a token `key` signed, including a token past expiry.
-fn verified(key: &SigningKey, token: &str) -> Result<Claims, String> {
-    let (claims, signature, signed) = parse(token)?;
-    key.verifying_key()
-        .verify(signed.as_bytes(), &signature)
-        .map_err(|_| "not signed by this key".to_owned())?;
     Ok(claims)
 }
 
@@ -557,21 +568,27 @@ fn renew_at(
     for slot in managed {
         let path = dir.join(slot.file());
         let scopes = slot.default_list()?;
-        let mut claims = match std::fs::read_to_string(&path) {
+        let claims = match std::fs::read_to_string(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if create && slot.lane().is_some() {
-                    let claims = Claims::new(scopes, epoch, slot.lane(), slot.name(), exp)?;
+                    let claims = Claims::new(scopes, epoch, slot.lane(), slot.subject(), exp)?;
                     writes.push((path, claims, false));
                 }
                 continue;
             }
-            Err(e) => return Err(Error::io(&path, e)),
-            Ok(text) => verified(key, text.trim()).map_err(|why| {
-                Error::Input(format!(
-                    "{}: {why}. Remint with cm token mint",
-                    path.display()
-                ))
-            })?,
+            Err(e) => Err(e.to_string()),
+            Ok(text) => verified(key, text.trim()),
+        };
+        let mut claims = match claims {
+            Ok(claims) => claims,
+            Err(why) => {
+                warnings.insert(format!(
+                    "{}: {why}. Not renewing slot {}. Remint with cm token mint before expiry",
+                    path.display(),
+                    slot.name()
+                ));
+                continue;
+            }
         };
         let expected = Claims::new(scopes, epoch, slot.lane(), &claims.sub, exp)?;
         if claims.scopes != expected.scopes
@@ -609,10 +626,10 @@ fn renew_at(
     for (path, claims, existing) in writes {
         put(&path, sign(key, &claims)?.as_bytes())?;
         if existing {
-            tracing::info!(file=%path.display(), expires_at=exp,"token renewed");
+            tracing::info!(lane = claims.lane.as_deref(), file = %path.display(), expires_at = exp, "token renewed");
             renewed.push(path);
         } else {
-            tracing::info!(file=%path.display(),"work token minted");
+            tracing::info!(lane = claims.lane.as_deref(), file = %path.display(), expires_at = exp, "work token minted");
         }
     }
     renewed.sort();
@@ -735,6 +752,40 @@ mod tests {
         );
         assert_eq!(claims(&read).exp, now);
         assert_eq!(claims(&run).exp, now);
+    }
+
+    #[test]
+    fn removed_scopes_and_invalid_signatures_leave_other_slots_renewable() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch = "demo".parse().unwrap();
+        for name in ["read", "run", "supervisor"] {
+            let slot = Slot::Service(name);
+            let mut claims =
+                Claims::new(slot.default_list().unwrap(), &epoch, None, name, 100).unwrap();
+            if name == "read" {
+                claims.scopes.push("z:removed:all".into());
+            }
+            let signer = if name == "supervisor" { key(2) } else { key(1) };
+            put(
+                &dir.path().join(slot.file()),
+                sign(&signer, &claims).unwrap().as_bytes(),
+            )
+            .unwrap();
+        }
+        let result = renew_at(dir.path(), &key(1), &epoch, &[], false, 100, 100).unwrap();
+        assert_eq!(result.files, [dir.path().join("@run.jwt")]);
+        assert_eq!(result.warnings.len(), 2);
+        for (slot, why) in [
+            ("slot read", "z:removed:all"),
+            ("slot supervisor", "not signed by this key"),
+        ] {
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(slot) && w.contains(why) && w.contains("cm token mint"))
+            );
+        }
     }
 
     /// Class H: a head or a body written as an array, though signed, is no token.

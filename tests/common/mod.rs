@@ -49,13 +49,9 @@ impl Request {
     }
 
     /// Check successful signed calls against the same permissions as the service.
-    fn check_grant(&self) {
+    fn check_grant(&self, body: &[u8], holders: &mut BTreeMap<String, String>) {
         let path = self.path.split('?').next().unwrap();
-        if !path.starts_with("/v1/")
-            || !self
-                .header("authorization")
-                .is_some_and(|s| s.starts_with("Bearer ") && s.contains('.'))
-        {
+        if !path.starts_with("/v1/") {
             return;
         }
         let route = format!("{} {path}", self.method);
@@ -76,8 +72,32 @@ impl Request {
         else {
             return;
         };
+        assert!(
+            self.header("authorization").is_some(),
+            "missing grant for {route}"
+        );
         let claims = self.claims();
         let list = claims["scopes"].as_array().unwrap();
+        if let Some((epoch, tail)) = path.split_once("/lanes/")
+            && (tail.ends_with("/claims") || tail.ends_with("/claims/parts"))
+            && let Ok(reply) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Some(id) = reply["claim"].as_str()
+        {
+            holders.insert(
+                format!("{epoch}/claims/{id}"),
+                tail.split('/').next().unwrap().to_owned(),
+            );
+        }
+        if let Some((claim, "result" | "asks")) = path.rsplit_once('/')
+            && let Some(lane) = holders.get(claim)
+        {
+            assert!(
+                claims["lane"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(lane)),
+                "{route} belongs to {lane}, sent with {claims}"
+            );
+        }
         assert!(
             rule["any_of"]
                 .as_array()
@@ -173,6 +193,7 @@ impl StandIn {
         let handler = quota.clone();
         let mut operations = 0;
         let mut admissions = 0;
+        let mut holders = BTreeMap::new();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -245,7 +266,7 @@ impl StandIn {
                     Reply::Stop => return,
                 };
                 if (200..300).contains(&status) {
-                    request.check_grant();
+                    request.check_grant(&body, &mut holders);
                 }
                 let mut head = format!(
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

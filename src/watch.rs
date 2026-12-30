@@ -62,6 +62,10 @@ enum Cause {
         account: String,
         action: String,
     },
+    Remint {
+        settings: PathBuf,
+        reason: String,
+    },
     SetupHold {
         settings: PathBuf,
         lane: String,
@@ -185,6 +189,12 @@ impl Local {
                 settings: settings.clone(),
                 action: login.signed_out(),
                 account: account.clone(),
+            });
+        }
+        for reason in &status.remint {
+            active.push(Cause::Remint {
+                settings: settings.clone(),
+                reason: reason.clone(),
             });
         }
         for (lane, reason) in &status.setup_holds {

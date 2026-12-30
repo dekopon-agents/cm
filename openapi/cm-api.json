@@ -5477,6 +5477,10 @@
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           },
+          "scope": {
+            "description": "The token grant that authorized this write. Absent for older events.",
+            "type": "string"
+          },
           "seq": {
             "format": "uint64",
             "type": "integer"
@@ -12347,7 +12351,7 @@
     },
     "/v1/epochs/{epoch}/cards/{card}/supersede": {
       "post": {
-        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
+        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nWith `card:combine:epoch`, replace at least two cards on the new card's lane\nin the bound epoch. Omit `follows` from both the request and the file.\nWith `card:supersede:all`, the ordinary placement rules apply.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
         "operationId": "supersede_cards",
         "parameters": [
           {
@@ -15814,7 +15818,8 @@
       },
       "POST /v1/epochs/{epoch}/cards/{card}/supersede": {
         "any_of": [
-          "card:supersede:all"
+          "card:supersede:all",
+          "card:combine:epoch"
         ]
       },
       "POST /v1/epochs/{epoch}/checks": {
@@ -16057,6 +16062,9 @@
         "epoch",
         "lane"
       ],
+      "card:combine:epoch": [
+        "epoch"
+      ],
       "card:create:all": [],
       "card:edit:all": [],
       "card:force:all": [],
@@ -16256,6 +16264,9 @@
         "queue:read:all",
         "quota:read",
         "yield:read:all"
+      ],
+      "combinator": [
+        "card:combine:epoch"
       ],
       "editor": [
         "card:archive:all",

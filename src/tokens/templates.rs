@@ -185,11 +185,7 @@ impl Templates {
     pub(super) fn bindings(&self, scopes: &[String]) -> Result<(bool, bool), Error> {
         let mut epoch = false;
         let mut lane = false;
-        if scopes.is_empty() || scopes.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(Error::Input(
-                "scopes must be nonempty, sorted and unique".into(),
-            ));
-        }
+        check_list(scopes)?;
         for scope in scopes {
             let bound = self
                 .scopes
@@ -200,4 +196,16 @@ impl Templates {
         }
         Ok((epoch, lane))
     }
+}
+
+pub(super) fn check_list(scopes: &[String]) -> Result<(), Error> {
+    if scopes.is_empty()
+        || scopes.iter().any(|scope| scope.trim().is_empty())
+        || scopes.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(Error::Input(
+            "scopes must be nonempty, sorted and unique".into(),
+        ));
+    }
+    Ok(())
 }

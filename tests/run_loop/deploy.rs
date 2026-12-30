@@ -2405,7 +2405,7 @@ fn stays_up(was: Option<&str>, declared: &str) {
     assert_eq!(created[0].json()["lane"], "disputes");
     let file = sh(
         &rig.path("ledger/origin.git"),
-        &["show", &format!("main:cards/{CARD}.md")],
+        &["show", &format!("main:store/factory/cards/demo/{CARD}.md")],
     );
     names_itself(&file, CARD);
     let moved = format!("v0.122.0 declares store schema {declared} and v0.123.0 declares \"4\"");

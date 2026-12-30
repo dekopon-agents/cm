@@ -613,10 +613,15 @@ fn a_setup_hold_wakes_once_with_the_lane_and_harness_error() {
     let mut held = status(now());
     let reason = "codex-exec: no command ran: host unavailable";
     held["setup_holds"] = json!({"check":reason});
+    let warning = "Not renewing slot run. Remint with cm token mint before expiry";
+    held["remint"] = json!([warning]);
     save(dir.path(), "loop", &held);
     let api = StandIn::start(|req, _| quiet(req));
     let args = ["--loop", "loop", "--json"];
     let line = || serde_json::from_str::<Value>(&wake(dir.path(), &api, &args)).unwrap();
+    let remint = line();
+    assert_eq!(remint["kind"], "remint");
+    assert_eq!(remint["reason"], warning);
     let first = line();
     assert_eq!(first["kind"], "setup_hold");
     assert_eq!(first["lane"], "check");

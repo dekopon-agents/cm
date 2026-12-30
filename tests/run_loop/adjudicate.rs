@@ -859,6 +859,43 @@ fn a_retry_after_session_cleanup_still_uses_the_adjudication_grant() {
 }
 
 #[test]
+fn spend_push_uses_a_dedicated_grant_after_decision_cleanup() {
+    let rig = Rig::new();
+    let file = rig.path("state/cm/spend.jsonl");
+    create(file.parent().unwrap());
+    let line = json!({"epoch":"demo","card":YIELD,"lane":"adjudicate","launch":"previous","ended_at":42,
+        "delivery":{"id":"1234567890abcdef1234567890abcdef","generation":1,"client_version":"previous","packet_hash":"hash"}});
+    fs::write(file, format!("{line}\n")).unwrap();
+    let api = rig.basic(vec![]).serve();
+    let minted = rig
+        .cmd(&api)
+        .args([
+            "token",
+            "mint",
+            "--key",
+            rig.key.to_str().unwrap(),
+            "--slot",
+            "adjudicate",
+            "--template",
+            "run:record-decision:epoch",
+            "--for",
+            "5m",
+        ])
+        .output()
+        .unwrap();
+    assert!(minted.status.success(), "{:?}", text(&minted));
+    let out = rig.cmd(&api).args(["spend", "push"]).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let reqs = requests(&api, "/runs");
+    assert_eq!(reqs.len(), 1, "{:?}", text(&out));
+    assert_eq!(
+        reqs[0].claims()["scopes"],
+        json!(["run:record-decision:epoch"])
+    );
+    assert_eq!(reqs[0].claims()["sub"], "adjudicate");
+}
+
+#[test]
 fn two_empty_usage_refusals_hold_the_account_without_escalating() {
     let rig = Rig::new();
     rig.adjudicating("adjudicate_tries = 2");

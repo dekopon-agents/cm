@@ -1,7 +1,6 @@
 //! A worker that ends with its claim open: the next pass sends the report it saved or gives the
 //! card back.
 use super::*;
-use std::io::{Read, Write};
 
 pub(super) const FAR: u64 = 4_000_000_000;
 const TRIAGE: &str = "change~ship~1~bug~1";
@@ -19,6 +18,14 @@ fn desk(rig: &Rig, lane_name: &'static str, reply: Value, view: Value) -> StandI
     StandIn::start(move |req, _| {
         let path = req.path.split('?').next().unwrap();
         let route = path.rsplit('/').next().unwrap();
+        if route == "result"
+            && !req.claims()["scopes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("work:report:claim"))
+        {
+            return (403, problem("wrong_scope", "report permission missing"));
+        }
         if let Ok(status) = fs::read_to_string(home.join(format!("refuse-{route}"))) {
             let status = status.trim().parse().unwrap();
             let code = match status {
@@ -362,14 +369,14 @@ fn stands_in() {
 }
 
 /// The worker's watcher ends its harness's group alone, so the loop ends what left it.
-fn a_killed_worker_leaves(between: impl FnOnce(&StandIn)) {
+fn a_killed_worker_leaves(between: impl FnOnce(&Rig, &StandIn)) {
     let rig = Rig::new();
     let left = Left::new(&rig);
     dies_once(&rig, &left.script());
     let api = work_desk(&rig);
     // What it left holds its stderr, and the worker counts as ended all the same.
     let launch = first_worker_ends(&rig, "build", &api, rig.cmd(&api));
-    between(&api);
+    between(&rig, &api);
     let lived = left.signal("-0");
     let runner = rig.run(&api, "1");
     calls(&api, "/claim-2/asks", 1);
@@ -382,7 +389,7 @@ fn a_killed_worker_leaves(between: impl FnOnce(&StandIn)) {
 
 #[test]
 fn what_a_killed_worker_left_running_ends_when_the_loop_finds_it_gone() {
-    a_killed_worker_leaves(|_| {});
+    a_killed_worker_leaves(|_, _| {});
 }
 
 #[test]
@@ -390,18 +397,21 @@ fn what_a_killed_worker_left_running_ends_though_its_claim_is_closed() {
     a_killed_worker_leaves(close_claim);
 }
 
-fn close_claim(api: &StandIn) {
-    let host = api.url.strip_prefix("http://").unwrap();
-    let mut stream = std::net::TcpStream::connect(host).unwrap();
-    let path = "/v1/epochs/demo/claims/claim-1/release";
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    )
-    .unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+fn close_claim(rig: &Rig, api: &StandIn) {
+    let out = rig
+        .cmd(api)
+        .args([
+            "release",
+            "--lane",
+            "build",
+            "--claim",
+            "claim-1",
+            "--reason",
+            "another finisher",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
 }
 
 /// The drain's last pass comes after its last worker, and closes the claim one left open.
@@ -525,7 +535,7 @@ fn a_refused_report_does_not_release_a_claim_closed_before_restart() {
     refuse(&rig, "result", 409);
     first_worker_ends(&rig, "build", &api, rig.cmd(&api));
     assert_eq!(requests(&api, "/claim-1/result").len(), 1);
-    close_claim(&api);
+    close_claim(&rig, &api);
     tool(&rig.path("bin"), "harness", HARNESS);
     let runner = rig.run(&api, "1");
     calls(&api, "/claim-2/asks", 1);
@@ -808,4 +818,54 @@ fn a_saved_replace_that_finds_a_merge_gives_back_the_claim_with_the_commit() {
             .contains(&commit)
     );
     assert!(!kept.exists());
+}
+
+#[test]
+fn a_missing_report_permission_keeps_the_claim_across_restart_until_remint() {
+    let rig = Rig::new();
+    let api = build(&rig);
+    let tokens = rig.path("tokens");
+    let mut list = scopes("work");
+    list.as_array_mut()
+        .unwrap()
+        .retain(|s| s != "work:report:claim");
+    let file = rig.path("lists.toml");
+    fs::write(&file, format!("[templates]\nlimited = {list}")).unwrap();
+    let minted = cm(
+        "http://127.0.0.1:1",
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            rig.key.to_str().unwrap(),
+            "--templates",
+            file.to_str().unwrap(),
+            "--template",
+            "limited",
+            "--lane",
+            "build",
+            "--for",
+            "12h",
+        ],
+    );
+    assert!(minted.status.success(), "{:?}", text(&minted));
+    let launch = first_worker_ends(&rig, "build", &api, rig.cmd(&api));
+    let kept = rig.path(&format!("trees.noindex/build/{launch}/.cm/unsent.json"));
+    assert!(kept.exists());
+    let log = one_pass(&rig, &api);
+    assert!(log.contains("wrong_scope"), "{log}");
+    assert!(kept.exists());
+    assert!(requests(&api, "/release").is_empty());
+    token(&tokens, "demo", "work", Some("build"));
+    one_pass(&rig, &api);
+    let sent = requests(&api, "/claim-1/result");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].json(), sent[2].json());
+    assert_eq!(sent[2].claims()["lane"], "build");
+    assert!(!kept.exists());
+    assert_eq!(requests(&api, "/claims").len(), 1);
+    assert!(requests(&api, "/release").is_empty());
 }

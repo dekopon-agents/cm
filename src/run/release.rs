@@ -30,7 +30,6 @@ use crate::error::Error;
 use crate::git;
 use crate::id::Id;
 use crate::line::card_name;
-use crate::plan::with;
 use crate::spawn::Class;
 
 mod above;
@@ -3061,15 +3060,9 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     })?;
     let file = folder.join(format!("{card}.md"));
     write_new(&file, &headed(epoch, &card, text))?;
-    let body = git::queue_draft(&git::Draft::read(&file)?)?;
-    crate::line::register_question(
-        &with(epoch, "run")?,
-        &with(epoch, "read")?,
-        epoch,
-        &card,
-        &body.hash,
-    )
-    .await?;
+    let path = crate::card_files::card_path(epoch, card.as_str());
+    let body = git::queue_draft(&git::Draft::read(&file)?, &path)?;
+    crate::line::register_question(None, epoch, &card, &body.hash).await?;
     Ok(card)
 }
 

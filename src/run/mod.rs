@@ -100,7 +100,7 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted.
-    /// Use read to send local gauges and ask the API which login may start each job.
+    /// Use read to list logins and run to request admission for each job.
     /// Each pass fetches planning main and uses run to register new card files.
     /// The API reads the head and file from GitHub. See cm board for files needing attention.
     /// Once a day, archive eligible cards that finished more than a week ago.

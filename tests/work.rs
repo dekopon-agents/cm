@@ -1795,6 +1795,12 @@ fn a_resend_removes_the_file_on_every_final_answer_and_keeps_it_otherwise() {
         ),
         ("store", 503, problem("store", "down"), false),
         (
+            "wrong_scope",
+            403,
+            problem("wrong_scope", "remint the worker grant"),
+            false,
+        ),
+        (
             "token_expired",
             401,
             problem("token_expired", "the token has expired"),
@@ -3890,4 +3896,92 @@ echo '{"ask":"decision"}' > .cm/result.json"#;
     assert!(text(&plain).0.contains("launch launch-1 terminal exit 0"));
     assert_eq!(results(&api)[0].json()["usage"]["input_tokens"], 9);
     assert_eq!(records(&tokens)[0]["usage"]["input_tokens"], 9);
+}
+
+#[test]
+fn workers_send_reports_with_a_newer_issuers_permissions() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey, pkcs8::DecodePrivateKey};
+    for (kind, script) in [("work", CHANGES), ("review", ACCEPT)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), kind, FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |req, _| {
+            req.path.ends_with("/result").then(|| {
+                (
+                    200,
+                    receipt(if req.json()["kind"] == "submission" {
+                        "submitted"
+                    } else {
+                        "judged"
+                    }),
+                )
+            })
+        });
+        let file = tokens.join(format!("demo/{kind}.jwt"));
+        let original = std::fs::read_to_string(&file).unwrap();
+        let mut parts = original.split('.');
+        let head = parts.next().unwrap();
+        let mut claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts.next().unwrap()).unwrap())
+                .unwrap();
+        claims["scopes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("z:future:lane"));
+        let key = SigningKey::from_pkcs8_pem(
+            &std::fs::read_to_string(tokens.join("signing.pem")).unwrap(),
+        )
+        .unwrap();
+        let signed = format!("{head}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+        let next = file.with_extension("next");
+        std::fs::write(&next, format!("{signed}.{signature}")).unwrap();
+        let bin = forge(dir.path(), OPENS_ONE);
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            kind,
+            &[],
+            &format!("mv '{}' '{}'\n{script}", next.display(), file.display()),
+            &[],
+            Some(&bin),
+        );
+        assert!(out.status.success(), "{kind} {:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.ends_with("/result"));
+        assert_eq!(sent[0].claims(), claims);
+    }
+}
+
+#[test]
+fn an_unreadable_worker_grant_keeps_the_verdict_until_remint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "review", FILES);
+    let api = api(reply("review", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/result")
+            .then(|| (200, receipt("judged")))
+    });
+    let file = tokens.join("demo/review.jwt");
+    let script = format!("echo malformed > '{}'\n{ACCEPT}", file.display());
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "review",
+        &[],
+        &script,
+        &[],
+        None,
+    );
+    assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
+    assert!(text(&out).1.contains("not a compact JWT"));
+    assert!(results(&api).is_empty());
+    let saved = work.join(".cm/unsent.json");
+    assert!(saved.exists());
+    token(&tokens, "demo", "work", Some("review"));
+    let out = resend(&api.url, &tokens, &work);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(results(&api)[0].json()["verdict"], "accept");
+    assert!(!saved.exists());
 }

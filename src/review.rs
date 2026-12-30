@@ -45,7 +45,7 @@ pub(crate) struct Args {
     /// Lane table, as for cm work.
     #[arg(long)]
     lanes: Option<PathBuf>,
-    /// Runner settings, as for cm work. After cloning, use read to ask the API for a login in provider-wide order.
+    /// Runner settings, as for cm work. After cloning, use read to list logins and the lane grant for admission.
     #[arg(long)]
     settings: Option<PathBuf>,
 }

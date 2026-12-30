@@ -156,7 +156,6 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     let mut cleanup = cleanup::Progress::default();
     let mut last_archive_try = None;
-    let mut remint = BTreeSet::new();
     let mut instructions = super::instructions::Notices::default();
     let mut outbox_unreadable = false;
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
@@ -236,7 +235,7 @@ pub(super) async fn run(
         };
         // An unreadable table still allows service renewal.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
-        if let Err(error) = renew(key, epoch, rows, &mut remint) {
+        if let Err(error) = renew(key, epoch, rows, &mut notices.status.remint) {
             if matches!(scope, Scope::Named(_)) {
                 return Err(Error::Input(format!("cm run: renewal: {error}")));
             }

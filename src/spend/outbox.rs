@@ -442,6 +442,7 @@ async fn post(path: &Path, run: &Run, delivery: Delivery<'_>) -> Result<Posted, 
                 "adjudicate",
                 "run:record-decision:epoch",
             )?))?,
+            ("adjudicate", _) => with(&epoch, "adjudicate")?,
             ("preceptor", Some(s)) if s.preceptor => api::client(Some(&tokens::Token::short(
                 s.key,
                 &epoch,

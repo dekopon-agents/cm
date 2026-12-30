@@ -358,7 +358,15 @@ impl Error {
     /// a renewed token or a newer cm may change. `cm work` keeps a report on one, as
     /// `--resend` does.
     pub fn unfinal(&self) -> bool {
-        self.retried() || matches!(self, Self::Token(_) | Self::Upgrade { .. })
+        self.retried()
+            || matches!(
+                self,
+                Self::Token(_)
+                    | Self::Upgrade { .. }
+                    | Self::Io { .. }
+                    | Self::Input(_)
+                    | Self::Address { .. }
+            )
     }
 }
 

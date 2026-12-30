@@ -443,9 +443,23 @@ async fn answered(
     trace: &Reserved,
     patience: Duration,
 ) -> Result<types::Written, Error> {
+    use types::ProblemPlainCode as Code;
+    // A refusal of the current grant says nothing about the report. Keep it
+    // through remints, including on restart and explicit resend.
     let result = trace
         .scope(send_report(held, signer, report, patience, launch.card))
-        .await;
+        .await
+        .map_err(|error| match error {
+            Error::Refused(types::Problem::Plain(problem))
+                if matches!(
+                    problem.code,
+                    Code::WrongScope | Code::WrongEpoch | Code::WrongLane
+                ) =>
+            {
+                Error::Token(types::Problem::Plain(problem))
+            }
+            other => other,
+        });
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
             types::Receipt::Released(receipt) => Some(receipt.card.as_str()),

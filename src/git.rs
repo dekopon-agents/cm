@@ -1562,8 +1562,13 @@ pub(crate) fn queue_question(root: &Path, path: &str, text: &str) -> Result<File
     )
 }
 
-pub(crate) fn queue_draft(draft: &Draft) -> Result<FileBody, Error> {
+/// The configured draft folder can differ from the scanner's folder. In that
+/// case leave the local checkout alone, as for a question from a child.
+pub(crate) fn queue_draft(draft: &Draft, path: &str) -> Result<FileBody, Error> {
     on_main(&draft.root)?;
+    if draft.path != path {
+        return queue_question(&draft.root, path, &draft.text);
+    }
     land(
         &draft.root,
         &draft.path,

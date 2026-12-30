@@ -53,7 +53,7 @@ impl Pass<'_> {
             Ok(None) => {}
             Err(why) => tracing::warn!("cm run: study requests: {why}"),
         }
-        let prefix = format!("store/factory/cards/{epoch}/");
+        let prefix = crate::card_files::prefix(epoch);
         let paths = git::files(root, &tip, &prefix)?;
         let taken = taken(events);
         let questions = if taken.is_empty() || paths.is_empty() {
@@ -92,19 +92,7 @@ impl Pass<'_> {
             if self.halted().await {
                 return Ok(());
             }
-            let candidate = scan.candidate(name, &path).and_then(|candidate| {
-                if registered {
-                    if let Some(card) = candidate
-                        && let Some(hash) = card.question
-                    {
-                        line::confirm(scan.events, &card.id, &hash)?;
-                    }
-                    Ok(None)
-                } else {
-                    Ok(candidate)
-                }
-            });
-            match candidate {
+            match scan.candidate(name, &path, registered) {
                 Ok(Some(card)) => batch.push(card),
                 Ok(None) => {}
                 Err(why) => files.push(types::UnregisteredFile {
@@ -113,11 +101,16 @@ impl Pass<'_> {
                 }),
             }
         }
+        let pending: Vec<_> = batch
+            .iter()
+            .filter(|c| c.question.is_some())
+            .map(|c| &c.id)
+            .collect();
         for card in in_order(epoch, &batch) {
             if self.halted().await {
                 return Ok(());
             }
-            if let Err(why) = scan.register(card).await {
+            if let Err(why) = scan.register(card, &pending).await {
                 files.push(types::UnregisteredFile {
                     file: format!("{}.md", card.id),
                     reason: crate::reason::one_line(&why.to_string()),
@@ -211,17 +204,51 @@ fn in_order<'a>(epoch: &Id, batch: &'a [Candidate]) -> Vec<&'a Candidate> {
 }
 
 impl Scan<'_> {
-    fn candidate(&self, name: &str, path: &str) -> Result<Option<Candidate>, Error> {
-        let card = name.parse::<Id>().map_err(Error::Input)?;
-        if git::explicitly_filed(self.root, self.tip, path)? {
+    fn candidate(
+        &self,
+        name: &str,
+        path: &str,
+        registered: bool,
+    ) -> Result<Option<Candidate>, Error> {
+        if !registered && git::explicitly_filed(self.root, self.tip, path)? {
             return Ok(None);
         }
         let body = git::revision(self.root, path, self.tip)?;
         let text = &body.text;
-        let header = Header::read(text).map_err(|why| Error::Input(why.to_string()))?;
+        let header = match Header::read(text) {
+            Ok(header) => header,
+            Err(why) if registered => {
+                tracing::debug!("skipping registered {path}: {why}");
+                return Ok(None);
+            }
+            Err(why) => return Err(Error::Input(why.to_string())),
+        };
         if header.replaces.is_some() {
             return Ok(None);
         }
+        let question = header
+            .classes
+            .iter()
+            .any(|c| crate::id::same(c, "owner-question"));
+        if registered {
+            // A mention in the body doesn't make a historical card a question.
+            if question
+                && header
+                    .lane
+                    .as_ref()
+                    .is_some_and(|lane| crate::id::same(lane.as_str(), crate::lanes::DISPUTES))
+            {
+                let card = name.parse::<Id>().map_err(Error::Input)?;
+                if let Err(why) =
+                    line::confirm(self.events, &card, &body.hash, Some((self.root, path)))
+                    && !git::explicitly_filed(self.root, self.tip, path)?
+                {
+                    return Err(why);
+                }
+            }
+            return Ok(None);
+        }
+        let card = name.parse::<Id>().map_err(Error::Input)?;
         let mut problems = plan::unfit(text, &line::card_name(self.epoch, card.as_str()));
         problems.extend(plan::misjudged(text));
         if !problems.is_empty() {
@@ -240,30 +267,32 @@ impl Scan<'_> {
             lane: lane.to_string(),
             follows: header.follows,
             after,
-            question: (crate::id::same(lane.as_str(), crate::lanes::DISPUTES)
-                && header
-                    .classes
-                    .iter()
-                    .any(|c| crate::id::same(c, "owner-question")))
-            .then_some(body.hash),
+            question: (question && crate::id::same(lane.as_str(), crate::lanes::DISPUTES))
+                .then_some(body.hash),
         }))
     }
 
-    async fn register(&self, card: &Candidate) -> Result<(), Error> {
+    async fn register(&self, card: &Candidate, pending: &[&Id]) -> Result<(), Error> {
         if let Some(follows) = &card.follows {
             line::check_registration(
                 self.run,
                 &self.read,
                 self.epoch,
                 follows,
-                self.root,
-                self.tip,
+                (self.root, self.tip),
                 self.events,
+                pending,
             )
             .await?;
         }
         if let Some(hash) = &card.question {
-            return line::register_question(self.run, &self.read, self.epoch, &card.id, hash).await;
+            return line::register_question(
+                Some((self.run, &self.read)),
+                self.epoch,
+                &card.id,
+                hash,
+            )
+            .await;
         }
         let body = types::RegisterCard {
             lane: card.lane.clone(),

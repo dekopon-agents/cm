@@ -472,7 +472,7 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
-    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate token).
+    /// Escalate a yield to disputes, with its why: `decide escalate` (adjudicate and read tokens).
     Escalate {
         #[arg(long)]
         card: Id,
@@ -585,7 +585,7 @@ enum TokenCommand {
         /// How long it is good for, such as 30m, 24h or 30d; negative for an expired one.
         #[arg(long = "for", allow_hyphen_values = true, value_parser = tokens::seconds)]
         good_for: i64,
-        /// Who holds it, as the event log names the actor; the file's name by default.
+        /// Actor in the event log. Defaults to the slot or lane name, except lane run uses lane-run.
         #[arg(long)]
         sub: Option<String>,
     },
@@ -1204,7 +1204,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 epoch,
                 slot,
                 scopes,
-                sub.as_deref().unwrap_or(slot.name()),
+                sub.as_deref().unwrap_or(slot.subject()),
                 good_for,
             )?;
             ctx.show(&serde_json::json!({"token": file}), || {

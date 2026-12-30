@@ -50,7 +50,8 @@ slot uses `@<slot>.jwt`. A lane uses `<lane>.jwt`, even on a lane called `run`.
 Use `--template` once per list or single action. The union is sorted and duplicates
 across choices collapse. The first choice selects its default service slot unless you
 give `--slot`. Use `--lane` instead for a lane-bound list. The actor defaults to the
-slot or lane name. Keep `run` for runner starts. Use `--sub` to name another actor.
+slot or lane name, except that a lane called `run` uses `lane-run`. Keep `run` for
+runner starts. Use `--sub` to name another actor.
 The epoch selects the folder even for unbound reads. Only required bindings are signed.
 
 For a board-only reader, save this as `local.toml`. Every definition is checked at once.
@@ -77,7 +78,8 @@ the signature, bindings and exact current default list for the slot. Within six 
 of expiry, including expired files, it keeps the actor and permissions for another
 24 hours. Use `cm --epoch demo token renew --key signing.pem --lanes lanes.toml` to
 include eligible lanes. Omit the table for services only. A changed list stays as
-issued. Check the missing and extra permissions in the warning, then remint before
+issued. The loop logs differences and `cm watch` reports them as `remint`. Check the
+missing and extra permissions in the warning, then remint before
 expiry. Remint custom lists and human grants by hand. Keep signing keys with the issuer
 and the loop. Agents reread their files as they work.
 
@@ -1448,12 +1450,13 @@ API retries and launches its agent if confirmed. Agents already launched finish 
 An agent that is killed, or that ends with its report unsent, leaves its claim open. On each
 pass the loop looks at the open claims of the launches it started, ships included. If the
 launch's log is on this machine and no process holds its lock, the agent has ended: the loop
-sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API refuses it,
+sends the report saved in the clone's `.cm/unsent.json`. If there is none, or the API gives a final refusal,
 the loop releases the claim, which spends an attempt, and the card can start again on the next
 pass. A final refusal, whether the worker or the loop received it, goes in the release reason
 with the operation, API code and explanation. The loop retries only the release after that.
-If the API doesn't answer, the claim and the report stay for the next
-pass. A launch with no log here is left alone, since another machine may be running it. So is a
+If the API doesn't answer, the grant cannot be read or the API refuses its permissions,
+the claim and report stay for the next pass. Remint the worker grant and the loop
+will send the saved report. An older worker can use a grant with new permissions. A launch with no log here is left alone, since another machine may be running it. So is a
 model lane's launch whose log is not in this loop's own `logs/<lane>`: the loop that started it,
 with settings in another folder, knows where its clone is. The loop also leaves a claim, and says
 so on each pass, if it cannot read the saved report or the settings.
@@ -1778,8 +1781,8 @@ Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
 still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
-checkout of the card files' repository on its `main`. It pushes the file with an explicit
-`disputes` destination and registers it from main with the loop grant. The release holds
+checkout of the card files' repository on its `main`. It publishes the file under
+`store/factory/cards/<epoch>/` with an explicit `disputes` destination and registers it from main with the loop grant. The release holds
 until a newer core tag appears, including when `owner_cards` is missing or filing fails.
 A file already at the card's path is used only when it holds the same text. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
@@ -2237,7 +2240,14 @@ it uses the session token. A captured run goes with an admin token ([below](#run
 On retry a missing lane file leaves the run slot to send usage for starts it recorded.
 After session cleanup a configured loop signs a five-minute grant just for delivery
 in its epoch, `run:record-decision:epoch` for decisions or `run:record:lane` for forecasts.
-A forecast session has separate recording and sealing grants.
+A forecast session has separate recording and sealing grants. To retry a decision with
+`cm spend push` outside the loop, issue a short capture grant to the adjudicate slot
+in the folder used for that push.
+
+```sh
+cm --epoch demo token mint --key signing.pem --slot adjudicate --template run:record-decision:epoch --for 5m
+cm spend push
+```
 
 After upgrading, run `cm spend push` once to import older lines. Compare the
 stored and unsent counts with the old line count. Old lines have no harness JSON.
@@ -2507,7 +2517,7 @@ Before `cm card create` or `cm child` registers a card that follows another, it 
 line's refusals since the newest of three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
 the owner has since answered. Below two it goes on, and prints the owner's answer if the count
 restarts from one. At two it refuses the new version and prints the line. Unless a stop
-card is already waiting, cm publishes `<line>-stopped` beside the newest version on main
+card is already waiting, cm publishes `store/factory/cards/<epoch>/<line>-stopped.md` on main
 with `lane = "disputes"`. A child queues it for the loop. A planner with run access can
 register it immediately. Like a release question it stays visible to the scan, without
 the explicit filing trailer. The runner sends `{"lane":"disputes"}` to the card's

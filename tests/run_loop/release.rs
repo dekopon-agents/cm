@@ -2664,7 +2664,7 @@ fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
     assert_eq!(created[0].json()["lane"], "disputes");
     let file = sh(
         &rig.path("ledger/origin.git"),
-        &["show", &format!("main:cards/{card}.md")],
+        &["show", &format!("main:store/factory/cards/demo/{card}.md")],
     );
     let header = format!("+++\nname = \"cmrn:demo:card/{card}\"\nrelies_on = []\n");
     assert!(file.starts_with(&header), "{file}");

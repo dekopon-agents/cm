@@ -561,7 +561,10 @@ fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
         assert_eq!(req.json(), json!({"lane":"disputes"}));
         quota::assert_scope(req, "run");
         let commit = sh(&repo, &["rev-parse", "main"]);
-        let text = sh(&repo, &["show", &format!("main:cards/{card}.md")]) + "\n";
+        let text = sh(
+            &repo,
+            &["show", &format!("main:store/factory/cards/demo/{card}.md")],
+        ) + "\n";
         assert!(text.contains("lane = \"disputes\""));
         assert!(
             !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
@@ -2166,6 +2169,7 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
     rig.lane_table(
         &[
             ("new", "codex-exec", "model-a", "high"),
+            ("run", "codex-exec", "model-a", "high"),
             ("idle", "codex-exec", "model-b", "low"),
             ("DiSpUtEs", "codex-exec", "model-b", "low"),
             ("MaC", "codex-exec", "model-b", "low"),
@@ -2203,7 +2207,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
         .unwrap()
         .as_secs();
     let dir = rig.path("tokens/demo");
-    for name in ["new", "idle", "ship"] {
+    for name in ["new", "idle", "ship", "run"] {
         let path = dir.join(format!("{name}.jwt"));
         assert!(path.is_file(), "missing {name} token at first demand");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
@@ -2215,7 +2219,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
         assert_eq!(claims["scopes"], crate::common::scopes("work"));
         assert_eq!(claims["epoch"], "demo");
         assert_eq!(claims["lane"], name);
-        assert_eq!(claims["sub"], name);
+        assert_eq!(claims["sub"], if name == "run" { "lane-run" } else { name });
         assert!((rig.now + 86_400..=now + 86_400).contains(&claims["exp"].as_u64().unwrap()));
     }
     for name in ["DiSpUtEs", "MaC", "AdMiN", "human", "shared", "other"] {
@@ -3959,7 +3963,12 @@ fn a_changed_loop_list_warns_before_expiry_and_still_runs() {
     let runner = rig.run(&api, "60");
     calls(&api, LOOP, 1);
     let log = text(&runner.stop()).1;
+    let status = rig.status();
     for hint in ["slot run", "extra", "board:read:all", "cm token mint"] {
+        assert!(
+            status["remint"][0].as_str().unwrap().contains(hint),
+            "{status}"
+        );
         assert!(log.contains(hint), "{log}");
     }
     assert!(old == fs::read(file).unwrap());

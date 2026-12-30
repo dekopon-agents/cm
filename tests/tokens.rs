@@ -205,3 +205,59 @@ fn renewal_skips_human_session_and_one_off_files() {
         assert!(fs::read(path).unwrap() == old);
     }
 }
+
+#[test]
+fn manual_starts_on_run_default_to_a_distinct_actor_and_allow_an_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    token(root, "demo", "work", Some("run"));
+    let api = StandIn::start(|req, _| {
+        if req.path.ends_with("/starts") {
+            (
+                200,
+                json!({"launch":req.json()["launch"],"lane":"run"}).to_string(),
+            )
+        } else {
+            (409, problem("nothing_claimable", "nothing"))
+        }
+    });
+    for actor in ["lane-run", "sky"] {
+        if actor == "sky" {
+            let out = cm(
+                OFFLINE,
+                root,
+                &[
+                    "--epoch",
+                    "demo",
+                    "token",
+                    "mint",
+                    "--key",
+                    root.join("signing.pem").to_str().unwrap(),
+                    "--template",
+                    "builder",
+                    "--lane",
+                    "run",
+                    "--sub",
+                    actor,
+                    "--for",
+                    "1h",
+                ],
+            );
+            assert!(out.status.success(), "{:?}", text(&out));
+        }
+        let out = cm(
+            &api.url,
+            root,
+            &["--epoch", "demo", "claim", "--lane", "run"],
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let reqs = api.requests();
+        let start = reqs
+            .iter()
+            .rev()
+            .find(|r| r.path.ends_with("/starts"))
+            .unwrap_or_else(|| panic!("{:?}", text(&out)));
+        assert_eq!(start.claims()["sub"], actor);
+        assert_eq!(start.claims()["lane"], "run");
+    }
+}
