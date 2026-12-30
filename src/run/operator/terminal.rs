@@ -1,12 +1,20 @@
 //! Consume a bounded terminal line in memory. Only the Remote Control
-//! indicator (OSC 8 on /rc) can supply a link. A URL in ordinary text
+//! indicator (OSC 8 on /rc) can supply a screen link. A URL in ordinary text
 //! could be part of a previous conversation.
 use super::{Login, Report};
 use crate::api::types::OperatorActivity;
 use crate::tokens::now;
 
+const CODE: &str = "https://claude.ai/code/";
+
+pub(super) fn bridge_link(id: &str) -> Option<String> {
+    let url = format!("{CODE}{id}");
+    valid_link(&url).then_some(url)
+}
+
 pub(super) fn valid_link(url: &str) -> bool {
-    url.strip_prefix("https://claude.ai/code/session_")
+    url.strip_prefix(CODE)
+        .and_then(|path| path.strip_prefix("session_"))
         .is_some_and(|id| {
             (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
         })
@@ -30,11 +38,19 @@ pub(super) struct Screen {
     linked: bool,
     redraw: bool,
     dirty: bool,
+    pub(super) disconnected: bool,
     pub(super) check_login: bool,
     pub(super) missing_session: bool,
 }
 
 impl Screen {
+    pub(super) fn link(&mut self, report: &mut Report, link: String) {
+        self.linked = true;
+        self.disconnected = false;
+        self.missing_session = false;
+        report.link = Some(link);
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8], report: &mut Report) {
         for &b in bytes {
             self.dirty = true;
@@ -72,17 +88,16 @@ impl Screen {
                         .strip_prefix("8;")
                         .and_then(|s| s.split_once(';'))
                     {
+                        let next = valid_link(url).then(|| (url.to_owned(), self.line.len()));
                         if url.is_empty()
                             && let Some((link, start)) = self.hyperlink.take()
                             && self.line.get(start..).map(<[u8]>::trim_ascii) == Some(b"/rc")
                         {
-                            self.linked = true;
-                            self.missing_session = false;
                             status(&self.line[..start], report);
-                            report.link = Some(link);
+                            self.link(report, link);
                             report.login = Some(Login::Ready);
                         }
-                        self.hyperlink = valid_link(url).then(|| (url.to_owned(), self.line.len()));
+                        self.hyperlink = next;
                     }
                     self.escape = Escape::Text;
                 }
@@ -131,6 +146,7 @@ impl Screen {
             "The server no longer reports this session",
         ];
         if (idle || self.redraw) && DISCONNECTED.contains(&line) {
+            self.disconnected = true;
             report.link = None;
             return;
         }
