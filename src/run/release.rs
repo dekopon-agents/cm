@@ -477,6 +477,15 @@ enum Basis {
     Settings { bump: Fixed },
 }
 
+/// Keep the original bump and the publish run that raised it, if any.
+#[derive(Clone, Deserialize, Serialize)]
+struct CutBasis {
+    #[serde(flatten)]
+    basis: Basis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raised_by: Option<u64>,
+}
+
 /// What the loop does with a basis after the newest release.
 #[derive(Debug, PartialEq, Eq)]
 enum Choice {
@@ -1646,11 +1655,11 @@ struct Flight {
     attempts: BTreeMap<u64, u32>,
     /// Where the version came from, for a release the loop cut.
     #[serde(default)]
-    basis: Option<Basis>,
+    basis: Option<CutBasis>,
 }
 
 impl Flight {
-    fn new(version: Version, source: String, basis: Option<Basis>) -> Self {
+    fn new(version: Version, source: String, basis: Option<CutBasis>) -> Self {
         Self {
             version,
             source,
@@ -1678,7 +1687,7 @@ struct Ended {
     failed_at: Option<FailedAt>,
     /// Where the version came from, for a release the loop cut.
     #[serde(default)]
-    basis: Option<Basis>,
+    basis: Option<CutBasis>,
     /// The core and chart tags of a release, which the deploy reads.
     #[serde(default)]
     tags: Option<Tags>,
@@ -1709,6 +1718,34 @@ enum FailedAt {
     Dispatch,
 }
 
+impl Ended {
+    fn finished_tag(&self) -> bool {
+        self.ending == Ending::Released || self.failed_at() == Some(FailedAt::Tag)
+    }
+
+    /// Two-run loops kept the cause but no stage. Only their tag job failures
+    /// end the tag itself. A failed publish can still be retried by hand.
+    fn failed_at(&self) -> Option<FailedAt> {
+        if self.failed_at.is_some() || self.ending == Ending::Released {
+            return self.failed_at;
+        }
+        let why = self.why.as_deref()?;
+        if why.contains(" still failed in run ")
+            || why.starts_with("no run for the tags had a job named ")
+            || why.starts_with("the forge refused the re-run of run ")
+            || why.starts_with("the re-run of run ")
+        {
+            return Some(FailedAt::Tag);
+        }
+        if let Some((id, _)) = why.strip_prefix("the publish run ")?.split_once(" ended ")
+            && let Ok(run) = id.parse()
+        {
+            return Some(FailedAt::Publish(run));
+        }
+        None
+    }
+}
+
 /// `release.json` and what it holds.
 struct Store<'a> {
     file: &'a mut state::File<Kept>,
@@ -1734,13 +1771,6 @@ impl Store<'_> {
         self.file
             .put(self.name, self.kept.clone())
             .map_err(|e| Problem::State(Box::new(e)))
-    }
-
-    fn finished_tag(&self, version: Version) -> bool {
-        self.kept.ended.iter().any(|e| {
-            e.version == version
-                && (e.ending == Ending::Released || e.failed_at == Some(FailedAt::Tag))
-        })
     }
 
     fn flight(&self, version: Version, source: &str) -> Option<&Flight> {
@@ -1770,7 +1800,7 @@ impl Store<'_> {
     /// A drain keeps checking releases already under way, including a manual
     /// publish first seen while it or its tag jobs were running.
     fn waiting(&mut self, version: Version, source: &str, step: Step) -> Result<Step, Problem> {
-        if self.kept.flight.is_none() {
+        if self.flight(version, source).is_none() {
             self.follow(version, source);
             self.save()?;
         }
@@ -1811,7 +1841,7 @@ impl Store<'_> {
                 .kept
                 .ended
                 .iter()
-                .any(|e| e.failed_at == Some(FailedAt::Publish(run)))
+                .any(|e| e.failed_at() == Some(FailedAt::Publish(run)))
             {
                 let failure = Failure::Refused {
                     run,
@@ -1898,8 +1928,12 @@ impl Store<'_> {
             },
             superseded: false,
         });
-        let over = self.kept.ended.len().saturating_sub(ENDED);
-        self.kept.ended.drain(..over);
+        // A string of untagged attempts must not reopen the newest tag.
+        let ended = &mut self.kept.ended;
+        if ended.len() > ENDED {
+            let keep_first = ended.iter().rposition(Ended::finished_tag) == Some(0);
+            ended.remove(usize::from(keep_first));
+        }
         self.save()
     }
 
@@ -2312,8 +2346,12 @@ impl Releaser {
                 Some(held) => return Ok(Step::Held(held.clone())),
                 None => {}
             }
-            let following =
-                named.iter().any(|n| n.version == newest) && !store.finished_tag(newest);
+            let following = named.iter().any(|n| n.version == newest)
+                && !store
+                    .kept
+                    .ended
+                    .iter()
+                    .any(|e| e.version == newest && e.finished_tag());
             // Refresh a queued listing before a re-run or a failure notice, just
             // as we do before dispatching a new release.
             if following && ahead {
@@ -2378,10 +2416,22 @@ impl Releaser {
                 }
             };
             let source = from.first();
-            let latest = named
-                .iter()
-                .filter(|n| Some(n.source) == source.map(String::as_str))
-                .max_by_key(|n| n.run.id);
+            let latest_for = |source: &str| {
+                named
+                    .iter()
+                    .filter(|n| n.source == source)
+                    .max_by_key(|n| n.run.id)
+            };
+            // A merge can change the selected source while a publish runs.
+            // Finish the one we saw before moving on, even during a drain.
+            if let Some(flight) = &store.kept.flight
+                && Some(&flight.source) != source
+                && let Some(n) = latest_for(&flight.source)
+                && !core.contains_key(&n.version)
+            {
+                store.untagged(s, n)?;
+            }
+            let latest = source.map(String::as_str).and_then(latest_for);
             // A run refused because another commit already has the tag
             // neither owns that release nor holds this source.
             if let Some(n) = latest
@@ -2400,7 +2450,7 @@ impl Releaser {
             }
             if let Some(failed) = store.kept.ended.iter().rev().find(|e| {
                 e.ending == Ending::Failed
-                    && (latest.is_none() || e.failed_at == Some(FailedAt::Dispatch))
+                    && (latest.is_none() || e.failed_at() == Some(FailedAt::Dispatch))
                     && Some(&e.source) == source
                     && !core.contains_key(&e.version)
             }) {
@@ -2424,7 +2474,7 @@ impl Releaser {
             // A queued list cannot rule out a publish started by hand. Only
             // rows ready to cut need a fresh count from the latest tags.
             if !ahead {
-                let highest = named.iter().map(|n| n.version).max().unwrap_or(newest);
+                let highest = named.iter().map(|n| (n.version, n.run.id)).max();
                 break (newest, charted, source, from, highest);
             }
         };
@@ -2457,7 +2507,7 @@ impl Releaser {
             }
         };
         let next = match basis.after(newest) {
-            Choice::Release(next) => next.max(highest),
+            Choice::Release(next) => next,
             Choice::Owner(run) => {
                 let held = Held {
                     floor: floor.to_owned(),
@@ -2474,6 +2524,14 @@ impl Releaser {
         if store.interrupt.halted().await {
             return Ok(Step::Stopping);
         }
+        let mut description = basis.describe(floor);
+        let (next, raised_by) = match highest {
+            Some((higher, run)) if higher > next => {
+                description.push_str(&format!(", raised to {higher} by publish run {run}"));
+                (higher, Some(run))
+            }
+            _ => (next, None),
+        };
         *version = Some(next);
         let chart_next = charted.map(Version::next_patch);
         let pending = Pending {
@@ -2482,7 +2540,7 @@ impl Releaser {
             source: source.clone(),
             at: now(),
         };
-        let flight = Flight::new(next, source.clone(), Some(basis.clone()));
+        let flight = Flight::new(next, source.clone(), Some(CutBasis { basis, raised_by }));
         if let Some(failure) = store.write(pending, Some(flight), || {
             gh.cut(s, &source, next, chart_next)
         })? {
@@ -2496,7 +2554,7 @@ impl Releaser {
             version: next,
             chart: chart_next,
             source,
-            basis: basis.describe(floor),
+            basis: description,
         })
     }
 }

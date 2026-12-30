@@ -1787,7 +1787,8 @@ until a newer core tag appears, including when `owner_cards` is missing or filin
 A file already at the card's path is used only when it holds the same text. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
 log line and `release.json` say where the version came from: the floor and its run, the
-fallback and why, or the settings' `bump`.
+fallback and why, or the settings' `bump`. They also name the publish run if it raised
+the version above that bump.
 
 #### Release workflow contract
 
@@ -1819,7 +1820,8 @@ Any other job that did not pass is named in the notice.
 
 The loop counts from the newest tag. If the newest publish for the selected source
 ended without a tag for its version, the row waits for a new source. A successful run
-can have nothing to release. A failed run is reported once. A retry by hand can still
+can have nothing to release. The loop reports a failed run once, even if a merge
+landed while it was watching that run. A retry by hand can still
 release that version. A run whose version was tagged from another source neither holds
 the row nor draws a failure notice. The next cut takes at least the highest version
 named by a listed publish, even if the bump would give a lower one.

@@ -840,6 +840,57 @@ fn an_untagged_publish_waits_for_the_next_merge_and_only_red_is_reported() {
 }
 
 #[test]
+fn a_merge_during_a_publish_does_not_hide_its_failure() {
+    for chart in [false, true] {
+        let (rig, forge, api) = one_merge(chart);
+        let source = sha(101);
+        forge.after().runs(&[publish_run(801, &source, None)]);
+        has_line(&passes(&rig, &api, 2), "waiting for the publish run 801");
+        second_merge(&forge);
+        forge.runs(&[
+            publish_run(800, &source, Some("failure")),
+            publish_run(801, &source, Some("failure")),
+        ]);
+        let log = one_pass(&rig, &api);
+        let expected = [101, 102].map(|n| cut(&sha(n), "0.123.0", chart.then_some("1.4.1")));
+        assert_eq!(writes(&rig), expected, "{log}");
+        let failed = format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: the publish run 801 ended failure"
+        );
+        assert_eq!(told(&api), [failed], "{log}");
+        passes(&rig, &api, 2);
+        assert_eq!(told(&api).len(), 1);
+    }
+}
+
+#[test]
+fn repeated_publish_failures_do_not_reopen_the_last_ready_tag() {
+    let (rig, forge, api) = one_merge(false);
+    tagged(&forge, false, 102);
+    let mut ended = vec![json!({"version":"0.123.0", "source":sha(101),
+        "ending":"released", "tags":["v0.123.0"]})];
+    ended.extend((801..820).map(|id| {
+        json!({"version":"0.124.0", "source":sha(102),
+        "ending":"failed", "failed_at":{"publish":id}})
+    }));
+    save_release(&rig, json!({"repository":REPO, "ended":ended}));
+    forge.runs(&[
+        run(
+            820,
+            &format!("0.124.0 publish {}", sha(102)),
+            Some("failure"),
+            1,
+        ),
+        publish_run(800, &sha(101), Some("success")),
+    ]);
+    passes(&rig, &api, 3);
+    let notices = told(&api);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("publish run 820 ended failure"));
+    assert_eq!(stuck::told_stuck(&rig)[0]["version"], "0.124.0");
+}
+
+#[test]
 fn a_listed_publish_sets_a_lower_bound_on_the_next_version() {
     for chart in [false, true] {
         let (rig, forge, api) = one_merge(chart);
@@ -853,11 +904,13 @@ fn a_listed_publish_sets_a_lower_bound_on_the_next_version() {
                 1,
             ),
         ]);
-        passes(&rig, &api, 2);
+        let log = passes(&rig, &api, 2);
         assert_eq!(
             writes(&rig),
             [cut(&sha(101), "0.125.1", chart.then_some("1.4.1"))]
         );
+        has_line(&log, "raised to 0.125.1 by publish run 800");
+        assert_eq!(kept(&rig)["flight"]["basis"]["raised_by"], 800);
     }
 }
 
@@ -869,6 +922,53 @@ fn save_release(rig: &Rig, row: Value) {
         json!({"releases":{"dekopon":row}}).to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn upgrading_keeps_a_reported_publish_failure_but_follows_a_successful_retry() {
+    for chart in [false, true] {
+        let (rig, forge, api) = one_merge(chart);
+        let source = sha(101);
+        let red = publish_run(801, &source, Some("failure"));
+        forge.runs(std::slice::from_ref(&red));
+        save_release(
+            &rig,
+            json!({"repository":REPO, "ended":[{
+                "version":"0.123.0", "source":source, "ending":"failed", "untold":null,
+                "why":"the publish run 801 ended failure", "at":rig.now
+            }]}),
+        );
+        passes(&rig, &api, 2);
+        assert!(told(&api).is_empty());
+        forge.runs(&[red, publish_run(802, &source, Some("success"))]);
+        tagged(&forge, chart, 101);
+        passes(&rig, &api, 2);
+        assert_eq!(told(&api), [released_notice(chart)]);
+        assert!(writes(&rig).is_empty());
+    }
+}
+
+#[test]
+fn upgrading_does_not_reopen_a_failed_tag() {
+    for chart in [false, true] {
+        let (rig, forge, api) = one_merge(chart);
+        forge.runs(&[publish_run(801, &sha(101), Some("success"))]);
+        tagged(&forge, chart, 101);
+        forge.tag_runs("v0.123.0", &[run(900, "build", Some("failure"), 3)]);
+        forge.jobs(900, &[("attest", Some("failure"))]);
+        let why = "attest still failed in run 900 after 3 attempts";
+        save_release(
+            &rig,
+            json!({"repository":REPO, "ended":[{
+                "version":"0.123.0", "source":sha(101), "ending":"failed", "untold":null,
+                "why":why, "at":rig.now
+            }]}),
+        );
+        passes(&rig, &api, 2);
+        assert!(told(&api).is_empty());
+        assert_eq!(stuck::told_stuck(&rig)[0]["what"], why);
+        assert!(writes(&rig).is_empty());
+    }
 }
 
 #[test]
@@ -1764,6 +1864,22 @@ fn a_drain_finishes_a_manual_publish_it_already_saw() {
 }
 
 #[test]
+fn a_merge_during_drain_does_not_hide_a_manual_publish_failure() {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    forge.runs(&[publish_run(801, &head, None)]);
+    let (api, log) = during_drain(&rig, || {
+        second_merge(&forge);
+        forge.runs(&[publish_run(801, &head, Some("failure"))]);
+    });
+    assert_eq!(told(&api).len(), 1, "{log}");
+    has_line(&log, "the publish run 801 ended failure");
+    assert!(writes(&rig).is_empty());
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), [publish_dispatch(&sha(102))]);
+    assert_eq!(told(&api).len(), 1);
+}
+
+#[test]
 fn a_publish_that_ends_red_during_a_drain_is_reported_once() {
     let rig = Rig::new();
     let (forge, source) = due(&rig);
@@ -2529,14 +2645,14 @@ fn a_file_already_at_the_owner_cards_path_is_left_as_it_is() {
 }
 
 #[test]
-fn a_held_release_adopts_no_preview_and_holds_until_a_newer_tag() {
+fn a_manual_publish_without_a_newer_tag_does_not_lift_a_hold() {
     let (rig, forge, head, _, api) = major_from_1_0(0);
     passes(&rig, &api, 1);
     assert_eq!(kept(&rig)["held"]["after"], "1.4.0");
-    // A preview of the next patch of the held source, run by hand, succeeded.
+    // A publish run by hand succeeded without pushing a tag.
     forge.runs(&[run(
         801,
-        &format!("Release v1.4.1 preview {head}"),
+        &format!("Release v1.4.1 publish {head}"),
         Some("success"),
         1,
     )]);
