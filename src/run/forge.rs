@@ -10,6 +10,7 @@ use std::path::Path;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::git::{Oid, unsigned};
 use crate::spawn::Class;
@@ -360,6 +361,12 @@ struct PullData {
 }
 
 #[derive(Deserialize, Serialize)]
+struct PullErrors {
+    #[serde(default)]
+    errors: Vec<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
     pull_request: Pull,
@@ -596,14 +603,83 @@ pub(super) fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> R
 /// `gh` with `args`, run in `dir`: its standard output when it exits 0. What it says of a
 /// failure is kept in journals and told to people, so its URLs are [`unsigned`].
 pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Failed> {
+    invoke(dir, class, args)?.success()
+}
+
+/// On exit 1, `gh api graphql` can still give us a partial answer.
+struct Reply {
+    text: String,
+    failure: Option<String>,
+}
+
+fn invoke(dir: &Path, class: Class, args: &[&str]) -> Result<Reply, Failed> {
     let (command, out) =
         gh_output(dir, class, args).map_err(|e| Failed::Other(unsigned(&e.to_string())))?;
     let said = unsigned(String::from_utf8_lossy(&out.stderr).trim());
-    match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
-        _ if said.contains("HTTP 401") => Err(Failed::Auth(format!("{command}: {said}"))),
-        _ => Err(Failed::Other(format!("{command}: {said}"))),
+    let failure = match out.status.code() {
+        Some(0) => None,
+        Some(4) => return Err(Failed::Auth(format!("{command}: {said}"))),
+        _ if said.contains("HTTP 401") => return Err(Failed::Auth(format!("{command}: {said}"))),
+        Some(1) if !out.stdout.is_empty() => Some(format!("{command}: {said}")),
+        _ => return Err(Failed::Other(format!("{command}: {said}"))),
+    };
+    Ok(Reply {
+        text: String::from_utf8_lossy(&out.stdout).into_owned(),
+        failure,
+    })
+}
+
+impl Reply {
+    fn success(self) -> Result<String, Failed> {
+        match self.failure {
+            Some(why) => Err(Failed::Other(why)),
+            None => Ok(self.text),
+        }
+    }
+
+    fn pull(self) -> Result<Pull, Failed> {
+        let what = "the pull request's read";
+        let PullErrors { errors } = read(&self.text, what).map_err(|e| match &self.failure {
+            Some(why) => Failed::Other(format!("{why}: {e}")),
+            None => e,
+        })?;
+        let data: Data<PullData> = if errors.is_empty() {
+            read(&self.success()?, what)?
+        } else {
+            // An App can read the viewer's update rule even when GitHub refuses
+            // the classic protection rule. Keep the paths even if data is incomplete.
+            let why = self.failure.as_deref().unwrap_or("gh api graphql");
+            let refused = || {
+                let fields = errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e["path"], e["message"]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                unsigned(&format!("{why}: {fields}"))
+            };
+            let path = serde_json::json!([
+                "repository",
+                "pullRequest",
+                "baseRef",
+                "branchProtectionRule"
+            ]);
+            if errors
+                .iter()
+                .any(|e| e["type"] != "FORBIDDEN" || e["path"] != path)
+            {
+                return Err(Failed::Other(refused()));
+            }
+            let data: Data<PullData> =
+                read(&self.text, what).map_err(|e| Failed::Other(format!("{}: {e}", refused())))?;
+            let base = &data.data.repository.pull_request.base_ref;
+            if base.as_ref().is_none_or(|b| b.ref_update_rule.is_none()) {
+                return Err(Failed::Other(refused()));
+            }
+            data
+        };
+        let mut pull = data.data.repository.pull_request;
+        pull.viewer = data.data.viewer.login;
+        Ok(pull)
     }
 }
 
@@ -658,7 +734,7 @@ impl Forge<'_> {
         call(self.dir, class, args)
     }
 
-    fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<String, Failed> {
+    fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<Reply, Failed> {
         let query = format!("query={query}");
         let mut args = vec!["api", "graphql", "-f", &query];
         let vars: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -666,7 +742,7 @@ impl Forge<'_> {
             let typed = var.starts_with("number=");
             args.extend([if typed { "-F" } else { "-f" }, var.as_str()]);
         }
-        self.gh(class, &args)
+        invoke(self.dir, class, &args)
     }
 
     pub(super) fn read_pull(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
@@ -680,11 +756,7 @@ impl Forge<'_> {
         if let Some(cursor) = cursor {
             vars.push(("cursor", cursor));
         }
-        let text = self.graphql(Class::Local, PULL, &vars)?;
-        let data: Data<PullData> = read(&text, "the pull request's read")?;
-        let mut pull = data.data.repository.pull_request;
-        pull.viewer = data.data.viewer.login;
-        Ok(pull)
+        self.graphql(Class::Local, PULL, &vars)?.pull()
     }
 
     /// Keep the latest pull state, but never combine checks from different removals.
@@ -909,11 +981,13 @@ impl Forge<'_> {
 
     /// Enqueues the pull request only while its head is `head`, and returns the entry's id.
     pub fn enqueue(&self, pull: &str, head: &Oid) -> Result<String, Failed> {
-        let text = self.graphql(
-            Class::Network,
-            ENQUEUE,
-            &[("id", pull), ("head", head.as_str())],
-        )?;
+        let text = self
+            .graphql(
+                Class::Network,
+                ENQUEUE,
+                &[("id", pull), ("head", head.as_str())],
+            )?
+            .success()?;
         let data: Data<Enqueued> = read(&text, "the enqueue")?;
         data.data
             .enqueue_pull_request
@@ -926,7 +1000,8 @@ impl Forge<'_> {
 
     /// Takes the pull request out of the queue: the call names the pull request, not an entry.
     pub fn dequeue(&self, pull: &str) -> Result<(), Failed> {
-        self.graphql(Class::Network, DEQUEUE, &[("id", pull)])
+        self.graphql(Class::Network, DEQUEUE, &[("id", pull)])?
+            .success()
             .map(drop)
     }
 }

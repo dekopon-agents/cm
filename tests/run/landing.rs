@@ -380,6 +380,38 @@ fn resend_checks_the_queue_under_the_saved_bug_claim() {
 }
 
 #[test]
+fn an_app_needs_the_update_rule_and_no_other_pull_error() {
+    let mut missing = app_pull(pr(HEAD));
+    missing["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"] = Value::Null;
+    let mut mixed = app_pull(pr(HEAD));
+    mixed["errors"] = json!([mixed["errors"][0], {
+        "type": "FORBIDDEN", "message": "Resource not accessible by integration",
+        "path": ["repository", "pullRequest", "mergeQueueEntry"]
+    }]);
+    let mut incomplete = mixed.clone();
+    incomplete["data"] = Value::Null;
+    let mut other = app_pull(pr(HEAD));
+    other["errors"][0]["type"] = json!("INTERNAL");
+    for (pull, field) in [
+        (missing, "branchProtectionRule"),
+        (mixed, "mergeQueueEntry"),
+        (incomplete, "mergeQueueEntry"),
+        (other, "branchProtectionRule"),
+    ] {
+        let w = world();
+        let (out, _) = Scene::queued().run(&w, CANCEL, &[(READ, vec![partial(pull)])]);
+        let stderr = text(&out).1;
+        assert!(!out.status.success() && stderr.contains(field), "{stderr}");
+        assert!(stderr.contains("branchProtectionRule"), "{stderr}");
+        assert!(
+            stderr.contains("Resource not accessible by integration"),
+            "{stderr}"
+        );
+        assert_eq!(w.log("log"), ["refused", READ]);
+    }
+}
+
+#[test]
 fn merge_on_readback_failed_dequeue_and_uncertain_reads_keep_the_mark() {
     for args in [CANCEL, REPLACE, RESULT] {
         for (calls, reason) in [
