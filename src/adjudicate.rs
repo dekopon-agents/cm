@@ -435,18 +435,37 @@ pub async fn take(
         why: checked.with_provenance(&built.hash)?,
         card: child,
     };
-    let written = send_move(epoch, card, body).await?;
+    let written = send_move(epoch, card, body, None).await?;
     ctx.answer(&written)
 }
 
 /// The loop escalates a stalled yield with a why alone.
-pub(crate) async fn send(epoch: &Id, card: &Id, why: String) -> Result<types::Written, Error> {
-    send_move(epoch, card, types::MoveBody { why, card: None }).await
+pub(crate) async fn send(
+    epoch: &Id,
+    key: &std::path::Path,
+    card: &Id,
+    why: String,
+) -> Result<types::Written, Error> {
+    send_move(epoch, card, types::MoveBody { why, card: None }, Some(key)).await
 }
 
-async fn send_move(epoch: &Id, card: &Id, body: types::MoveBody) -> Result<types::Written, Error> {
+async fn send_move(
+    epoch: &Id,
+    card: &Id,
+    body: types::MoveBody,
+    key: Option<&std::path::Path>,
+) -> Result<types::Written, Error> {
     api::patiently(|| {
-        let client = with(epoch, "adjudicate")?;
+        let client = match key {
+            Some(key) => api::client(Some(&crate::tokens::Token::short(
+                key,
+                epoch,
+                None,
+                "adjudicate",
+                "yield:decide:epoch",
+            )?))?,
+            None => with(epoch, "adjudicate")?,
+        };
         let (epoch, card, body) = (epoch.clone(), card.clone(), body.clone());
         Ok(async move { call!(client, take_move, epoch.as_str(), card.as_str(), &body) })
     })

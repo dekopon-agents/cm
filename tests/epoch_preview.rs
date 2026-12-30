@@ -100,7 +100,7 @@ fn a_preview_sends_the_table_its_files_and_the_card_as_they_are_on_disk() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, "POST");
     assert_eq!(sent[0].path, "/v1/epochs/demo/cards/card-1/preview");
-    let token = fs::read_to_string(scene.dir.path().join("tokens/demo/read.jwt")).unwrap();
+    let token = fs::read_to_string(scene.dir.path().join("tokens/demo/@read.jwt")).unwrap();
     assert!(sent[0].header("authorization") == Some(&format!("Bearer {}", token.trim())));
     let body = sent[0].json();
     assert_eq!(body["lane"], "lane-a");

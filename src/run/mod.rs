@@ -1193,7 +1193,11 @@ async fn claim_ship(
     let trace = telemetry::Claim::new(start);
     let reply = trace
         .scope(api::patiently(|| {
-            let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
+            let (ship, epoch, body) = (
+                with(epoch, crate::tokens::Slot::Lane(SHIP))?,
+                epoch.clone(),
+                body.clone(),
+            );
             Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
         }))
         .await;

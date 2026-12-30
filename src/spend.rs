@@ -244,7 +244,8 @@ pub(crate) async fn record(
     run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
 ) -> Result<Record, Error> {
-    ended(whose, kit, command, run, trace)?.enqueue(None).await
+    let slot = whose.lane.into();
+    ended(whose, kit, command, run, trace)?.enqueue(slot).await
 }
 
 /// The run's line, not yet appended.

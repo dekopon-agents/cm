@@ -2329,7 +2329,7 @@ fn a_runner_release_kept_unsent_is_resent_with_its_token() {
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = up.requests()[0].clone();
     assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/release");
-    let run = std::fs::read_to_string(tokens.join("demo/run.jwt")).unwrap();
+    let run = std::fs::read_to_string(tokens.join("demo/@run.jwt")).unwrap();
     assert_eq!(
         sent.header("authorization"),
         Some(format!("Bearer {}", run.trim()).as_str())

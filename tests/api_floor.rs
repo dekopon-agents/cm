@@ -81,4 +81,9 @@ fn the_floor_is_measured_from_the_newest_release_tag() {
     git(dir, &["tag", "cm-0.9.0", "HEAD~2"]);
     commit(dir, "0.4.0", &document);
     assert_eq!(floor(dir), patch);
+    document["x-cm-grants"]["format"] = json!(2);
+    commit(dir, "0.4.0", &document);
+    let (ok, printed, said) = floor(dir);
+    assert!(ok && said.contains("x-cm-grants.format"), "{said}");
+    assert_eq!(printed, "{\"bump\":\"minor\"}\n");
 }

@@ -230,9 +230,16 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     let seals = requests(&api, "/forecast");
     assert_eq!(seals.len(), 2);
     assert_eq!(seals[0].body, seals[1].body);
-    for seal in &seals {
+    for (i, seal) in seals.iter().enumerate() {
         let claims = adjudicate::claims(seal.header("authorization").unwrap());
-        assert_eq!(claims["scope"], "run");
+        assert_eq!(
+            claims["scopes"],
+            if i == 0 {
+                json!(["forecast:seal:epoch"])
+            } else {
+                crate::common::scopes("run")
+            }
+        );
     }
     assert_eq!(
         seals[0].json(),
@@ -246,7 +253,7 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     assert_eq!(runs[0].body, runs[1].body);
     for run in runs {
         let claims = adjudicate::claims(run.header("authorization").unwrap());
-        assert_eq!(claims["scope"], "work");
+        assert_eq!(claims["scopes"], json!(["run:record:lane"]));
         assert_eq!(claims["lane"], "preceptor");
         assert!(run.json()["record"].is_null());
         assert_eq!(run.json()["card"], "z");

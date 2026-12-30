@@ -680,13 +680,26 @@ fi"#;
 
 #[test]
 fn a_client_the_live_api_refuses_is_taken_once_the_api_moves() {
+    after_move(false)
+}
+
+#[test]
+fn refresh_waits_for_the_matching_grant_format_even_with_identical_responses() {
+    after_move(true)
+}
+
+fn after_move(format_only: bool) {
     let brew = Brew::new();
     brew.release(NEW, "");
     // The deployed API leaves out a property this cm requires.
     let mut deployed: Value = serde_json::from_str(DOCUMENT).unwrap();
-    let view = &mut deployed["components"]["schemas"]["StateView_ClaimView"];
-    view["properties"].as_object_mut().unwrap().remove("launch");
-    view["required"] = json!(["kind", "generation", "cut"]);
+    if format_only {
+        deployed["x-cm-grants"]["format"] = json!(2);
+    } else {
+        let view = &mut deployed["components"]["schemas"]["StateView_ClaimView"];
+        view["properties"].as_object_mut().unwrap().remove("launch");
+        view["required"] = json!(["kind", "generation", "cut"]);
+    }
     let moved = brew.rig.path("home/api-moved");
     let (stand_in, flag) = (brew.api(&[]), moved.clone());
     let api = StandIn::start(move |req, _| match req.path.as_str() {
@@ -706,7 +719,11 @@ fn a_client_the_live_api_refuses_is_taken_once_the_api_moves() {
         &[
             "keeping cm 0.30.0",
             "cm 0.31.0 is not fit to run",
-            "StateView_ClaimView: this cm requires `launch`",
+            if format_only {
+                "x-cm-grants.format"
+            } else {
+                "StateView_ClaimView: this cm requires `launch`"
+            },
         ],
     );
     assert_eq!(count(&log, "keeping cm 0.30.0"), 1, "{log}");

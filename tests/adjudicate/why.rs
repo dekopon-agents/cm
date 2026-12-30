@@ -95,7 +95,7 @@ fn explain_with(
             if req.path == "/health" {
                 assert!(req.header("authorization").is_none());
             } else {
-                assert_eq!(bearer(req)["scope"], "read");
+                assert_eq!(bearer(req)["scopes"], crate::common::scopes("read"));
             }
             assert!(seen.insert(req.path.clone()), "repeated {}", req.path);
         }

@@ -4224,7 +4224,7 @@ fn one_failing_duty_does_not_stop_the_others() {
     let mut api = dead_lane();
     api.demand = json!({"lanes": [lane("build", &["c1"], Some(1), 0, 3)]});
     let (standin, _) = serve(api, &w.path("tokens"));
-    std::fs::remove_file(w.path("tokens/demo/read.jwt")).unwrap();
+    std::fs::remove_file(w.path("tokens/demo/@read.jwt")).unwrap();
     let out = run(&w, &standin.url, &[]);
     let (stdout, err) = text(&out);
     assert!(!out.status.success());
@@ -4486,11 +4486,19 @@ fn a_read_token_renewed_between_two_card_reads_is_the_one_sent() {
     ];
     api.events = vec![claim(1, OLD + 60, "l1", "a"), claim(2, OLD + 60, "l2", "b")];
     let (standin, state) = serve(api, &w.path("tokens"));
-    let file = w.path("tokens/demo/read.jwt");
+    let file = w.path("tokens/demo/@read.jwt");
     let old = std::fs::read_to_string(&file).unwrap();
     let key = w.path("tokens/signing.pem");
     let args = [
-        "--epoch", "demo", "token", "mint", "--scope", "read", "--for", "2h", "--key",
+        "--epoch",
+        "demo",
+        "token",
+        "mint",
+        "--template",
+        "reader",
+        "--for",
+        "2h",
+        "--key",
     ];
     let out = cm(
         "http://127.0.0.1:1",

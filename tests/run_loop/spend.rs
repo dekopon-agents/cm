@@ -1028,12 +1028,15 @@ fn a_captured_run_is_left_by_the_loop_and_cm_spend_and_sent_once_by_push() {
         assert_eq!(report["sources"], json!({"api":0,"outbox":1}), "{why}");
         assert!(posts(&api).is_empty(), "{why}");
     };
-    fs::remove_file(rig.path("tokens/demo/admin.jwt")).ok();
+    fs::remove_file(rig.path("tokens/demo/@admin.jwt")).ok();
     sends_nothing("with no admin token");
     let out = (rig.cmd(&api).args(["spend", "push", "--json"]).output()).unwrap();
     let (said, why) = text(&out);
     assert_eq!(said, "{\"stored\":0,\"unsent\":1}\n");
-    assert!(why.contains("--scope admin"), "{why}");
+    assert!(
+        why.contains("--template run:record:all --slot admin"),
+        "{why}"
+    );
     assert!(posts(&api).is_empty());
     token(&rig.path("tokens"), "demo", "admin", None);
     sends_nothing("with an admin token");
@@ -1042,7 +1045,7 @@ fn a_captured_run_is_left_by_the_loop_and_cm_spend_and_sent_once_by_push() {
     assert_eq!(push(), json!({"stored":0,"unsent":0}));
     let sent = posts(&api);
     assert_eq!(sent.len(), 1);
-    let admin = fs::read_to_string(rig.path("tokens/demo/admin.jwt")).unwrap();
+    let admin = fs::read_to_string(rig.path("tokens/demo/@admin.jwt")).unwrap();
     assert_eq!(
         sent[0].header("authorization").unwrap(),
         format!("Bearer {}", admin.trim())

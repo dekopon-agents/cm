@@ -56,6 +56,14 @@ impl Pass<'_> {
         let prefix = format!("store/factory/cards/{epoch}/");
         let paths = git::files(root, &tip, &prefix)?;
         let taken = taken(events);
+        let questions = if taken.is_empty() || paths.is_empty() {
+            BTreeSet::new()
+        } else {
+            // Even a name that raced us last pass needs its create event checked.
+            git::naming(root, &tip, "owner-question", Some(&prefix))?
+                .into_iter()
+                .collect()
+        };
         let scan = Scan {
             run: &run,
             read,
@@ -77,13 +85,26 @@ impl Pass<'_> {
             let Some(name) = file.strip_suffix(".md") else {
                 continue;
             };
-            if taken.contains(&name.to_ascii_lowercase()) {
+            let registered = taken.contains(&name.to_ascii_lowercase());
+            if registered && !questions.contains(&path) {
                 continue;
             }
             if self.halted().await {
                 return Ok(());
             }
-            match scan.candidate(name, &path) {
+            let candidate = scan.candidate(name, &path).and_then(|candidate| {
+                if registered {
+                    if let Some(card) = candidate
+                        && let Some(hash) = card.question
+                    {
+                        line::confirm(scan.events, &card.id, &hash)?;
+                    }
+                    Ok(None)
+                } else {
+                    Ok(candidate)
+                }
+            });
+            match candidate {
                 Ok(Some(card)) => batch.push(card),
                 Ok(None) => {}
                 Err(why) => files.push(types::UnregisteredFile {
@@ -152,6 +173,7 @@ struct Candidate {
     lane: String,
     follows: Option<Id>,
     after: Vec<String>,
+    question: Option<String>,
 }
 
 /// Visit dependencies and predecessors first, even when the whole chain landed
@@ -215,15 +237,22 @@ impl Scan<'_> {
         }
         Ok(Some(Candidate {
             id: card,
-            lane: lane.into(),
+            lane: lane.to_string(),
             follows: header.follows,
             after,
+            question: (crate::id::same(lane.as_str(), crate::lanes::DISPUTES)
+                && header
+                    .classes
+                    .iter()
+                    .any(|c| crate::id::same(c, "owner-question")))
+            .then_some(body.hash),
         }))
     }
 
     async fn register(&self, card: &Candidate) -> Result<(), Error> {
         if let Some(follows) = &card.follows {
             line::check_registration(
+                self.run,
                 &self.read,
                 self.epoch,
                 follows,
@@ -232,6 +261,9 @@ impl Scan<'_> {
                 self.events,
             )
             .await?;
+        }
+        if let Some(hash) = &card.question {
+            return line::register_question(self.run, &self.read, self.epoch, &card.id, hash).await;
         }
         let body = types::RegisterCard {
             lane: card.lane.clone(),

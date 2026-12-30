@@ -32,6 +32,82 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
+    pub fn claims(&self) -> serde_json::Value {
+        use base64::Engine;
+        let part = self
+            .header("authorization")
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .split('.')
+            .nth(1)
+            .unwrap();
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Check successful signed calls against the same permissions as the service.
+    fn check_grant(&self) {
+        let path = self.path.split('?').next().unwrap();
+        if !path.starts_with("/v1/")
+            || !self
+                .header("authorization")
+                .is_some_and(|s| s.starts_with("Bearer ") && s.contains('.'))
+        {
+            return;
+        }
+        let route = format!("{} {path}", self.method);
+        let grants = grants();
+        let Some((_, rule)) =
+            grants["operations"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(pattern, _)| {
+                    let mut actual = route.split('/');
+                    pattern.split('/').all(|segment| {
+                        actual
+                            .next()
+                            .is_some_and(|part| segment == part || segment.starts_with('{'))
+                    }) && actual.next().is_none()
+                })
+        else {
+            return;
+        };
+        let claims = self.claims();
+        let list = claims["scopes"].as_array().unwrap();
+        assert!(
+            rule["any_of"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|scope| list.contains(scope)),
+            "{route} with {claims}"
+        );
+        assert!(claims.get("scope").is_none());
+        assert!(!claims["sub"].as_str().unwrap().is_empty());
+        if let Some(epoch) = claims["epoch"].as_str()
+            && let Some(path) = path.strip_prefix("/v1/epochs/")
+        {
+            assert!(
+                epoch.eq_ignore_ascii_case(path.split('/').next().unwrap()),
+                "{route} with {claims}"
+            );
+        }
+        if let Some((_, tail)) = path.split_once("/lanes/") {
+            if let Some(lane) = claims["lane"].as_str() {
+                assert!(
+                    lane.eq_ignore_ascii_case(tail.split('/').next().unwrap()),
+                    "{route} with {claims}"
+                );
+            } else if path.ends_with("/starts") {
+                assert_eq!(claims["sub"], "run");
+            }
+        }
+    }
+
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap()
     }
@@ -158,6 +234,9 @@ impl StandIn {
                     Reply::Disconnect => continue,
                     Reply::Stop => return,
                 };
+                if (200..300).contains(&status) {
+                    request.check_grant();
+                }
                 let head = format!(
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -637,6 +716,46 @@ pub fn commit(work: &Path, files: &[(&str, &str)], message: &str) -> String {
     sh(work, &["rev-parse", "HEAD"])
 }
 
+pub fn template(slot: &str) -> &str {
+    match slot {
+        "read" => "reader",
+        "work" => "builder",
+        "run" => "loop",
+        "admin" => "owner",
+        "plan" => "editor",
+        "label" => "judge",
+        "operate" => "operator",
+        "adjudicate" => "adjudicator",
+        "admit" => "quota:admit:epoch",
+        name => name,
+    }
+}
+
+pub fn grants() -> &'static serde_json::Value {
+    static DATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    let data = DATA
+        .get_or_init(|| serde_json::from_str(include_str!("../../openapi/cm-api.json")).unwrap());
+    &data["x-cm-grants"]
+}
+
+pub fn scopes(slot: &str) -> serde_json::Value {
+    let name = template(slot);
+    if name.contains(':') {
+        serde_json::json!([name])
+    } else {
+        grants()["templates"][name].clone()
+    }
+}
+
+pub fn filename(name: &str) -> String {
+    let prefix = if template(name) != name || name == "supervisor" {
+        "@"
+    } else {
+        ""
+    };
+    format!("demo/{prefix}{name}.jwt")
+}
+
 /// Mints a token with a fresh key into `tokens`.
 pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
     token_for(tokens, epoch, scope, lane, "1h");
@@ -660,8 +779,8 @@ pub fn token_for(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>, ti
         "mint",
         "--key",
         key.to_str().unwrap(),
-        "--scope",
-        scope,
+        "--template",
+        template(scope),
         "--for",
         time,
     ];

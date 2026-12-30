@@ -15,7 +15,9 @@ pub(super) fn said(api: &StandIn) -> Vec<Value> {
         use base64::Engine as _;
         let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body);
         let claims: Value = serde_json::from_slice(&body.unwrap()).unwrap();
-        req.method == "PUT" && claims["scope"].to_string().contains("run")
+        req.method == "PUT"
+            && claims["scopes"] == crate::common::scopes("run")
+            && claims["sub"] == "run"
     }));
     sent.iter().map(Request::json).collect()
 }

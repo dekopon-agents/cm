@@ -159,7 +159,7 @@ impl Held {
 
     fn client(&self, signer: Signer) -> Result<Client, Error> {
         match signer {
-            Signer::Lane => with(self.epoch(), self.lane().as_str()),
+            Signer::Lane => with(self.epoch(), self.lane()),
             Signer::Run => with(self.epoch(), "run"),
         }
     }
@@ -889,7 +889,7 @@ impl Launch {
         };
         let mut first = true;
         let started = api::patiently(|| {
-            let work = with(epoch, lane.as_str())?;
+            let work = with(epoch, lane)?;
             let body = &body;
             let first = std::mem::replace(&mut first, false);
             let gate = gate.take();
@@ -1088,7 +1088,7 @@ impl ClaimRequest<'_> {
         let reply = self
             .trace
             .scope(api::patiently(|| {
-                let work = with(epoch, lane.as_str())?;
+                let work = with(epoch, lane)?;
                 let body = &body;
                 let gate = gate.take();
                 Ok(async move {
@@ -2689,7 +2689,13 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     };
     let follows = args.said.child(&args.on, source.content().1)?;
     if let Some(follows) = &follows {
-        crate::line::check(held.epoch(), follows, &args.file).await?;
+        crate::line::check(
+            held.epoch(),
+            follows,
+            &args.file,
+            crate::line::Source::Child,
+        )
+        .await?;
     }
     // The client next: without the lane's token, nothing is pushed.
     let client = held.client(Signer::Lane)?;
@@ -2793,7 +2799,7 @@ pub struct Worker {
     #[arg(long)]
     lanes: Option<PathBuf>,
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
-    /// Model starts need read for API admission in provider-wide order, plus the lane's work token.
+    /// Model starts list accounts with read and ask for admission with the lane token.
     /// A supplied Claude command keeps the login named by CLAUDE_CONFIG_DIR.
     #[arg(long)]
     settings: Option<PathBuf>,

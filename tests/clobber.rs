@@ -289,7 +289,7 @@ fn packet_traces_only_rewritten_hunks_and_pinned_cards() {
     assert!(
         api.requests()
             .iter()
-            .all(|r| r.method == "GET" && claims(r)["scope"] == "read")
+            .all(|r| r.method == "GET" && claims(r)["scopes"] == crate::common::scopes("read"))
     );
 }
 
@@ -421,7 +421,7 @@ fn judge_sends_one_unchanged_why_with_an_epoch_label() {
     let req = &writes[0];
     assert_eq!((&*req.method, &*req.path), ("POST", WRITE));
     let grant = claims(req);
-    assert_eq!(grant["scope"], "label");
+    assert_eq!(grant["scopes"], crate::common::scopes("label"));
     assert_eq!(grant["epoch"], "demo");
     assert!(grant.get("lane").is_none());
     assert_eq!(
@@ -476,7 +476,7 @@ fn correction_keeps_the_admin_reason_word_for_word() {
         let requests = api.requests();
         let req = requests.last().unwrap();
         assert_eq!((&*req.method, &*req.path), ("POST", CORRECT));
-        assert_eq!(claims(req)["scope"], "admin");
+        assert_eq!(claims(req)["scopes"], crate::common::scopes("admin"));
         assert_eq!(
             req.json(),
             json!({"verdict":verdict, (flag.trim_start_matches('-')):detail, "reason":reason})
@@ -542,7 +542,11 @@ fn list_requests_the_unjudged_filter_only_when_asked() {
     );
     let requests = api.requests();
     assert_eq!(requests[1].path, format!("{LIST}?state=unjudged"));
-    assert!(requests.iter().all(|r| claims(r)["scope"] == "read"));
+    assert!(
+        requests
+            .iter()
+            .all(|r| claims(r)["scopes"] == crate::common::scopes("read"))
+    );
 }
 
 #[test]

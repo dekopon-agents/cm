@@ -8,7 +8,7 @@ give is an error naming it. `cm --help` lists the commands. The API's address is
 to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`, and such an
 address is never reached through a proxy, whatever `HTTP_PROXY` or `ALL_PROXY` says. Tokens are
 minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
-on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`.
+on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/`.
 On every API call, cm checks `CLAUDE_CODE_SESSION_ID` and then `CODEX_THREAD_ID` and sends the
 first value with 1 to 128 visible ASCII characters as `cm-session`, if it finds one.
 The caller supplies the session ID shown by `cm events` and `cm card show`, so it proves nothing
@@ -18,12 +18,91 @@ about who made the call.
 file. It reads only `min_client` from `/health`, so an API whose answer this binary cannot otherwise
 read still names the release that can.
 
-A connector is one read-only secret for a hosted client, each revocable on its own. With the admin
+## Choosing API permissions
+
+`cm token templates` lists the API's defaults, every single permission and the bindings
+each requires. It runs offline without a key. On the machine with the authorized key,
+mint a reader. Give its holder just `demo/@read.jwt` under their token folder.
+The last command takes one API read and needs no key.
+
+```sh
+cm token templates
+cm --epoch demo token mint --key signing.pem --template reader --for 1h
+cm --epoch demo board
+```
+
+A slot selects a file. The API checks the signed permissions on each request. A service
+slot uses `@<slot>.jwt`. A lane uses `<lane>.jwt`, even on a lane called `run`.
+
+| Slot | Default template or single permission | Uses |
+| --- | --- | --- |
+| read | reader | Board, history, account lists and other reads |
+| run | loop | Demand, starts, registration from main, daily archive, loop reports and admission |
+| supervisor | supervisor | Operator service reports and admission |
+| plan | editor | Hand creation, changes, landing clears and checks |
+| admin | owner | Force, administration, connectors and capture |
+| label | judge | Clobber judgments |
+| operate | operator | Operator controls |
+| adjudicate | adjudicator | Yield decisions |
+| admit | quota:admit:epoch | Hand usage and draft check admission |
+| `--lane NAME` | builder | Claims, worker starts, admission, reports, ship and gate work |
+
+Use `--template` once per list or single action. The union is sorted and duplicates
+across choices collapse. The first choice selects its default service slot unless you
+give `--slot`. Use `--lane` instead for a lane-bound list. The actor defaults to the
+slot or lane name. Keep `run` for runner starts. Use `--sub` to name another actor.
+The epoch selects the folder even for unbound reads. Only required bindings are signed.
+
+For a board-only reader, save this as `local.toml`. Every definition is checked at once.
+Use distinct names and nonempty arrays of unique known scopes. Defaults cannot be replaced.
+
+```toml
+[templates]
+desk = ["board:read:all"]
+```
+
+Mint into the holder's own folder. Each mint atomically replaces that slot, mode 0600,
+and prints the path. The second example lets a person inspect demand for one epoch.
+
+```sh
+cm --epoch demo token mint --key signing.pem --templates local.toml --template desk --slot read --for 1h
+cm --epoch demo token mint --key signing.pem --template demand:read:epoch --slot run --sub sky --for 10m
+cm --epoch demo demand
+cm --epoch demo token mint --key signing.pem --template quota:admit:epoch --for 1h
+cm --epoch demo token mint --key signing.pem --template builder --lane test --for 24h
+```
+
+Only `read`, `run`, `supervisor` and eligible lane files renew. Renewal verifies
+the signature, bindings and exact current default list for the slot. Within six hours
+of expiry, including expired files, it keeps the actor and permissions for another
+24 hours. Use `cm --epoch demo token renew --key signing.pem --lanes lanes.toml` to
+include eligible lanes. Omit the table for services only. A changed list stays as
+issued. Check the missing and extra permissions in the warning, then remint before
+expiry. Remint custom lists and human grants by hand. Keep signing keys with the issuer
+and the loop. Agents reread their files as they work.
+
+### Pairing releases
+
+Stage the client first for paired testing. Hold automatic adoption until the matching
+API is live and `cm api check` passes. It requires the same numeric `x-cm-grants.format`
+as the vendored document, also checked on refresh and deployment. Replace earlier grants
+and reissue connectors at cutover. The old `scope` claim is refused. For format 1,
+a demand claim body looks like
+`{"sub":"sky","exp":2000000000,"scopes":["demand:read:epoch"],"epoch":"demo"}`.
+Template names exist only at mint time.
+
+### Connectors
+
+A connector is one revocable secret for a hosted client. With the admin
 token, `cm connector add <name> --for 365d` makes one and writes the secret the API hands back
 once to `<token folder>/connectors/<name>.secret`, mode 0600 in a folder it sets to 0700. It never
 prints the secret and never writes over a file already there. `cm connector revoke <name> --reason
 <text>` revokes it and, once the API confirms the revocation, deletes that file; `cm connector
-list` shows each connector's lifetime and revocation.
+list` shows each connector's permissions, lifetime and revocation.
+The default list is `chat`. For board access alone add `--template mcp:use --template board:read:all`.
+For control choose `--template chat_control` explicitly. The API checks delegation.
+For example, `PUT /v1/connectors/desk` can carry
+`{"ends":2000000000,"scopes":["board:read:all","mcp:use"]}`.
 `cm token renew` leaves `connectors/` alone.
 
 The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
@@ -294,8 +373,7 @@ Use `lane = "rules"` for instruction changes or `lane = "mac"` for a person to t
 
 For another try at earlier work, add
 `follows = "previous"` with the earlier card's local id. The loop reports a line
-refused twice on the board. A planner can run `cm card create` with that predecessor
-to file the question for the owner if none is waiting.
+refused twice on the board and files a question for the owner if none is waiting.
 
 The loop checks the epoch's history with read access and sends only the card id and lane
 with run access. The API reads main and the file itself, two GitHub reads per registration
@@ -549,8 +627,8 @@ recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
 the command, including on `--launch <id>` without a command, it resolves the harness
-from the current files. Just before the first start or claim request, cm uses the epoch's
-read token to ask the API for a login in [provider-wide order](#runner). Retries of that
+from the current files. Just before the first start or claim request, cm lists accounts
+with read and uses the lane token to ask the API for a login in [provider-wide order](#runner). Retries of that
 request keep the launch and its authorization. A new job on another login starts from scratch.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
@@ -624,8 +702,7 @@ verdict, a bug card's result or an ask in between starts that count again. What 
 `cm work` before its claim, such as an account at its reserve, ends the run with the same error,
 and so does a report kept unsent.
 
-Model admission needs the epoch's `read` token before the first claim. The API refuses a claim
-on a paused lane as it does on an empty one. cm uses the same token to check the board. If that
+The API refuses a claim on a paused lane as it does on an empty one. cm uses `read` to check the board. If that
 read fails, cm says the lane may be empty, waiting or paused and exits 0.
 
 A start that finds nothing never pauses the lane: [the runner](#runner) counts only its own.
@@ -645,7 +722,7 @@ cm review --repo owner/project --pull 42 --brief brief.md --out second \
 The command reads the same epoch, lane table and runner settings as manual work.
 Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
 `--settings` to select the files. After cloning, just before running the reader, cm
-uses the epoch's read token to ask the API which local login may start.
+lists accounts with read and asks for admission with the selected lane's token.
 cm clones the repository from the same address the runner uses. Pull requests need
 `gh` to read the base and head commits.
 
@@ -736,8 +813,8 @@ after a minute or at their reset, whichever comes first.
 cm operator run --settings settings.toml
 ```
 
-The service uses a run token. From another shell, use a read token for list and log, and
-an operate token for changes (`cm token mint --key signing.pem --scope operate --for 1h`).
+The service uses the supervisor token for reports and admission. From another shell, use a read token for list and log, and
+an operate token for changes (`cm token mint --key signing.pem --template operator --for 1h`).
 Start also uses read to check for a link.
 
 ```sh
@@ -866,7 +943,7 @@ While the standing loop waits it makes no passes, and its status file says each 
 `waiting_at`, that it waits. SIGTERM ends it at once if nothing it started is running, and
 otherwise once that work has ended, whether or not the named run has. The named run goes on.
 
-Each pass rereads both configuration files and renews tokens due within six hours. Before
+Each pass rereads both configuration files and renews matching managed tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
 script in the table. New and renewed tokens last 24 hours. The loop skips `disputes`, `mac`,
 `admin` and any ID listed as a person, even if another row uses that ID for a model or
@@ -1166,8 +1243,8 @@ Login order is provider-wide. A change to order, reserves or permission to spend
 the next start, including another start in the same pass. Agents already running keep their
 login through later passes and upgrades of the loop.
 
-For each agent, including readers for adjudication, cm uses the read token to list the accounts
-and ask the API for admission. It can reuse the list for one pass. For the provider with work,
+For each agent, including readers for adjudication, the loop uses read to list the accounts
+and run to ask the API for admission. It can reuse the list for one pass. For the provider with work,
 cm reads the local logins in parallel with `codexbar`. It sends the host name, login status and
 available windows (5-hour `usage.primary` with `windowMinutes = 300`, weekly `usage.secondary`).
 It can reuse a reading for five minutes with its original host and time. Every distinct start
@@ -1211,11 +1288,12 @@ and backup profiles, including those for adjudication. It rechecks a known end w
 the warning is due and tries again daily if the end is unknown.
 
 Use `cm usage codex` or `cm usage claude:example` to ask whether that account can
-start one more job. The command needs an epoch and its read token. It prints the API's
+start one more job. The command needs an epoch, read and admit. It prints the API's
 reason and exits non-zero if held. The answer reserves nothing. `--settings` checks the
 file for obsolete settings and selects the loop whose local refusals to include. By default
 cm looks for refusals for the configured settings path. `cm work`, `cm review` and
-`cm card check` use the same admission route with read and check again for new refusals
+`cm card check` use the same admission route with the lane grant for work and review,
+or admit for a check. They check again for new refusals
 and sign-outs just before dispatch. A confirmed sign-in clears older sign-outs for these
 commands even before the next loop pass. Draft checks still use plan for planning and delivery.
 
@@ -1700,11 +1778,10 @@ Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
 still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
-checkout of the card files' repository on its `main`, pushes it and creates it on the `disputes`
-lane with the plan token, then cuts no release, and adopts no preview, until a newer core tag
-appears. Filing needs both `owner_cards` and the plan token. Without either, the release holds
-all the same, nothing is written, and each pass logs why the card was not filed. A file already
-at the card's path is used only when it holds the same text, and otherwise left as it is. A
+checkout of the card files' repository on its `main`. It pushes the file with an explicit
+`disputes` destination and registers it from main with the loop grant. The release holds
+until a newer core tag appears, including when `owner_cards` is missing or filing fails.
+A file already at the card's path is used only when it holds the same text. A
 floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
 log line and `release.json` say where the version came from: the floor and its run, the
 fallback and why, or the settings' `bump`.
@@ -1894,7 +1971,7 @@ live, the row waits for its next release.
 With a `client` table, a deploy opens nothing until a released client can read what it would serve.
 Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
 at the tag it would deploy, and compares them as `cm api check` does: every route the client calls
-is served, and it can read every answer. Until then it logs why and looks again next pass, and a
+is served, it can read every answer and the grant formats match. Until then it logs why and looks again next pass, and a
 newer release of either row is judged in its turn. While there is no such release, or a document
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
 rollback waits for no client. With `line` too, the loop also
@@ -2157,9 +2234,10 @@ keeps acknowledgements. A failed send leaves the run for the next loop pass or
 whose epoch has no token folder here stays unsent, and only its count says so.
 For a card or standalone review, cm sends with the lane's work token. For adjudication,
 it uses the session token. A captured run goes with an admin token ([below](#runs-cm-does-not-start)).
-For retries cm looks for the same grant and falls back to the run token.
-A loop configured to adjudicate can sign a short-lived retry for its own epoch
-after session cleanup, without keeping another token file.
+On retry a missing lane file leaves the run slot to send usage for starts it recorded.
+After session cleanup a configured loop signs a five-minute grant just for delivery
+in its epoch, `run:record-decision:epoch` for decisions or `run:record:lane` for forecasts.
+A forecast session has separate recording and sealing grants.
 
 After upgrading, run `cm spend push` once to import older lines. Compare the
 stored and unsent counts with the old line count. Old lines have no harness JSON.
@@ -2167,7 +2245,7 @@ If an old cost is unknown and the model now has a price, cm uses it at import.
 Use `cm spend push --settings <file>` to select the runner settings explicitly.
 The first import fixes that price and version for retries. A second push skips
 acknowledged lines. Each line goes with its own epoch's token, so renew a finished
-epoch's tokens first with `cm --epoch <epoch> token renew --key <file> --within 24h`.
+epoch's tokens first with `cm --epoch <epoch> token renew --key <file> --lanes lanes.toml`.
 Keep the file in order because the ID of an old run includes
 its byte position.
 
@@ -2236,7 +2314,7 @@ it waits in the outbox and cm says so. The loop and `cm spend` leave it there. T
 or `cm spend push` with the token sends it:
 
 ```sh
-cm token mint --key <file> --scope admin --for 10m
+cm token mint --key <file> --template run:record:all --slot admin --for 10m
 ```
 
 A captured run counts in `cm spend` and, with its cost, toward `spend_limit_usd`, which one long
@@ -2428,11 +2506,14 @@ unavailable.
 Before `cm card create` or `cm child` registers a card that follows another, it counts the
 line's refusals since the newest of three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
 the owner has since answered. Below two it goes on, and prints the owner's answer if the count
-restarts from one. At two it registers and pushes nothing. It prints the line and files a stop
-card, `<line>-stopped`, on `disputes`, its file beside the newest version's, alone on origin's main
-without moving the checkout. If one filed since the restart is waiting, cm names it and files
-nothing; if it can't file one, it prints the card's text and why. A line that can't be read
-registers nothing.
+restarts from one. At two it refuses the new version and prints the line. Unless a stop
+card is already waiting, cm publishes `<line>-stopped` beside the newest version on main
+with `lane = "disputes"`. A child queues it for the loop. A planner with run access can
+register it immediately. Like a release question it stays visible to the scan, without
+the explicit filing trailer. The runner sends `{"lane":"disputes"}` to the card's
+`/register` operation. It reports the question filed only when the create event matches
+the destination and file hash, even if another runner took the name. A failure leaves
+the refusal in place and says what went wrong.
 
 A card on `disputes` named `<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question`
 is the line's stop card whatever its title, so one filed by hand counts. cm reads the class from
@@ -2465,8 +2546,8 @@ A cancel (including each card under `--dependents cancel`) or a bug's `replace` 
 submitted pull request with `gh`. If the API refuses because of the mark, cm checks ship's
 notes and the forge, removes only ship's own queue entry and reads the pull request again.
 It leaves the pull request open. Once it can confirm the change is off the queue and main,
-or reverted on main, cm clears the mark and retries. The clear uses the plan token, or the
-bug claim for a submitted result. On unmarked work, cm checks each distinct submitted pull
+or reverted on main, cm clears the mark and retries. Force uses `card:force:all` in admin. A mark also needs
+`landing:clear:all` in plan, or the bug claim for a submitted result. On unmarked work, cm checks each distinct submitted pull
 request once. A failed read prints a warning and the command proceeds.
 
 A busy ship gate or an inconclusive read leaves the mark in place. To stop a live shipment,
@@ -2671,7 +2752,7 @@ adds `move` when the why has none, and appends a `[provenance]` table, which the
 have: cm's version, `model` and `effort` from `CM_MODEL` and `CM_EFFORT`, `session` from
 `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, `packet_sha256`, and under `resolved` the full
 commit each citation resolved to. A move is sent with the `adjudicate` token, minted with `cm
---epoch <epoch> token mint --scope adjudicate` and bound to that epoch.
+--epoch demo token mint --key signing.pem --template adjudicator --for 1h` and bound to that epoch.
 
 The loop starts readers for adjudication in each configured epoch:
 
@@ -2706,7 +2787,7 @@ sharing the folder take turns. A session that ends
 with its yield still listed has stalled unless the vendor refused it before any token use.
 The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
-sent with an `adjudicate` token it mints in its own token folder. Starts count against
+sent with a five-minute in-memory grant for `yield:decide:epoch` alone. Starts count against
 `[run] ceiling` per hour, counting every start recorded there, and a session's account is held
 by both usage windows and the spend limit like a lane's.
 
@@ -2843,7 +2924,7 @@ why_not = "The new parser rejects the old format."
 
 Use `alternatives = []` before the first table if there were none. Set `CM_MODEL`
 and `CM_SKILL_REVISION` or supply `--model` and `--skill-revision`. Mint the epoch's
-label token with `cm token mint` using `--scope label`. Judge also needs the read
+label token with `cm token mint` using `--template judge`. Judge also needs the read
 token to rebuild the packet. Give the same checkout options as for packet, plus
 any other checkouts cited in the why.
 

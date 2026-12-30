@@ -89,7 +89,7 @@ fn failures_explain_why_without_printing_a_prompt() {
         }
     };
     let api = StandIn::start(|_, _| (409, problem("unaccepted", "No accepted worker rule.")));
-    check(&api.url, "demo/read.jwt");
+    check(&api.url, "demo/@read.jwt");
     assert!(api.requests().is_empty());
     token(tokens.path(), "demo", "read", None);
     check(&api.url, "refused unaccepted: No accepted worker rule.");

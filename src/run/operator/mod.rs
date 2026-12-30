@@ -21,7 +21,7 @@ use crate::{Ctx, Error, Id};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Supervise each configured chat until interrupted (run token).
+    /// Supervise each configured chat until interrupted (supervisor token).
     #[command(after_help = "Example: cm operator run --settings settings.toml")]
     Run {
         /// The loop's local settings file, including [operator.<name>].

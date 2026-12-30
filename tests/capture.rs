@@ -728,7 +728,13 @@ fn a_session_imported_twice_without_a_token_waits_once() {
         let out = rig.import(&file);
         assert!(out.status.success());
         assert_eq!(outcomes(&out), ["waits_for_admin", "waits_for_admin"]);
-        assert!(text(&out).1.contains("--scope admin"), "{:?}", text(&out));
+        assert!(
+            text(&out)
+                .1
+                .contains("--template run:record:all --slot admin"),
+            "{:?}",
+            text(&out)
+        );
     }
     assert_eq!(rig.lines().len(), 2);
     token(&rig.path("tokens"), "demo", "admin", None);

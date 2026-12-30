@@ -69,6 +69,7 @@ done
 fn setup() -> (Rig, StandIn) {
     let rig = Rig::new();
     token(&rig.path("tokens"), "demo", "operate", None);
+    token(&rig.path("tokens"), "demo", "supervisor", None);
     let path = rig.dir.path().display();
     for dir in ["blue", "gold"] {
         fs::create_dir(rig.path(dir)).unwrap();
@@ -493,26 +494,18 @@ fn controls_resume_fresh_switch_and_keep_the_loop_separate() {
     }
     for req in api.requests() {
         let scope = match req.method.as_str() {
-            "POST" if req.quota_read() => "run",
+            "POST" if req.quota_read() => "supervisor",
             "POST" => "operate",
-            "PUT" => "run",
+            "PUT" => "supervisor",
             "GET" => "read",
             _ => panic!(),
         };
-        use base64::Engine;
-        let token = req
-            .header("authorization")
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap();
-        let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(token.split('.').nth(1).unwrap())
-            .unwrap();
-        let claims: Value = serde_json::from_slice(&data).unwrap();
-        assert_eq!(claims["scope"], scope);
+        let claims = req.claims();
+        assert_eq!(claims["sub"], scope);
+        assert_eq!(claims["scopes"], crate::common::scopes(scope));
         assert_eq!(
             claims.get("epoch"),
-            (scope == "run").then_some(&json!("demo"))
+            (scope == "supervisor").then_some(&json!("demo"))
         );
         let admission = req.quota_read();
         let body = String::from_utf8(req.body).unwrap();

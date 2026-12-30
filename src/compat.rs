@@ -3,6 +3,7 @@
 //!
 //! A client learns a field before the API sends it, so the rule is one-sided (ruling 144),
 //! on every route this cm's document has; `info` is never read:
+//! - both documents name the same numeric grant format;
 //! - every path and method this cm has, the API has, with an answer;
 //! - each answer the API gives on those routes, this cm has (by status, else `default`), and
 //!   the two schemas are compared where they are used, each `$ref` resolved in its own
@@ -63,6 +64,13 @@ pub fn refusals(ours: &Value, live: &Value) -> Vec<String> {
         seen: HashSet::new(),
         found: BTreeSet::new(),
     };
+    let format = |doc: &Value| doc["x-cm-grants"]["format"].as_u64();
+    if format(ours) != format(live) || format(ours).is_none() {
+        judge.refuse(
+            "x-cm-grants.format",
+            "grant format absent or different. Pair cm with a matching API",
+        );
+    }
     let mut answers = Vec::new();
     for (path, method) in routes(ours) {
         let route = format!("{} {path}", method.to_uppercase());

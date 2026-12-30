@@ -18,10 +18,10 @@ if [[ ! $reported =~ ^"cm $version ("$revision")"$ ]]; then
 fi
 public=$("$cm" key new --out "$scratch/key.pem")
 test "${#public}" -eq 43
-"$cm" --epoch demo token mint --key "$scratch/key.pem" --scope read --for -1h > /dev/null
-"$cm" --epoch demo token mint --key "$scratch/key.pem" --scope work --lane lane-a --for 30d > /dev/null
+"$cm" --epoch demo token mint --key "$scratch/key.pem" --template reader --for -1h > /dev/null
+"$cm" --epoch demo token mint --key "$scratch/key.pem" --template builder --lane lane-a --for 30d > /dev/null
 renewed=$("$cm" --epoch demo --json token renew --key "$scratch/key.pem" --within 6h)
-test "$renewed" = "{\"renewed\":[\"$CM_TOKEN_DIR/demo/read.jwt\"]}"
-test "$(stat -c %a "$CM_TOKEN_DIR/demo/read.jwt" 2> /dev/null || stat -f %Lp "$CM_TOKEN_DIR/demo/read.jwt")" = 600
+test "$renewed" = "{\"renewed\":[\"$CM_TOKEN_DIR/demo/@read.jwt\"]}"
+test "$(stat -c %a "$CM_TOKEN_DIR/demo/@read.jwt" 2> /dev/null || stat -f %Lp "$CM_TOKEN_DIR/demo/@read.jwt")" = 600
 "$cm" --help | grep -q 'epoch'
 echo "cm $version: key, mint and renew work"

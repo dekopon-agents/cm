@@ -674,7 +674,7 @@ fn one_epoch_that_cannot_be_written_or_was_pruned_stops_no_other() {
         .push(json!({"seq": 1, "at": START, "actor": "a", "verb": "prune"}));
     epochs.push(old);
     let api = world.api(epochs);
-    std::fs::remove_file(world.root().join("tokens/demo/run.jwt")).unwrap();
+    std::fs::remove_file(world.root().join("tokens/demo/@run.jwt")).unwrap();
     let out = world.scan(&api, &[]);
     let (plain, err) = text(&out);
     assert!(!out.status.success());

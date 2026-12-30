@@ -1,4 +1,4 @@
-//! Standalone reviews need a model kit and a gauge, and a read token for admission.
+//! Standalone reviews need a model kit and a gauge, and a lane grant for admission.
 
 #![allow(clippy::disallowed_methods)]
 mod common;
@@ -178,7 +178,16 @@ esac
             );
         }
         token(&root.join("tokens"), "example", "read", None);
-        let api = StandIn::start::<String>(|r, _| panic!("unexpected {}", r.path));
+        for lane in ["review-gpt", "other"] {
+            token(&root.join("tokens"), "example", "work", Some(lane));
+        }
+        let runs = RunStore::default();
+        let api = StandIn::start(move |req, _| {
+            assert_eq!(req.path, "/v1/epochs/example/runs");
+            common::quota::assert_scope(req, "work");
+            assert_eq!(req.claims()["lane"], req.json()["stage"]);
+            runs.answer(req)
+        });
         api.quota();
         Self {
             api,
@@ -982,7 +991,7 @@ fn signed_out_review_stops_after_checkout_before_spawn() {
         json!([{"account":"claude:test","signed_out":true}])
     );
     assert!(r.home.path().join("checked-after-clone").exists());
-    common::quota::assert_scope(&admissions[0], "read");
+    common::quota::assert_scope(&admissions[0], "work");
 }
 
 #[test]

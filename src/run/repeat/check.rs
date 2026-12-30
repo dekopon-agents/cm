@@ -42,7 +42,7 @@ pub(crate) struct CheckDraft {
     /// Runner settings. cm fills {model}, {effort} and {permissions} in the [harnesses]
     /// command selected by the API, and clones the card's repo from GitHub unless
     /// [repositories] says it lives somewhere else.
-    /// The read token asks the API for a login in provider-wide order. Planning uses plan.
+    /// List accounts with read and ask for admission with admit. Planning uses plan.
     #[arg(long)]
     settings: PathBuf,
 }
@@ -310,6 +310,7 @@ impl Judge {
         let gate = tokio::runtime::Handle::current().block_on(admission::worker(
             epoch,
             &lane,
+            "admit".into(),
             provider,
             None,
             &settings,

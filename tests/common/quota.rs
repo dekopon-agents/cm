@@ -153,20 +153,13 @@ impl Request {
 }
 
 pub fn assert_scope(request: &Request, scope: &str) {
-    use base64::Engine;
-    let payload = request
-        .header("authorization")
-        .unwrap()
-        .split('.')
-        .nth(1)
-        .unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap()["scope"],
-        scope
-    );
+    let claims = request.claims();
+    assert_eq!(claims["scopes"], super::scopes(scope));
+    if scope == "work" {
+        assert_eq!(claims["sub"], claims["lane"]);
+    } else {
+        assert_eq!(claims["sub"], scope);
+    }
 }
 
 /// A detached worker leaves a record after cm has sent its evidence, before dispatch.

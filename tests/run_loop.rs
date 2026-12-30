@@ -543,6 +543,40 @@ fn calls(api: &StandIn, suffix: &str, count: usize) -> Vec<Request> {
     })
 }
 
+fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
+    let repo = rig.path("ledger/origin.git");
+    let events = RefCell::new(Vec::new());
+    move |req| {
+        if events_read(req) && !events.borrow().is_empty() {
+            return Some((
+                200,
+                json!({"lineage":"l-1","page":"all","entries":*events.borrow()}).to_string(),
+            ));
+        }
+        let card = req
+            .path
+            .strip_prefix("/v1/epochs/demo/cards/")?
+            .strip_suffix("/register")?;
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.json(), json!({"lane":"disputes"}));
+        quota::assert_scope(req, "run");
+        let commit = sh(&repo, &["rev-parse", "main"]);
+        let text = sh(&repo, &["show", &format!("main:cards/{card}.md")]) + "\n";
+        assert!(text.contains("lane = \"disputes\""));
+        assert!(
+            !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
+        );
+        let receipt = json!({"kind":"created","card":card});
+        let seq = events.borrow().len() + 1;
+        events.borrow_mut().push(json!({"seq":seq,"at":seq,"verb":"create","actor":"run","receipt":receipt,
+            "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{card}@{commit}"),"hash":sha256(&text)}}}));
+        Some((
+            200,
+            json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+        ))
+    }
+}
+
 fn requests(api: &StandIn, suffix: &str) -> Vec<Request> {
     api.requests()
         .into_iter()
@@ -2178,7 +2212,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
             .decode(token.split('.').nth(1).unwrap())
             .unwrap();
         let claims: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(claims["scope"], "work");
+        assert_eq!(claims["scopes"], crate::common::scopes("work"));
         assert_eq!(claims["epoch"], "demo");
         assert_eq!(claims["lane"], name);
         assert_eq!(claims["sub"], name);
@@ -2196,6 +2230,8 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
     assert!(claims[0].header("authorization") == Some(&format!("Bearer {token}")));
     rig.assert_worker(&claims[0], "new", "card-1", "model-a high", "none");
 
+    common::token(&rig.path("tokens"), "demo", "work", Some("shared"));
+    let person = fs::read(dir.join("shared.jwt")).unwrap();
     // On restart the ship script now shares its ID with a person.
     let existing = fs::metadata(dir.join("new.jwt")).unwrap().ino();
     fs::remove_file(dir.join("idle.jwt")).unwrap();
@@ -2205,6 +2241,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
     runner.stop();
+    assert!(fs::read(dir.join("shared.jwt")).unwrap() == person);
     assert!(dir.join("idle.jwt").is_file());
     assert!(!dir.join("ship.jwt").exists());
     assert_eq!(fs::metadata(dir.join("new.jwt")).unwrap().ino(), existing);
@@ -2221,7 +2258,7 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
             ],
             &[],
         );
-        for (scope, lifetime) in [("run", "330m"), ("read", "7h")] {
+        for (scope, lifetime) in [("loop", "330m"), ("reader", "7h")] {
             let out = cm(
                 "http://127.0.0.1:1",
                 &rig.path("tokens"),
@@ -2232,7 +2269,7 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
                     "mint",
                     "--key",
                     rig.key.to_str().unwrap(),
-                    "--scope",
+                    "--template",
                     scope,
                     "--for",
                     lifetime,
@@ -2258,10 +2295,10 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
                     let contents = fs::read(path).unwrap();
                     assert_eq!(
                         contents == *old,
-                        path.ends_with("read.jwt") || path.ends_with("admin.jwt"),
+                        path.ends_with("@read.jwt") || path.ends_with("@admin.jwt"),
                         "unexpected renewal state for {path:?}"
                     );
-                    if path.ends_with("run.jwt") {
+                    if path.ends_with("@run.jwt") {
                         let token = std::str::from_utf8(&contents).unwrap().trim();
                         assert!(req.header("authorization") == Some(&format!("Bearer {token}")));
                     }
@@ -2276,14 +2313,6 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
         let mut lines = run_lines(&stderr);
         pass_time(lines.next().unwrap());
         assert_eq!(lines.next(), None, "{stderr}");
-        assert_eq!(
-            stderr.matches("admin token left as it is").count(),
-            usize::from(admin),
-            "{stderr}"
-        );
-        if admin {
-            assert!(stderr.contains("admin.jwt"), "{stderr}");
-        }
     }
 }
 
@@ -3900,4 +3929,38 @@ echo '{"ask":"test worker finished"}' > .cm/result.json"#,
     assert_eq!(record["harness"], "codex-exec");
     assert_eq!(record["effort"], "high");
     assert_eq!(record["cost_usd"], 4.5);
+}
+
+#[test]
+fn a_changed_loop_list_warns_before_expiry_and_still_runs() {
+    let rig = Rig::new();
+    let out = cm(
+        "http://127.0.0.1:1",
+        &rig.path("tokens"),
+        &[
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            rig.key.to_str().unwrap(),
+            "--template",
+            "loop",
+            "--template",
+            "board:read:all",
+            "--for",
+            "12h",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let file = rig.path("tokens/demo/@run.jwt");
+    let old = fs::read(&file).unwrap();
+    let api = rig.basic(vec![]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, LOOP, 1);
+    let log = text(&runner.stop()).1;
+    for hint in ["slot run", "extra", "board:read:all", "cm token mint"] {
+        assert!(log.contains(hint), "{log}");
+    }
+    assert!(old == fs::read(file).unwrap());
 }

@@ -2619,11 +2619,10 @@ fn a_refused_cut_keeps_its_basis_in_the_ended_record() {
 }
 
 /// A rig at v1.4.0 whose head's CI run 900 says major, with an owner card folder in a ledger
-/// checkout and a plan token. The API takes any card, after refusing the first `refusals`.
+/// checkout and no editor grant. The API takes any card, after refusing the first `refusals`.
 fn major_from_1_0(refusals: usize) -> (Rig, Forge, String, PathBuf, StandIn) {
     let (rig, forge, head) = counted(6, &SIX);
     let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
-    token(&rig.path("tokens"), "demo", "plan", None);
     let owner_cards = ledger.join("cards");
     configure_with(
         &rig,
@@ -2638,16 +2637,14 @@ fn major_from_1_0(refusals: usize) -> (Rig, Forge, String, PathBuf, StandIn) {
     forge.floor(900, "major");
     let state = rig.basic(vec![]);
     let refused = Cell::new(0);
+    let questions = questions(&rig);
     let api = StandIn::start(move |req, _| {
-        if req.method == "PUT" && req.path.starts_with("/v1/epochs/demo/cards/") {
-            if refused.get() < refusals {
-                refused.set(refused.get() + 1);
-                return (503, json!({"error": "unavailable"}).to_string());
-            }
-            let card = req.path.rsplit('/').next().unwrap();
-            let written = json!({"repeated": false, "receipt": {"kind": "created", "card": card},
-                "opened": []});
-            return (200, written.to_string());
+        if req.path.ends_with("/register") && refused.get() < refusals {
+            refused.set(refused.get() + 1);
+            return (503, json!({"error":"unavailable"}).to_string());
+        }
+        if let Some(reply) = questions(req) {
+            return reply;
         }
         state.answer(req)
     });
@@ -2662,7 +2659,7 @@ fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
     let log = passes(&rig, &api, 3);
     assert_eq!(writes(&rig), Vec::<String>::new());
     let card = OWNER_CARD;
-    let created = requests(&api, &format!("/v1/epochs/demo/cards/{card}"));
+    let created = requests(&api, &format!("/v1/epochs/demo/cards/{card}/register"));
     assert_eq!(created.len(), 1, "{log}");
     assert_eq!(created[0].json()["lane"], "disputes");
     let file = sh(
@@ -2696,7 +2693,10 @@ fn an_owner_card_filed_again_after_a_refusal_keeps_the_file_it_wrote() {
     let (rig, _forge, _head, owner_cards, api) = major_from_1_0(1);
     let log = passes(&rig, &api, 3);
     has_line(&log, "was not filed, trying again next pass");
-    let created = requests(&api, &format!("/v1/epochs/demo/cards/{OWNER_CARD}"));
+    let created = requests(
+        &api,
+        &format!("/v1/epochs/demo/cards/{OWNER_CARD}/register"),
+    );
     assert_eq!(created.len(), 2, "{log}");
     assert_eq!(kept(&rig)["held"]["card"], OWNER_CARD);
     let file = fs::read_to_string(owner_cards.join(format!("{OWNER_CARD}.md"))).unwrap();
@@ -2714,7 +2714,13 @@ fn a_file_already_at_the_owner_cards_path_is_left_as_it_is() {
         "a draft of the owner's own\n"
     );
     has_line(&log, "is already there with other content; left as it is");
-    assert!(requests(&api, &format!("/v1/epochs/demo/cards/{OWNER_CARD}")).is_empty());
+    assert!(
+        requests(
+            &api,
+            &format!("/v1/epochs/demo/cards/{OWNER_CARD}/register")
+        )
+        .is_empty()
+    );
     assert_eq!(kept(&rig)["held"]["card"], Value::Null);
     assert_eq!(writes(&rig), Vec::<String>::new());
 }
@@ -3076,7 +3082,7 @@ fn equal_major_versions_file_distinct_cards_in_one_or_two_repositories() {
             let id = format!("release-{name}-after-1.4.0-is-major");
             assert_eq!(state[name]["held"]["card"], id);
             assert_eq!(
-                requests(&api, &format!("/v1/epochs/demo/cards/{id}")).len(),
+                requests(&api, &format!("/v1/epochs/demo/cards/{id}/register")).len(),
                 1
             );
         }

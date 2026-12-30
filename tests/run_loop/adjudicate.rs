@@ -21,7 +21,7 @@ const SESSION: &str = r#"
 cat > prompt-seen
 ls "$CM_TOKEN_DIR" > epochs-seen
 ls "$CM_TOKEN_DIR/demo" > tokens-seen
-cp "$CM_TOKEN_DIR/demo/adjudicate.jwt" adjudicate-seen.jwt
+cp "$CM_TOKEN_DIR/demo/@adjudicate.jwt" adjudicate-seen.jwt
 printf 'kit=%s %s epoch=%s model=%s effort=%s\n' "$1" "$2" "$CM_EPOCH" "$CM_MODEL" "$CM_EFFORT"
 if [ -f "$HOME/hold-session" ]; then
     touch session-ready
@@ -60,7 +60,7 @@ if [ -z "$skip" ]; then
     echo 'Not inside a trusted directory and --skip-git-repo-check was not specified.' >&2
     exit 1
 fi
-cp "$CM_TOKEN_DIR/demo/adjudicate.jwt" adjudicate-seen.jwt
+cp "$CM_TOKEN_DIR/demo/@adjudicate.jwt" adjudicate-seen.jwt
 echo '{"type":"thread.started","thread_id":"thread-j"}'
 mkdir -p "$CODEX_HOME/sessions"
 printf '%s\n' '{"type":"session_meta","payload":{"id":"thread-j"}}' '{"type":"turn_context","payload":{"turn_id":"j","model":"actual-j","effort":"low"}}' > "$CODEX_HOME/sessions/rollout-date-thread-j.jsonl"
@@ -242,12 +242,12 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 
     let token = fs::read_to_string(folder.join("adjudicate-seen.jwt")).unwrap();
     let claims = claims(&token);
-    assert_eq!(claims["scope"], "adjudicate");
+    assert_eq!(claims["scopes"], crate::common::scopes("adjudicate"));
     assert_eq!(claims["epoch"], "demo");
     assert_eq!(read(&folder, "epochs-seen"), "demo\n");
-    assert_eq!(read(&folder, "tokens-seen"), "adjudicate.jwt\nread.jwt\n");
+    assert_eq!(read(&folder, "tokens-seen"), "@adjudicate.jwt\n@read.jwt\n");
     assert!(
-        !rig.path("tokens/demo/adjudicate.jwt").exists(),
+        !rig.path("tokens/demo/@adjudicate.jwt").exists(),
         "the loop mints its own adjudicate token only to escalate"
     );
 
@@ -347,7 +347,11 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     assert_eq!(posts, 1, "{log}");
 
     let token = claims(&bearer(&posted));
-    assert_eq!(token["scope"], "adjudicate");
+    assert_eq!(token["scopes"], json!(["yield:decide:epoch"]));
+    assert!(
+        (rig.now + 300..=UNIX_EPOCH.elapsed().unwrap().as_secs() + 300)
+            .contains(&token["exp"].as_u64().unwrap())
+    );
     assert_eq!(token["epoch"], "demo");
     let why: toml::Table = toml::from_str(posted.json()["why"].as_str().unwrap()).unwrap();
     assert_eq!(why["move"].as_str(), Some("escalate"));
@@ -844,9 +848,14 @@ fn a_retry_after_session_cleanup_still_uses_the_adjudication_grant() {
     calls(&api, "/health", 1);
     runner.stop();
     let grant = claims(&bearer(&sent[0]));
-    assert_eq!(grant["scope"], "adjudicate");
+    assert_eq!(grant["scopes"], json!(["run:record-decision:epoch"]));
     assert_eq!(grant["epoch"], "demo");
-    assert!(!rig.path("tokens/demo/adjudicate.jwt").exists());
+    assert_eq!(grant["sub"], "adjudicate");
+    assert!(
+        (rig.now + 300..=UNIX_EPOCH.elapsed().unwrap().as_secs() + 300)
+            .contains(&grant["exp"].as_u64().unwrap())
+    );
+    assert!(!rig.path("tokens/demo/@adjudicate.jwt").exists());
 }
 
 #[test]
@@ -924,6 +933,7 @@ fn a_worker_refusal_holds_adjudication_and_manual_usage() {
     let log = text(&runner.stop()).1;
     assert!(rig.sessions().is_empty(), "{log}");
     assert!(log.contains("the vendor refused: usage limit"), "{log}");
+    token(&rig.path("tokens"), "demo", "admit", None);
     let out = rig
         .cmd(&api)
         .args(["usage", "codex", "--settings", "settings.toml"])

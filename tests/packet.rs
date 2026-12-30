@@ -67,7 +67,7 @@ fn packet_with_sends_only_the_named_files_and_prints_the_api_bytes() {
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[0].path, ROUTE);
         assert_eq!(seen[0].json(), json!({"replacements":replacements}));
-        let read = std::fs::read_to_string(dir.path().join("demo/read.jwt")).unwrap();
+        let read = std::fs::read_to_string(dir.path().join("demo/@read.jwt")).unwrap();
         assert!(seen[0].header("authorization").unwrap() == format!("Bearer {}", read.trim()));
     }
 }

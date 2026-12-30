@@ -37,7 +37,7 @@ pub(crate) use header::Unheaded;
 use types::StateWord;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
-pub fn with(epoch: &Id, name: &str) -> Result<Client, Error> {
+pub fn with<'a>(epoch: &Id, name: impl Into<crate::tokens::Slot<'a>>) -> Result<Client, Error> {
     api::client(Some(&Token::read(epoch, name)?))
 }
 
@@ -262,7 +262,7 @@ pub async fn create_card(
     })?;
     let follows = said.create(&lane, header)?;
     if let Some(follows) = &follows {
-        crate::line::check(epoch, follows, file).await?;
+        crate::line::check(epoch, follows, file, crate::line::Source::Hand).await?;
     }
     // Without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
@@ -698,10 +698,15 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), Error> {
+pub async fn note(
+    ctx: &Ctx,
+    card: &Id,
+    note: String,
+    slot: crate::tokens::Slot<'_>,
+) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     ctx.answer(&call!(
-        with(epoch, name.as_str())?,
+        with(epoch, slot)?,
         add_card_note,
         epoch.as_str(),
         card.as_str(),
@@ -1010,7 +1015,7 @@ pub async fn register_revision(
     let epoch = ctx.epoch()?;
     let body = git::registered(file, at)?;
     let (client, claim) = match &holder {
-        Some((lane, claim)) => (with(epoch, lane.as_str())?, Some(claim.as_str())),
+        Some((lane, claim)) => (with(epoch, lane)?, Some(claim.as_str())),
         None => (with(epoch, "plan")?, None),
     };
     ctx.answer(&call!(
@@ -1057,7 +1062,7 @@ pub enum Force {
     },
     /// Ship the card as it stands (reads the card's generation, submissions and lineage first).
     /// With --result replace, check for landed work and remove ship's queued entry
-    /// with gh. Clearing a landing mark needs the plan token.
+    /// with gh. Clearing a landing mark needs landing:clear:all in the plan slot.
     Ship {
         #[arg(long)]
         reason: String,
@@ -1067,7 +1072,7 @@ pub enum Force {
         result: Option<Remedy>,
     },
     /// Cancel the card. Checks submitted pull requests and removes ship's queued
-    /// entries after a landing refusal (read, admin, plan for a clear, gh).
+    /// entries after a landing refusal (read, admin, gh and landing:clear:all in plan for a clear).
     Cancel {
         #[arg(long)]
         reason: String,

@@ -338,8 +338,20 @@ impl World {
                 Some(_) => ok(self.line_view(card)),
                 None => unknown(),
             },
-            ("PUT", ["cards", _]) if self.down => {
+            ("POST", ["cards", _, "register"]) if self.down => {
                 (503, json!({"error": "unavailable"}).to_string())
+            }
+            ("POST", ["cards", card, "register"]) => {
+                quota::assert_scope(req, "run");
+                assert_eq!(req.json(), json!({"lane":"disputes"}));
+                let tip = sh(&self.work, &["rev-parse", "origin/main"]);
+                let path = sh(
+                    &self.work,
+                    &["diff-tree", "--no-commit-id", "--name-only", "-r", &tip],
+                );
+                let pin = self.pin_of(card, &tip, &path);
+                self.create_pinned(card, "disputes", None, pin);
+                written(json!({"kind":"created","card":card}))
             }
             ("PUT", ["cards", card] | ["claims", _, "children", card]) => self.put(card, req),
             ("POST", ["cards", card, "notes"]) => {
@@ -445,6 +457,7 @@ impl Rig {
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "read", None);
         token(&tokens, "demo", "plan", None);
+        token(&tokens, "demo", "run", None);
         let world = Arc::new(Mutex::new(World {
             pin: sh(&work, &["rev-parse", "HEAD"]),
             work: work.clone(),
@@ -561,9 +574,20 @@ impl Rig {
     /// The cards the stand-in was asked to create, as `<card> on <lane>`, with the card each
     /// follows.
     fn created(&self) -> Vec<String> {
-        let puts = self.api.writes().into_iter().filter(|r| r.method == "PUT");
+        let puts = self
+            .api
+            .writes()
+            .into_iter()
+            .filter(|r| r.method == "PUT" || r.path.ends_with("/register"));
         puts.map(|r| {
-            let (body, card) = (r.json(), r.path.rsplit('/').next().unwrap());
+            let (body, card) = (
+                r.json(),
+                r.path
+                    .trim_end_matches("/register")
+                    .rsplit('/')
+                    .next()
+                    .unwrap(),
+            );
             let lane = body["lane"].as_str().unwrap();
             match body["follows"].as_str() {
                 Some(follows) => format!("{card} on {lane} after {follows}"),
@@ -575,9 +599,17 @@ impl Rig {
 
     /// The text of the stop card the stand-in was asked to create.
     fn stop_text(&self) -> String {
-        let write = self.api.writes();
-        let stop = write.iter().find(|r| r.path.contains("-stopped")).unwrap();
-        stop.json()["file"]["text"].as_str().unwrap().to_owned()
+        let path = sh(
+            &self.work,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "origin/main",
+            ],
+        );
+        self.origin_holds(&path).unwrap()
     }
 }
 
@@ -738,7 +770,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_stop_card_named_after_it
     assert_eq!(
         stop,
         format!(
-            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x was refused 2 times and stops until the owner answers this card. Its newest version's bug card y~bug~1 is open.\n\n```text\n{TWICE}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n"
+            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nlane = \"disputes\"\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x was refused 2 times and stops until the owner answers this card. Its newest version's bug card y~bug~1 is open.\n\n```text\n{TWICE}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n"
         )
     );
     // Origin's main gained the stop card alone, and the checkout stayed where it was.
@@ -842,7 +874,7 @@ fn an_answer_noted_on_a_version_restarts_the_count_with_no_stop_card() {
         sent.json(),
         json!({"answer": ANSWER, "note": "keep the first half"})
     );
-    let admin = std::fs::read_to_string(rig.tokens.join("demo/admin.jwt")).unwrap();
+    let admin = std::fs::read_to_string(rig.tokens.join("demo/@admin.jwt")).unwrap();
     let bearer = format!("Bearer {}", admin.trim());
     assert_eq!(sent.header("authorization"), Some(bearer.as_str()));
 
@@ -1068,20 +1100,24 @@ fn replace_counts_its_subjects_line_and_files_nothing() {
 }
 
 #[test]
-fn without_a_plan_token_the_version_is_refused_and_the_stop_cards_text_printed() {
+fn a_worker_and_a_planner_without_the_loop_grant_only_queue_the_question() {
     let rig = Rig::new();
     twice_refused(&rig);
-    std::fs::remove_file(rig.tokens.join("demo/plan.jwt")).unwrap();
-    let before = rig.origin_main();
+    let output = rig.child("z", "lane-a", &["--follows", "y"]);
+    assert!(refused(&output).contains("queued x-stopped on main"));
+    let pushed = rig.origin_main();
+    for file in ["@plan.jwt", "@run.jwt"] {
+        std::fs::remove_file(rig.tokens.join("demo").join(file)).unwrap();
+    }
     let stderr = refused(&rig.create("z", "y"));
-    assert!(stderr.contains("could not file x-stopped: "), "{stderr}");
-    assert!(stderr.contains("plan.jwt"), "{stderr}");
-    assert!(
-        stderr.contains("+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\""),
-        "{stderr}"
-    );
+    assert!(stderr.contains("queued x-stopped on main"), "{stderr}");
     assert!(rig.api.writes().is_empty());
-    assert_eq!(rig.origin_main(), before);
+    assert_eq!(rig.origin_main(), pushed);
+    assert!(
+        !sh(&rig.work, &["log", "-1", "--format=%B", "origin/main"])
+            .contains("Cm-Registration: explicit")
+    );
+    assert!(rig.stop_text().contains("lane = \"disputes\""));
 }
 
 #[test]
@@ -1184,8 +1220,8 @@ fn a_child_file_that_is_not_the_cards_own_files_no_stop_card_for_a_line_refused_
         assert!(rig.api.writes().is_empty(), "{path}");
     }
     // The card's own file reaches the line check: the stop card is pushed and the child is not.
-    refused(&child("cards/demo/x-9.md", &own));
-    assert_eq!(rig.created(), ["x-stopped on disputes"]);
+    assert!(refused(&child("cards/demo/x-9.md", &own)).contains("queued x-stopped"));
+    assert!(rig.created().is_empty());
     assert!(rig.origin_holds("cards/demo/x-stopped.md").is_some());
     assert_eq!(rig.origin_holds("cards/demo/x-9.md"), None);
 }
@@ -1305,14 +1341,14 @@ fn finishes_the_filing_of(rig: &Rig, id: &str) {
     rig.with(|w| w.down = true);
     let stderr = refused(&rig.create("z", "y"));
     assert!(
-        stderr.contains(&format!("could not file {id}: ")),
+        stderr.contains(&format!("queued {id} on main, registration unconfirmed: ")),
         "{stderr}"
     );
     let pushed = rig.origin_main();
     let held = rig.origin_holds(&format!("cards/demo/{id}.md")).unwrap();
     let name = format!("+++\nname = \"cmrn:demo:card/{id}\"\n");
     assert!(held.starts_with(&name), "{held}");
-    assert!(stderr.contains(&held), "{stderr}");
+    assert!(!stderr.contains("to file by hand"), "{stderr}");
 
     rig.with(|w| w.down = false);
     let stderr = refused(&rig.create("z", "y"));
@@ -1323,15 +1359,15 @@ fn finishes_the_filing_of(rig: &Rig, id: &str) {
     assert_eq!(rig.origin_main(), pushed);
     let writes = rig.api.writes();
     assert_eq!(writes.len(), 2);
-    let file = &writes[1].json()["file"];
-    assert_eq!(file["text"], held.as_str());
-    assert_eq!(file["commit"], pushed.as_str());
+    assert_eq!(writes[1].json(), json!({"lane":"disputes"}));
+    assert_eq!(writes[0].json(), writes[1].json());
 }
 
 #[test]
 fn a_stop_card_pushed_but_not_registered_is_registered_by_the_next_run() {
     let rig = Rig::new();
     twice_refused(&rig);
+    std::fs::remove_file(rig.tokens.join("demo/@plan.jwt")).unwrap();
     finishes_the_filing_of(&rig, "x-stopped");
 }
 

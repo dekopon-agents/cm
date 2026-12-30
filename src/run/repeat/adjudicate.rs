@@ -38,7 +38,7 @@ use crate::permissions::{self, Line};
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
-use crate::tokens::{self, Grant};
+use crate::tokens::{self, Slot};
 use crate::worktree::PACKET;
 use serde::{Deserialize, Serialize};
 
@@ -533,10 +533,7 @@ impl<'p> Pass<'p> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Job {
-    Adjudicate {
-        tokens: PathBuf,
-        opened: Option<u64>,
-    },
+    Adjudicate { opened: Option<u64> },
     Forecast(preceptor::Task),
 }
 
@@ -553,22 +550,29 @@ fn start(
     let launch = Id::random().map_err(|e| Error::Input(format!("no launch randomness: {e}")))?;
     let absolute = |path: PathBuf| std::path::absolute(&path).map_err(|e| Error::io(&path, e));
     let folder = absolute(duty.sessions.join(launch.as_str()))?;
-    let tokens = absolute(duty.sessions.join(format!("{launch}.tokens")))?;
     fs::create_dir_all(&folder).map_err(|e| Error::io(&folder, e))?;
     fs::create_dir_all(&duty.logs).map_err(|e| Error::io(&duty.logs, e))?;
     let mut command = worker_command(epoch, cm)?;
+    let key = tokens::read_key(key)?;
+    let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
+    let grants = tempfile::Builder::new()
+        .prefix(&format!("{launch}.tokens"))
+        .rand_bytes(0)
+        .tempdir_in(&duty.sessions)
+        .map_err(|why| Error::io(&duty.sessions, why))?;
+    let tokens = absolute(grants.path().to_owned())?;
+    command.env("CM_TOKEN_DIR", &tokens);
+    let issue = |slot: Slot<'_>, scopes| {
+        tokens::mint_in(&tokens, &key, epoch, slot, scopes, slot.name(), good_for)
+    };
     let job = if let Some(task) = forecast {
+        let data = tokens::Templates::defaults()?;
+        issue(Slot::Lane(preceptor::STAGE), data.list("run:record:lane")?)?;
+        issue(Slot::Service("run"), data.list("forecast:seal:epoch")?)?;
         Job::Forecast(task)
     } else {
-        let key = tokens::read_key(key)?;
-        let good_for = i64::try_from(SESSION + harness::LEFT).unwrap_or(i64::MAX);
-        for grant in [
-            Grant::Read,
-            Grant::Adjudicate {
-                epoch: epoch.clone(),
-            },
-        ] {
-            tokens::mint_in(&tokens, &key, epoch, &grant, grant.name(), good_for)?;
+        for slot in [Slot::Service("read"), Slot::Service(ADJUDICATE)] {
+            issue(slot, slot.default_list()?)?;
         }
         // The session's `cm` is this one, reading the session's tokens alone.
         let mut path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -578,9 +582,8 @@ fn start(
         }
         let path = std::env::join_paths(path)
             .map_err(|e| Error::Input(format!("cannot put cm on the session's PATH: {e}")))?;
-        command.env("PATH", path).env("CM_TOKEN_DIR", &tokens);
+        command.env("PATH", path);
         Job::Adjudicate {
-            tokens,
             opened: record.opened,
         }
     };
@@ -619,11 +622,6 @@ fn start(
     let account = login.account().to_string();
     if let Err(error) = permission.current(refusals) {
         // No worker will take ownership of the session or remove its grants.
-        if let Job::Adjudicate { tokens, .. } = job
-            && let Err(why) = fs::remove_dir_all(&tokens)
-        {
-            tracing::warn!(%launch, %why, "could not remove unused adjudication tokens");
-        }
         if let Err(why) = fs::remove_dir(&folder) {
             tracing::warn!(%launch, %why, "could not remove unused adjudication folder");
         }
@@ -637,12 +635,12 @@ fn start(
         &launch,
         Some((&account, &duty.priced)),
     )?;
+    let _owned_by_worker = grants.keep();
     Ok(launch)
 }
 
 /// The loop's own move, once a yield's starts have all stalled: escalate, with a why that
-/// names them. It is sent with the loop's `adjudicate` token, minted on first need and
-/// renewed with the others.
+/// names them. Only this request gets the right to decide.
 async fn escalate(
     epoch: &Id,
     key: &Path,
@@ -656,15 +654,6 @@ async fn escalate(
             "the write that opened it is no longer kept, so no why can name it".to_owned(),
         ));
     };
-    let held = tokens::folder(epoch)?.join("adjudicate.jwt");
-    if !held.try_exists().map_err(|e| Error::io(&held, e))? {
-        let grant = Grant::Adjudicate {
-            epoch: epoch.clone(),
-        };
-        let key = tokens::read_key(key)?;
-        tokens::mint(&key, epoch, &grant, grant.name(), tokens::RENEWED)?;
-        tracing::info!("adjudicate token minted");
-    }
     let built = adjudicate::build(epoch, &card).await?;
     let moves = call!(
         with(epoch, "read")?,
@@ -674,7 +663,7 @@ async fn escalate(
     )?;
     let text = stalled_why(epoch, line, opened, &built, &moves, launches, tries)?;
     let checked = why::check(&text, types::MoveWord::Escalate, Path::new("."), &[])?;
-    adjudicate::send(epoch, &card, checked.with_provenance(&built.hash)?).await
+    adjudicate::send(epoch, key, &card, checked.with_provenance(&built.hash)?).await
 }
 
 /// The why of the loop's escalation, as `take_move` documents one.
@@ -756,7 +745,7 @@ fn stalled_why(
     toml::to_string(&why).map_err(|e| Error::Input(format!("the why does not encode: {e}")))
 }
 
-/// A detached reader. Only the adjudicator is handed tokens.
+/// A detached reader. Its temporary grants belong only to this launch.
 #[derive(clap::Args)]
 pub(crate) struct AdjudicateWorker {
     #[arg(long)]
@@ -799,10 +788,17 @@ impl AdjudicateWorker {
                 "adjudicate-worker requires a matching loop launch".into(),
             ));
         }
+        let tokens = self
+            .logs
+            .with_file_name("sessions")
+            .join(format!("{}.tokens", self.launch));
+        if tokens != tokens::root()? {
+            return Err(Error::Input(
+                "adjudicate-worker needs its own session token directory".into(),
+            ));
+        }
         let ended = self.session(ctx.epoch()?).await;
-        if let Job::Adjudicate { tokens, .. } = *self.job
-            && let Err(error) = fs::remove_dir_all(&tokens)
-        {
+        if let Err(error) = fs::remove_dir_all(&tokens) {
             eprintln!(
                 "cm adjudicate-worker: the session's tokens at {} were not removed: {error}",
                 tokens.display()
@@ -911,8 +907,8 @@ impl AdjudicateWorker {
                 }
             }
         }
-        let (hash, pending, signer) = match finish {
-            Finish::Adjudicate { hash, .. } => (Some(hash), None, None),
+        let (hash, pending) = match finish {
+            Finish::Adjudicate { hash, .. } => (Some(hash), None),
             Finish::Forecast { task, commit } => {
                 // A private session id belongs only in the seal. Save the answer before
                 // either API write, but even an invalid answer must get its run.
@@ -921,13 +917,7 @@ impl AdjudicateWorker {
                     && refusal.is_none()
                     && !run.failed_turn();
                 let pending = success.then(|| task.save(self, commit, session));
-                let signer = spend::Signer {
-                    epoch,
-                    key: &task.key,
-                    adjudicate: false,
-                    preceptor: true,
-                };
-                (run.packet_hash.take(), pending, Some(signer))
+                (run.packet_hash.take(), pending)
             }
         };
         let lane: Id = stage.parse().map_err(Error::Input)?;
@@ -953,7 +943,11 @@ impl AdjudicateWorker {
                     eprintln!("cm {stage}: cannot save cost for status: {error}");
                 }
             }
-            record.enqueue(signer).await
+            let slot = match self.job.as_ref() {
+                Job::Adjudicate { .. } => Slot::Service(ADJUDICATE),
+                Job::Forecast(_) => Slot::from(&lane),
+            };
+            record.enqueue(slot).await
         };
         if let Err(error) = recorded.await {
             eprintln!("cm {stage}: could not record spend: {error}");

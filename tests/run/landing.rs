@@ -211,6 +211,7 @@ impl Scene {
             }
             match path {
                 CLEAR | CHECKED => {
+                    quota::assert_scope(req, if path == CHECKED { "work" } else { "plan" });
                     let body = req.json();
                     assert_eq!(body["lineage"], "l-1");
                     assert_eq!(body["submissions"], self.work["detail"]["submissions"]);
@@ -223,8 +224,8 @@ impl Scene {
                     } else {
                         "plan"
                     };
-                    let token =
-                        std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
+                    let token = std::fs::read_to_string(tokens.join(crate::common::filename(name)))
+                        .unwrap();
                     assert!(
                         req.header("authorization")
                             == Some(format!("Bearer {}", token.trim()).as_str())
@@ -253,6 +254,15 @@ impl Scene {
                     || path.ends_with("/result")
                     || path.ends_with("/cancel") =>
                 {
+                    if path.ends_with("/force") {
+                        quota::assert_scope(req, "admin");
+                        assert!(
+                            !req.claims()["scopes"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!("landing:clear:all"))
+                        );
+                    }
                     attempts.set(attempts.get() + 1);
                     if attempts.get() <= self.refusals {
                         record("refused");

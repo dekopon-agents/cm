@@ -26,12 +26,11 @@ use serde::{Deserialize, Serialize};
 use super::forge::{self, Failed};
 use super::repeat::Interrupt;
 use super::stuck::{self, Report, Row, Stood};
-use crate::api::{self, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
 use crate::line::card_name;
-use crate::plan::{call, with};
+use crate::plan::with;
 use crate::spawn::Class;
 
 mod above;
@@ -3060,17 +3059,17 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
             s.name
         ))
     })?;
-    // The client first: without a plan token, nothing is written or pushed.
-    let plan = with(epoch, "plan")?;
     let file = folder.join(format!("{card}.md"));
     write_new(&file, &headed(epoch, &card, text))?;
-    let draft = git::Draft::read(&file)?;
-    let body = types::CardBody {
-        file: git::publish(&draft)?,
-        follows: None,
-        lane: crate::lanes::DISPUTES.to_owned(),
-    };
-    call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
+    let body = git::queue_draft(&git::Draft::read(&file)?)?;
+    crate::line::register_question(
+        &with(epoch, "run")?,
+        &with(epoch, "read")?,
+        epoch,
+        &card,
+        &body.hash,
+    )
+    .await?;
     Ok(card)
 }
 
@@ -3081,7 +3080,10 @@ fn headed(epoch: &Id, card: &Id, text: &str) -> String {
     let name = card_name(epoch, card.as_str());
     text.replacen(
         "+++\n",
-        &format!("+++\nname = \"{name}\"\nrelies_on = []\n"),
+        &format!(
+            "+++\nname = \"{name}\"\nrelies_on = []\nlane = \"{}\"\n",
+            crate::lanes::DISPUTES
+        ),
         1,
     )
 }

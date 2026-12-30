@@ -322,16 +322,22 @@ struct Filing {
     checkout: Checkout,
 }
 
+pub enum Source<'a> {
+    Loop(&'a api::Client),
+    Hand,
+    Child,
+}
+
 /// Before a card that follows `follows` is registered from `file`: at two refusals nothing is,
 /// and the line's stop card is filed unless one filed since the restart is waiting.
-pub async fn check(epoch: &Id, follows: &Id, file: &Path) -> Result<(), Error> {
+pub async fn check(epoch: &Id, follows: &Id, file: &Path, source: Source<'_>) -> Result<(), Error> {
     let Some(mut filing) = stopped(epoch, follows.as_str(), file).await? else {
         return Ok(());
     };
     let line = filing.counted.text();
     let (card, end) = match filing.waiting()? {
         Some(card) => (card, End::Waiting),
-        None => filing.file().await,
+        None => filing.file(source).await,
     };
     Err(Error::LineStopped(Box::new(Stopped {
         line,
@@ -343,8 +349,9 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path) -> Result<(), Error> {
     })))
 }
 
-/// The loop has no plan token to file a stop card. Give the board one actionable line.
+/// Keep the refusal on the board even if the question cannot be filed.
 pub(crate) async fn check_registration(
+    run: &api::Client,
     read: &api::Client,
     epoch: &Id,
     follows: &Id,
@@ -364,8 +371,19 @@ pub(crate) async fn check_registration(
     });
     let counted = count(read, epoch, line, &mut checkout, Some(events)).await?;
     if counted.refusals >= STOPS_AT {
+        let mut filing = Filing { counted, checkout };
+        let result = match filing.waiting() {
+            Ok(Some(card)) => format!("{card} is already waiting"),
+            Err(why) => why.to_string(),
+            Ok(None) => match filing.file(Source::Loop(run)).await {
+                (card, End::Filed) => format!("filed {card} on {DISPUTES}"),
+                (_, End::Pending(why)) => why.to_string(),
+                (card, End::Unfiled { why, .. }) => format!("could not file {card}: {why}"),
+                (card, _) => format!("{card} queued for registration"),
+            },
+        };
         return Err(Error::Input(format!(
-            "the line of {follows} was refused twice. If no stop card is waiting, run cm card create with --follows {follows} and a plan token to file one"
+            "the line of {follows} was refused twice. {result}"
         )));
     }
     Ok(())
@@ -448,10 +466,15 @@ struct Stop {
 enum End {
     /// Filed now, on `disputes`.
     Filed,
+    Queued,
+    Pending(Box<Error>),
     /// Already waiting for the owner: nothing filed.
     Waiting,
     /// Written but not filed: its text, and why.
-    Unfiled { text: String, why: Box<Error> },
+    Unfiled {
+        text: String,
+        why: Box<Error>,
+    },
 }
 
 impl fmt::Display for Stopped {
@@ -467,6 +490,13 @@ impl fmt::Display for Stopped {
             "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}."
         )?;
         match end {
+            End::Pending(why) => return write!(f, "\n{why}"),
+            End::Queued => {
+                return write!(
+                    f,
+                    "\nqueued {card} on main for the loop to register on {DISPUTES} in epoch {epoch}"
+                );
+            }
             End::Filed => write!(f, "\nfiled {card} on {DISPUTES} in epoch {epoch}")?,
             End::Waiting => write!(f, "\n{card} is already waiting: nothing filed")?,
             End::Unfiled { text, why } => {
@@ -710,10 +740,10 @@ impl Filing {
         Ok(None)
     }
 
-    /// Writes the line's stop card and files it on `disputes` with the plan token, its file beside
+    /// Writes the line's stop card and queues it for `disputes`, its file beside
     /// the newest version's at its current pin. Whatever stops the filing is said, with the
     /// card's text. With the id it was filed as, or would have been.
-    async fn file(&mut self) -> (String, End) {
+    async fn file(&mut self, source: Source<'_>) -> (String, End) {
         let newest = match self.newest().await {
             Ok(newest) => newest,
             Err(why) => {
@@ -730,8 +760,8 @@ impl Filing {
             }
         };
         let text = self.text(&card, Some(&newest));
-        match self.register(&card, &path, &text).await {
-            Ok(()) => (card, End::Filed),
+        match self.register(&card, &path, &text, source).await {
+            Ok(end) => (card, end),
             Err(why) => self.unfiled(card, Some(&newest), why),
         }
     }
@@ -824,7 +854,7 @@ impl Filing {
                 format!(" Its newest version's bug card {bug} is open.")
             });
         format!(
-            "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nrepo = {repo}\nrelies_on = []\n+++\n\n\
+            "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nlane = \"{DISPUTES}\"\nrepo = {repo}\nrelies_on = []\n+++\n\n\
              The card line {line} was refused {refusals} times and stops until the owner answers this card.{open_bug}\n\n\
              ```text\n{rows}\n```\n\n\
              ## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n\
@@ -842,19 +872,86 @@ impl Filing {
 
     /// Puts the stop card's file alone on origin's main at `path`, without moving the
     /// checkout, and creates the card on `disputes`.
-    async fn register(&mut self, card: &str, path: &str, text: &str) -> Result<(), Error> {
+    async fn register(
+        &mut self,
+        card: &str,
+        path: &str,
+        text: &str,
+        source: Source<'_>,
+    ) -> Result<End, Error> {
         let epoch = &self.counted.epoch;
-        // Without a plan token, nothing is pushed.
-        let plan = with(epoch, "plan")?;
         let id: Id = card.parse().map_err(Error::Input)?;
-        let body = types::CardBody {
-            file: git::put_on_main(&self.checkout.main()?.root, path, text)?,
-            follows: None,
-            lane: DISPUTES.to_owned(),
+        let file = git::queue_question(&self.checkout.main()?.root, path, text)?;
+        let hand;
+        let run = match source {
+            Source::Child => return Ok(End::Queued),
+            Source::Loop(run) => run,
+            Source::Hand => {
+                hand = match with(epoch, "run") {
+                    Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(End::Queued);
+                    }
+                    other => other?,
+                };
+                &hand
+            }
         };
-        call!(plan, create_card, epoch.as_str(), id.as_str(), &body)?;
-        Ok(())
+        Ok(
+            match register_question(run, &with(epoch, "read")?, epoch, &id, &file.hash).await {
+                Ok(()) => End::Filed,
+                Err(why) => End::Pending(Box::new(why)),
+            },
+        )
     }
+}
+
+/// Registration reads main independently. Even a successful reply only identifies
+/// the name. Check what actually won the race before reporting the question filed.
+pub(crate) async fn register_question(
+    run: &api::Client,
+    read: &api::Client,
+    epoch: &Id,
+    card: &Id,
+    hash: &str,
+) -> Result<(), Error> {
+    let result = async {
+        let body = types::RegisterCard {
+            lane: DISPUTES.into(),
+        };
+        match call!(run, register_card, epoch.as_str(), card.as_str(), &body) {
+            Ok(_) => (),
+            Err(Error::Refused(Problem::Plain(why)))
+                if why.code == ProblemPlainCode::CardExists => {}
+            Err(why) => return Err(why),
+        }
+        let events = call!(read, list_events, epoch.as_str(), None, None)?;
+        confirm(&events.entries, card, hash)
+    }
+    .await;
+    result.map_err(|why| {
+        Error::Input(format!(
+            "queued {card} on main, registration unconfirmed: {why}"
+        ))
+    })
+}
+
+pub(crate) fn confirm(events: &[Logged], card: &Id, hash: &str) -> Result<(), Error> {
+    for row in events {
+        if let (Some(EventView::CreateView(event)), Some(Receipt::Created(receipt))) =
+            (&row.event, &row.receipt)
+            && same(&receipt.card, card.as_str())
+        {
+            if same(&event.lane, DISPUTES) && same(&event.file.hash, hash) {
+                return Ok(());
+            }
+            return Err(Error::Input(format!(
+                "{card} was registered with a different file or destination. Check the create event before retrying"
+            )));
+        }
+    }
+    Err(Error::Input(format!(
+        "no create event for {card} yet. Check again next pass"
+    )))
 }
 
 /// `path` as UTF-8.

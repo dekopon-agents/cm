@@ -137,7 +137,7 @@ fn every_call_says_its_version_and_never_prints_the_token() {
     );
     let (stdout, err) = text(&out);
     assert!(out.status.success(), "{err}");
-    let secret = std::fs::read_to_string(dir.path().join("demo/read.jwt")).unwrap();
+    let secret = std::fs::read_to_string(dir.path().join("demo/@read.jwt")).unwrap();
     assert!(!stdout.contains(secret.trim()) && !err.contains(secret.trim()));
     let seen = &api.requests()[0];
     assert_eq!(seen.header("cm-version"), Some(env!("CARGO_PKG_VERSION")));
@@ -350,7 +350,7 @@ fn a_refusal_names_its_code_and_a_missing_token_names_its_file() {
         dir.path(),
         &["--epoch", "demo", "card", "show", "--card", "card-9"],
     );
-    assert!(text(&out).1.contains("demo/read.jwt"), "{:?}", text(&out));
+    assert!(text(&out).1.contains("demo/@read.jwt"), "{:?}", text(&out));
     token(dir.path(), "demo", "read", None);
     let out = cm(
         &api.url,
@@ -554,29 +554,66 @@ fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
     let k = key.to_str().unwrap();
     assert!(
         run(&[
-            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "plan", "--for", "-1h"
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            k,
+            "--template",
+            "supervisor",
+            "--for",
+            "-1h"
         ])
         .status
         .success()
     );
     assert!(
         run(&[
-            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "read", "--for", "30d"
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            k,
+            "--template",
+            "reader",
+            "--for",
+            "30d"
         ])
         .status
         .success()
     );
     assert!(
         run(&[
-            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "work", "--lane", "lane-a",
-            "--for", "1h"
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            k,
+            "--template",
+            "builder",
+            "--lane",
+            "lane-a",
+            "--for",
+            "1h"
         ])
         .status
         .success()
     );
     assert!(
         !run(&[
-            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "work", "--for", "1h"
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            k,
+            "--template",
+            "builder",
+            "--for",
+            "1h"
         ])
         .status
         .success()
@@ -589,7 +626,7 @@ fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
             & 0o777,
         0o700
     );
-    let read_before = std::fs::read_to_string(tokens.join("demo/read.jwt")).unwrap();
+    let read_before = std::fs::read_to_string(tokens.join("demo/@read.jwt")).unwrap();
     let out = run(&[
         "--epoch", "demo", "--json", "token", "renew", "--key", k, "--within", "6h",
     ]);
@@ -606,26 +643,35 @@ fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
                 .into_owned()
         })
         .collect();
-    assert_eq!(names, ["lane-a.jwt", "plan.jwt"]);
+    assert_eq!(names, ["@supervisor.jwt"]);
     assert_eq!(
-        std::fs::read_to_string(tokens.join("demo/read.jwt")).unwrap(),
+        std::fs::read_to_string(tokens.join("demo/@read.jwt")).unwrap(),
         read_before
     );
-    assert!(!tokens.join("demo/run.jwt").exists());
+    assert!(!tokens.join("demo/@run.jwt").exists());
     assert!(
         run(&[
-            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "admin", "--for", "30m"
+            "--epoch",
+            "demo",
+            "token",
+            "mint",
+            "--key",
+            k,
+            "--template",
+            "owner",
+            "--for",
+            "30m"
         ])
         .status
         .success()
     );
-    let admin_before = std::fs::read(tokens.join("demo/admin.jwt")).unwrap();
+    let admin_before = std::fs::read(tokens.join("demo/@admin.jwt")).unwrap();
     let out = run(&[
         "--epoch", "demo", "token", "renew", "--key", k, "--within", "6h",
     ]);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
-        std::fs::read(tokens.join("demo/admin.jwt")).unwrap(),
+        std::fs::read(tokens.join("demo/@admin.jwt")).unwrap(),
         admin_before
     );
 }
@@ -658,7 +704,7 @@ fn renew_leaves_an_admin_token_as_it_is_and_renews_the_rest() {
     );
     let k = key.to_str().unwrap();
     let mint = |epoch: &str, scope: &[&str], lifetime: &str| {
-        let mut args = vec!["--epoch", epoch, "token", "mint", "--key", k, "--scope"];
+        let mut args = vec!["--epoch", epoch, "token", "mint", "--key", k, "--template"];
         args.extend(scope);
         args.extend(["--for", lifetime]);
         let out = run(&args);
@@ -682,11 +728,11 @@ fn renew_leaves_an_admin_token_as_it_is_and_renews_the_rest() {
         .unwrap()
         .as_secs();
 
-    // A due work token beside an ended admin token.
-    mint("demo", &["work", "--lane", "lane-a"], "1h");
-    mint("demo", &["admin"], "-1h");
-    let work = tokens.join("demo/lane-a.jwt");
-    let admin = tokens.join("demo/admin.jwt");
+    // A due runner token beside an ended admin token.
+    mint("demo", &["loop"], "1h");
+    mint("demo", &["owner"], "-1h");
+    let work = tokens.join("demo/@run.jwt");
+    let admin = tokens.join("demo/@admin.jwt");
     let (work_before, admin_before) = (
         std::fs::read(&work).unwrap(),
         std::fs::read(&admin).unwrap(),
@@ -698,8 +744,8 @@ fn renew_leaves_an_admin_token_as_it_is_and_renews_the_rest() {
     assert_eq!(std::fs::read(&admin).unwrap(), admin_before);
 
     // A due admin token alone.
-    mint("solo", &["admin"], "1h");
-    let admin = tokens.join("solo/admin.jwt");
+    mint("solo", &["owner"], "1h");
+    let admin = tokens.join("solo/@admin.jwt");
     let admin_before = std::fs::read(&admin).unwrap();
     assert!(renew("solo").is_empty());
     assert_eq!(std::fs::read(&admin).unwrap(), admin_before);
@@ -707,7 +753,7 @@ fn renew_leaves_an_admin_token_as_it_is_and_renews_the_rest() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(files, ["admin.jwt"]);
+    assert_eq!(files, ["@admin.jwt"]);
 }
 
 const LANES: &str = r#"
@@ -1281,7 +1327,7 @@ fn card_create_takes_no_alone() {
 #[test]
 fn without_a_read_token_nothing_is_pushed_or_registered() {
     let rig = Publish::new();
-    std::fs::remove_file(rig.tokens.join("demo/read.jwt")).unwrap();
+    std::fs::remove_file(rig.tokens.join("demo/@read.jwt")).unwrap();
     let before = rig.origin_main();
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
     // The line of the card it follows is read first.
@@ -2436,7 +2482,7 @@ fn the_runner_releases_a_worktree_claim_with_its_own_token() {
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = api.requests()[1].clone();
     assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/release");
-    let run = std::fs::read_to_string(tokens.join("demo/run.jwt")).unwrap();
+    let run = std::fs::read_to_string(tokens.join("demo/@run.jwt")).unwrap();
     assert_eq!(
         sent.header("authorization"),
         Some(format!("Bearer {}", run.trim()).as_str())
@@ -5729,7 +5775,7 @@ fn a_lapse_cuts_the_lease_and_leaves_the_worktree() {
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = api.requests();
     let bearer = |name: &str| {
-        let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
+        let token = std::fs::read_to_string(tokens.join(crate::common::filename(name))).unwrap();
         format!("Bearer {}", token.trim())
     };
     assert_eq!(sent.len(), 3, "the claim and then two lapses");
@@ -6470,7 +6516,7 @@ fn card_note_uses_the_selected_token_and_prints_the_receipt() {
         assert_eq!(sent.method, "POST");
         assert_eq!(sent.path, "/v1/epochs/demo/cards/card-1/notes");
         assert_eq!(sent.json(), json!({"note": "two words"}));
-        let file = dir.path().join(format!("demo/{name}.jwt"));
+        let file = dir.path().join(crate::common::filename(name));
         let secret = std::fs::read_to_string(file).unwrap();
         assert!(sent.header("authorization") == Some(format!("Bearer {}", secret.trim()).as_str()));
         if name == "plan" {
@@ -6484,6 +6530,17 @@ fn card_note_uses_the_selected_token_and_prints_the_receipt() {
         }
     }
     assert_eq!(api.requests().len(), 6);
+    token(dir.path(), "demo", "work", Some("run"));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch", "demo", "card", "note", "--card", "card-1", "--note", "words", "--lane",
+            "run",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().last().unwrap().claims()["lane"], "run");
 }
 
 #[test]
@@ -6509,7 +6566,7 @@ fn card_note_reports_the_missing_file_or_the_api_refusal() {
     token(dir.path(), "demo", "read", None);
     let refused = write(&api, "read");
     assert!(refused.contains("read cannot write"), "{refused}");
-    let read = std::fs::read_to_string(dir.path().join("demo/read.jwt")).unwrap();
+    let read = std::fs::read_to_string(dir.path().join("demo/@read.jwt")).unwrap();
     assert!(
         api.requests()[0].header("authorization")
             == Some(format!("Bearer {}", read.trim()).as_str())
@@ -6727,7 +6784,7 @@ fn a_resume_and_a_continue_need_a_reason_and_print_the_apis_refusal() {
         assert!(said.contains(&refusal), "{said}");
         let sent = api.requests();
         assert_eq!(sent.len(), 2, "{form}");
-        let admin = std::fs::read_to_string(dir.path().join("demo/admin.jwt")).unwrap();
+        let admin = std::fs::read_to_string(dir.path().join("demo/@admin.jwt")).unwrap();
         assert_eq!(
             sent[1].header("authorization"),
             Some(format!("Bearer {}", admin.trim()).as_str())

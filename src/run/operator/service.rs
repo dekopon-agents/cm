@@ -441,7 +441,10 @@ impl Service {
     }
 
     async fn send(&mut self, epoch: &Id) -> Result<Wanted, Error> {
-        let client = api::client_within(Some(&Token::read(epoch, "run")?), Duration::from_secs(4))?;
+        let client = api::client_within(
+            Some(&Token::read(epoch, "supervisor")?),
+            Duration::from_secs(4),
+        )?;
         self.report.uptime_seconds = self.launched.map_or(0, |time| time.elapsed().as_secs());
         // The launch gauge is a snapshot. Don't keep advertising it
         // through a long session or past the vendor's reset.
@@ -650,7 +653,10 @@ impl Service {
             reading: sample.filter(|_| !signed_out).map(|s| s.reading),
             refused_at,
         }]);
-        let client = api::client_within(Some(&Token::read(epoch, "run")?), Duration::from_secs(4))?;
+        let client = api::client_within(
+            Some(&Token::read(epoch, "supervisor")?),
+            Duration::from_secs(4),
+        )?;
         let answer = call!(client, admit_quota, epoch.as_str(), &body)?;
         let invalid = || Error::BadReply {
             operation: "admit_quota",
