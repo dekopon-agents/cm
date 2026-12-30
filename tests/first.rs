@@ -17,6 +17,7 @@ struct Card {
     lane: &'static str,
     position: u64,
     state: &'static str,
+    after_board: Option<&'static str>,
     archived: bool,
     bug: bool,
     relies: Vec<&'static str>,
@@ -29,6 +30,7 @@ fn card(id: &str, lane: &'static str, position: u64, state: &'static str) -> Car
         lane,
         position,
         state,
+        after_board: None,
         archived: false,
         bug: false,
         relies: Vec::new(),
@@ -86,6 +88,11 @@ fn serve(
             let mut live: Vec<&Card> = cards.iter().filter(|c| c.state != "shipped").collect();
             live.sort_by_key(|c| &c.id);
             let lines: Vec<Value> = live.iter().map(|c| view(c)["line"].clone()).collect();
+            for card in cards.iter_mut() {
+                if let Some(state) = card.after_board.take() {
+                    card.state = state;
+                }
+            }
             return (200, json!({"cards": lines, "lanes": [], "forces": 0, "preflight_rejections": 0,
                 "costs": {"work": line, "gate": line, "preflight": line, "triage": line, "waste": line}})
                 .to_string());
@@ -99,8 +106,13 @@ fn serve(
                 .rev()
                 .zip(1..)
                 .map(|(c, position)| {
-                    json!({"card": c.id.to_ascii_uppercase(), "position": position,
-                    "claimable": c.relies.is_empty(), "seat": view(c)["detail"]["seat"]})
+                    let mut row = json!({"card": c.id.to_ascii_uppercase(), "position": position,
+                        "claimable": c.relies.is_empty(), "seat": view(c)["detail"]["seat"]});
+                    if c.state == "submitted" {
+                        row["claimable"] = json!(false);
+                        row["hold"] = json!({"kind": "submitted"});
+                    }
+                    row
                 })
                 .collect();
             change_queue(&mut rows, n);
@@ -265,6 +277,42 @@ fn blocked_work_keeps_its_seat_and_lapsed_work_keeps_its_board_order() {
     assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
     assert_eq!(said["working"], json!(["w", "z"]));
     assert_eq!(api.requests().len(), 3);
+}
+
+#[test]
+fn a_submitted_peer_returned_for_fixes_keeps_its_place_before_swaps() {
+    for dry_run in [false, true] {
+        let mut cards = four();
+        cards[1].state = "submitted";
+        cards[1].after_board = Some("planned");
+        let (api, cards) = api(cards, None);
+        let mut args = vec!["--json", "--card", "c4"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (out, _dir) = first(&api, &args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        if dry_run {
+            assert!(api.writes().is_empty());
+        } else {
+            assert_eq!(order(&cards, "lane-a"), ["c4", "c1", "c2", "c3"]);
+        }
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
+    }
+}
+
+#[test]
+fn a_peer_that_submits_between_reads_leaves_the_working_list() {
+    let mut cards = four();
+    cards[4].after_board = Some("submitted");
+    let (api, _) = api(cards, None);
+    let (out, _dir) = first(&api, &["--json", "--card", "c4", "--dry-run"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["working"], json!([]));
+    assert_eq!(said["passed"], json!(["c1", "c2", "c3"]));
+    assert_eq!(api.requests().len(), 6);
 }
 
 #[test]

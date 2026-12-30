@@ -108,6 +108,8 @@ enum Then {
     QueueDown,
     /// An earlier card leaves and the new card starts between the board and queue reads.
     ClaimedDuringPlacement,
+    /// Review returns an earlier submitted card for fixes after the board read.
+    FixDuringPlacement,
 }
 
 struct World {
@@ -145,7 +147,8 @@ impl World {
             | Then::Lost
             | Then::BoardDown
             | Then::QueueDown
-            | Then::ClaimedDuringPlacement => {}
+            | Then::ClaimedDuringPlacement
+            | Then::FixDuringPlacement => {}
         }
         let pins = body["replaces"].as_array().unwrap().clone();
         let (mut old, mut position) = (Vec::new(), u64::MAX);
@@ -217,6 +220,7 @@ impl World {
                         self.get("early").unwrap().state = "cancelled";
                         self.get("card-c").unwrap().state = "working";
                     }
+                    Then::FixDuringPlacement => self.get("early").unwrap().state = "planned",
                     _ => {}
                 }
                 let live = self.cards.iter().filter(|c| c.state != "cancelled");
@@ -433,6 +437,14 @@ fn a_missing_peer_refreshes_the_new_cards_state_without_replacing_again() {
         out.starts_with("card-c is registered on build: working\n"),
         "{out}"
     );
+    assert_eq!(rig.writes(), [SENT]);
+}
+
+#[test]
+fn placement_counts_a_peer_returned_for_fixes_without_replacing_again() {
+    let rig = Rig::new(Then::FixDuringPlacement);
+    rig.world.lock().unwrap().get("early").unwrap().state = "submitted";
+    assert_eq!(printed(&rig.both()), made());
     assert_eq!(rig.writes(), [SENT]);
 }
 

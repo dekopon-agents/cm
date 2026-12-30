@@ -184,13 +184,15 @@ async fn read_once(epoch: &Id, card: &Id) -> Result<Lane, Error> {
         let line = live
             .remove(&row.card.to_ascii_lowercase())
             .ok_or_else(|| changed(&row.card))?;
+        // A worker can submit or a review can return a submission for fixes.
+        let submitted = matches!(row.hold, Some(types::HoldView::SubmittedHold(_)));
+        if submitted != (line.state == StateWord::Submitted) {
+            return Err(changed(&line.card));
+        }
         if line.state != StateWord::Planned {
             continue;
         }
-        if matches!(
-            row.hold,
-            Some(types::HoldView::LeasedHold(_) | types::HoldView::SubmittedHold(_))
-        ) {
+        if matches!(row.hold, Some(types::HoldView::LeasedHold(_))) {
             return Err(changed(&line.card));
         }
         if same(&line.card, &seen.line.card) {
