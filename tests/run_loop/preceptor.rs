@@ -161,6 +161,12 @@ fn the_preceptor_retries_its_board_read_in_the_same_pass() {
     assert!(!log.contains("cm run: preceptor: the API failed"), "{log}");
 }
 
+fn reader_runs(api: &StandIn) -> impl Iterator<Item = Request> {
+    requests(api, "/runs")
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.json()["stage"] == "preceptor")
+}
+
 #[test]
 fn one_blind_snapshot_survives_restart_and_lost_replies() {
     let rig = configured(ANSWER, 2);
@@ -245,10 +251,7 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
         seals[0].json(),
         json!({"hash":sha256(FILE),"commit":base,"model":"model-b","effort":"high","session":"thread-z","forecast":serde_json::from_str::<Value>(ANSWER).unwrap()})
     );
-    let runs: Vec<_> = requests(&api, "/runs")
-        .into_iter()
-        .filter(|r| r.method == "POST" && r.json()["stage"] == "preceptor")
-        .collect();
+    let runs: Vec<_> = reader_runs(&api).collect();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].body, runs[1].body);
     for run in runs {
@@ -281,6 +284,15 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     assert_eq!(attribute(span, "cm.cost_usd")["doubleValue"], 2.0);
 }
 
+fn wait_for_reader_exit(rig: &Rig, launch: &str) {
+    let log = fs::File::open(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap();
+    until(|| match log.try_lock() {
+        Ok(()) => Some(()),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+    });
+}
+
 #[test]
 fn restart_seals_after_worker_dies_waiting_for_run_reply() {
     let rig = configured(ANSWER, 1);
@@ -299,13 +311,7 @@ fn restart_seals_after_worker_dies_waiting_for_run_reply() {
             .success()
     );
     let launch = run["launch"].as_str().unwrap();
-    let log = fs::File::open(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap();
-    until(|| match log.try_lock() {
-        Ok(()) => Some(()),
-        Err(fs::TryLockError::WouldBlock) => None,
-        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
-    });
-    drop(log);
+    wait_for_reader_exit(&rig, launch);
     drop(release);
 
     passes(&rig, &api);
@@ -350,6 +356,7 @@ fn consecutive_readers_keep_the_last_cost_visible_during_the_next_session() {
 #[test]
 fn failed_invalid_and_timed_out_readers_spend_the_start_without_sealing() {
     for case in ["fail", "refused", "bad", "range", "timeout"] {
+        eprintln!("reader case: {case}");
         let rig = configured(
             &match case {
                 "bad" => r#"{"kind":"abstain","sealed-marker":1}"#.to_owned(),
@@ -359,43 +366,63 @@ fn failed_invalid_and_timed_out_readers_spend_the_start_without_sealing() {
             3,
         );
         let api = serve(&rig, true, false);
-        fs::write(rig.path(&format!("home/{case}")), "").unwrap();
+        let hold = rig.path("home/hold");
+        let cutoff = rig.path("home/cutoff");
+        fs::write(&hold, "").unwrap();
         let mut cmd = rig.cmd(&api);
         if case == "timeout" {
-            fs::write(rig.path("home/hold"), "").unwrap();
-            cmd.env("CM_TEST_LEASE_CUTOFF", rig.path("home/ready"))
+            cmd.env("CM_TEST_LEASE_CUTOFF", &cutoff)
                 .env("CM_TEST_GRACE_MS", "100");
+        } else {
+            fs::write(rig.path(&format!("home/{case}")), "").unwrap();
         }
         let runner = rig.run_with(cmd, "1");
         calls(&api, "/asks", 1);
-        calls(&api, "/runs", 2);
-        runner.stop();
+        until(|| rig.path("home/ready").exists().then_some(()));
+
+        // Keep both loops out of the window between the POST and its acknowledgement.
+        assert!(!text(&runner.stop()).1.contains(MARKER));
+        if case == "timeout" {
+            // Both workers inherit the cutoff. The ordinary harness has finished.
+            fs::write(cutoff, "").unwrap();
+        } else {
+            fs::remove_file(hold).unwrap();
+        }
+        let run = until(|| reader_runs(&api).next()).json();
+        let launch = run["launch"].as_str().unwrap();
+        wait_for_reader_exit(&rig, launch);
+
         assert!(!passes(&rig, &api).contains(MARKER));
         assert_eq!(api.admissions().len(), 2, "{case}");
         assert!(requests(&api, "/forecast").is_empty(), "{case}");
-        assert_eq!(requests(&api, "/starts").len(), 1);
+        assert_eq!(requests(&api, "/starts").len(), 1, "{case}");
+        let starts = fs::read_to_string(rig.path("home/starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{case}");
+        let ids: Vec<_> = reader_runs(&api)
+            .map(|r| {
+                let body = r.json();
+                (body["launch"].clone(), body["id"].clone())
+            })
+            .collect();
+        assert_eq!(ids.len(), 1, "{case}: (launch, run) pairs {ids:?}");
+        let status = rig.status();
+        assert!(!status.to_string().contains(MARKER));
         assert_eq!(
-            requests(&api, "/runs")
-                .iter()
-                .filter(|r| r.method == "POST" && r.json()["stage"] == "preceptor")
-                .count(),
-            1
+            status["preceptor"]["last_completed"]["launch"], launch,
+            "{case}"
         );
-        let launch = rig.status()["preceptor"]["last_completed"]["launch"]
-            .as_str()
-            .unwrap()
-            .to_owned();
         let log = fs::read_to_string(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap();
         assert!(!log.contains(MARKER));
+        let expected = match case {
+            "bad" => "invalid result",
+            "range" => "confidence from 0 to 1",
+            "refused" => "exit status: 0",
+            "timeout" => "stopped after",
+            _ => "exit status: 1",
+        };
         assert!(
-            log.contains(match case {
-                "bad" => "invalid result",
-                "range" => "confidence from 0 to 1",
-                "refused" => "exit status: 0",
-                "timeout" => "stopped after",
-                _ => "exit status: 1",
-            }),
-            "{log}"
+            log.contains(expected),
+            "{case}: expected {expected} for {launch}"
         );
     }
 }
