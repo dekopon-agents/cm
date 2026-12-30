@@ -583,6 +583,24 @@ pub(crate) enum HarnessOutput<'a> {
 
 const HARNESS_TICK: Duration = Duration::from_millis(20);
 
+/// An empty trigger advances straight to the cutoff. Otherwise it gives a Unix time.
+#[cfg(debug_assertions)]
+fn lease_clock(trigger: Option<&Path>, cutoff: u64) -> io::Result<Option<u64>> {
+    let Some(path) = trigger else { return Ok(None) };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut time = String::new();
+    file.take(21).read_to_string(&mut time)?;
+    if time.is_empty() {
+        Ok(Some(cutoff))
+    } else {
+        time.parse().map(Some).map_err(io::Error::other)
+    }
+}
+
 impl Supervised {
     pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()
@@ -606,9 +624,10 @@ impl Supervised {
             mut left,
         } = self;
         let mut stdout = HarnessPipe(child.stdout.take());
-        // The two lease tests can advance to the cutoff once their workers are ready.
         #[cfg(debug_assertions)]
         let trigger = std::env::var_os("CM_TEST_LEASE_CUTOFF").map(PathBuf::from);
+        #[cfg(debug_assertions)]
+        let mut checked = None;
         let observed = (|| {
             if let Some(pipe) = stdout.0.as_ref() {
                 nonblocking(pipe.as_fd())?;
@@ -626,18 +645,21 @@ impl Supervised {
                     break Ok(Ran::Exited(status));
                 }
                 if let Some(cutoff) = cutoff {
-                    let reached = crate::tokens::now() >= cutoff;
+                    let now = crate::tokens::now();
                     #[cfg(debug_assertions)]
-                    let reached = reached
-                        || match &trigger {
-                            Some(path) => path.try_exists()?,
-                            None => false,
-                        };
-                    if reached {
+                    let step = lease_clock(trigger.as_deref(), cutoff)?;
+                    #[cfg(debug_assertions)]
+                    let now = step.map_or(now, |at| now.max(at));
+                    if now >= cutoff {
                         break Ok(Ran::Cut {
                             cutoff,
                             program: shown.to_owned(),
                         });
+                    }
+                    #[cfg(debug_assertions)]
+                    if step.is_some() && step != checked {
+                        checked = step;
+                        eprintln!("checked lease at {now}");
                     }
                 }
                 if stdout.forward(usize::MAX, &mut output) == 0 {
