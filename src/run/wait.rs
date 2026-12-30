@@ -35,6 +35,7 @@ pub(super) enum Read {
     Board,
     Ancestry,
     Configuration,
+    Combine,
     Accounts,
     Admit(super::repeat::Provider),
     Spend,
@@ -202,7 +203,7 @@ impl Notices {
                 // Registration, local folders and the API itself can fail in
                 // succession. Each calls for a different remedy.
                 if let Some(previous) = self.failed.insert(read, detail.clone())
-                    && (!matches!(read, Read::Admit(_)) || previous == detail)
+                    && (!matches!(read, Read::Admit(_) | Read::Combine) || previous == detail)
                 {
                     return;
                 }
@@ -214,6 +215,10 @@ impl Notices {
                     Read::Accounts => "quota accounts",
                     Read::Admit(_) => "quota admit",
                     Read::Configuration => "configuration",
+                    Read::Combine => {
+                        tracing::warn!("cm run: combine: {detail}. Skipping combinations");
+                        return;
+                    }
                     Read::Spend => "spend",
                 };
                 let prefix = match read {

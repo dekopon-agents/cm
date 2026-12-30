@@ -358,7 +358,7 @@ async fn place(epoch: &Id, card: &Id) -> Result<Place, Error> {
 }
 
 /// The id of the card a pin's reference names.
-pub(super) fn id(pin: &types::Pin) -> &str {
+pub(crate) fn id(pin: &types::Pin) -> &str {
     relied_card(&pin.reference).map_or(&pin.reference, |(_, card)| card)
 }
 

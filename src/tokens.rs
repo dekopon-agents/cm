@@ -51,6 +51,7 @@ const SERVICES: &[(&str, &str)] = &[
     ("run", "loop"),
     ("supervisor", "supervisor"),
     ("plan", "editor"),
+    ("combinator", "combinator"),
     ("admin", "owner"),
     ("adjudicate", "adjudicator"),
     ("label", "judge"),

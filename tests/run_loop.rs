@@ -10,6 +10,8 @@ mod archive;
 mod claude;
 #[path = "run_loop/cleanup.rs"]
 mod cleanup;
+#[path = "run_loop/combine.rs"]
+mod combine;
 mod common;
 #[path = "run_loop/drain.rs"]
 mod drain;

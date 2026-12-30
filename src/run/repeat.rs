@@ -8,6 +8,7 @@ pub(super) use admission::Provider;
 use admission::{Decision, Permission, Stop};
 mod check;
 mod cleanup;
+mod combine;
 mod ended;
 mod image;
 mod interrupt;
@@ -255,6 +256,13 @@ pub(super) async fn run(
             break;
         }
         let config = table.and_then(|table| Config::read((lanes, table), settings, runner?));
+        let combine = if matches!(scope, Scope::Standing) && !draining {
+            let turn = combine::Turn::begin(epoch, &dir, config.as_ref().ok()).await;
+            notices.read(Read::Combine, &turn);
+            turn.ok().flatten().map(Box::new)
+        } else {
+            None
+        };
         let signer = config.as_ref().ok().map(|c| crate::spend::Signer {
             epoch,
             key,
@@ -317,6 +325,7 @@ pub(super) async fn run(
         let mut setup_holds = BTreeSet::new();
         let mut ship_gates = None;
         let pass = Pass {
+            combine,
             scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
@@ -591,6 +600,7 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
+    combine: Option<Box<combine::Turn>>,
     scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
@@ -873,6 +883,9 @@ impl<'p> Pass<'p> {
         }
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
+            if let (Some(turn), Ok(config)) = (&mut self.combine, self.config) {
+                turn.observe(&config.runner, lanes, &board.cards);
+            }
             *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
@@ -1852,6 +1865,8 @@ struct Lane {
     profile: Option<toml::Value>,
     profiles: Option<toml::Value>,
     ceiling: Option<toml::Value>,
+    #[serde(default)]
+    combine: bool,
     /// Queue summaries configured for ship.
     #[serde(default)]
     repositories: BTreeMap<String, ShipRepository>,

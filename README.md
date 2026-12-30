@@ -40,6 +40,7 @@ slot uses `@<slot>.jwt`. A lane uses `<lane>.jwt`, even on a lane called `run`.
 | run | loop | Demand, starts, registration from main, daily archive, loop reports and admission |
 | supervisor | supervisor | Operator service reports and admission |
 | plan | editor | Hand creation, changes, landing clears and checks |
+| combinator | combinator | Join waiting cards in the standing loop |
 | admin | owner | Force, administration, connectors and capture |
 | label | judge | Clobber judgments |
 | operate | operator | Operator controls |
@@ -1065,10 +1066,25 @@ ceiling = 0              # paused
 ```
 
 Every model lane in the lane table runs, and so does `ship`, whether or not the settings have a
-table for it. A lane's table is for a difference: its own `ceiling`, or what `ship`
+table for it. A lane's table sets its own `ceiling`, whether to `combine` cards, or what `ship`
 needs to know about a repository. To keep a lane quiet, or to leave it to another loop, set
 `ceiling = 0` in its table: it starts nothing, its running agents finish, and the log says
 once that the settings pause it.
+
+Set `combine = true` under a lane such as `[lanes.example-worker]` to let the standing
+loop join one pair per pass when that lane is full, including at its review backlog
+limit. The default is `false`. Give the loop push access to the card repository and
+mint the separate token with
+`cm --epoch demo token mint --key signing.pem --template combinator --for 24h`.
+It does not renew automatically. A missing token leaves other work running.
+
+In queue order, cm pairs two never-claimed cards for the same repository and Importance.
+Each needs a `size: tiny` line in the preflight or draft check that accepted its current
+text. It skips later versions, cards with waits in either direction and headers naming
+`follows`, `adopt`, `model` or `replaces`. The new `<first>-combo` keeps both texts and
+acceptance criteria, takes the earlier place and goes through preflight again. If a
+claim wins, the file stays on main and the loop skips it. After a lost reply, the next
+pass repeats the same request before starting workers, even after a restart.
 
 The loop keeps its folders beside the settings file, and makes them as it needs them. A lane's is
 its name in lower case:

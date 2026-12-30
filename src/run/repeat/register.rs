@@ -55,6 +55,13 @@ impl Pass<'_> {
         }
         let prefix = crate::card_files::prefix(epoch);
         let paths = git::files(root, &tip, &prefix)?;
+        if let Some(turn) = self.combine.take()
+            && let Err(why) = turn
+                .join(epoch, &read, &planning, &paths, self.interrupt)
+                .await
+        {
+            tracing::warn!("cm run: combine: {why}");
+        }
         let taken = taken(events);
         let questions = if taken.is_empty() || paths.is_empty() {
             BTreeSet::new()

@@ -36,6 +36,8 @@ pub(crate) struct Header {
     pub(crate) lane: Option<Id>,
     pub(crate) kind: Option<PromiseWord>,
     pub(crate) follows: Option<Id>,
+    pub(crate) adopt: Option<serde::de::IgnoredAny>,
+    pub(crate) model: Option<serde::de::IgnoredAny>,
     pub(crate) replaces: Option<Vec<Id>>,
     #[serde(default)]
     pub(crate) relies_on: Vec<String>,
@@ -95,24 +97,7 @@ const LEVELS: [&str; 4] = ["must hold", "should work", "cheap guard", "curiosity
 /// Why the first line after the header that starts with `Importance:` gives none of the
 /// levels, if it doesn't. A file with no such line has nothing wrong.
 pub(crate) fn misjudged(text: &str) -> Option<String> {
-    const BOLD: [char; 2] = ['*', '_'];
-    // A header that can't be read is refused for that; here the whole text is the body.
-    let body = header_range(text).map_or(text, |header| &text[header.end..]);
-    let given = body.lines().find_map(|line| {
-        let (label, given) = line.split_once(':')?;
-        let label = label.trim_matches(BOLD);
-        label.eq_ignore_ascii_case("importance").then_some(given)
-    })?;
-    let given =
-        given.trim_start_matches(|c: char| c.is_whitespace() || c == '`' || BOLD.contains(&c));
-    let is = |level: &&str| {
-        let word = given.get(..level.len());
-        word.is_some_and(|word| word.eq_ignore_ascii_case(level))
-            && !given[level.len()..].starts_with(char::is_alphanumeric)
-    };
-    if LEVELS.iter().any(is) {
-        return None;
-    }
+    let given = importance(text).err()?;
     // The word alone: what a writer adds after it can run to a paragraph.
     let word = given.split(['.', ',', ';', '(', '`', '*']).next()?.trim();
     let levels = LEVELS.map(|level| format!("`{level}`")).join(", ");
@@ -120,6 +105,28 @@ pub(crate) fn misjudged(text: &str) -> Option<String> {
         "its Importance is \"{word}\", and the levels are {levels} (no Importance line means \
          `should work`, and only the owner gives `must hold`)"
     ))
+}
+
+/// The canonical level, or the unrecognized text after the label.
+pub(crate) fn importance(text: &str) -> Result<&'static str, &str> {
+    const BOLD: [char; 2] = ['*', '_'];
+    // A header that can't be read is refused for that; here the whole text is the body.
+    let body = header_range(text).map_or(text, |header| &text[header.end..]);
+    let Some(given) = body.lines().find_map(|line| {
+        let (label, given) = line.split_once(':')?;
+        let label = label.trim_matches(BOLD);
+        label.eq_ignore_ascii_case("importance").then_some(given)
+    }) else {
+        return Ok("should work");
+    };
+    let given =
+        given.trim_start_matches(|c: char| c.is_whitespace() || c == '`' || BOLD.contains(&c));
+    let is = |level: &&str| {
+        let word = given.get(..level.len());
+        word.is_some_and(|word| word.eq_ignore_ascii_case(level))
+            && !given[level.len()..].starts_with(char::is_alphanumeric)
+    };
+    LEVELS.into_iter().find(is).ok_or(given)
 }
 
 /// The opening TOML header shared by cards and ideas.

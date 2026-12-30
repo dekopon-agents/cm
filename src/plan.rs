@@ -15,10 +15,11 @@ mod trail;
 mod why;
 pub use archive::{archive, unarchive};
 pub use first::first;
-pub(crate) use header::{Header, misjudged, unfit};
+pub(crate) use header::{Header, importance, misjudged, unfit};
 pub use moves::{Move, limbo};
 pub use packet::packet;
 pub use preview::{preview, subagent};
+pub(crate) use replace::id as replaced_id;
 pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
 pub use why::why;
@@ -347,6 +348,23 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
     )
 }
 
+/// Only the accepted check recorded at creation covers this exact file and lane.
+pub(crate) fn covering_check<'a>(
+    card: &'a types::CardView,
+    file: &types::Pin,
+) -> Option<&'a types::CoveredBy> {
+    card.history.iter().find_map(|entry| match &entry.event {
+        Some(types::EventView::CreateView(c))
+            if same(&c.lane, &card.line.lane)
+                && c.file.reference == file.reference
+                && c.file.hash == file.hash =>
+        {
+            c.checked.as_ref()
+        }
+        _ => None,
+    })
+}
+
 enum Edit {
     Lane(Id, Reason),
     Swap(Id),
@@ -648,7 +666,7 @@ impl Busy {
 }
 
 /// When the card's newest claim began, as its history holds it.
-fn claimed(seen: &types::CardView) -> Option<u64> {
+pub(crate) fn claimed(seen: &types::CardView) -> Option<u64> {
     let mut newest = seen.history.iter().rev();
     newest
         .find(|e| e.verb == types::VerbWord::Claim)

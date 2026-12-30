@@ -263,11 +263,7 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
     let head = row.head();
     if let (RoleView::WorkView(work), Some(lane)) = (&card.detail.role, &head.preflight)
         && work.preflight.is_none()
-        && !card.history.iter().any(|w| {
-            matches!(&w.event, Some(EventView::CreateView(c))
-            if c.checked.is_some() && same(&c.lane, &head.name)
-            && c.file.reference == work.file.reference && c.file.hash == work.file.hash)
-        })
+        && super::covering_check(card, &work.file).is_none()
     {
         return Plan::Unknown(format!(
             "lane requires preflight on {lane}, but no preflight or covering check is recorded"
