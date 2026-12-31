@@ -1242,9 +1242,19 @@ that says which. Ship reads the file again before each push, on the commit it pu
 onto, and waits for the workflows named there: if the file has gone, nothing lands and
 the next pass takes the queue, and a revert whose main no longer grants it asks instead.
 cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
-A pull request based on another branch lands nothing. A workflow with no run after
-five minutes counts as passed, since its path filters matched nothing. When the runs
-pass and the forge's own main holds the commit, ship closes the pull request with a
+A pull request based on another branch lands nothing.
+
+Ship always checks the runs on the landed commit. For a push it made, ship compares
+that commit with its parent and reads the workflows from the landed tree. If a
+uniquely named workflow's push paths exclude every change, ship records the missing
+run as `excluded by paths` immediately. It understands literal files, `src/**` and
+`src/**/Cargo.toml` (including `src/Cargo.toml`). A listed run always takes precedence.
+If the paths match and the run is still missing after five minutes, ship finishes
+watching the other runs and asks for help. For a maintainer's merge, changed workflow
+definitions or filters and comparisons ship can't verify, a missing run still counts
+as passed after five minutes.
+
+When the runs pass and the forge's own main holds the commit, ship closes the pull request with a
 comment naming it. If the head or base has changed, ship leaves the pull request open
 and asks the maintainer to review the change. The commit stays on main.
 For a commit ship pushed, a red run lands a revert as a new commit
