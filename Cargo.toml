@@ -69,6 +69,6 @@ syn = "=3.0.10"
 members = ["cm-ci"]
 
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 4
+lto = "thin"
 strip = true
