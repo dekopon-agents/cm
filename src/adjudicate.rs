@@ -92,7 +92,7 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
         rows.extend(queue.cards.iter().map(|line| {
             let held = match (&line.hold, line.claimable) {
                 (_, true) => "claimable".to_owned(),
-                (Some(hold), false) => format!("held: {}", hold_text(hold)),
+                (Some(hold), false) => held_text(hold, &line.outside),
                 (None, false) => "held".to_owned(),
             };
             format!(
@@ -104,19 +104,33 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn hold_text(hold: &types::HoldView) -> String {
+pub(crate) fn dates(outside: &[types::Outside]) -> impl Iterator<Item = (&str, bool)> {
+    outside
+        .iter()
+        .filter_map(|wait| Some((wait.after.as_deref()?, wait.met)))
+}
+
+pub(crate) fn unmet_dates(outside: &[types::Outside]) -> impl Iterator<Item = &str> {
+    dates(outside).filter_map(|(after, met)| (!met).then_some(after))
+}
+
+pub(crate) fn held_text(hold: &types::HoldView, outside: &[types::Outside]) -> String {
     use types::HoldView as H;
-    match hold {
+    let reason = match hold {
         H::LeasedHold(_) => "leased".to_owned(),
         H::SubmittedHold(_) => "submitted".to_owned(),
         H::PausedHold(h) => format!("paused by {}", h.bugs.join(" ")),
         H::WaitsHold(h) => format!("waits on {}", h.cards.join(" ")),
-        H::OutsideHold(_) => "waiting for a date".to_owned(),
+        H::OutsideHold(_) if unmet_dates(outside).next().is_some() => {
+            "waiting for a date".to_owned()
+        }
+        H::OutsideHold(_) => return "held".to_owned(),
         H::CappedHold(h) => format!("capped on {}", h.counter),
         H::PreflightHold(_) => "preflight".to_owned(),
         H::LastAttemptHold(_) => "last_attempt".to_owned(),
         H::FullHold(_) => "full".to_owned(),
-    }
+    };
+    format!("held: {reason}")
 }
 
 /// A packet built from what the store keeps of a card: the card's view, the views up its

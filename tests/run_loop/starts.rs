@@ -69,12 +69,18 @@ fn check_launches(api: &StandIn, name: &str, cards: &[&str]) {
 }
 
 #[test]
-fn only_claimable_cards_start_when_demand_includes_date_waits() {
+fn only_claimable_cards_start_when_demand_includes_outside_waits() {
     let rig = Rig::new();
     let mut row = lane("build", &["ready", "plain"], 3, 0);
     row["outside"] = json!({
         "held": [{"after": "2000-01-01T00:00:00Z", "met": false}],
-        "ready": [{"after": "2099-01-01T00:00:00Z", "met": true}]
+        "unreleased": [{"released": "lib", "version": "1.2.3", "met": false}],
+        "offline": [{"live": "app", "met": false, "facts": [
+            {"key": "app-1", "kind": "live", "row": "app", "repo": "o/r",
+             "since": 10, "answer": "unknown", "reason": "unavailable"}
+        ]}],
+        "ready": [{"after": "2099-01-01T00:00:00Z", "met": true},
+                  {"live": "app", "met": true}]
     });
     let api = rig.basic(vec![row]).serve();
     let runner = rig.run(&api, "60");
