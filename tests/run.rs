@@ -12,6 +12,8 @@ mod common;
 mod direct_paths;
 #[path = "run/landing.rs"]
 mod landing_tests;
+#[path = "run/observe.rs"]
+mod observe;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -46,6 +48,8 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
+        if a.get("out", "").startswith("HTTP/2.0 304 "):
+            open(os.path.join(d, "unchanged"), "a").write(key + "\n")
         if "sh" in a:
             subprocess.run(["sh", "-ec", a["sh"]], check=True)
         if "enqueuer" in a.get("out", ""):
@@ -731,6 +735,12 @@ fn ship_args(
     let mut args = vec!["--worktree", world.checkout.to_str().unwrap()];
     args.extend_from_slice(extra);
     let mut command = run_command(world, &standin.url, &args);
+    if calls.iter().any(|(call, _)| call.contains("--include")) {
+        // The stepped clock can use real seconds for Retry-After.
+        command
+            .env("CM_TEST_SHIP_STEP", "trace")
+            .env("CM_SHIP_MINUTE_MS", "60000");
+    }
     if retry {
         command.env("CM_PATIENCE_SECONDS", "5");
     }

@@ -15,6 +15,7 @@
 mod direct;
 pub(crate) mod landing;
 mod machine;
+mod observe;
 
 pub(crate) use direct::Landings;
 pub(super) use direct::merged;
@@ -431,6 +432,8 @@ enum Next {
 enum Flow {
     End(End),
     Wait,
+    Armed { entry: String, at: Instant },
+    Queued(String),
     PendingChecks { missing: Vec<String> },
     Failed(String),
     Decide(Box<Pull>),
@@ -659,6 +662,7 @@ struct Pass<'a> {
     reviewed: Oid,
     notes: Vec<String>,
     refusals: BTreeMap<String, String>,
+    poll: std::cell::RefCell<forge::Poll>,
     deadline: Instant,
     minute: Duration,
     #[cfg(debug_assertions)]
@@ -704,6 +708,7 @@ impl<'a> Pass<'a> {
             reviewed: named.reviewed,
             notes,
             refusals: BTreeMap::new(),
+            poll: Default::default(),
             deadline,
             minute,
             #[cfg(debug_assertions)]
@@ -717,6 +722,7 @@ impl<'a> Pass<'a> {
             Err(Halt::Out(why)) => self.out(why).await,
             Err(halt) => Err(halt),
         };
+        self.poll.get_mut().report();
         Self::ended(end)
     }
 
@@ -916,14 +922,7 @@ impl<'a> Pass<'a> {
 
     /// Waits a minute, or what is left of the two hours; false once they have run out.
     async fn wait(&self) -> bool {
-        #[cfg(debug_assertions)]
-        if let Some(clock) = &self.stepped {
-            clock.set((clock.get() + self.minute).min(self.deadline));
-            return clock.get() < self.deadline;
-        }
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        tokio::time::sleep(left.min(self.minute)).await;
-        Instant::now() < self.deadline
+        self.wait_until(self.now() + self.minute).await
     }
 
     /// A forge read, or the status post, which is the same each time: made again each minute
@@ -951,7 +950,8 @@ impl<'a> Pass<'a> {
                     if blocked.is_none() {
                         blocked = Active::begin(self.status, head, step);
                     }
-                    if !self.wait().await {
+                    self.poll.borrow_mut().stop(&why);
+                    if !self.next_read(self.now() + self.minute).await? {
                         return Err(Halt::Out(why));
                     }
                 }
@@ -976,8 +976,9 @@ impl<'a> Pass<'a> {
     async fn steps(&mut self) -> Result<End, Halt> {
         let mut pull = self.patient(Step::Pull, Forge::pull).await?;
         let mut failed = None;
+        let mut schedule = observe::Schedule::new(self.now());
         loop {
-            let missing = match self.step(pull, failed.take()).await? {
+            let (missing, hint) = match self.step(pull, failed.take()).await? {
                 Flow::End(end) => return Ok(end),
                 Flow::Decide(read) => {
                     pull = *read;
@@ -988,10 +989,15 @@ impl<'a> Pass<'a> {
                     pull = self.patient(Step::Pull, Forge::pull).await?;
                     continue;
                 }
-                Flow::Wait => Vec::new(),
-                Flow::PendingChecks { missing } => missing,
+                Flow::Wait => (Vec::new(), None),
+                Flow::PendingChecks { missing } => (missing, Some(forge::Hint::Checks)),
+                Flow::Armed { entry, at } => {
+                    schedule.armed(entry, at);
+                    (Vec::new(), None)
+                }
+                Flow::Queued(entry) => (Vec::new(), schedule.queued(&entry)),
             };
-            if !self.wait().await {
+            if !schedule.observe(self, hint).await? {
                 return Err(Halt::Out(if missing.is_empty() {
                     "two hours ran out".to_owned()
                 } else {
@@ -1030,7 +1036,13 @@ impl<'a> Pass<'a> {
                     Flow::Wait
                 }
             },
-            Next::Wait => Flow::Wait,
+            Next::Wait => match pull.merge_queue_entry {
+                Some(ref entry) => {
+                    self.poll.borrow_mut().observe(&pull);
+                    Flow::Queued(entry.id.clone())
+                }
+                None => Flow::Wait,
+            },
             Next::Adopt(entry) => {
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
                     .await?;
@@ -1227,7 +1239,7 @@ impl<'a> Pass<'a> {
             .as_ref()
             .map(machine::Request::outstanding)
             .unwrap_or_default();
-        let mut pending = false;
+        let mut pending = Vec::new();
         let mut unassigned = true;
         let mut late = None;
         let mut missed = Vec::new();
@@ -1240,7 +1252,7 @@ impl<'a> Pass<'a> {
             let timed = cancelled || check.state == "TIMED_OUT";
             if !timed && check.bucket != "fail" {
                 if check.bucket == "pending" {
-                    pending = true;
+                    pending.push(check.name);
                 } else {
                     outstanding.remove(check.name.as_str());
                 }
@@ -1268,7 +1280,7 @@ impl<'a> Pass<'a> {
                     let shown = self.patient(Step::Jobs, |f| f.jobs(&run)).await?;
                     // The API still shows another attempt: nothing yet to judge this one by.
                     if !shown.holds(&job) {
-                        pending = true;
+                        pending.push(check.name);
                         continue;
                     }
                     needs_machine = cancelled && shown.unassigned(&job);
@@ -1277,7 +1289,7 @@ impl<'a> Pass<'a> {
                     if summary && (needs_machine || !cancelled) {
                         match shown.summary(&job) {
                             forge::Summary::Pending => {
-                                pending = true;
+                                pending.push(check.name);
                                 continue;
                             }
                             forge::Summary::Unassigned(behind) => {
@@ -1319,7 +1331,9 @@ impl<'a> Pass<'a> {
         if failed {
             return Ok(Checks::Failed(failing));
         }
-        if !missing.is_empty() || pending {
+        if !missing.is_empty() || !pending.is_empty() {
+            pending.extend(missing.iter().cloned());
+            self.poll.borrow_mut().waiting_for(pending);
             let missing = missing.into_iter().collect();
             return Ok(if request.is_some() && outstanding.is_empty() {
                 Checks::OtherPending(missing)
@@ -1355,6 +1369,15 @@ impl<'a> Pass<'a> {
         Ok(Some(attempts))
     }
 
+    async fn rules(&self, pull: &Pull) -> Result<Option<Rules>, Halt> {
+        let rules = self
+            .patient(Step::Rules, |f| self.poll.borrow_mut().rules(f, pull))
+            .await?;
+        // Even a successful read can exhaust the allowance. Let the schedule
+        // wait for reset and start over at the pull, discarding this proof.
+        Ok((!self.poll.borrow().delayed()).then_some(rules))
+    }
+
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
     /// they are `R`'s; then the arm, or with no queue the wait for a merge by hand, the one
     /// re-run, a fix or an ask. That read decides on all it holds, as any read does, and the
@@ -1362,7 +1385,9 @@ impl<'a> Pass<'a> {
     /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
     /// and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let rules = self.patient(Step::Rules, |f| f.rules(before)).await?;
+        let Some(rules) = self.rules(before).await? else {
+            return Ok(Flow::Wait);
+        };
         let checks = self.classify(&rules).await?;
         // GitHub can resolve UNKNOWN to CONFLICTING while we read the checks.
         let conflict = |pull: &Pull| match checks {
@@ -1386,7 +1411,7 @@ impl<'a> Pass<'a> {
         }
         // A retarget or a change to branch protection or rulesets can invalidate the list.
         if before.base_ref_name != pull.base_ref_name
-            || rules != self.patient(Step::Rules, |f| f.rules(&pull)).await?
+            || self.rules(&pull).await?.as_ref() != Some(&rules)
         {
             return Ok(Flow::Wait);
         }
@@ -1514,9 +1539,10 @@ impl<'a> Pass<'a> {
         self.mark(Mark::Set).await?;
         match self.write(|f| f.enqueue(&pull.id, reviewed))? {
             Ok(entry) => {
+                let at = self.now();
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
                     .await?;
-                Ok(Flow::Wait)
+                Ok(Flow::Armed { entry, at })
             }
             Err(why) => Ok(Flow::Failed(format!("the enqueue failed: {why}"))),
         }
