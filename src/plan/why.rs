@@ -97,31 +97,66 @@ enum Role {
     },
 }
 
+fn pending_dates(outside: &[Outside]) -> impl Iterator<Item = &Outside> {
+    outside.iter().filter(|w| !w.met && w.after.is_some())
+}
+
+fn builder_claims(outside: &[Outside]) -> BTreeSet<String> {
+    pending_dates(outside)
+        .filter_map(|w| w.claim.clone())
+        .collect()
+}
+
 impl Role {
-    fn date_advice(&self, line: &CardLine) -> String {
+    async fn date_advice(&self, line: &CardLine, reads: &Reads<'_>, steps: &[Step]) -> String {
         let work = match self {
             Self::Work => Some(line.card.as_str()),
             Self::Preflight { .. } | Self::Gate { .. } => line.subject.as_deref(),
             Self::Bug { .. } => None,
         };
         let target = work.unwrap_or("the work card");
+        let mut advice = String::from("The API checks dates at claim time.");
         let mut actions = Vec::new();
-        let mut dates = line.outside.iter().filter(|w| !w.met && w.after.is_some());
-        if dates.clone().any(|w| w.claim.is_none()) {
+        if pending_dates(&line.outside).any(|w| w.claim.is_none()) {
             actions.push(format!(
                 "change dates in the card file by re-pinning {target} with cm card repin"
             ));
         }
-        if dates.any(|w| w.claim.is_some()) {
-            actions.push(format!(
-                "lift the builder's wait with cm unpark {}",
-                line.card
+        let lift = |card: &str| format!("lift the builder's wait with cm unpark {card}");
+        let claims = builder_claims(&line.outside);
+        if matches!(self, Self::Preflight { .. }) && !claims.is_empty() {
+            let work_claims = match work {
+                Some(subject) => reads.work_claims(subject, steps).await,
+                None => BTreeSet::new(),
+            };
+            // A re-pin can carry the work card's wait onto preflight. Only a
+            // different claim identifies a wait the preflight owns.
+            if work_claims.is_empty() {
+                let inspect = work.map_or_else(
+                    || "inspect the work card".into(),
+                    |subject| format!("run cm card show --card {subject}"),
+                );
+                advice.push_str(&format!(
+                    " To see which card owns the builder's wait, {inspect}."
+                ));
+            } else {
+                if !claims.is_disjoint(&work_claims) {
+                    actions.push(lift(target));
+                }
+                if !claims.is_subset(&work_claims) {
+                    actions.push(lift(&line.card));
+                }
+            }
+        } else if !claims.is_empty() {
+            actions.push(lift(&line.card));
+        }
+        if !actions.is_empty() {
+            advice.push_str(&format!(
+                " An operator with read and plan access can {}.",
+                actions.join(" and ")
             ));
         }
-        format!(
-            "The API checks dates at claim time. An operator with read and plan access can {}.",
-            actions.join(" and ")
-        )
+        advice
     }
 }
 
@@ -146,6 +181,31 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
+    // A direct preflight query has no work step. Read its subject for evidence
+    // without adding it to the wait chain or following its dependencies.
+    async fn work_claims(&self, subject: &str, steps: &[Step]) -> BTreeSet<String> {
+        if self.seen.contains(&subject.to_ascii_lowercase()) {
+            return steps
+                .iter()
+                .find(|s| matches!(s.role, Role::Work) && same(&s.card, subject))
+                .map_or_else(BTreeSet::new, |s| builder_claims(&s.outside));
+        }
+        let read = async { view(self.epoch, &card_id(subject)?).await };
+        match read.await {
+            Ok(card)
+                if matches!(card.detail.role, RoleView::WorkView(_))
+                    && same(&card.line.card, subject) =>
+            {
+                builder_claims(&card.line.outside)
+            }
+            Ok(_) => BTreeSet::new(),
+            Err(error) => {
+                tracing::debug!(%error, "checking date waits on {subject}");
+                BTreeSet::new()
+            }
+        }
+    }
+
     async fn place(&mut self, card: &mut CardView) -> Result<Option<Place>, Error> {
         let line = &mut card.line;
         let queue = match self.queues.entry(line.lane.to_ascii_lowercase()) {
@@ -423,7 +483,7 @@ async fn snapshot(
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
             if matches!(place, Place::Held(_)) && unmet_dates(&card.line.outside).next().is_some() {
-                date_advice = Some(role.date_advice(&card.line));
+                date_advice = Some(role.date_advice(&card.line, &reads, &steps).await);
             }
             queue = Some(place);
             waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();

@@ -28,7 +28,7 @@ fn queue(lane: &str, cards: &[(&str, Value)]) -> Value {
     json!({"lane":lane,"cards":rows})
 }
 
-/// Every part must appear in this order. The last one must end the output.
+/// Start at the first view. Every part must appear in this order. The last one must end the output.
 fn explain(views: Vec<Value>, queues: Vec<Value>, table: Option<&str>, parts: &[&str]) -> Value {
     explain_with(views, queues, table, parts, &[], Some(599))
 }
@@ -41,6 +41,7 @@ fn explain_with(
     args: &[&str],
     poll: Option<u64>,
 ) -> Value {
+    let start = views[0]["line"]["card"].as_str().unwrap().to_owned();
     let api = StandIn::start(move |req, _| {
         if req.path == "/health" {
             let mut health: Value = serde_json::from_str(common::HEALTH).unwrap();
@@ -83,7 +84,7 @@ fn explain_with(
             .env("CM_API", &api.url)
             .env("XDG_CONFIG_HOME", dir.path())
             .env("CM_TOKEN_DIR", dir.path())
-            .args(["why", "a", "--epoch", "demo"])
+            .args(["why", &start, "--epoch", "demo"])
             .args(args)
             .args(extra)
             .output()
@@ -190,6 +191,112 @@ fn a_builders_date_is_lifted_by_unparking() {
         let advice = data["steps"][0]["date_advice"].as_str().unwrap();
         assert_eq!(advice.contains("cm card repin"), pinned, "{advice}");
     }
+}
+
+#[test]
+fn preflight_builder_dates_follow_the_claim_from_either_card() {
+    let date = |claim: &str| json!({"after":"2030-02-01T00:00:00Z","met":false,"claim":claim});
+    let file = json!({"after":"2030-01-01T00:00:00Z","met":false});
+    let repin = "change dates in the card file by re-pinning patch with cm card repin";
+    let lift = "lift the builder's wait with cm unpark patch";
+    let advice = |action: &str| {
+        format!(
+            "The API checks dates at claim time. An operator with read and plan access can {action}."
+        )
+    };
+    for (work_dates, pre_dates, expected) in [
+        (json!([date("c")]), json!([date("c")]), advice(lift)),
+        (
+            json!([date("c")]),
+            json!([file, date("other")]),
+            advice(&format!("{repin} and {lift}~pre~2")),
+        ),
+        (
+            json!([]),
+            json!([date("c")]),
+            "The API checks dates at claim time. To see which card owns the builder's wait, run cm card show --card patch.".to_owned(),
+        ),
+    ] {
+        let (mut patch, mut pre) = preflight_for("patch", "patch~pre~2");
+        let mut build = queue("build", &[("patch", json!({"kind":"preflight"}))]);
+        let mut screen = queue("screen", &[("patch~pre~2", json!({"kind":"outside"}))]);
+        patch["line"]["outside"] = work_dates.clone();
+        build["cards"][0]["outside"] = work_dates.clone();
+        pre["line"]["outside"] = pre_dates.clone();
+        screen["cards"][0]["outside"] = pre_dates.clone();
+        for direct in [false, true] {
+            let mut views = vec![patch.clone(), pre.clone()];
+            let mut parts = Vec::new();
+            if direct {
+                views.reverse();
+            } else if work_dates != json!([]) {
+                parts.extend(["after 2030-02-01T00:00:00Z: unmet", "cm unpark patch."]);
+            }
+            parts.extend([
+                "preflight open",
+                "after 2030-02-01T00:00:00Z: unmet",
+                &expected,
+                "next: wait until 2030-02-01T00:00:00Z for patch~pre~2",
+            ]);
+            let data = explain(views, vec![build.clone(), screen.clone()], None, &parts);
+            let steps = data["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), if direct { 1 } else { 2 });
+            if !direct && work_dates != json!([]) {
+                assert_eq!(steps[0]["outside"], work_dates);
+                assert_eq!(steps[0]["date_advice"], advice(lift));
+            }
+            let step = steps.last().unwrap();
+            assert_eq!(step["outside"], pre_dates);
+            assert_eq!(step["date_advice"], expected);
+        }
+    }
+}
+
+#[test]
+fn a_dependency_and_its_preflight_can_each_own_a_date() {
+    let (patch, pre) = preflight_for("patch", "pre");
+    let mut build = queue(
+        "build",
+        &[
+            ("a", json!({"kind":"waits","cards":["patch"]})),
+            ("patch", json!({"kind":"preflight"})),
+        ],
+    );
+    let mut screen = queue("screen", &[("pre", json!({"kind":"outside"}))]);
+    let date = json!({"after":"2030-02-01T00:00:00Z","met":false,"claim":"c"});
+    build["cards"][1]["outside"] = json!([date]);
+    screen["cards"][0]["outside"] = json!([date,
+        {"after":"2030-02-02T00:00:00Z","met":false,"claim":"other"}]);
+    let data = explain(
+        vec![work("a", "build", &[("patch", "build")]), patch, pre],
+        vec![build, screen],
+        None,
+        &[
+            "preflight open",
+            "cm unpark patch and ",
+            "cm unpark pre.",
+            "next: wait until 2030-02-02T00:00:00Z for pre",
+        ],
+    );
+    let advice = data["steps"][2]["date_advice"].as_str().unwrap();
+    assert!(advice.contains("cm unpark patch") && advice.contains("cm unpark pre"));
+}
+
+#[test]
+fn a_preflight_date_with_an_unreadable_subject_suggests_inspection() {
+    let (_, mut pre) = preflight();
+    let mut q = queue("screen", &[("pre", json!({"kind":"outside"}))]);
+    let dates = json!([{"after":"2030-02-01T00:00:00Z","met":false,"claim":"c"}]);
+    pre["line"]["outside"] = dates.clone();
+    q["cards"][0]["outside"] = dates;
+    let data = explain(
+        vec![pre],
+        vec![q],
+        None,
+        &["run cm card show --card a.\nnext: wait until 2030-02-01T00:00:00Z for pre"],
+    );
+    let advice = data["steps"][0]["date_advice"].as_str().unwrap();
+    assert!(advice.contains("cm card show --card a") && !advice.contains("unpark"));
 }
 
 #[test]
@@ -403,9 +510,13 @@ fn preview_keeps_the_entire_queue_in_json() {
 }
 
 fn preflight() -> (Value, Value) {
-    let mut a = work("a", "build", &[("pre", "screen")]);
-    a["detail"]["role"]["preflight"] = json!("pre");
-    let mut pre = gate_on("pre", "a", vec![]);
+    preflight_for("a", "pre")
+}
+
+fn preflight_for(subject: &str, name: &str) -> (Value, Value) {
+    let mut a = work(subject, "build", &[(name, "screen")]);
+    a["detail"]["role"]["preflight"] = json!(name);
+    let mut pre = gate_on(name, subject, vec![]);
     pre["line"]["lane"] = json!("screen");
     pre["line"]["state"] = json!("planned");
     pre["detail"]["role"] = json!({"kind":"preflight","pin":1});
