@@ -851,8 +851,9 @@ kind = "study"
     /// Move a waiting work card to the front of its lane and show what it still waits for (plan, read).
     ///
     /// The cards it passes keep their order. Show them alongside work in progress,
-    /// unshipped dependencies and any remaining waits for cards, UTC dates,
-    /// releases or deployments, even if it is already first. Use cm why to follow the chain.
+    /// unshipped dependencies, who parked the card and why, and any remaining waits for
+    /// cards, UTC dates, releases or deployments, even if it is already first.
+    /// Use cm why to follow the chain.
     #[command(
         after_help = "For example:\n  cm card first --card card-9 --dry-run\n  cm why card-9"
     )]

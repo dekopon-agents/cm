@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{call, swap_with, view, with};
 use crate::Ctx;
-use crate::adjudicate::lane_queue;
+use crate::adjudicate::{lane_queue, park_text};
 use crate::api::{
     self,
     types::{self, StateWord},
@@ -288,18 +288,19 @@ fn plain(out: &First) -> String {
         }
     }
     for wait in &out.outside {
-        rows.push(match (&wait.after, &wait.released, &wait.live) {
-            (Some(after), _, _) => format!("it still waits until {after}"),
-            (_, Some(row), _) => {
-                let version = wait
-                    .version
-                    .as_ref()
-                    .map_or(String::new(), |v| format!(" {v}"));
-                format!("it still waits for {row}{version} to be released")
-            }
-            (_, _, Some(row)) => format!("it still waits for {row} to go live"),
-            _ => "it still waits for an outside condition".to_owned(),
-        });
+        let version = wait
+            .version
+            .as_ref()
+            .map_or(String::new(), |v| format!(" {v}"));
+        rows.push(
+            match (&wait.after, &wait.released, &wait.live, park_text(wait)) {
+                (Some(after), _, _, _) => format!("it still waits until {after}"),
+                (_, Some(row), _, _) => format!("it still waits for {row}{version} to be released"),
+                (_, _, Some(row), _) => format!("it still waits for {row}{version} to go live"),
+                (_, _, _, Some(park)) => format!("it is {park}"),
+                _ => "it still waits for an outside condition".to_owned(),
+            },
+        );
         for fact in &wait.facts {
             let mut reading = format!("  {}: {}", fact.repo, fact.answer);
             if let Some(reason) = &fact.reason {

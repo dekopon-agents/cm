@@ -24,6 +24,7 @@ struct Card {
     waits_on: Vec<Value>,
     after_swap: Option<Vec<Value>>,
     outside: Vec<Value>,
+    outside_after_swap: Option<Vec<Value>>,
     edits: u32,
 }
 
@@ -40,6 +41,7 @@ fn card(id: &str, lane: &'static str, position: u64, state: &'static str) -> Car
         waits_on: Vec::new(),
         after_swap: None,
         outside: Vec::new(),
+        outside_after_swap: None,
         edits: 0,
     }
 }
@@ -149,6 +151,9 @@ fn serve(
         cards[i].edits += 1;
         if let Some(waits) = cards[i].after_swap.take() {
             cards[i].waits_on = waits;
+        }
+        if let Some(outside) = cards[i].outside_after_swap.take() {
+            cards[i].outside = outside;
         }
         if let Some(c) = cards.iter_mut().find(|c| Some(c.id.as_str()) == claim) {
             c.state = "working";
@@ -411,38 +416,114 @@ fn the_final_waits_include_only_unmet_dates_and_name_each_dependency_once() {
     }
 }
 
+fn park_and_live_waits() -> Vec<Value> {
+    vec![
+        json!({"parked":"planner","note":"waiting on a decision","met":false}),
+        json!({"live":"app","version":"1.3.0","met":false,"facts":[
+            {"key":"app-1","kind":"live","row":"app","repo":"o/app","since":10,
+             "answer":"no","last":{"answer":"no","seen":"1.2.0","start":20,"pass":3,"since":10}}
+        ]}),
+    ]
+}
+
 #[test]
 fn release_and_live_waits_show_the_api_readings_without_date_wording() {
     let mut patch = card("patch", "lane-a", 1, "planned");
-    let waits = vec![
+    let mut waits = park_and_live_waits();
+    waits.extend([
         json!({"released":"lib","version":"1.2.3","met":false,"facts":[
             {"key":"lib-1","kind":"released","row":"lib","repo":"o/lib","since":10,
              "answer":"no","last":{"answer":"no","seen":"1.2.2","start":20,"pass":3,"since":10}}
         ]}),
-        json!({"live":"app","met":false,"facts":[
-            {"key":"app-1","kind":"live","row":"app","repo":"o/app","since":10,
+        json!({"live":"web","met":false,"facts":[
+            {"key":"web-1","kind":"live","row":"web","repo":"o/web","since":10,
              "answer":"unknown","reason":"unavailable"}
         ]}),
-    ];
+    ]);
     patch.outside = waits.clone();
     patch.outside.push(json!({"live":"done","met":true}));
     let (api, _) = api(vec![patch], None);
     let (out, _dir) = first(&api, &["--card", "patch", "--dry-run"]);
     assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 2);
+    assert!(api.writes().is_empty());
     assert_eq!(
         text(&out).0,
         "patch is already first on lane-a\n\
          nothing is being worked on lane-a now\n\
          it relies on no card that has not shipped\n\
+         it is parked by planner: waiting on a decision\n\
+         it still waits for app 1.3.0 to go live\n  o/app: no, last saw 1.2.0\n\
          it still waits for lib 1.2.3 to be released\n  o/lib: no, last saw 1.2.2\n\
-         it still waits for app to go live\n  o/app: unknown (unavailable)\n"
+         it still waits for web to go live\n  o/web: unknown (unavailable)\n"
     );
     let (out, _dir) = first(&api, &["--card", "patch", "--dry-run", "--json"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let said: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(said["outside"], json!(waits));
+    assert_eq!(
+        said,
+        json!({"card":"patch","lane":"lane-a","dry_run":true,"passed":[],
+            "working":[],"relies_on":[],"outside":waits})
+    );
     assert_eq!(api.requests().len(), 4);
     assert!(api.writes().is_empty());
+}
+
+#[test]
+fn a_preview_and_move_show_only_the_parks_and_live_waits_still_in_effect() {
+    let remaining = park_and_live_waits();
+    let mut before = remaining.clone();
+    before.push(json!({"live":"web","met":false}));
+    for json in [true, false] {
+        let mut patch = card("patch", "lane-a", 2, "planned");
+        patch.outside = before.clone();
+        patch.outside_after_swap = Some(remaining.clone());
+        let (api, cards) = api(vec![card("peer", "lane-a", 1, "planned"), patch], None);
+        for preview in [true, false] {
+            let mut args = vec!["--card", "patch"];
+            if json {
+                args.push("--json");
+            }
+            if preview {
+                args.push("--dry-run");
+            }
+            let (out, _dir) = first(&api, &args);
+            assert!(out.status.success(), "{:?}", text(&out));
+            if preview {
+                assert_eq!(api.requests().len(), 3);
+                assert!(api.writes().is_empty());
+            } else {
+                assert_eq!(api.requests().len(), 3 + 8);
+                assert_eq!(api.writes().len(), 1);
+                assert_eq!(order(&cards, "lane-a"), ["patch", "peer"]);
+            }
+            if json {
+                let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(said["passed"], json!(["peer"]));
+                let waits = if preview { &before } else { &remaining };
+                assert_eq!(said["outside"], json!(waits));
+            } else {
+                let (action, extra) = if preview {
+                    (
+                        "would go first on lane-a, passing",
+                        "it still waits for web to go live\n",
+                    )
+                } else {
+                    ("is now first on lane-a, having passed", "")
+                };
+                assert_eq!(
+                    text(&out).0,
+                    format!(
+                        "patch {action} peer\n\
+                     nothing is being worked on lane-a now\n\
+                     it relies on no card that has not shipped\n\
+                     it is parked by planner: waiting on a decision\n\
+                     it still waits for app 1.3.0 to go live\n  o/app: no, last saw 1.2.0\n{extra}"
+                    )
+                );
+            }
+        }
+    }
 }
 
 #[test]
