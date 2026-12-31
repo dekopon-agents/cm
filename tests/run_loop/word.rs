@@ -554,7 +554,15 @@ pub(super) fn tag(forge: &Forge, version: &str, id: u32, parent: u32, message: &
     );
 }
 
-fn compare(forge: &Forge, repo: &str, target: u32, head: u32, changes: &[(u32, &str)]) {
+pub(super) fn comparison_path(repo: &str, target: u32, head: u32) -> String {
+    format!(
+        "repos/{repo}/compare/{}...{}?per_page=100&page=1",
+        sha(target),
+        sha(head)
+    )
+}
+
+pub(super) fn compare(forge: &Forge, repo: &str, target: u32, head: u32, changes: &[(u32, &str)]) {
     let commits: Vec<_> = changes
         .iter()
         .map(|(id, msg)| json!({"sha":sha(*id),"commit":{"message":msg}}))
@@ -564,13 +572,8 @@ fn compare(forge: &Forge, repo: &str, target: u32, head: u32, changes: &[(u32, &
     } else {
         "ahead"
     };
-    let path = format!(
-        "repos/{repo}/compare/{}...{}?per_page=100&page=1",
-        sha(target),
-        sha(head)
-    );
     forge.answer(
-        &path,
+        &comparison_path(repo, target, head),
         json!({"status":status, "total_commits":commits.len(), "commits":commits}),
     );
 }
@@ -613,7 +616,7 @@ fn loop_fact(key: &str, kind: &str) -> Value {
     f
 }
 
-fn publication_path(repo: &str) -> String {
+pub(super) fn publication_path(repo: &str) -> String {
     format!("publications-{}", repo.replace('/', "-"))
 }
 

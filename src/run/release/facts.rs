@@ -61,7 +61,12 @@ struct Evidence<'a> {
     gh: Gh<'a>,
     github: &'a Publications,
     versions: OnceCell<Result<BTreeSet<Version>, Read>>,
-    live: OnceCell<Result<Workload, Read>>,
+    live: OnceCell<Observation>,
+}
+
+struct Observation {
+    started: Instant,
+    result: Result<Workload, Read>,
 }
 
 enum Live<'a> {
@@ -162,6 +167,7 @@ impl Evidence<'_> {
         kind: ReleaseKind,
         fact: &ReleaseFact,
         running: Version,
+        started: &mut Instant,
     ) -> Result<Workload, Read> {
         let healthy = |version| Workload {
             version,
@@ -189,7 +195,14 @@ impl Evidence<'_> {
                     .map(healthy)
                     .ok_or_else(|| Read::Unmet("no published release yet".into()))
             }
-            ReleaseKind::Live => self.running(running).await,
+            ReleaseKind::Live => {
+                let result = self.running(running).await;
+                // Pending reporting may have started this row before the first wait.
+                if let Some(observation) = self.live.get() {
+                    *started = observation.started;
+                }
+                result
+            }
         }
     }
 
@@ -201,8 +214,14 @@ impl Evidence<'_> {
             }),
             Some(Live::Pods(settings)) => self
                 .live
-                .get_or_init(|| settings.running(self.publications()))
+                .get_or_init(|| async {
+                    Observation {
+                        started: Instant::now(),
+                        result: settings.running(self.publications()).await,
+                    }
+                })
                 .await
+                .result
                 .clone(),
             None => Err(Read::Unread("no workload to check".into())),
         }
@@ -451,7 +470,7 @@ async fn readings(
     let mut readings = Vec::with_capacity(wanted.len());
     for fact in wanted {
         tokio::task::yield_now().await;
-        let offset = received.elapsed().as_secs();
+        let mut started = Instant::now();
         let name = fact.row.as_deref().unwrap_or("");
         let mut seen = None;
         let read = async {
@@ -471,7 +490,7 @@ async fn readings(
                 Some(_) if fact.version.is_none() && fact.commit.is_none() => {
                     Read::Unread("missing merge commit".into())
                 }
-                Some(e) => match e.observe(kind, &fact, running).await {
+                Some(e) => match e.observe(kind, &fact, running, &mut started).await {
                     Err(why) => why,
                     Ok(workload) => {
                         seen = Some(workload.version.to_string());
@@ -506,7 +525,7 @@ async fn readings(
         }
         readings.push(FactSample {
             key: fact.key,
-            offset,
+            offset: started.duration_since(received).as_secs(),
             answer,
             seen,
             reason: Some(unsigned(&reason)),
