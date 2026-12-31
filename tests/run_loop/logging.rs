@@ -269,10 +269,13 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
                 "duration_ms=",
             ],
         );
-        // The stop can come before or after the loop says where the releases stand.
-        let calls = log.lines().filter(|line| !line.contains("{epoch}/loop"));
+        // Stop may also let the loop report, send facts or begin the idle wait.
+        let calls = log
+            .lines()
+            .take_while(|line| !line.contains("{epoch}/loop"));
         assert_eq!(log.matches("sending again").count(), 1, "{log}");
-        assert_eq!(calls.count(), 5, "{log}");
+        assert_eq!(calls.count(), 6, "{log}");
+        has(&log, &["API call", "{epoch}/events", "status=200"]);
     }
 }
 

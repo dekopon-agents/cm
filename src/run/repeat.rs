@@ -170,6 +170,7 @@ async fn passes(
     let mut history = History::open(epoch)?;
     let mut events = None;
     let mut cursor = None;
+    let mut merges = HandMerges::default();
     let mut schedule = wake::Schedule::new(every, minimum);
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
@@ -372,8 +373,12 @@ async fn passes(
         if !matches!(scope, Scope::Standing) || draining || notices.spend_held() {
             notices.status.blocked_starts.clear();
         }
+        if turn != Turn::Maintenance {
+            merges.deferred.clear();
+        }
         let mut pass = Pass {
             turn,
+            merges: &mut merges,
             word: &mut word,
             running,
             rows: fact_rows.as_deref().unwrap_or(rows),
@@ -423,6 +428,14 @@ async fn passes(
             }),
         );
         passed?;
+        if turn == Turn::Maintenance {
+            if !merges.ready.is_empty() {
+                schedule.request_dispatch();
+            }
+        } else {
+            // A scheduled answer is good for just the following dispatch.
+            merges.ready.clear();
+        }
         traces.refresh();
         // Warn about expiring idle Claude logins too, after starts.
         if maintain
@@ -538,8 +551,21 @@ async fn passes(
         if maintain && matches!(scope, Scope::Standing) && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt).await;
             if let (Some(closed), Some(rows)) = (closed, fact_rows) {
-                word.facts(epoch, &rows, running, closed, &mut interrupt)
+                let fresh = word
+                    .facts(epoch, &rows, running, closed, &mut interrupt)
                     .await;
+                // A pull can become claimable without generating an event.
+                if turn == Turn::Maintenance
+                    && let Some((_, demand)) = fresh
+                    && demand.lanes.iter().any(|row| {
+                        !row.claimable.is_empty()
+                            && row
+                                .capacity_left
+                                .is_some_and(|room| room > row.starts_pending)
+                    })
+                {
+                    schedule.request_dispatch();
+                }
             }
         }
         if last && !interrupt.stopped() {
@@ -665,6 +691,7 @@ fn renew(
 
 pub(super) struct Pass<'a> {
     pub(super) turn: Turn,
+    merges: &'a mut HandMerges,
     word: &'a mut word::Word,
     running: release::Version,
     rows: &'a [release::Release],
@@ -866,6 +893,14 @@ struct PlannedLane<'a> {
     budget: Budget,
 }
 
+// An early dispatch can select a hand merge, but only scheduled turns
+// consult the forge. A restored history cannot reuse a previous answer.
+#[derive(Default)]
+struct HandMerges {
+    deferred: BTreeSet<(String, String)>,
+    ready: BTreeMap<(String, String), super::forge::Pull>,
+}
+
 enum Triage {
     Agent,
     Blocked(String),
@@ -956,6 +991,38 @@ impl<'p> Pass<'p> {
         self.setups.starts(self.history, lane, self.began)
     }
 
+    async fn board(&mut self, epoch: &Id) -> Result<types::Board, Error> {
+        let board =
+            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
+        self.read(Read::Board, &board);
+        if let Ok(board) = &board {
+            *self.ship_gates = Some(word::ship_gates(&board.cards));
+        }
+        board
+    }
+
+    pub(super) async fn scheduled_checks(&mut self, epoch: &Id, events: &types::Events) {
+        if self.interrupted().await {
+            return;
+        }
+        let Ok(board) = self.board(epoch).await else {
+            return;
+        };
+        for (lineage, bug) in std::mem::take(&mut self.merges.deferred) {
+            if self.halted().await {
+                return;
+            }
+            if lineage == events.lineage
+                && let Ok((forge, _)) =
+                    Self::merge_question(epoch, &bug, events, &board.cards).await
+                && let Some(pull) = self.check_pull(&bug, &forge).await
+                && pull.state != super::forge::State::Open
+            {
+                self.merges.ready.insert((lineage, bug), pull);
+            }
+        }
+    }
+
     pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
@@ -984,9 +1051,7 @@ impl<'p> Pass<'p> {
             self.notices.demand(lanes);
             return Ok(());
         }
-        let board =
-            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
-        self.read(Read::Board, &board);
+        let board = self.board(epoch).await;
         if self.interrupted().await {
             return Ok(());
         }
@@ -995,7 +1060,6 @@ impl<'p> Pass<'p> {
             // Rebuild from actual selections. Publication rejoins consecutive
             // failures to their first observation under the status lock.
             self.notices.status.blocked_starts.clear();
-            *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
                 .lanes
@@ -1219,6 +1283,49 @@ impl<'p> Pass<'p> {
         }
     }
 
+    async fn merge_question<'a>(
+        epoch: &Id,
+        bug: &str,
+        events: &'a types::Events,
+        board: &[types::CardLine],
+    ) -> Result<(super::forge::Forge<'static>, &'a str), Triage> {
+        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
+            return Err(Triage::Agent);
+        };
+        // The board is newer than demand. A worker can already have taken
+        // the bug, or asked a question of its own.
+        let Some(row) = board.iter().find(|row| {
+            same(&row.card, bug) && same(&row.lane, super::TRIAGE) && row.waits_on.is_empty()
+        }) else {
+            return Err(Triage::Skip);
+        };
+        if row.state != types::StateWord::Planned
+            && !(row.state == types::StateWord::Working
+                && history::claim_lapsed(epoch, &events.lineage, bug).await)
+        {
+            return Err(Triage::Skip);
+        }
+        // A ship gate can have a custom name. Use the actual dependency.
+        if !board.iter().any(|row| {
+            same(&row.card, gate)
+                && same(&row.lane, SHIP)
+                && row.waits_on.iter().any(|w| same(&w.card, bug))
+        }) {
+            return Err(Triage::Agent);
+        }
+        Ok((forge, cause))
+    }
+
+    async fn check_pull(
+        &mut self,
+        bug: &str,
+        forge: &super::forge::Forge<'_>,
+    ) -> Option<super::forge::Pull> {
+        let read = forge.read_pull().await;
+        self.notices.hand_merge(bug, forge, &read, self.standing());
+        read.ok()
+    }
+
     async fn hand_merge(
         &mut self,
         ctx: &Ctx,
@@ -1228,38 +1335,22 @@ impl<'p> Pass<'p> {
         (events, board): (&types::Events, &[types::CardLine]),
         budget: &mut Budget,
     ) -> Triage {
-        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
-            return Triage::Agent;
+        let (forge, cause) = match Self::merge_question(epoch, bug, events, board).await {
+            Ok(question) => question,
+            Err(triage) => return triage,
         };
-        // The board is newer than demand. A worker can already have taken
-        // the bug, or asked a question of its own.
-        let Some(row) = board
-            .iter()
-            .find(|row| same(&row.card, bug) && same(&row.lane, lane) && row.waits_on.is_empty())
-        else {
-            return Triage::Skip;
-        };
-        if row.state != types::StateWord::Planned
-            && !(row.state == types::StateWord::Working
-                && history::claim_lapsed(epoch, &events.lineage, bug).await)
-        {
-            return Triage::Skip;
-        }
-        // A ship gate can have a custom name. Use the actual dependency.
-        if !board.iter().any(|row| {
-            same(&row.card, gate)
-                && same(&row.lane, SHIP)
-                && row.waits_on.iter().any(|w| same(&w.card, bug))
-        }) {
-            return Triage::Agent;
-        }
-        if self.turn == Turn::Dispatch {
-            return Triage::Skip;
-        }
-        let read = forge.read_pull().await;
-        self.notices.hand_merge(bug, &forge, &read, self.standing());
-        let Ok(pull) = read else {
-            return Triage::Skip;
+        let pull = if self.turn == Turn::Dispatch {
+            let key = (events.lineage.clone(), bug.to_owned());
+            let Some(pull) = self.merges.ready.remove(&key) else {
+                self.merges.deferred.insert(key);
+                return Triage::Skip;
+            };
+            pull
+        } else {
+            let Some(pull) = self.check_pull(bug, &forge).await else {
+                return Triage::Skip;
+            };
+            pull
         };
         match pull.state {
             super::forge::State::Closed => return Triage::Agent,

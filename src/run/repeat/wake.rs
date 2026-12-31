@@ -27,9 +27,10 @@ pub(super) enum Wake {
 pub(super) struct Schedule {
     every: Duration,
     minimum: Duration,
-    full: Instant,
+    maintenance: Instant,
     dispatch: Instant,
-    wake: Wake,
+    exit: bool,
+    requested: bool,
 }
 
 impl Schedule {
@@ -38,38 +39,45 @@ impl Schedule {
         Self {
             every,
             minimum,
-            full: now,
+            maintenance: now,
             dispatch: now,
-            wake: Wake::Timer,
+            exit: false,
+            requested: false,
         }
     }
 
+    pub(super) fn request_dispatch(&mut self) {
+        self.requested = true;
+    }
+
     pub(super) fn begin(&mut self, now: Instant, ended: bool, draining: bool) -> Turn {
-        if ended {
-            self.wake = Wake::Exit;
-        }
-        let due = now.duration_since(self.full) >= self.every;
-        if due && now.duration_since(self.dispatch) < self.minimum && !draining {
-            self.full = now;
-            // This covers the maintenance due on an exit too. Dispatch
-            // any pending wake just once, when the floor expires.
-            if self.wake == Wake::Exit {
-                self.wake = Wake::Hint;
-            }
+        self.exit |= ended;
+        let due = now.duration_since(self.maintenance) >= self.interval();
+        // An exit reaped at the boundary also belongs to this turn. If only
+        // one duty can run, leave the other on its own clock.
+        if due && !draining && now.duration_since(self.dispatch) < self.minimum {
+            self.maintenance = now;
+            self.requested |= ended;
+            self.exit = false;
             return Turn::Maintenance;
         }
         self.dispatch = now;
-        let wake = std::mem::replace(&mut self.wake, Wake::Timer);
-        if wake == Wake::Hint && !due && !draining {
+        let requested = std::mem::take(&mut self.requested);
+        if requested && !due && !draining {
             Turn::Dispatch
         } else {
-            self.full = now;
+            self.maintenance = now;
+            self.exit = false;
             Turn::Full
         }
     }
 
+    fn interval(&self) -> Duration {
+        if self.exit { self.minimum } else { self.every }
+    }
+
     pub(super) fn until_pass(&self) -> Duration {
-        self.every.saturating_sub(self.full.elapsed())
+        self.interval().saturating_sub(self.maintenance.elapsed())
     }
 
     pub(super) fn floor(&self) -> Duration {
@@ -82,17 +90,31 @@ impl Schedule {
         epoch: &Id,
         cursor: Option<&Cursor>,
     ) {
-        if self.wake == Wake::Timer && !self.until_pass().is_zero() {
-            tokio::select! {
-                biased;
-                wake = image::idle(interrupt, self.until_pass()) => self.wake = wake,
-                () = listen(epoch, cursor), if !interrupt.draining() => self.wake = Wake::Hint,
+        loop {
+            let mut left = self.until_pass();
+            if self.requested {
+                left = left.min(self.floor());
             }
-        }
-        // Reap at the start of the pass too. An exit during this wait upgrades
-        // a hint to a full pass, even if the hint arrived first.
-        if !interrupt.draining() {
-            interrupt.rest(self.floor().min(self.until_pass())).await;
+            if left.is_zero() {
+                return;
+            }
+            if self.exit {
+                // Both duties already know about this exit. Reap any others
+                // together at the start of the turn.
+                interrupt.rest(left).await;
+                return;
+            }
+            let wake = tokio::select! {
+                biased;
+                wake = image::idle(interrupt, left) => wake,
+                () = listen(epoch, cursor), if !self.requested && !interrupt.draining() => Wake::Hint,
+            };
+            match wake {
+                Wake::Timer => return,
+                Wake::Exit => self.exit = true,
+                Wake::Hint => {}
+            }
+            self.request_dispatch();
         }
     }
 }
@@ -109,12 +131,21 @@ impl Cursor {
         epoch: &Id,
         saved: &mut Option<types::Events>,
     ) -> Option<Self> {
-        match crate::run::read_events(epoch, saved).await {
-            Ok(log) => Some(Self {
-                lineage: log.lineage.clone(),
-                after: crate::run::last_seq(log),
-            }),
+        // This optional read must not spend the retry budget of a start.
+        let page = crate::run::events_page(epoch, saved.as_ref());
+        match tokio::time::timeout(Duration::from_secs(5), page).await {
+            Ok(Ok(page)) => {
+                let log = crate::run::append_events(saved, page);
+                Some(Self {
+                    lineage: log.lineage.clone(),
+                    after: crate::run::last_seq(log),
+                })
+            }
             Err(error) => {
+                tracing::warn!("cm run: reading events before demand: {error}");
+                None
+            }
+            Ok(Err(error)) => {
                 tracing::warn!("cm run: reading events before demand: {error}");
                 None
             }

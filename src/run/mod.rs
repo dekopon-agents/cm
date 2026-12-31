@@ -440,23 +440,28 @@ fn last_seq(events: &types::Events) -> u64 {
     events.entries.last().map_or(0, |event| event.seq)
 }
 
+async fn events_page(epoch: &Id, saved: Option<&types::Events>) -> Result<types::Events, Error> {
+    let (after, lineage) = saved.map_or((None, None), |log| {
+        (Some(last_seq(log)), Some(log.lineage.as_str()))
+    });
+    call!(
+        with(epoch, "read")?,
+        list_events,
+        epoch.as_str(),
+        after,
+        lineage
+    )
+}
+
 async fn read_events<'a>(
     epoch: &Id,
     saved: &'a mut Option<types::Events>,
 ) -> Result<&'a types::Events, Error> {
-    let (after, lineage) = saved.as_ref().map_or((None, None), |log| {
-        (Some(last_seq(log)), Some(log.lineage.as_str()))
-    });
-    let page = start_read(async || {
-        call!(
-            with(epoch, "read")?,
-            list_events,
-            epoch.as_str(),
-            after,
-            lineage
-        )
-    })
-    .await?;
+    let page = start_read(async || events_page(epoch, saved.as_ref()).await).await?;
+    Ok(append_events(saved, page))
+}
+
+fn append_events(saved: &mut Option<types::Events>, page: types::Events) -> &types::Events {
     match (page.page, saved) {
         (types::PageWord::After, Some(log)) => {
             for entry in page.entries {
@@ -464,9 +469,9 @@ async fn read_events<'a>(
                     log.entries.push(entry);
                 }
             }
-            Ok(log)
+            log
         }
-        (_, saved) => Ok(saved.insert(page)),
+        (_, saved) => saved.insert(page),
     }
 }
 
@@ -488,6 +493,9 @@ async fn pass(
         // cleanup and registration, keeping the cursor from before demand.
         let events = read_events(epoch, saved).await;
         pass.read(wait::Read::Events, &events);
+        if let Ok(events) = &events {
+            pass.scheduled_checks(epoch, events).await;
+        }
         maintain(ctx, epoch, pass, events.ok(), fail).await;
         return Ok(());
     }

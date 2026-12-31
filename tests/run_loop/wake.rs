@@ -378,3 +378,68 @@ fn bursts_leave_the_same_minute_of_maintenance_after_a_local_exit() {
     assert_eq!(busy.0, 7);
     assert_eq!(quiet.1, busy.1);
 }
+
+#[test]
+fn hints_neither_split_nor_combine_the_maintenance_due_on_exits() {
+    // At 10 a hint starts a dispatch in both loops. In the first, the 14s
+    // boundary groups both exits at 24. In the second the exit at 13 must
+    // bring maintenance forward immediately, and the next one to 23.
+    let runs = ["14", "60"].map(|every| {
+        let rig = Rig::new();
+        release::idle_rows(&rig, 1);
+        drain::hold_workers(&rig);
+        tool(
+            &rig.path("bin"),
+            "harness",
+            &HARNESS.replace("$HOME/let-worker-finish", "let-worker-finish"),
+        );
+        let state = rig.basic(vec![lane("build", &["first", "second"], 2, 0)]);
+        let first = Cell::new(true);
+        let api = StandIn::start(move |req, _| {
+            if waiting(req) {
+                return (200, first.replace(false).to_string());
+            }
+            state.answer(req)
+        });
+        let mut cmd = rig.cmd(&api);
+        cmd.env("CM_TEST_AGAIN_SECONDS", "0");
+        let began = Instant::now();
+        let runner = rig.run_with(cmd, every);
+        let trees = calls(&api, "/claims", 2)
+            .into_iter()
+            .map(|request| {
+                let claim = request.json();
+                let launch = claim["launch"].as_str().unwrap();
+                let tree = rig.path(&format!("trees.noindex/build/{launch}"));
+                until(|| tree.join("worker-ready").exists().then_some(()));
+                tree
+            })
+            .collect::<Vec<_>>();
+        (rig, api, runner, began, trees)
+    });
+    let finish = |i: usize, n: usize, when| {
+        let (_, api, _, began, trees) = &runs[i];
+        at(*began, when);
+        fs::write(trees[n].join("let-worker-finish"), "").unwrap();
+        calls(api, "/asks", n + 1);
+    };
+    for (_, api, _, _, _) in &runs {
+        calls(api, DEMAND, 2);
+    }
+    finish(1, 0, 13);
+    finish(0, 0, 17);
+    finish(1, 1, 19);
+    finish(0, 1, 21);
+    for (rig, api, _, _, _) in &runs {
+        assert_eq!(tips(rig), 2);
+        assert_eq!(requests(api, UNREGISTERED).len(), 2);
+    }
+    for (rig, api, runner, began, _) in runs {
+        at(began, 26);
+        runner.stop();
+        assert_eq!(requests(&api, LOOP).len(), 3);
+        assert_eq!(requests(&api, UNREGISTERED).len(), 3);
+        assert_eq!(tips(&rig), 3);
+        assert_eq!(requests(&api, "/starts").len(), 2);
+    }
+}
