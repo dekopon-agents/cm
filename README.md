@@ -1525,6 +1525,10 @@ checkouts under `.cm/` share one retry. A second timeout or any other failure to
 clear scratch leaves the clone on disk. The loop logs why it keeps a clone once,
 then leaves that clone alone until the loop restarts.
 
+The loop also clears ignored builds when a forecast reader exits. Once the card finishes,
+it checks publication against the repository named in the registered card file, leaving
+the checkout remote-free. The reader’s records, logs and any pending answer stay.
+
 The same cleanup applies to individual clones in an adjudication session. When the
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
 checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.

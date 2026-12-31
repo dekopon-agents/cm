@@ -46,6 +46,23 @@ use serde::{Deserialize, Serialize};
 /// The name the duty's logs, holds, telemetry and spend records go under.
 const ADJUDICATE: &str = "adjudicate";
 
+#[derive(Clone, Copy)]
+pub(super) enum SessionKind {
+    Adjudicator,
+    Preceptor,
+}
+
+impl SessionKind {
+    pub(super) const ALL: [Self; 2] = [Self::Adjudicator, Self::Preceptor];
+
+    pub(super) fn stage(self) -> &'static str {
+        match self {
+            Self::Adjudicator => ADJUDICATE,
+            Self::Preceptor => preceptor::STAGE,
+        }
+    }
+}
+
 /// The lock a pass holds over the logs while it reads and writes start records.
 const PASS_LOCK: &str = "adjudicate.lock";
 
@@ -161,8 +178,8 @@ impl<'a> Duty<'a> {
         match (skill, command, provider, price) {
             (Ok(skill), Ok(command), Ok(provider), Ok(())) => Ok(Self {
                 skill,
-                logs: config.folders.0.join(stage).join("logs"),
-                sessions: config.folders.0.join(stage).join("sessions"),
+                logs: config.folders.reader_logs(stage),
+                sessions: config.folders.reader_sessions(stage),
                 priced: config.runner.kit(harness, model, effort),
                 command,
                 lanes: &config.lanes,
@@ -283,10 +300,8 @@ fn locked(log: &Path) -> Result<bool, Error> {
 pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, FileLock)>, Error> {
     // It comes from a process's environment, and becomes a path component.
     let launch: Id = launch.parse().map_err(Error::Input)?;
-    for logs in [
-        folders.adjudicator_logs(),
-        folders.0.join(preceptor::STAGE).join("logs"),
-    ] {
+    for kind in SessionKind::ALL {
+        let logs = folders.reader_logs(kind.stage());
         let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
             let lock = super::super::setup::lock_log(&super::log_path(&logs, &launch))?;
             Ok(lock.map(|lock| (record.card, lock)))
@@ -302,9 +317,10 @@ pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, F
 /// Only a recorded launch can own a session. Its name becomes a path component.
 pub(super) fn sessions(
     folders: &Folders,
+    stage: &str,
     epoch: &Id,
 ) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
-    let (logs, root) = (folders.adjudicator_logs(), folders.adjudicator_sessions());
+    let (logs, root) = (folders.reader_logs(stage), folders.reader_sessions(stage));
     let mut sessions = Vec::new();
     for start in starts(&logs)? {
         if !start.running && same(&start.record.epoch, epoch.as_str()) {

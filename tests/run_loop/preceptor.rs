@@ -6,7 +6,9 @@ const MARKER: &str = "sealed-marker";
 const ANSWER: &str = r#"{"kind":"forecast","forecast":"sealed-marker","first_failure":"a","confidence":0.75,"falsifier":"b"}"#;
 const READER: &str = r#"
 if [ "$1" != model-b ]; then exec harness "$@"; fi
-cat > seen
+cat > "$HOME/seen"
+mkdir target
+echo build > target/output
 echo "$PPID" > "$HOME/worker"
 pwd >> "$HOME/starts"
 test ! -d "$CM_TOKEN_DIR" && test -z "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" || exit 3
@@ -34,6 +36,12 @@ fn serve(rig: &Rig, lane_work: bool, lose: bool) -> StandIn {
 }
 
 fn serve_cards(rig: &Rig, lane_work: bool, lose: bool, second: bool) -> StandIn {
+    commit(
+        &rig.path("work"),
+        &[(".gitignore", "target/\n.cm/\n")],
+        "Ignore builds and records",
+    );
+    let finished = rig.path("finished");
     let cards = rig.path("cards/work");
     let another = format!("{FILE}Second.\n");
     let rev = commit(&cards, &[("z.md", FILE), ("a.md", &another)], "register");
@@ -111,7 +119,12 @@ fn serve_cards(rig: &Rig, lane_work: bool, lose: bool, second: bool) -> StandIn 
                 return Reply::Disconnect;
             }
             _ if path.starts_with("/v1/epochs/demo/cards/") => {
-                views[path.rsplit('/').next().unwrap()].clone()
+                let mut view = views[path.rsplit('/').next().unwrap()].clone();
+                if view["line"]["card"] == "z" && finished.exists() {
+                    view["line"]["state"] = json!("cancelled");
+                    view["detail"]["standing"] = json!({"kind":"cancelled"});
+                }
+                view
             }
             _ => return state.answer(req).into(),
         };
@@ -120,8 +133,11 @@ fn serve_cards(rig: &Rig, lane_work: bool, lose: bool, second: bool) -> StandIn 
 }
 
 fn passes(rig: &Rig, api: &StandIn) -> String {
+    passes_with(rig, api, rig.cmd(api))
+}
+
+fn passes_with(rig: &Rig, api: &StandIn, mut cmd: Command) -> String {
     let n = requests(api, UNREGISTERED).len();
-    let mut cmd = rig.cmd(api);
     cmd.env("CM_TEST_EVERY_MS", "250");
     let runner = rig.run_with(cmd, "1");
     calls(api, UNREGISTERED, n + 2);
@@ -191,7 +207,7 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     let launch = status["preceptor"]["active"]["launch"].as_str().unwrap();
     let dir = rig.path(&format!("preceptor/sessions/{launch}"));
     assert_eq!(
-        fs::read_to_string(dir.join("seen")).unwrap(),
+        fs::read_to_string(rig.path("home/seen")).unwrap(),
         format!("Prompt.\n\n{FILE}")
     );
     let later = commit(&rig.path("work"), &[("later", "later")], "later");
@@ -212,6 +228,8 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     assert_eq!(api.admissions().len(), 2);
     let restarted = passes(&rig, &api);
     assert_eq!(api.admissions().len(), 2);
+    assert!(dir.join("target/output").is_file());
+    assert!(dir.join(".git").is_dir());
     rig.settings(
         &fs::read_to_string(rig.path("settings.toml"))
             .unwrap()
@@ -219,9 +237,16 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     );
     fs::remove_file(rig.path("home/hold")).unwrap();
     calls(&api, "/forecast", 1);
+    wait_for_reader_exit(&rig, launch);
     let pending = rig.path(&format!("preceptor/sessions/{launch}.pending"));
     let retried = passes(&rig, &api);
     assert!(!pending.exists(), "{retried}");
+    assert!(!dir.join("target").exists(), "{retried}");
+    assert!(dir.join("source").is_file());
+    assert!(sh(&dir, &["remote"]).is_empty());
+    fs::write(rig.path("finished"), "").unwrap();
+    let finished = passes(&rig, &api);
+    assert_reclaimed(&rig, launch, &finished);
     assert_eq!(api.admissions().len(), 2);
     let status = rig.status();
     assert_eq!(status["preceptor"]["last_completed"]["cost_usd"], 2.0);
@@ -272,6 +297,7 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
         log,
         restarted,
         retried,
+        finished,
         status.to_string(),
         fs::read_to_string(rig.path("state/cm/spend.jsonl")).unwrap(),
         fs::read_to_string(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap(),
@@ -282,6 +308,23 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     let span = named(&traces, "cm.preceptor");
     assert_eq!(attribute(span, "cm.card")["stringValue"], "z");
     assert_eq!(attribute(span, "cm.cost_usd")["doubleValue"], 2.0);
+}
+
+fn assert_reclaimed(rig: &Rig, launch: &str, log: &str) {
+    let dir = rig.path(&format!("preceptor/sessions/{launch}"));
+    assert!(!dir.join(".git").exists(), "{log}");
+    assert!(!dir.join("source").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join(".cm/result.json")).unwrap(),
+        ANSWER
+    );
+    assert!(dir.join(".cm/packet.md").is_file());
+    for suffix in ["log", "yield.json", "cost"] {
+        assert!(
+            rig.path(&format!("preceptor/logs/{launch}.{suffix}"))
+                .is_file()
+        );
+    }
 }
 
 fn wait_for_reader_exit(rig: &Rig, launch: &str) {
@@ -298,9 +341,15 @@ fn restart_seals_after_worker_dies_waiting_for_run_reply() {
     let rig = configured(ANSWER, 1);
     let api = serve(&rig, false, false);
     let release = api.hold(1, |r| r.method == "POST" && r.path.ends_with("/runs"));
-    let runner = rig.run(&api, "60");
+    let collector = collector();
+    let traced = || {
+        let mut cmd = rig.cmd(&api);
+        common::telemetry::inherit(&mut cmd, Some(&collector));
+        cmd
+    };
+    let runner = rig.run_with(traced(), "60");
     let run = calls(&api, "/runs", 1)[0].json();
-    runner.stop();
+    assert!(!text(&runner.stop()).1.contains(MARKER));
     assert!(requests(&api, "/forecast").is_empty());
     let pid = fs::read_to_string(rig.path("home/worker")).unwrap();
     assert!(
@@ -314,14 +363,128 @@ fn restart_seals_after_worker_dies_waiting_for_run_reply() {
     wait_for_reader_exit(&rig, launch);
     drop(release);
 
-    passes(&rig, &api);
+    // Let cleanup run before delivery gets another chance.
+    let pending = rig.path(&format!("preceptor/sessions/{launch}.pending"));
+    let saved = fs::read(&pending).unwrap();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&default_harnesses());
+    fs::write(rig.path("finished"), "").unwrap();
+    let swept = passes_with(&rig, &api, traced());
+    assert_reclaimed(&rig, launch, &swept);
+    assert_eq!(fs::read(&pending).unwrap(), saved);
+    assert!(requests(&api, "/forecast").is_empty());
+    assert!(!rig.status().to_string().contains(MARKER));
+
+    rig.settings(&settings);
+    let delivered = passes_with(&rig, &api, traced());
     let seals = requests(&api, "/forecast");
     assert_eq!(seals.len(), 1);
+    assert_eq!(seals[0].body, saved);
+    assert!(!pending.exists());
     assert_eq!(seals[0].json()["forecast"]["forecast"], MARKER);
     assert_eq!(seals[0].json()["session"], "thread-z");
     assert_eq!(api.admissions().len(), 1);
     assert_eq!(requests(&api, "/runs")[1].json(), run);
     assert_eq!(rig.status()["preceptor"]["last_completed"]["cost_usd"], 2.0);
+    for text in [
+        swept,
+        delivered,
+        rig.status().to_string(),
+        fs::read_to_string(rig.path(&format!("preceptor/logs/{launch}.log"))).unwrap(),
+    ] {
+        assert!(!text.contains(MARKER));
+    }
+    assert!(!spans(&collector, "/v1/traces", MARKER).is_empty());
+}
+
+#[test]
+fn only_recorded_exited_readers_with_published_clean_work_are_reclaimed() {
+    let rig = Rig::new();
+    let api = serve(&rig, false, false);
+    fs::write(rig.path("finished"), "").unwrap();
+    let logs = rig.path("preceptor/logs");
+    create(&logs);
+    let tree = |name: &str| rig.path("preceptor/sessions").join(name);
+    let untouched = ["other", "unrecorded", "locked", "no-log"];
+    let kept = ["edit", "untracked", "private"];
+    for name in untouched.into_iter().chain(kept).chain(["clean"]) {
+        let dir = tree(name);
+        create(&dir);
+        sh(
+            &dir,
+            &["clone", "-q", rig.path("origin.git").to_str().unwrap(), "."],
+        );
+        sh(&dir, &["remote", "remove", "origin"]);
+        create(&dir.join("target"));
+        fs::write(dir.join("target/output"), "build").unwrap();
+        if name != "unrecorded" {
+            let epoch = if name == "other" { "elsewhere" } else { "demo" };
+            let record = json!({"epoch":epoch, "card":"z", "at":rig.now});
+            fs::write(logs.join(format!("{name}.yield.json")), record.to_string()).unwrap();
+        }
+        if name != "no-log" {
+            fs::write(logs.join(format!("{name}.log")), "log").unwrap();
+        }
+    }
+    let lock = fs::File::open(logs.join("locked.log")).unwrap();
+    lock.try_lock().unwrap();
+    fs::write(tree("edit/source"), "edit").unwrap();
+    fs::write(tree("untracked/draft"), "draft").unwrap();
+    let private = tree("private");
+    sh(
+        &private,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "only here",
+        ],
+    );
+    let head = sh(&private, &["rev-parse", "HEAD"]);
+    // Neither a reader-supplied origin nor a local URL rewrite can vouch for a private commit.
+    sh(&private, &["remote", "add", "origin", "."]);
+    sh(
+        &private,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", private.display()),
+            rig.path("origin.git").to_str().unwrap(),
+        ],
+    );
+    let configure = |origin: &str| {
+        rig.settings(&format!(
+            "{}\n[repositories]\n'o/r'='{}'\n",
+            default_harnesses(),
+            rig.path(origin).display()
+        ));
+    };
+    configure("missing.git");
+    let offline = passes(&rig, &api);
+    assert!(offline.contains("missing.git"), "{offline}");
+    assert!(tree("clean/.git").is_dir());
+    assert!(sh(&tree("clean"), &["remote"]).is_empty());
+    for name in kept.into_iter().chain(["clean"]) {
+        assert!(!tree(name).join("target").exists(), "{name}: {offline}");
+    }
+    configure("origin.git");
+    let log = passes(&rig, &api);
+    assert!(!tree("clean").exists(), "{log}");
+    for reason in ["uncommitted changes", "untracked files", "not on origin"] {
+        assert!(log.contains(reason), "{log}");
+    }
+    assert_eq!(fs::read_to_string(tree("edit/source")).unwrap(), "edit");
+    assert_eq!(
+        fs::read_to_string(tree("untracked/draft")).unwrap(),
+        "draft"
+    );
+    assert_eq!(sh(&private, &["rev-parse", "HEAD"]), head);
+    for name in untouched {
+        assert!(tree(name).join("target/output").is_file(), "{name}: {log}");
+    }
 }
 
 #[test]
@@ -392,7 +555,20 @@ fn failed_invalid_and_timed_out_readers_spend_the_start_without_sealing() {
         let launch = run["launch"].as_str().unwrap();
         wait_for_reader_exit(&rig, launch);
 
-        assert!(!passes(&rig, &api).contains(MARKER));
+        let restarted = passes(&rig, &api);
+        assert!(!restarted.contains(MARKER));
+        let dir = rig.path(&format!("preceptor/sessions/{launch}"));
+        assert!(!dir.join("target").exists(), "{case}: {restarted}");
+        assert!(dir.join("source").is_file());
+        if case == "fail" {
+            fs::write(rig.path("finished"), "").unwrap();
+            let finished = passes(&rig, &api);
+            assert_reclaimed(&rig, launch, &finished);
+            assert_eq!(rig.status()["preceptor"]["last_completed"]["cost_usd"], 2.0);
+            // Even when the board offers the card again, the start still counts.
+            fs::remove_file(rig.path("finished")).unwrap();
+            assert!(!passes(&rig, &api).contains(MARKER));
+        }
         assert_eq!(api.admissions().len(), 2, "{case}");
         assert!(requests(&api, "/forecast").is_empty(), "{case}");
         assert_eq!(requests(&api, "/starts").len(), 1, "{case}");
@@ -471,9 +647,17 @@ echo '{"type":"result","session_id":"abc","result":"sealed-marker","total_cost_u
     runner.stop();
     assert_eq!(seal["forecast"], json!({"kind":"abstain"}));
     assert_eq!(seal["session"], "abc");
-    passes(&rig, &api);
-    assert_eq!(api.admissions().len(), 1);
     let run = requests(&api, "/runs")[0].json();
+    let launch = run["launch"].as_str().unwrap();
+    wait_for_reader_exit(&rig, launch);
+    fs::write(rig.path("finished"), "").unwrap();
+    let log = passes(&rig, &api);
+    assert!(
+        !rig.path(&format!("preceptor/sessions/{launch}/.git"))
+            .exists(),
+        "{log}"
+    );
+    assert_eq!(api.admissions().len(), 1);
     assert!(!run.to_string().contains(MARKER));
     assert_eq!(rig.status()["preceptor"]["last_completed"]["cost_usd"], 0.5);
 }
