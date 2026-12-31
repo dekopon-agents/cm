@@ -1843,6 +1843,40 @@ fi
 }
 
 #[test]
+fn cleanup_reads_belong_to_the_pass_that_started_the_sweep() {
+    let otlp = collector();
+    let read = cleanup_read(Some(&otlp));
+    let all = spans(&otlp, TRACE_PATH, "private");
+    sent_in(&read, &all, named(&all, "cm.pass"));
+}
+
+#[test]
+fn cleanup_forwards_inherited_headers_without_a_collector() {
+    let read = cleanup_read(None);
+    assert_eq!(read.header("traceparent"), Some(TRACEPARENT));
+    assert_eq!(read.header("tracestate"), Some("fixture=parent"));
+}
+
+fn cleanup_read(otlp: Option<&StandIn>) -> Request {
+    let rig = cleanup::scene();
+    let mut service = rig.basic(vec![]);
+    cleanup::claim_clone(&rig, &mut service, "build", "done");
+    let api = cleanup::serve(service);
+    let mut command = rig.cmd(&api);
+    if let Some(otlp) = otlp {
+        with_collector(&mut command, otlp);
+    }
+    command
+        .env("TRACEPARENT", TRACEPARENT)
+        .env("TRACESTATE", "fixture=parent");
+    let runner = rig.run_with(command, "60");
+    let read = calls(&api, "/cards/done", 1).remove(0);
+    cleanup::swept(&rig);
+    runner.stop();
+    read
+}
+
+#[test]
 fn an_idle_loop_pass_traces_every_read() {
     let rig = Rig::new();
     let api = rig.basic(Vec::new()).serve();

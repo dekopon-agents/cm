@@ -1450,3 +1450,76 @@ fn reload_from_is_refused_by_name() {
     }
     assert!(api.requests().is_empty());
 }
+
+fn held_sweep(brew: &Brew) -> (StandIn, PathBuf) {
+    let rig = &brew.rig;
+    let mut service = rig.basic(vec![]);
+    let done = cleanup::claim_clone(rig, &mut service, "build", "done");
+    fs::write(done.join(".git/info/exclude"), "cache/\n.cm/\n").unwrap();
+    let api = cleanup::serve(service);
+    fs::rename(rig.path("bin/git"), rig.path("bin/real-git")).unwrap();
+    tool(
+        &rig.path("bin"),
+        "git",
+        &format!("{}\nexec real-git \"$@\"", cleanup::HOLD_ORIGIN),
+    );
+    brew.flag(
+        "on-update",
+        r#"while [ ! -s "$HOME/checks" ] && [ -d "$HOME" ]; do sleep .05; done"#,
+    );
+    (api, done)
+}
+
+#[test]
+fn failed_handover_retries_an_interrupted_nested_checkout() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let (api, done) = held_sweep(&brew);
+    let nested = done.join(".cm/inner");
+    cleanup::clone_at(rig, &nested);
+    fs::write(nested.join(".git/info/exclude"), "cache/\n").unwrap();
+    brew.release(
+        NEW,
+        &on_check(r#"chmod a-x "$0"; touch "$HOME/checked"; exit"#),
+    );
+    let runner = brew.start(
+        &api,
+        &[("CM_REFRESH_MS", "60000")],
+        &["--refresh-from-brew"],
+    );
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    thread::sleep(Duration::from_secs(1));
+    fs::write(rig.path("home/continue"), "").unwrap();
+    drain::more_passes(&api, 3);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("cm 0.31.0 did not start"), "{log}");
+    assert_eq!(brew.lines("checks").len(), 3, "{log}");
+    assert!(!done.join(".git").exists() && !nested.exists(), "{log}");
+}
+
+#[test]
+fn handover_waits_for_the_sweeps_git_process() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let (api, done) = held_sweep(&brew);
+    brew.release(
+        NEW,
+        r#"
+case " $* " in
+    *" --check "*) touch "$HOME/checked" ;;
+    *" run --loop "*)
+        if kill -0 "$(head -1 "$HOME/checks")" 2>/dev/null; then touch "$HOME/orphan"; fi ;;
+esac
+"#,
+    );
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    thread::sleep(Duration::from_secs(1));
+    assert!(brew.lines("loops").is_empty());
+    assert_eq!(brew.lines("checks").len(), 1);
+    fs::write(rig.path("home/continue"), "").unwrap();
+    until(|| (brew.lines("loops").len() == 1 && !done.join(".git").exists()).then_some(()));
+    let log = text(&runner.stop()).1;
+    assert!(!rig.path("home/orphan").exists(), "{log}");
+    assert_eq!(brew.lines("checks").len(), 2, "{log}");
+}

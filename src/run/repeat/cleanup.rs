@@ -5,19 +5,23 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::super::setup::LogLock;
 use super::adjudicate::{self, SessionKind};
-use super::{Config, Interrupt, Pass, SHIP, history};
-use crate::api::types::{Events, RoleView, StateView};
+use super::{Folders, History, Pass, SHIP, history};
+use crate::api::types::{Events, Pin, RoleView, StateView};
 use crate::card_files::CardFiles;
 use crate::error::Error;
 use crate::git::{self, CleanError, PublicationSource};
 use crate::id::{Id, same};
 use crate::worktree::{self, ClaimFile};
 
-/// A pass clears clones after its starts. Checking many against a slow origin must not hold up
-/// the next pass's.
+/// Checked between visits. A publication check can finish after the deadline.
 const BOUND: Duration = Duration::from_secs(30);
 
 /// Only a debug build lets the slow-origin test shorten the sweep.
@@ -65,43 +69,159 @@ enum Owner<'a> {
     Session(SessionKind),
 }
 
+#[derive(Clone)]
+struct Terminal {
+    // A forecast needs its registered file to prove publication.
+    file: Option<Pin>,
+}
+
 struct Sweep<'a> {
     epoch: &'a Id,
     lineage: &'a str,
-    config: &'a Config,
-    // Only terminal cards supply a role. A forecast needs its registered file.
-    finished: BTreeMap<String, Option<RoleView>>,
-    interrupt: &'a mut Interrupt,
+    lanes: &'a Path,
+    origins: &'a crate::origins::Origins,
+    finished: BTreeMap<String, Option<Terminal>>,
+    control: watch::Receiver<Control>,
+    halt: &'a AtomicBool,
     progress: &'a mut Progress,
     began: Instant,
     step: Step,
 }
 
+pub(super) enum Control {
+    Pass,
+    Stop,
+}
+
+/// The loop hands the cursor to just one sweep. Always join before exit or exec.
+pub(super) enum Cleaner {
+    Idle(Progress),
+    Running {
+        task: JoinHandle<Progress>,
+        control: watch::Sender<Control>,
+    },
+}
+
+impl Default for Cleaner {
+    fn default() -> Self {
+        Self::Idle(Progress::default())
+    }
+}
+
+impl Cleaner {
+    pub(super) fn next_pass(&self) {
+        if let Self::Running { control, .. } = self {
+            control.send_replace(Control::Pass);
+        }
+    }
+
+    pub(super) async fn stop(&mut self) {
+        if let Self::Running { task, control } = self {
+            control.send_replace(Control::Stop);
+            match task.await {
+                Ok(progress) => *self = Self::Idle(progress),
+                Err(error) => {
+                    tracing::warn!("cm run: clone cleanup stopped: {error}");
+                    *self = Self::default();
+                }
+            }
+        }
+    }
+}
+
 impl Pass<'_> {
-    pub(in crate::run) async fn clear_clones(&mut self, epoch: &Id, events: &Events) {
-        let Ok(config) = self.config else { return };
-        let claims = history::History::read(&events.entries);
-        let mut sweep = Sweep {
-            epoch,
-            lineage: &events.lineage,
-            config,
-            finished: BTreeMap::new(),
-            interrupt: self.interrupt,
-            progress: self.cleanup,
-            began: Instant::now(),
-            step: Step::Scratch,
+    pub(in crate::run) async fn start_cleanup(&mut self, epoch: &Id, events: &Events) {
+        let (Ok(config), Some(lock)) = (self.config, self.pass_lock) else {
+            return;
         };
+        if self.interrupt.draining() || self.interrupt.stopped() {
+            return;
+        }
+        if let Cleaner::Running { task, .. } = self.cleanup {
+            if !task.is_finished() {
+                return;
+            }
+            self.cleanup.stop().await;
+        }
+        let Cleaner::Idle(progress) = self.cleanup else {
+            return;
+        };
+        // Launch logs exclude live workers. This lock excludes another
+        // standing loop's sweep while both loops can still make passes.
+        let exclusive = crate::setup::state_dir(epoch)
+            .and_then(|dir| super::named::hold_pass(&dir, "cleanup.lock"));
+        let exclusive = match exclusive {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::info!("cm run: cannot lock clone cleanup: {error}");
+                return;
+            }
+        };
+        let claims = history::History::read(&events.entries);
+        let workers: Vec<_> = self
+            .history
+            .claimed_starts(&claims)
+            .filter(|(lane, _, _)| !same(lane, SHIP))
+            .map(|(lane, launch, card)| (lane.to_owned(), launch.clone(), card.to_owned()))
+            .collect();
+        let logs = match History::open(epoch) {
+            Ok(logs) => logs,
+            Err(error) => {
+                tracing::info!("cm run: cannot locate launch logs: {error}");
+                return;
+            }
+        };
+        let mut progress = std::mem::take(progress);
+        let epoch = epoch.clone();
+        let lineage = events.lineage.clone();
+        let folders = config.folders.clone();
+        let lanes = config.lanes.clone();
+        let origins = config.origins.clone();
+        let lock = lock.clone();
+        let (control, receiver) = watch::channel(Control::Pass);
+        let halt = self.interrupt.halt_cleanup.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        let context = opentelemetry::Context::current();
+        let task = tokio::task::spawn_blocking(move || {
+            let _logging = tracing::dispatcher::set_default(&dispatch);
+            let _span = span.enter();
+            let _context = context.attach();
+            // A motorcade must wait for the sweep even after the pass ends.
+            let _locks = (lock, exclusive);
+            let mut sweep = Sweep {
+                epoch: &epoch,
+                lineage: &lineage,
+                lanes: &lanes,
+                origins: &origins,
+                finished: BTreeMap::new(),
+                control: receiver,
+                halt: &halt,
+                progress: &mut progress,
+                began: Instant::now(),
+                step: Step::Scratch,
+            };
+            tokio::runtime::Handle::current().block_on(sweep.run(&folders, &logs, &workers));
+            progress
+        });
+        *self.cleanup = Cleaner::Running { task, control };
+    }
+}
+
+impl Sweep<'_> {
+    async fn run(&mut self, folders: &Folders, logs: &History, workers: &[(String, Id, String)]) {
         for step in [Step::Scratch, Step::Delete] {
-            sweep.step = step;
-            for (lane, launch, card) in self.history.claimed_starts(&claims) {
-                if sweep.over() {
+            self.step = step;
+            for (lane, launch, card) in workers {
+                if self.over() {
                     return;
                 }
-                let dir = config.folders.worktrees(lane).join(launch.as_str());
-                if same(lane, SHIP) || sweep.skips(&dir) {
+                let dir = folders.worktrees(lane).join(launch.as_str());
+                if self.skips(&dir) {
                     continue;
                 }
-                let locks = match self.history.lock_logs(lane, launch) {
+                let locks = match logs.lock_logs(lane, launch, LogLock::Shared) {
                     Ok(locks) => locks,
                     Err(error) => {
                         tracing::info!(%launch, "cm run: cannot lock launch logs: {error}");
@@ -109,17 +229,15 @@ impl Pass<'_> {
                     }
                 };
                 if !locks.is_empty() {
-                    sweep
-                        .visit(&dir, card, Owner::Worker { lane, launch })
-                        .await;
+                    self.visit(&dir, card, Owner::Worker { lane, launch }).await;
                 }
             }
             for kind in SessionKind::ALL {
-                if sweep.over() {
+                if self.over() {
                     return;
                 }
                 let stage = kind.stage();
-                let sessions = match adjudicate::sessions(&config.folders, stage, epoch) {
+                let sessions = match adjudicate::sessions(folders, stage, self.epoch) {
                     Ok(sessions) => sessions,
                     Err(error) => {
                         tracing::info!("cm run: cannot find {stage} sessions: {error}");
@@ -127,24 +245,26 @@ impl Pass<'_> {
                     }
                 };
                 for (dir, log, card) in sessions {
-                    if sweep.over() {
+                    if self.over() {
                         return;
                     }
-                    if let Err(error) = sweep.session(&dir, &log, &card, kind).await {
+                    if let Err(error) = self.session(&dir, &log, &card, kind).await {
                         tracing::info!("cm run: keeping session {}: {error}", dir.display());
                     }
                 }
             }
         }
-        if !sweep.over() {
-            sweep.progress.visited.clear();
+        if !self.over() {
+            self.progress.visited.clear();
         }
     }
-}
 
-impl Sweep<'_> {
+    fn stopped(&self) -> bool {
+        self.halt.load(Ordering::Relaxed) || matches!(*self.control.borrow(), Control::Stop)
+    }
+
     fn over(&self) -> bool {
-        self.interrupt.stopped() || self.began.elapsed() >= bound()
+        self.stopped() || self.began.elapsed() >= bound()
     }
 
     fn skips(&self, dir: &Path) -> bool {
@@ -167,7 +287,7 @@ impl Sweep<'_> {
         if !is_dir(dir)? || !regular(log)? {
             return Ok(());
         }
-        let Some(_lock) = super::super::setup::lock_log(log)? else {
+        let Some(_lock) = LogLock::Shared.take(log)? else {
             return Ok(());
         };
         // The preceptor owns the root checkout. Adjudicators own only clones below it.
@@ -229,7 +349,49 @@ impl Sweep<'_> {
                 stages.insert(dir.to_owned(), Stage::Finished);
             }
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
+        } else if self.step == Step::Delete && self.stopped() {
+            // If exec fails, the same loop must retry an interrupted group.
+            self.progress
+                .stages
+                .insert(dir.to_owned(), Stage::WaitingForCard);
         }
+    }
+
+    async fn terminal(&mut self, card: &str) -> Result<Option<Terminal>, Error> {
+        if self.stopped() {
+            return Ok(None);
+        }
+        // Share a card read within a pass, never across passes.
+        if self.control.borrow_and_update().has_changed() {
+            self.finished.clear();
+        }
+        let finished = match self.finished.entry(card.to_ascii_lowercase()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut control = self.control.clone();
+                let view = tokio::select! {
+                    biased;
+                    _ = control.wait_for(|signal| matches!(signal, Control::Stop)) => return Ok(None),
+                    view = history::standing(self.epoch, card) => view?,
+                };
+                let terminal = view.lineage == self.lineage
+                    && same(&view.line.card, card)
+                    && matches!(
+                        view.detail.standing,
+                        StateView::JudgedView(_)
+                            | StateView::DoneView(_)
+                            | StateView::ForcedView(_)
+                            | StateView::CancelledView(_)
+                    );
+                entry.insert(terminal.then_some(Terminal {
+                    file: match view.detail.role {
+                        RoleView::WorkView(work) => Some(work.file),
+                        _ => None,
+                    },
+                }))
+            }
+        };
+        Ok(finished.clone())
     }
 
     async fn clear(&mut self, dir: &Path, card: &str, owner: Owner<'_>) -> Result<(), CleanError> {
@@ -238,6 +400,7 @@ impl Sweep<'_> {
         }
         // A path can be reused while we wait for the API or origin.
         let lock = worktree::lock_pending(dir)?;
+        let epoch = self.epoch;
         let owned = || -> Result<bool, Error> {
             let current = dir.symlink_metadata().map_err(|e| Error::io(dir, e))?;
             worktree::check_locked(dir, &lock, current)?;
@@ -251,12 +414,12 @@ impl Sweep<'_> {
                 return Ok(false);
             }
             let claim = ClaimFile::held(dir, launch)?;
-            Ok(claim.epoch == *self.epoch
+            Ok(claim.epoch == *epoch
                 && same(claim.lane.as_str(), lane)
                 && same(&claim.card, card)
                 && claim.card_kind != crate::api::types::CardKind::Ship)
         };
-        if !owned()? || self.interrupt.wait(Duration::ZERO).await {
+        if !owned()? || self.stopped() {
             return Ok(());
         }
         if self.step == Step::Scratch {
@@ -265,7 +428,7 @@ impl Sweep<'_> {
             while let Some(path) = todo.pop() {
                 git::top(&path)?;
                 let kept = kept(&path)?;
-                if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+                if self.stopped() || !owned()? {
                     return Ok(());
                 }
                 git::clean_ignored(&path, &kept.checkouts, &kept.records, &kept.rules, &tracked)?;
@@ -285,24 +448,10 @@ impl Sweep<'_> {
             stages.insert(dir.to_owned(), Stage::WaitingForCard);
             return Ok(());
         }
-        let finished = match self.finished.entry(card.to_ascii_lowercase()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let view = history::standing(self.epoch, card).await?;
-                let terminal = view.lineage == self.lineage
-                    && same(&view.line.card, card)
-                    && matches!(
-                        view.detail.standing,
-                        StateView::JudgedView(_)
-                            | StateView::DoneView(_)
-                            | StateView::ForcedView(_)
-                            | StateView::CancelledView(_)
-                    );
-                entry.insert(terminal.then_some(view.detail.role))
-            }
+        let Some(terminal) = self.terminal(card).await? else {
+            return Ok(());
         };
-        let Some(role) = finished else { return Ok(()) };
-        if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+        if self.stopped() || !owned()? {
             return Ok(());
         }
         // Report each retained clone once, even if origin cannot be reached.
@@ -314,15 +463,15 @@ impl Sweep<'_> {
                 PublicationSource::Origin
             }
             Owner::Session(SessionKind::Preceptor) => {
-                let RoleView::WorkView(work) = role else {
+                let Some(file) = &terminal.file else {
                     return Err(Error::Input("forecast has no registered work card".into()).into());
                 };
                 let card = card.parse().map_err(Error::Input)?;
-                let files = CardFiles::beside(&self.config.lanes)?;
-                let (repo, _) = files.registered(self.epoch, &card, &work.file)?;
+                let files = CardFiles::beside(self.lanes)?;
+                let (repo, _) = files.registered(self.epoch, &card, file)?;
                 PublicationSource::Registered {
                     root: files.root,
-                    url: self.config.origins.of(&repo),
+                    url: self.origins.of(&repo),
                 }
             }
         };
@@ -335,7 +484,7 @@ impl Sweep<'_> {
         }
         let mut proofs = Vec::new();
         for path in &paths {
-            if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+            if self.stopped() || !owned()? {
                 return Ok(());
             }
             git::top(path)?;
@@ -346,8 +495,24 @@ impl Sweep<'_> {
             };
             proofs.push(worktree::disposable(path, from)?);
         }
+        // Origin may have kept us through a new pass, even a restore.
+        if self.control.borrow().has_changed() {
+            self.progress
+                .stages
+                .insert(dir.to_owned(), Stage::WaitingForCard);
+            let Some(current) = self.terminal(card).await? else {
+                return Ok(());
+            };
+            if matches!(owner, Owner::Session(SessionKind::Preceptor))
+                && !matches!((&terminal.file, current.file), (Some(old), Some(new))
+                    if old.reference == new.reference && old.hash == new.hash)
+            {
+                return Ok(());
+            }
+            self.progress.stages.insert(dir.to_owned(), Stage::Finished);
+        }
         // No checkout goes until all are still the ones we checked and all are clean.
-        if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+        if self.stopped() || !owned()? {
             return Ok(());
         }
         if checkouts(dir)? != paths {
@@ -361,7 +526,13 @@ impl Sweep<'_> {
             worktree::check_changes(path)?;
             proof.check(path)?;
         }
-        if owned()? && !self.interrupt.wait(Duration::ZERO).await {
+        // A further pass during the final checks invalidates the card read
+        // again. Leave the whole proof for another sweep.
+        if self.control.borrow().has_changed() {
+            self.progress
+                .stages
+                .insert(dir.to_owned(), Stage::WaitingForCard);
+        } else if owned()? && !self.stopped() {
             for path in paths.iter().rev() {
                 remove_clone(path)?;
             }

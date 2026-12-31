@@ -141,6 +141,7 @@ fn passes_with(rig: &Rig, api: &StandIn, mut cmd: Command) -> String {
     cmd.env("CM_TEST_EVERY_MS", "250");
     let runner = rig.run_with(cmd, "1");
     calls(api, UNREGISTERED, n + 2);
+    cleanup::swept(rig);
     text(&runner.stop()).1
 }
 
@@ -245,10 +246,16 @@ fn one_blind_snapshot_survives_restart_and_lost_replies() {
     assert!(dir.join("source").is_file());
     assert!(sh(&dir, &["remote"]).is_empty());
     fs::write(rig.path("finished"), "").unwrap();
-    let finished = passes(&rig, &api);
+    // A sweep holding the exited reader's log must not make it look active again.
+    let runner = rig.run_with(rig.git_wrapper(&api, cleanup::HOLD_ORIGIN), "1");
+    until(|| rig.path("home/checks").exists().then_some(()));
+    drain::more_passes(&api, 2);
+    let status = rig.status();
+    fs::write(rig.path("home/continue"), "").unwrap();
+    until(|| (!dir.join(".git").exists()).then_some(()));
+    let finished = text(&runner.stop()).1;
     assert_reclaimed(&rig, launch, &finished);
     assert_eq!(api.admissions().len(), 2);
-    let status = rig.status();
     assert_eq!(status["preceptor"]["last_completed"]["cost_usd"], 2.0);
     assert!(status["preceptor"]["active"].is_null());
     assert_eq!(
@@ -463,7 +470,7 @@ fn only_recorded_exited_readers_with_published_clean_work_are_reclaimed() {
         ));
     };
     configure("missing.git");
-    let offline = passes(&rig, &api);
+    let offline = cleanup::pass(&rig, &api, 1);
     assert!(offline.contains("missing.git"), "{offline}");
     assert!(tree("clean/.git").is_dir());
     assert!(sh(&tree("clean"), &["remote"]).is_empty());
@@ -471,7 +478,7 @@ fn only_recorded_exited_readers_with_published_clean_work_are_reclaimed() {
         assert!(!tree(name).join("target").exists(), "{name}: {offline}");
     }
     configure("origin.git");
-    let log = passes(&rig, &api);
+    let log = cleanup::pass(&rig, &api, 2);
     assert!(!tree("clean").exists(), "{log}");
     for reason in ["uncommitted changes", "untracked files", "not on origin"] {
         assert!(log.contains(reason), "{log}");

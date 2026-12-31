@@ -33,13 +33,13 @@ lane = { name = "mac", asks = 2, preflight = false, after = [], adopts = false }
     rig
 }
 
-fn card(id: &str, repo: &str, extra: &str) -> String {
+pub(super) fn card(id: &str, repo: &str, extra: &str) -> String {
     format!(
         "+++\nname = 'cmrn:demo:card/{id}'\ntitle = 'Work'\nclasses = ['change']\nrepo = '{repo}'\nrelies_on = []\n{extra}\n+++\n\nWork.\n"
     )
 }
 
-fn push(rig: &Rig, files: &[(&str, &str)]) {
+pub(super) fn push(rig: &Rig, files: &[(&str, &str)]) {
     let files: Vec<_> = files
         .iter()
         .map(|(name, text)| (format!("{CARDS}/{name}.md"), *text))
@@ -51,7 +51,7 @@ fn push(rig: &Rig, files: &[(&str, &str)]) {
     commit(&rig.path("cards/work"), &files, "Plan work");
 }
 
-fn created(id: &str) -> (u16, String) {
+pub(super) fn created(id: &str) -> (u16, String) {
     (
         200,
         json!({"repeated":false, "receipt":{"kind":"created","card":id}, "opened":[id]})

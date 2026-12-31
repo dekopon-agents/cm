@@ -261,10 +261,15 @@ impl History {
 
     // After a restart there may be copies in several registered log directories.
     // Require at least one log, and hold every copy through cleanup.
-    pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<FileLock>, Error> {
+    pub(super) fn lock_logs(
+        &self,
+        lane: &str,
+        launch: &Id,
+        mode: LogLock,
+    ) -> Result<Vec<FileLock>, Error> {
         let mut locks = Vec::new();
         for dir in self.directories(lane)? {
-            match lock_log(&log_path(&dir, launch)) {
+            match mode.take(&log_path(&dir, launch)) {
                 Ok(Some(file)) => locks.push(file),
                 Ok(None) => return Ok(Vec::new()),
                 Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
@@ -571,16 +576,31 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-pub(super) fn lock_log(log: &Path) -> Result<Option<FileLock>, Error> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(log)
-        .map_err(|error| Error::io(log, error))?;
-    match FileLock::try_lock(file) {
-        Ok(lock) => Ok(Some(lock)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+/// Workers and anyone acting on their behalf need exclusive ownership.
+/// A sweep and exit probes can share the log without making an exited
+/// worker look live to the next pass.
+#[derive(Clone, Copy)]
+pub(super) enum LogLock {
+    Shared,
+    Exclusive,
+}
+
+impl LogLock {
+    pub(super) fn take(self, log: &Path) -> Result<Option<FileLock>, Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(log)
+            .map_err(|error| Error::io(log, error))?;
+        let lock = match self {
+            Self::Shared => FileLock::try_lock_shared(file),
+            Self::Exclusive => FileLock::try_lock(file),
+        };
+        match lock {
+            Ok(lock) => Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+        }
     }
 }
 
@@ -593,7 +613,7 @@ pub(crate) async fn wait_for_claims(logs: &[PathBuf]) -> Result<(), Error> {
         // The terminal record replaces the marker. Check in publication order.
         while !marker.try_exists().map_err(|e| Error::io(&marker, e))?
             && !status.try_exists().map_err(|e| Error::io(&status, e))?
-            && lock_log(log)?.is_none()
+            && LogLock::Shared.take(log)?.is_none()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -618,7 +638,7 @@ fn exit_time(probe: FileLock) -> std::io::Result<SystemTime> {
 }
 
 fn worker_state(log: &Path, lane: &str, launch: &str) -> Worker {
-    let state = lock_log(log).and_then(|lock| match lock {
+    let state = LogLock::Shared.take(log).and_then(|lock| match lock {
         None => Ok(Worker::Running),
         Some(probe) => exit_time(probe)
             .map(Worker::Exited)
@@ -844,7 +864,13 @@ mod tests {
         fs::create_dir_all(real.join("logs/build")).unwrap();
         fs::write(log_path(&real.join("logs/build"), &launch), "log").unwrap();
         assert_eq!(history.directories("build").unwrap().len(), 1);
-        assert_eq!(history.lock_logs("build", &launch).unwrap().len(), 1);
+        assert_eq!(
+            history
+                .lock_logs("build", &launch, LogLock::Exclusive)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1007,7 +1033,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("ship-start.log");
         fs::File::create(&log).unwrap();
-        let probe = lock_log(&log).unwrap().unwrap();
+        let probe = LogLock::Exclusive.take(&log).unwrap().unwrap();
         let _inherited = probe.file().try_clone().unwrap();
         let at = exit_time(probe).unwrap();
         assert!(matches!(

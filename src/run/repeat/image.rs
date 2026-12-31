@@ -666,6 +666,7 @@ impl Refresh {
         interrupt: &mut Interrupt,
         began: Instant,
         minimum: Duration,
+        cleanup: &mut super::cleanup::Cleaner,
     ) -> bool {
         if interrupt.wait(Duration::ZERO).await {
             return true;
@@ -689,6 +690,7 @@ impl Refresh {
             // The replacement starts a pass immediately. Observe the same floor
             // before exec and let a signal win over the handoff.
             let wait = if found.is_ok() {
+                cleanup.stop().await;
                 minimum.saturating_sub(began.elapsed())
             } else {
                 Duration::ZERO
@@ -750,8 +752,8 @@ impl fmt::Display for Refresh {
 pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
     let wait = interrupt.rest(duration);
     tokio::pin!(wait);
-    // Register before draining exits, including those during exec. No
-    // command is in flight here, even on cancellation of a refresh.
+    // Register before draining exits, including those during exec.
+    let mut tools = spawn::tools();
     let mut children = signal(SignalKind::child());
     loop {
         match spawn::reap_detached() {
@@ -772,6 +774,7 @@ pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool 
         tokio::select! {
             stopped = &mut wait => return stopped,
             _ = children.recv() => {}
+            _ = tools.changed() => {}
         }
     }
 }

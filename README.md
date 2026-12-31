@@ -1572,10 +1572,10 @@ the checkout remote-free. The reader’s records, logs and any pending answer st
 The same cleanup applies to individual clones in an adjudication session. When the
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
 checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.
-A pass cleans up after it has started its agents, and clears every clone's scratch before it
-removes the first clone. Cleanup stops between clones once it has taken 30 seconds of a pass, and
-the next pass goes on with the clones it did not reach, so old clones or a slow origin don't hold
-up starts.
+After starting its agents, the standing loop runs one cleanup sweep alongside registration,
+releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
+the current visit and leaves the rest for a later pass. A named run, shutdown or handover waits
+for cleanup to finish.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
