@@ -108,16 +108,21 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     })
 }
 
+pub(crate) fn park_text(wait: &types::Outside) -> Option<String> {
+    let actor = wait.parked.as_ref()?;
+    let mut text = format!("parked by {actor}");
+    if let Some(note) = &wait.note {
+        text.push_str(&format!(": {}", crate::reason::one_line(note)));
+    }
+    Some(text)
+}
+
 /// A park is visible even when the queue names a different hold first.
 pub(crate) fn parking(outside: &[types::Outside]) -> String {
     let mut text = String::new();
-    for wait in outside {
-        if let Some(actor) = &wait.parked {
-            text.push_str(&format!(", parked by {actor}"));
-            if let Some(note) = &wait.note {
-                text.push_str(&format!(": {}", crate::reason::one_line(note)));
-            }
-        }
+    for park in outside.iter().filter_map(park_text) {
+        text.push_str(", ");
+        text.push_str(&park);
     }
     text
 }
