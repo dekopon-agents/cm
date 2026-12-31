@@ -18,10 +18,7 @@ pub(super) enum Paths {
 
 const WORKFLOWS: &str = ".github/workflows/";
 
-pub(super) fn for_push(dir: &Path, landed: &Oid, after: Option<&Oid>) -> BTreeMap<String, Paths> {
-    let Some(parent) = after else {
-        return BTreeMap::new();
-    };
+pub(super) fn for_push(dir: &Path, landed: &Oid, parent: &Oid) -> BTreeMap<String, Paths> {
     read(dir, landed, parent).unwrap_or_else(|why| {
         eprintln!("cm run: ship: cannot check workflow paths for {landed}: {why}");
         BTreeMap::new()
@@ -29,35 +26,47 @@ pub(super) fn for_push(dir: &Path, landed: &Oid, after: Option<&Oid>) -> BTreeMa
 }
 
 /// Never fetch missing objects or interpret local replacements as the pushed tree.
+fn local_git(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    git::git(
+        dir,
+        &[&["--no-lazy-fetch", "--no-replace-objects"], args].concat(),
+    )
+}
+
+/// Recovery needs the push's grant before it knows which runs to look for.
+pub(super) fn verified_parent(dir: &Path, landed: &Oid, after: &Oid) -> bool {
+    match local_git(dir, &["rev-parse", &format!("{landed}^@")]) {
+        Ok(parents) => parents == after.as_str(),
+        Err(why) => {
+            eprintln!("cm run: ship: cannot check the parent of {landed}: {why}");
+            false
+        }
+    }
+}
+
 fn read(dir: &Path, landed: &Oid, after: &Oid) -> Result<BTreeMap<String, Paths>, Error> {
-    let local = |args: &[&str]| {
-        git::git(
-            dir,
-            &[&["--no-lazy-fetch", "--no-replace-objects"], args].concat(),
-        )
-    };
-    // %P must be exactly the noted parent, including on recovery. With rename
-    // detection off a move contributes both the deleted and the added path.
+    let local = |args: &[&str]| local_git(dir, args);
+    // With rename detection off a move contributes both the deleted and the added path.
     let diff = local(&[
         "diff-tree",
-        "--pretty=format:%P",
+        "--no-commit-id",
         "-r",
         "--name-only",
         "-z",
         "--no-renames",
         "--no-relative",
         "--ignore-submodules=none",
+        after.as_str(),
         landed.as_str(),
         "--",
     ])?;
-    let Some((parent, files)) = diff.strip_suffix('\0').and_then(|d| d.split_once('\n')) else {
+    let Some(files) = diff.strip_suffix('\0') else {
         return Ok(BTreeMap::new());
     };
     let changed: Vec<_> = files.split('\0').collect();
-    if parent != after.as_str()
-        || changed
-            .iter()
-            .any(|p| p.is_empty() || p.starts_with(WORKFLOWS))
+    if changed
+        .iter()
+        .any(|p| p.is_empty() || p.starts_with(WORKFLOWS))
     {
         return Ok(BTreeMap::new());
     }

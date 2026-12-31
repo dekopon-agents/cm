@@ -61,7 +61,8 @@ fn docs_and_recovery_use_one_listing_of_the_landed_commit() {
     let note = landing(&w.r, &landed, &parent);
     assert_eq!(s.notes[0], note);
     let excluded = "Source: excluded by paths; Manifests: excluded by paths";
-    assert!(s.notes[1].contains(excluded), "{:?}", s.notes);
+    assert_eq!(s.notes[1], format!("runs on {landed}: {excluded}"));
+    assert!(s.notes[2].contains("no runs required by paths"));
     let calls = [
         READ.to_owned(),
         runs_on(&landed),
@@ -87,6 +88,37 @@ fn docs_and_recovery_use_one_listing_of_the_landed_commit() {
 }
 
 #[test]
+fn recovery_keeps_the_parent_workflows_and_does_not_repeat_the_exclusion() {
+    let (mut w, origin, parent) = watched(WATCH_SOURCE);
+    review(&mut w, &["src/new"]);
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (RUNS, vec![listed(&[(1, "Source", "in_progress", "")])]);
+    let first = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    first.asked("the runs of Source on it did not finish in 10 minutes");
+    assert_eq!(
+        first.notes,
+        [
+            landing(&w.r, &landed, &parent),
+            format!("runs on {landed}: Manifests: excluded by paths"),
+        ]
+    );
+    let moved = grant_on(
+        &w,
+        &landed,
+        "repository = 'o/r'\nworkflows = ['Manifests']\n",
+    );
+    let again = absent(&w, &first.notes);
+    again.asked(&format!(
+        "landed as {landed}, but no run appeared for Source after 5 minutes"
+    ));
+    again.marks(&[]);
+    assert!(again.notes.is_empty());
+    assert_eq!(main_of(&origin), moved);
+    assert_eq!(w.count(&runs_on(&landed)), 11 + 6);
+}
+
+#[test]
 fn a_listed_success_and_an_exclusion_finish_together() {
     let (mut w, origin, _) = watched(WATCH_SOURCE);
     review(&mut w, &["src/new", "docs/Cargo.toml"]);
@@ -95,7 +127,12 @@ fn a_listed_success_and_an_exclusion_finish_together() {
     let s = direct(&w, &[], &calls, |_| {});
     let landed = main_of(&origin);
     s.accepted(&landed);
-    assert!(s.notes[1].contains("Source: run 9 success; Manifests: excluded by paths"));
+    assert_eq!(
+        s.notes[1],
+        format!("runs on {landed}: Manifests: excluded by paths")
+    );
+    assert!(s.notes[2].contains("Source: run 9 success"));
+    assert_eq!(s.notes.join("\n").matches("excluded by paths").count(), 1);
     assert_eq!(w.count(&runs_on(&landed)), 1);
 }
 
@@ -130,6 +167,13 @@ fn matching_changes_ask_at_grace_without_closing_or_reverting() {
         s.asked(&format!(
             "landed as {landed}, but no run appeared for {missing} after 5 minutes"
         ));
+        let mut notes = vec![landing(&w.r, &landed, &parent)];
+        for name in ["Source", "Manifests"] {
+            if !missing.contains(name) {
+                notes.push(format!("runs on {landed}: {name}: excluded by paths"));
+            }
+        }
+        assert_eq!(s.notes, notes);
         s.marks(&["set"]);
         proves(&origin, &landed, &parent, &w.r);
         assert_eq!(
@@ -137,6 +181,62 @@ fn matching_changes_ask_at_grace_without_closing_or_reverting() {
             [vec![READ.to_owned()], vec![runs_on(&landed); 6]].concat()
         );
     }
+}
+
+#[test]
+fn the_first_listing_notes_an_exclusion_even_if_the_next_lists_a_failure() {
+    let (mut w, origin, parent) = watched(WATCH_SOURCE);
+    review(&mut w, &["src/new"]);
+    let runs = vec![
+        listed(&[(1, "Source", "in_progress", "")]),
+        listed(&[
+            (1, "Source", "completed", "success"),
+            (2, "Manifests", "completed", "failure"),
+        ]),
+    ];
+    let s = direct(&w, &[], &[(READ, vec![ok(pr(&w.r))]), (RUNS, runs)], |_| {});
+    let revert = main_of(&origin);
+    let landed = sh(&origin, &["rev-parse", &format!("{revert}^")]);
+    let why = format!("run 2 of Manifests on {landed} ended failure");
+    s.finding(
+        "conflict",
+        &format!("the merge with the base fails checks: {why}; reverted as {revert}"),
+    );
+    assert_eq!(
+        s.notes,
+        [
+            landing(&w.r, &landed, &parent),
+            format!("runs on {landed}: Manifests: excluded by paths"),
+            format!("reverting {landed} as {revert}: {why}"),
+        ]
+    );
+    assert_eq!(w.count(&runs_on(&landed)), 2);
+}
+
+#[test]
+fn a_gap_in_listings_does_not_exclude_a_run_already_in_progress() {
+    let (mut w, origin, parent) = watched(WATCH_SOURCE);
+    review(&mut w, &["docs/guide"]);
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (
+        RUNS,
+        vec![
+            listed(&[(1, "Source", "in_progress", "")]),
+            listed(&[]),
+            listed(&[(1, "Source", "completed", "success")]),
+        ],
+    );
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    assert_eq!(w.count(&runs_on(&landed)), 3);
+    assert_eq!(s.notes[0], landing(&w.r, &landed, &parent));
+    assert_eq!(
+        s.notes[1],
+        format!("runs on {landed}: Manifests: excluded by paths")
+    );
+    assert!(s.notes[2].contains("Source: run 1 success"));
+    assert_eq!(s.notes.join("\n").matches("excluded by paths").count(), 1);
 }
 
 #[test]
@@ -227,13 +327,12 @@ fn ambiguity_and_unsupported_filters_keep_grace_for_that_name() {
         s.accepted(&landed);
         assert_eq!(w.count(&runs_on(&landed)), 6);
         assert_eq!(w.log("log").len(), 10);
-        assert!(
-            s.notes[1].contains(
-                "Source: no run after 5 minutes, counted as passed; Manifests: excluded by paths"
-            ),
-            "{:?}",
-            s.notes
+        assert_eq!(
+            s.notes[1],
+            format!("runs on {landed}: Manifests: excluded by paths")
         );
+        assert!(s.notes[2].contains("Source: no run after 5 minutes, counted as passed"));
+        assert_eq!(s.notes.join("\n").matches("excluded by paths").count(), 1);
     }
 }
 
