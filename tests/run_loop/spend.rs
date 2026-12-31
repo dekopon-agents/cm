@@ -331,7 +331,7 @@ fn spend_json(rig: &Rig, api: &StandIn, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn posts(api: &StandIn) -> Vec<Request> {
+pub(super) fn posts(api: &StandIn) -> Vec<Request> {
     requests(api, "/runs")
         .into_iter()
         .filter(|r| r.method == "POST")
