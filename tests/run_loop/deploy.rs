@@ -4212,19 +4212,148 @@ fn a_deploy_waits_on_grant_format_alone() {
 
 #[test]
 fn a_newer_workload_includes_the_source_of_a_release_that_stamps_the_api() {
+    shared_workload(false);
+}
+
+#[test]
+fn live_waits_keep_the_time_pending_cards_read_the_workload() {
+    shared_workload(true);
+}
+
+fn shared_workload(pending: bool) {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);
     word::wanted_release(&forge);
     let mut wait = word::fact("running", "live", "dekopon");
     wait["version"] = json!("0.122.0");
+    let mut current = word::fact("current", "live", "dekopon");
+    current["version"] = json!("0.123.0");
     let mut app = live(&merge);
     app.tree["nodes"][1]["images"] = json!([IMAGE]);
-    let (api, _) = serve_with_facts(&rig, app, vec![], json!([wait]));
-    passes(&rig, &api, 1);
-    let reading = &word::reports(&api)[0]["readings"][0];
-    assert_eq!(reading["seen"], "0.123.0", "{reading}");
-    assert_eq!(reading["answer"], "yes", "{reading}");
-    assert_eq!(reading["reason"], format!("includes {}", sha(10)));
+    let (api, scene) = if pending {
+        let mut published = word::fact("published", "released", "dekopon");
+        published["version"] = json!("0.123.0");
+        word::publications(
+            &forge,
+            REPO,
+            json!([{"tagName":"v0.123.0","isDraft":false}]),
+        );
+        let mut landed = word::fact("landed", "live", "dekopon");
+        landed["commit"] = json!(sha(10));
+        word::tag(&forge, "0.121.0", 1, 0, "On main");
+        word::compare(&forge, REPO, 10, 1, &[]);
+        serve_report(
+            &rig,
+            app,
+            vec![],
+            json!([published, wait, current, landed]),
+            Some(true),
+        )
+    } else {
+        let mut rain = current.clone();
+        rain["key"] = json!("rain");
+        rain["row"] = json!("rain");
+        rain["repo"] = json!("example-org/rain");
+        let served = serve_with_facts(&rig, app, vec![], json!([wait, current, rain]));
+        beside(&rig, &forge, &["rain"]);
+        served
+    };
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    let publication = pending.then(|| forge.hold(&word::publication_path(REPO)));
+    let comparison = forge.hold(&word::comparison_path(REPO, 10, 30));
+    let runner = start(&rig, &api);
+    if let Some(publication) = publication {
+        // Only pending reporting can read the pods while the first wait is blocked.
+        publication.entered();
+        calls(&api, "/resource-tree", 1);
+        thread::sleep(Duration::from_secs(1));
+        publication.release();
+    }
+    comparison.entered();
+    assert_eq!(requests(&api, "/resource-tree").len(), 1);
+    scene.argo.lock().unwrap().tree["nodes"][1]["images"] = json!([IMAGE.replace("123", "121")]);
+    thread::sleep(Duration::from_secs(1));
+    comparison.release();
+    calls(&api, FACTS, 4);
+    runner.stop();
+
+    let reports = word::reports(&api);
+    let first = &reports[0];
+    let next = &reports[1];
+    let requests = api.requests();
+    for pass in requests
+        .split(|r| r.path == FACTS && r.method == "PUT")
+        .take(2)
+    {
+        let trees = pass
+            .iter()
+            .filter(|r| r.path.ends_with("/resource-tree"))
+            .count();
+        assert_eq!(trees, if pending { 1 } else { 2 });
+    }
+    let first_live = usize::from(pending);
+    assert_eq!(
+        first["readings"][first_live]["reason"],
+        format!("includes {}", sha(10))
+    );
+    let at = first["at"].as_u64().unwrap();
+    let pass = first["pass"].as_u64().unwrap();
+    // Even a lower pass number wins if another loop saw the rollback a second later.
+    let rollback = (at + 1, pass - 1);
+    let mut keys = vec!["running", "current"];
+    if pending {
+        assert_eq!(first["rows"][0]["pending_cards"], json!([]));
+        keys.push("landed");
+    } else {
+        let rain = &first["readings"][2];
+        assert_eq!(rain["seen"], "0.121.0", "{rain}");
+        assert!(rain["offset"].as_u64().unwrap() >= 1, "{rain}");
+    }
+    for (i, key) in keys.into_iter().enumerate() {
+        let yes = &first["readings"][first_live + i];
+        let no = &next["readings"][first_live + i];
+        assert_eq!(yes["key"], key);
+        assert_eq!(yes["answer"], "yes", "{yes}");
+        assert_eq!(yes["seen"], "0.123.0");
+        assert_eq!(yes["offset"], 0, "{yes}");
+        assert!(
+            rollback > (at + yes["offset"].as_u64().unwrap(), pass),
+            "{yes}"
+        );
+        assert_eq!(no["key"], key);
+        assert_eq!(no["answer"], "no", "{no}");
+        assert_eq!(no["seen"], "0.121.0");
+    }
+}
+
+#[test]
+fn a_cached_workload_failure_keeps_its_start_and_reason() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut wait = word::fact("running", "live", "dekopon");
+    wait["version"] = json!("0.123.0");
+    let mut landed = word::fact("landed", "live", "dekopon");
+    landed["commit"] = json!(sha(10));
+    let mut app = live(&merge);
+    app.tree = Value::Null;
+    let (api, _) = serve_with_facts(&rig, app, vec![], json!([wait, landed]));
+    let tree = api.hold(1, |r| r.path.ends_with("/resource-tree"));
+    let runner = rig.run(&api, "60");
+    calls(&api, "/resource-tree", 1);
+    thread::sleep(Duration::from_secs(1));
+    drop(tree);
+    calls(&api, FACTS, 2);
+    runner.stop();
+    assert_eq!(requests(&api, "/resource-tree").len(), 1);
+    let reports = word::reports(&api);
+    let readings = reports[0]["readings"].as_array().unwrap();
+    assert_eq!(readings.len(), 2);
+    for reading in readings {
+        assert_eq!(reading["answer"], "unknown", "{reading}");
+        assert!(reading["reason"].as_str().unwrap().contains("500"));
+        assert_eq!(reading["offset"], 0, "{reading}");
+    }
 }
 
 #[test]

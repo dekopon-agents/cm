@@ -763,6 +763,19 @@ fn a_pinned_commit_the_checkout_lacks_is_fetched_and_nothing_else_there_changes(
         _ => preflights(req, |_| "a/tools").unwrap_or_else(|| state.answer(req)),
     });
     let runner = rig.run(&api, "60");
+    eprintln!("waiting for the first preflight claim without a base");
+    let first = calls(&api, "/claims", 1)[0].json();
+    let trees = rig.path("trees.noindex/preflight");
+    // Only the worker creates this directory, after reading the pin. Registration
+    // can fetch the same commit into the shared checkout while the worker runs.
+    eprintln!("waiting for the worker to read the pin and start cloning");
+    until(|| trees.is_dir().then_some(()));
+    let head = clone_path(&trees, &first).join(".git/HEAD");
+    eprintln!("waiting for the preflight clone's HEAD");
+    until(|| head.is_file().then_some(()));
+    eprintln!("waiting for the second preflight claim with a base");
+    calls(&api, "/claims", 2);
+    eprintln!("waiting for the preflight result");
     calls(&api, "/result", 1);
     runner.stop();
     assert!(requests(&api, "/release").is_empty());

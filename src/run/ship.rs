@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::blocked::{Active, Step};
 use super::forge::{
     self, Cause, Ended, Entry, Failed, Forge, Mergeable, Pull, Removal, Rules, State,
 };
@@ -723,7 +724,7 @@ impl<'a> Pass<'a> {
     async fn granted(&self) -> Result<Option<DirectGrant>, Halt> {
         let tip =
             |f: &Forge<'_>| git::main_tip(f.dir).map_err(|error| Failed::Other(error.to_string()));
-        self.grant(&self.patient(tip).await?)
+        self.grant(&self.patient(Step::MainTip, tip).await?)
     }
 
     /// The grant on this commit, or `None` for the queue.
@@ -927,13 +928,33 @@ impl<'a> Pass<'a> {
 
     /// A forge read, or the status post, which is the same each time: made again each minute
     /// while the forge fails to answer, until the two hours run out.
-    async fn patient<T>(&self, call: impl Fn(&Forge<'a>) -> Result<T, Failed>) -> Result<T, Halt> {
+    async fn patient<T>(
+        &self,
+        step: Step,
+        call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
+    ) -> Result<T, Halt> {
+        self.patient_at(self.head(), step, call).await
+    }
+
+    async fn patient_at<T>(
+        &self,
+        head: &str,
+        step: Step,
+        call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
+    ) -> Result<T, Halt> {
+        let mut blocked = None;
         loop {
             self.check_cancelled()?;
             match call(&self.forge) {
                 Ok(answer) => return Ok(answer),
-                Err(Failed::Other(why)) if !self.wait().await => return Err(Halt::Out(why)),
-                Err(Failed::Other(_)) => {}
+                Err(Failed::Other(why)) => {
+                    if blocked.is_none() {
+                        blocked = Active::begin(self.status, head, step);
+                    }
+                    if !self.wait().await {
+                        return Err(Halt::Out(why));
+                    }
+                }
                 Err(auth @ Failed::Auth(_)) => return Err(auth.into()),
             }
         }
@@ -953,7 +974,7 @@ impl<'a> Pass<'a> {
     }
 
     async fn steps(&mut self) -> Result<End, Halt> {
-        let mut pull = self.patient(Forge::pull).await?;
+        let mut pull = self.patient(Step::Pull, Forge::pull).await?;
         let mut failed = None;
         loop {
             let missing = match self.step(pull, failed.take()).await? {
@@ -964,7 +985,7 @@ impl<'a> Pass<'a> {
                 }
                 Flow::Failed(why) => {
                     failed = Some(why);
-                    pull = self.patient(Forge::pull).await?;
+                    pull = self.patient(Step::Pull, Forge::pull).await?;
                     continue;
                 }
                 Flow::Wait => Vec::new(),
@@ -980,7 +1001,7 @@ impl<'a> Pass<'a> {
                     )
                 }));
             }
-            pull = self.patient(Forge::pull).await?;
+            pull = self.patient(Step::Pull, Forge::pull).await?;
         }
     }
 
@@ -1017,7 +1038,7 @@ impl<'a> Pass<'a> {
             }
             Next::TakeOut(entry) => match self.take_out(&pull, &entry).await? {
                 Ok(()) => {
-                    let back = self.patient(Forge::pull).await?;
+                    let back = self.patient(Step::Pull, Forge::pull).await?;
                     self.clear_queue(&back, true).await?;
                     let took = format!("took its entry {entry} out of the queue");
                     let end = match self.ending(&back, &took)? {
@@ -1194,7 +1215,7 @@ impl<'a> Pass<'a> {
     /// job lacked a machine. An old check can outlive the attempt that reported it.
     async fn classify(&self, rules: &Rules) -> Result<Checks, Halt> {
         let mut missing = rules.required();
-        let checks = self.patient(|f| f.checks(rules)).await?;
+        let checks = self.patient(Step::Checks, |f| f.checks(rules)).await?;
         let request = self.machine();
         if let Some(ref request) = request {
             let stale = request.stale_runs(&checks);
@@ -1244,7 +1265,7 @@ impl<'a> Pass<'a> {
             if !self.reran(&job) {
                 let summary = Some(check.name.as_str()) == self.summary;
                 if cancelled || (summary && check.state == "FAILURE") {
-                    let shown = self.patient(|f| f.jobs(&run)).await?;
+                    let shown = self.patient(Step::Jobs, |f| f.jobs(&run)).await?;
                     // The API still shows another attempt: nothing yet to judge this one by.
                     if !shown.holds(&job) {
                         pending = true;
@@ -1324,7 +1345,7 @@ impl<'a> Pass<'a> {
         let mut attempts = BTreeMap::new();
         for check in missed {
             if !attempts.contains_key(&check.run) {
-                let run = self.patient(|f| f.run(&check.run)).await?;
+                let run = self.patient(Step::Run, |f| f.run(&check.run)).await?;
                 if run.status != "completed" {
                     return Ok(None);
                 }
@@ -1341,7 +1362,7 @@ impl<'a> Pass<'a> {
     /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
     /// and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let rules = self.patient(|f| f.rules(before)).await?;
+        let rules = self.patient(Step::Rules, |f| f.rules(before)).await?;
         let checks = self.classify(&rules).await?;
         // GitHub can resolve UNKNOWN to CONFLICTING while we read the checks.
         let conflict = |pull: &Pull| match checks {
@@ -1359,13 +1380,13 @@ impl<'a> Pass<'a> {
             }
             _ => {}
         }
-        let pull = self.patient(Forge::pull).await?;
+        let pull = self.patient(Step::Pull, Forge::pull).await?;
         if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
         }
         // A retarget or a change to branch protection or rulesets can invalidate the list.
         if before.base_ref_name != pull.base_ref_name
-            || rules != self.patient(|f| f.rules(&pull)).await?
+            || rules != self.patient(Step::Rules, |f| f.rules(&pull)).await?
         {
             return Ok(Flow::Wait);
         }
@@ -1489,7 +1510,7 @@ impl<'a> Pass<'a> {
         self.note(format!("{ARMING}{}{AFTER}{after}", self.reviewed))
             .await?;
         let reviewed = &self.reviewed;
-        self.patient(|f| f.status(reviewed)).await?;
+        self.patient(Step::Status, |f| f.status(reviewed)).await?;
         self.mark(Mark::Set).await?;
         match self.write(|f| f.enqueue(&pull.id, reviewed))? {
             Ok(entry) => {

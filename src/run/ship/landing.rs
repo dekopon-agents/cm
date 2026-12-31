@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+use super::Step;
 use super::forge::{self, Forge, Pull, State};
 use super::{Halt, Pass, Queue, Whose, direct, gate_notes};
 use crate::Ctx;
@@ -407,7 +408,12 @@ impl Pass<'_> {
             let settled = if previous.number == self.forge.number {
                 self.queue().arming().is_some() || queue.settled(current, dequeued)
             } else {
-                queue.settled(&self.patient(|_| previous.pull()).await?, false)
+                queue.settled(
+                    &self
+                        .patient_at(queue.head, Step::EarlierPull, |_| previous.pull())
+                        .await?,
+                    false,
+                )
             };
             if !settled {
                 return Err(Halt::Out(format!(

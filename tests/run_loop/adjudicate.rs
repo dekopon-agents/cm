@@ -971,6 +971,7 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
     let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
     let mut seen = BTreeSet::new();
     for count in 1..=2 {
+        let prior = api.admissions().len();
         let runner = rig.run(&api, "1");
         let launch = until(|| {
             rig.sessions()
@@ -984,7 +985,16 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
                 .exists())
             .then_some(())
         });
-        passes(&api, 2);
+        // This yield gets one admission per pass. Let the loop handle the second
+        // hold before interrupting it so a repeated notice would be counted.
+        until(|| {
+            api.admissions()
+                .into_iter()
+                .skip(prior)
+                .filter(|req| req.json()["logins"][0]["refused_at"].is_number())
+                .nth(1)
+        });
+        passes(&api, 1);
         let log = text(&runner.stop()).1;
         assert_eq!(rig.sessions().len(), count, "{log}");
         assert_eq!(
