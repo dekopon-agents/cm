@@ -5877,13 +5877,10 @@ fn submit_as(
     )
 }
 
-/// Case table 23, S7, S8 and W3 (Fable 22c note 1 and its lesser path, design B): a direct
-/// submit stops in a conflicted rebase and its claim ends there. The next claim into the
-/// folder, another card's, first ends that rebase, so it is not given back, and the earlier
-/// card's change, staged or not, is not carried into it: the next worker's submit puts only
-/// its own change on main.
+/// A direct submit stops in a conflicted rebase. Only an untouched conflict can be
+/// aborted before the next direct claim puts its own change on main.
 #[test]
-fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
+fn a_later_direct_claim_ends_only_an_untouched_rebase() {
     for staged in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "card one\n")]);
@@ -5901,6 +5898,17 @@ fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
         }
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
         let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        if staged {
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert!(marked(&work, "rebase-merge"));
+            assert_eq!(sh(&work, &["show", ":src.txt"]), "card one and main's");
+            let sent = next.requests();
+            let release = sent.last().unwrap();
+            assert!(release.path.ends_with("/claims/claim-2/release"));
+            assert_eq!(release.json()["setup"], true);
+            assert!(text(&out).1.contains("Finish or put aside the rebase"));
+            continue;
+        }
         assert!(out.status.success(), "{staged}: {:?}", text(&out));
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{staged}");
         assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{staged}");
@@ -6165,6 +6173,8 @@ fn a_restore_is_sent_once() {
 fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
     for (left, ends) in [
         ("am", "git am --continue or --abort"),
+        ("am --3way", "git am --continue or --abort"),
+        ("revert", "git revert --continue or --abort"),
         ("rebase --apply", "git rebase --continue or --abort"),
         ("cherry-pick", "git cherry-pick --continue or --abort"),
     ] {
@@ -6178,6 +6188,8 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
         local(&work, &[("src.txt", "card one\n")], "card one's work");
         let args = match left {
             "am" => vec!["am", "-q", patch.to_str().unwrap()],
+            "am --3way" => vec!["am", "--3way", patch.to_str().unwrap()],
+            "revert" => vec!["revert", side.as_str()],
             "rebase --apply" => {
                 std::fs::write(work.join("rules/r.md"), "card one's edit\n").unwrap();
                 let autostash = "rebase.autoStash=true";

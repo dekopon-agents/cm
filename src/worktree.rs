@@ -642,50 +642,50 @@ pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
 /// which a reftable repository keeps in no file. Then how its worker ends it, and the one
 /// ordinary ending setup tries once on one an ended claim left. `git am` and `git rebase
 /// --apply` share `rebase-apply`, and only `git am` marks it `applying`: that row comes first.
-const IN_PROGRESS: &[(&str, bool, &str, &str)] = &[
+const IN_PROGRESS: &[(&str, bool, &str, [&str; 2])] = &[
     (
         "rebase-merge",
         false,
         "git rebase --continue or --abort",
-        "rebase --abort",
+        ["rebase", "--abort"],
     ),
     (
         "rebase-apply/applying",
         false,
         "git am --continue or --abort",
-        "am --abort",
+        ["am", "--abort"],
     ),
     (
         "rebase-apply",
         false,
         "git rebase --continue or --abort",
-        "rebase --abort",
+        ["rebase", "--abort"],
     ),
     (
         "MERGE_HEAD",
         false,
         "git merge --continue or --abort",
-        "merge --abort",
+        ["merge", "--abort"],
     ),
     (
         "CHERRY_PICK_HEAD",
         true,
         "git cherry-pick --continue or --abort",
-        "cherry-pick --abort",
+        ["cherry-pick", "--abort"],
     ),
     (
         "REVERT_HEAD",
         true,
         "git revert --continue or --abort",
-        "revert --abort",
+        ["revert", "--abort"],
     ),
     (
         "sequencer",
         false,
         "git cherry-pick --quit or git revert --quit",
-        "cherry-pick --quit",
+        ["cherry-pick", "--quit"],
     ),
-    ("BISECT_LOG", false, "git bisect reset", "bisect reset"),
+    ("BISECT_LOG", false, "git bisect reset", ["bisect", "reset"]),
 ];
 
 /// Where Git keeps an operation's mark, when it is there. Each mark is asked the way Git
@@ -870,34 +870,46 @@ pub fn check_out(
     Ok(None)
 }
 
-/// A successful `git merge --abort` can erase even an unstaged resolution.
-/// Check both the working files and the index against Git's conflict snapshot.
-fn check_merge(dir: &Path) -> Result<(), Error> {
+/// Even a successful abort can erase an unstaged resolution. Check both the
+/// working files and the index against Git's conflict snapshot first.
+fn check_abort(dir: &Path, operation: &str) -> Result<(), Error> {
     let refuse = |why: &str| {
         Error::Input(format!(
-            "{why}. Finish or put aside the merge in {} before retrying",
+            "{why}. Finish or put aside the {operation} in {} before retrying",
             dir.display()
         ))
     };
     let failed = |error: Error| refuse(&format!("cannot compare with AUTO_MERGE: {error}"));
     // A branch or tag named AUTO_MERGE cannot stand in for a missing snapshot.
-    git(dir, &["show-ref", "--exists", "AUTO_MERGE"]).map_err(failed)?;
-
-    // Unmerged paths have no stage zero to compare, so exclude them only
-    // from the index comparison. The first diff checks their working files.
-    for extra in [&[][..], &["--cached", "--diff-filter=u"]] {
-        let mut args = vec![
-            "--no-optional-locks",
-            "diff",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-        ];
-        args.extend_from_slice(extra);
-        args.extend(["AUTO_MERGE", "--"]);
-        if !holds(dir, &args).map_err(failed)? {
-            return Err(refuse("changes since AUTO_MERGE"));
+    let snapshot = crate::git::run(dir, &["show-ref", "--exists", "AUTO_MERGE"]).map_err(failed)?;
+    if !snapshot.status.success() {
+        let why = format!(
+            "cannot compare with AUTO_MERGE: {}",
+            crate::git::stderr(&snapshot)
+        );
+        // Plain am can stop before applying anything, with no conflict snapshot.
+        // Only a missing ref (exit 2) and a clean checkout allow that abort.
+        if operation != "am" || snapshot.status.code() != Some(2) {
+            return Err(refuse(&why));
+        }
+        check_changes(dir).map_err(|error| refuse(&format!("{why}: {error}")))?;
+    } else {
+        // Unmerged paths have no stage zero to compare, so exclude them only
+        // from the index comparison. The first diff checks their working files.
+        for extra in [&[][..], &["--cached", "--diff-filter=u"]] {
+            let mut args = vec![
+                "--no-optional-locks",
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+            ];
+            args.extend_from_slice(extra);
+            args.extend(["AUTO_MERGE", "--"]);
+            if !holds(dir, &args).map_err(failed)? {
+                return Err(refuse("changes since AUTO_MERGE"));
+            }
         }
     }
     // Staging the survivor of a modify/delete conflict changes neither diff.
@@ -916,10 +928,10 @@ fn check_merge(dir: &Path) -> Result<(), Error> {
 fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
     for &(mark, is_ref, _, end) in IN_PROGRESS {
         if marked(dir, mark, is_ref)?.is_some() {
-            if mark == "MERGE_HEAD" {
-                check_merge(dir)?;
+            if let [operation, "--abort"] = end {
+                check_abort(dir, operation)?;
             }
-            git(dir, &end.split(' ').collect::<Vec<_>>())?;
+            git(dir, &end)?;
         }
     }
     let here = match branch {

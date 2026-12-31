@@ -1396,33 +1396,70 @@ fn a_worktree_left_dirty_by_a_killed_worker_is_carried_on_its_branch() {
 
 #[test]
 fn reusing_a_checkout_preserves_an_interrupted_conflict_resolution() {
-    interrupted_merge(Resolution::Unstaged);
+    interrupted_conflict(Conflict::Merge, Resolution::Unstaged);
 }
 
 #[test]
 fn a_hand_claim_keeps_a_staged_conflict_resolution() {
-    interrupted_merge(Resolution::Staged);
+    interrupted_conflict(Conflict::Merge, Resolution::Staged);
 }
 
 #[test]
 fn a_hand_claim_keeps_a_resolution_only_in_the_index() {
-    interrupted_merge(Resolution::IndexOnly);
+    interrupted_conflict(Conflict::Merge, Resolution::IndexOnly);
 }
 
 #[test]
 fn a_hand_claim_keeps_the_file_staged_in_a_modify_delete_conflict() {
-    interrupted_merge(Resolution::KeepModified);
+    interrupted_conflict(Conflict::Merge, Resolution::KeepModified);
 }
 
 #[test]
 fn a_retry_keeps_a_submodule_staged_during_a_merge_even_when_git_ignores_it() {
-    interrupted_merge(Resolution::Submodule);
+    interrupted_conflict(Conflict::Merge, Resolution::Submodule);
 }
 
 #[test]
 fn a_missing_merge_snapshot_leaves_the_resolution_in_place() {
-    interrupted_merge(Resolution::NoSnapshot);
+    interrupted_conflict(Conflict::Merge, Resolution::NoSnapshot);
 }
+
+#[test]
+fn work_keeps_unstaged_resolutions_during_a_rebase_am_pick_or_revert() {
+    for conflict in PATCH_CONFLICTS {
+        interrupted_conflict(conflict, Resolution::Unstaged);
+    }
+}
+
+#[test]
+fn a_hand_claim_keeps_staged_resolutions_during_a_rebase_am_pick_or_revert() {
+    for conflict in PATCH_CONFLICTS {
+        interrupted_conflict(conflict, Resolution::Staged);
+    }
+}
+
+#[test]
+fn a_missing_snapshot_during_am_or_rebase_leaves_the_resolution_in_place() {
+    interrupted_conflict(Conflict::Am, Resolution::NoSnapshot);
+    interrupted_conflict(Conflict::Rebase, Resolution::NoSnapshot);
+}
+
+enum Conflict {
+    Merge,
+    Rebase,
+    Apply,
+    Am,
+    Pick,
+    Revert,
+}
+
+const PATCH_CONFLICTS: [Conflict; 5] = [
+    Conflict::Rebase,
+    Conflict::Apply,
+    Conflict::Am,
+    Conflict::Pick,
+    Conflict::Revert,
+];
 
 enum Resolution {
     Unstaged,
@@ -1433,7 +1470,19 @@ enum Resolution {
     NoSnapshot,
 }
 
-fn interrupted_merge(resolution: Resolution) {
+fn interrupted_conflict(conflict: Conflict, resolution: Resolution) {
+    let (operation, start, marker) = match conflict {
+        Conflict::Merge => ("merge", "git merge side", "MERGE_HEAD"),
+        Conflict::Rebase => ("rebase", "git rebase side", "rebase-merge/stopped-sha"),
+        Conflict::Apply => ("rebase", "git rebase --apply side", "rebase-apply/rebasing"),
+        Conflict::Am => (
+            "am",
+            "git format-patch -1 --stdout side | git am --3way",
+            "rebase-apply/applying",
+        ),
+        Conflict::Pick => ("cherry-pick", "git cherry-pick side", "CHERRY_PICK_HEAD"),
+        Conflict::Revert => ("revert", "git revert side", "REVERT_HEAD"),
+    };
     let (command, before_kill) = match resolution {
         Resolution::Unstaged => ("work", ""),
         Resolution::Staged | Resolution::KeepModified => ("claim", "git add src.txt"),
@@ -1473,7 +1522,7 @@ git commit -qam theirs
 git checkout -q card/demo/card-1
 {ours}
 git commit -qam ours
-git merge side || test "$?" = 1
+{start} && exit 1
 test -n "$(git ls-files -u -- src.txt)"
 {resolve}
 {before_kill}
@@ -1506,6 +1555,17 @@ kill -KILL "$$""#
     assert_eq!(source(), contents);
     let claim = || std::fs::read(work.join(".cm/claim.json")).unwrap();
     let previous = claim();
+    let mark = || match conflict {
+        Conflict::Merge | Conflict::Pick | Conflict::Revert => sh(&work, &["rev-parse", marker]),
+        _ => std::fs::read_to_string(work.join(".git").join(marker)).unwrap(),
+    };
+    let original_mark = mark();
+    if matches!(
+        conflict,
+        Conflict::Merge | Conflict::Pick | Conflict::Revert
+    ) {
+        assert_eq!(original_mark, sh(&work, &["rev-parse", "side"]));
+    }
     let index = || sh(&work, &["ls-files", "--stage"]);
     let staged = index();
     if matches!(resolution, Resolution::KeepModified) {
@@ -1535,12 +1595,9 @@ kill -KILL "$$""#
         args.extend(["--", "sh", "-c", "touch .cm/started"]);
     }
     let out = cm_with_path(&next.url, &tokens, &bin, &args);
-    assert_eq!(source(), contents);
-    assert_eq!(index(), staged);
-    assert_eq!(
-        sh(&work, &["rev-parse", "MERGE_HEAD"]),
-        sh(&work, &["rev-parse", "side"])
-    );
+    assert_eq!(source(), contents, "{start}");
+    assert_eq!(index(), staged, "{start}");
+    assert_eq!(mark(), original_mark, "{start}");
     assert_eq!(claim(), previous);
     assert!(!work.join(".cm/started").exists());
     assert!(!out.status.success(), "{:?}", text(&out));
@@ -1558,7 +1615,7 @@ kill -KILL "$$""#
         assert!(message.contains(why), "{message}");
         assert!(message.contains(work.to_str().unwrap()), "{message}");
         assert!(
-            message.contains("Finish or put aside the merge"),
+            message.contains(&format!("Finish or put aside the {operation}")),
             "{message}"
         );
     }
