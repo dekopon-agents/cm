@@ -4,6 +4,15 @@ use serde_json::{Value, json};
 
 pub(super) type Handler = Box<dyn Fn(&Request, usize) -> (u16, String) + Send>;
 
+pub fn paid_reading(read_at: u64) -> Value {
+    json!({
+        "read_at": read_at, "age_minutes": 6,
+        "windows": [{"window": "weekly", "used_percent": 100.0}],
+        "credit": {"read_at": read_at, "age_minutes": 6, "freshness": "fresh",
+            "enabled": true, "usd_cents": true, "used_credits": 1240.0, "monthly_limit": 100000.0}
+    })
+}
+
 pub fn accounts(names: &[&str]) -> String {
     let accounts: Vec<_> = names
         .iter()
@@ -14,11 +23,16 @@ pub fn accounts(names: &[&str]) -> String {
             } else {
                 "anthropic-subscription"
             };
-            json!({
+            let mut account = json!({
                 "account":name, "provider":provider, "place":i+1, "logins":[],
                 "reserves":{"five_hour":0.0,"weekly":10.0}, "credential":{"state":"live"},
                 "made":1000,"made_by":"admin","changed":2000,"changed_by":"admin","reason":"fixture"
-            })
+            });
+            // These logins are first in the loop and standalone selection tests.
+            if matches!(*name, "claude:one" | "claude:spent") {
+                account["reading"] = paid_reading(2000);
+            }
+            account
         })
         .collect();
     json!({"accounts":accounts}).to_string()

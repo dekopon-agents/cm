@@ -60,6 +60,7 @@ pub struct Set {
     #[arg(long = "reserve", value_name = "WINDOW=PERCENT")]
     reserves: Vec<String>,
     /// Allow paid use past the weekly limit with the owner's permission.
+    /// See paid usage in cm quota account list.
     #[arg(long)]
     past_full: bool,
     /// End the temporary setting at reset, now or an RFC 3339 time.
@@ -364,8 +365,59 @@ impl fmt::Display for Listed {
                 None => f.write_str("no reset given")?,
             }
         }
+        if let Some(credit) = &reading.credit {
+            write!(f, "\n  credit {credit}")?;
+            let unread = credit.freshness == types::FreshnessWord::Unread;
+            if unread {
+                f.write_str(", unread")?;
+            }
+            if unread
+                || credit.read_at != reading.read_at
+                || credit.age_minutes != reading.age_minutes
+            {
+                write!(
+                    f,
+                    ", last read {} ago, at {}",
+                    length(credit.age_minutes.saturating_mul(60)),
+                    utc(credit.read_at)
+                )?;
+            }
+        }
         Ok(())
     }
+}
+
+impl fmt::Display for types::QuotaCredit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.enabled {
+            return f.write_str("off");
+        }
+        let amount = |value: f64| match self.usd_cents {
+            Some(true) => dollars(value),
+            Some(false) | None => value.to_string(),
+        };
+        match (
+            self.used_credits.map(amount),
+            self.monthly_limit.map(amount),
+        ) {
+            (Some(used), Some(limit)) => write!(f, "{used} of {limit} used"),
+            (Some(used), None) => write!(f, "{used} used, no monthly limit"),
+            (None, Some(limit)) => write!(f, "usage unknown, monthly limit {limit}"),
+            (None, None) => f.write_str("usage unknown, no monthly limit"),
+        }
+    }
+}
+
+fn dollars(cents: f64) -> String {
+    let mut amount = format!("{:.2}", cents.abs() / 100.0);
+    if let Some(mut point) = amount.find('.') {
+        while point > 3 {
+            point -= 3;
+            amount.insert(point, ',');
+        }
+    }
+    let sign = if cents < 0.0 { "-" } else { "" };
+    format!("{sign}${amount}")
 }
 
 /// `seconds` in its largest whole unit, and hours with their minutes.
