@@ -759,6 +759,13 @@ fn the_help_says_who_calls_a_motorcade_and_how_a_loop_drains() {
         let words = text(&out.unwrap()).0;
         words.split_whitespace().collect::<Vec<_>>().join(" ")
     };
+    for command in ["board", "why"] {
+        let page = help(command);
+        assert!(
+            page.contains("local motorcade") && page.contains("machine and login"),
+            "{page}"
+        );
+    }
     let motorcade = help("motorcade");
     for said in [
         "Only the owner calls one.",
@@ -776,6 +783,351 @@ fn the_help_says_who_calls_a_motorcade_and_how_a_loop_drains() {
     }
 }
 
+fn read(rig: &Rig, api: &StandIn, epoch: &str, args: &[&str]) -> String {
+    let output = rig
+        .without_epoch(api, Path::new(env!("CARGO_BIN_EXE_cm")))
+        .args(["--epoch", epoch])
+        .args(args)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&output);
+    assert!(output.status.success(), "{args:?}: {stderr}");
+    assert!(!stdout.contains(WORDS), "{stdout}");
+    stdout
+}
+
+fn data(rig: &Rig, api: &StandIn, args: &[&str]) -> Value {
+    let args = [args, &["--json"]].concat();
+    serde_json::from_str(&read(rig, api, "demo", &args)).unwrap()
+}
+
+// The readers get a separate request log so a write or an extra card read is visible.
+fn start_views(full: bool) -> StandIn {
+    let mut views = Vec::new();
+    for id in [
+        "a", "bug", "child", "front", "next", "change", "busy", "lost", "later", "retry",
+    ] {
+        let mut view = expired_view(&json!("running"), 4_000_000_000);
+        view["line"] = card(id, "build");
+        if matches!(id, "busy" | "retry") {
+            view["line"]["state"] = json!("working");
+        } else {
+            view["detail"]["standing"] = json!({"kind":"planned"});
+        }
+        match id {
+            "a" | "change" => {
+                let gate = if id == "a" { "own" } else { "land" };
+                view["line"]["state"] = json!("submitted");
+                view["line"]["waits_on"] = json!([{"card":gate, "lane":"ship"}]);
+                view["detail"]["submissions"] = json!(1);
+                view["detail"]["standing"] =
+                    json!({"kind":"submitted","stage":2,"submission":{"adopts":[]}});
+                let mut gate: Value = serde_json::from_str(&ship::gate(gate).1).unwrap();
+                gate["line"]["subject"] = json!(id);
+                views.push(gate);
+            }
+            "bug" => {
+                view["line"]["subject"] = json!("A");
+                view["detail"]["role"] =
+                    json!({"kind":"bug","why":"fault","filed":{"kind":"fault","body":"ab12"}});
+            }
+            "child" => view["line"]["parent"] = json!("BUG"),
+            "retry" => view["detail"]["standing"]["lease_until"] = json!(1),
+            "lost" => view["line"]["parent"] = json!("absent"),
+            "later" => {
+                view["line"]["outside"] = json!([{"after":"2099-01-01T00:00:00Z","met":false}])
+            }
+            _ => {}
+        }
+        views.push(view);
+    }
+    let mut build: Value = serde_json::from_str(&queue("build", &["front", "next"])).unwrap();
+    for (id, hold) in [
+        ("a", json!({"kind":"submitted"})),
+        ("change", json!({"kind":"submitted"})),
+        ("busy", json!({"kind":"leased"})),
+        ("later", json!({"kind":"outside"})),
+        ("lost", Value::Null),
+        ("child", Value::Null),
+        ("retry", Value::Null),
+    ] {
+        let mut row: Value = serde_json::from_str(&queue("build", &[id])).unwrap();
+        let row = &mut row["cards"][0];
+        if !hold.is_null() {
+            row["claimable"] = json!(false);
+            row["hold"] = hold;
+        }
+        build["cards"].as_array_mut().unwrap().push(row.take());
+    }
+    let mut ship: Value = serde_json::from_str(&queue("ship", &["land", "own"])).unwrap();
+    if full {
+        for lane in [&mut build, &mut ship] {
+            for row in lane["cards"].as_array_mut().unwrap() {
+                if row["claimable"] == true {
+                    row["claimable"] = json!(false);
+                    row["hold"] = json!({"kind":"full"});
+                }
+            }
+        }
+    }
+    StandIn::start(move |req, _| {
+        assert_eq!(req.method, "GET");
+        if board_read(req) {
+            return live(json!(views.iter().map(|v| &v["line"]).collect::<Vec<_>>()));
+        }
+        let path = req.path.as_str();
+        if path.ends_with("/ended") {
+            return (200, json!({"cards":[{"card":"old","lane":"build","state":"shipped","archived_at":300}],"left_out":0}).to_string());
+        }
+        if path.ends_with("/build/queue") {
+            return (200, build.to_string());
+        }
+        if path.ends_with("/ship/queue") {
+            return (200, ship.to_string());
+        }
+        if path == "/health" {
+            return health("0.2.11");
+        }
+        for view in &views {
+            if path.ends_with(&format!(
+                "/cards/{}",
+                view["line"]["card"].as_str().unwrap()
+            )) {
+                return (200, view.to_string());
+            }
+        }
+        (404, problem("no_such_card", path))
+    })
+}
+
+fn waiting_motorcade(rig: &Rig) -> StandIn {
+    let state = rig.basic(vec![lane("build", &["A", "B"], 0, 0)]);
+    serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "build"), card("B", "build")])),
+        _ => state.answer(req),
+    })
+}
+
+#[test]
+fn why_keeps_full_visible_without_promising_a_start_when_a_slot_opens() {
+    let rig = Rig::new();
+    let api = start_views(true);
+    let runner = waiting_motorcade(&rig);
+    let holder = named(&rig, &runner);
+    calls(&runner, BOARD, 1);
+    let held = "wait for the local motorcade to end";
+    for (query, target, membership, advice) in [
+        ("next", "next", "held", held),
+        ("retry", "retry", "held", held),
+        ("change", "land", "held", held),
+        ("land", "land", "held", held),
+        ("lost", "lost", "unknown", "check the local motorcade"),
+    ] {
+        let args = ["why", query];
+        let answer = data(&rig, &api, &args);
+        assert_eq!(answer["local_motorcade"]["starts"][target], membership);
+        let step = answer["steps"].as_array().unwrap().last().unwrap();
+        assert_eq!(step["queue"]["held"]["kind"], "full");
+        let next = answer["next"].as_str().unwrap();
+        assert!(
+            next.starts_with(advice) && next.contains(target),
+            "{answer}"
+        );
+        let text = read(&rig, &api, "demo", &args);
+        assert!(text.contains("held: full") && text.contains(next), "{text}");
+        assert!(!text.contains("free a slot"), "{text}");
+    }
+    let ordinary = "wait for a script to free a slot on ship";
+    assert_eq!(
+        data(&rig, &api, &["why", "busy"])["next"],
+        "wait for the builder on busy (build)"
+    );
+    assert_eq!(data(&rig, &api, &["why", "own"])["next"], ordinary);
+    holder.stop();
+    assert_eq!(data(&rig, &api, &["why", "land"])["next"], ordinary);
+}
+
+#[test]
+fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
+    let rig = Rig::new();
+    token(&rig.path("tokens"), "other", "read", None);
+    tool(&rig.path("bin"), "gh", "touch \"$HOME/gh-called\"; exit 1");
+    let api = start_views(false);
+    let board = || data(&rig, &api, &["board"]);
+    let why = |card| data(&rig, &api, &["why", card]);
+    let ordinary = || {
+        assert!(board().get("local_motorcade").is_none());
+        assert!(
+            why("next")["next"]
+                .as_str()
+                .unwrap()
+                .contains("cm card first")
+        );
+        assert_eq!(why("land")["next"], "wait for the script on land (ship)");
+    };
+    ordinary();
+    let dir = rig.path("state/cm/demo");
+    assert!(!dir.exists());
+    fs::create_dir_all(&dir).unwrap();
+    let pass = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("passes.lock"))
+        .unwrap();
+    pass.lock_shared().unwrap();
+    let runner = waiting_motorcade(&rig);
+    let mut first = named(&rig, &runner);
+    until(|| {
+        fs::read_to_string(dir.join("named.lock"))
+            .ok()?
+            .contains(WORDS)
+            .then_some(())
+    });
+    ordinary();
+    assert!(runner.requests().is_empty());
+    let reserved = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    until(|| (UNIX_EPOCH.elapsed().unwrap().as_secs() > reserved).then_some(()));
+    drop(pass);
+    calls(&runner, BOARD, 1);
+    let pid = first.0.as_ref().unwrap().id();
+    let before = api.requests().len();
+    let live = board();
+    let hold = &live["local_motorcade"];
+    assert_eq!(hold["pid"], pid);
+    assert_eq!(hold["roots"], json!(["A", "B"]));
+    let since = hold["since"].as_str().unwrap();
+    let began = pass_time(&format!("{PASS_LINE}{since}"));
+    assert!(began > reserved && began <= UNIX_EPOCH.elapsed().unwrap().as_secs());
+    assert_eq!(
+        hold["starts"],
+        json!({"front":"held","next":"held","land":"held","lost":"unknown","later":"held"})
+    );
+    let heading = format!("Local motorcade pid {pid} for A, B since {since}");
+    for args in [
+        &["board"][..],
+        &["board", "--archived"],
+        &["board", "--archived", "--all"],
+    ] {
+        let text = read(&rig, &api, "demo", args);
+        assert!(text.contains(&heading), "{text}");
+        assert!(text.contains("land ship planned, new start held"), "{text}");
+        assert!(
+            text.contains("busy build working\n")
+                && text.contains("own ship planned\n")
+                && text.contains("child build planned\n"),
+            "{text}"
+        );
+        if args.len() > 1 {
+            let history = data(&rig, &api, args);
+            assert_eq!(history["board"], live);
+            assert_eq!(history["ended"][0]["card"], "old");
+            assert!(
+                !text
+                    .split_once("Finished cards:")
+                    .unwrap()
+                    .1
+                    .contains("motorcade")
+            );
+        }
+    }
+    assert!(
+        api.requests()[before..]
+            .iter()
+            .all(|r| board_read(r) || r.path.ends_with("/ended"))
+    );
+    for (query, target) in [("change", "land"), ("land", "land"), ("next", "next")] {
+        let answer = why(query);
+        let local = &answer["local_motorcade"];
+        assert_eq!(local["pid"], pid);
+        assert_eq!(local["since"], since);
+        assert_eq!(local["starts"], json!({target:"held"}));
+        let step = answer["steps"].as_array().unwrap().last().unwrap();
+        assert!(step["queue"]["claimable"].is_object(), "{answer}");
+        let next = answer["next"].as_str().unwrap();
+        assert!(
+            next.contains("motorcade") && next.contains(target),
+            "{answer}"
+        );
+        let text = read(&rig, &api, "demo", &["why", query]);
+        assert!(
+            text.contains(&heading) && text.contains(next) && text.contains("claimable"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("cm card first") && !text.contains("wait for the script"),
+            "{text}"
+        );
+    }
+    assert_eq!(why("a")["next"], "wait for the script on own (ship)");
+    for card in ["own", "child", "busy"] {
+        assert_eq!(why(card)["local_motorcade"]["starts"], json!({}));
+    }
+    assert_eq!(
+        why("later")["next"],
+        "wait until 2099-01-01T00:00:00Z for later"
+    );
+    assert_eq!(
+        why("lost")["local_motorcade"]["starts"],
+        json!({"lost":"unknown"})
+    );
+    for args in [&["board"][..], &["why", "land"]] {
+        assert!(!read(&rig, &api, "other", args).contains("motorcade"));
+    }
+    // End the hold during a direct gate's subject read. The reader retries the snapshot.
+    let before = requests(&api, "/cards/change").len();
+    let release = api.hold(1, |r| r.path.ends_with("/cards/change"));
+    let reading = Runner(Some(
+        rig.cmd(&api)
+            .args(["why", "land"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    calls(&api, "/cards/change", before + 1);
+    first.0.as_mut().unwrap().kill().unwrap();
+    assert!(!first.output().status.success());
+    release.send(()).unwrap();
+    let answer = text(&reading.finish()).0;
+    assert!(
+        answer.contains("wait for the script") && !answer.contains("motorcade"),
+        "{answer}"
+    );
+    let record = dir.join("motorcade.json");
+    assert!(record.exists());
+    ordinary();
+    until(|| (UNIX_EPOCH.elapsed().unwrap().as_secs() > began).then_some(()));
+    let stale = fs::File::open(&record).unwrap();
+    stale.lock_shared().unwrap();
+    let second = rig.run_with_args(rig.cmd(&runner), "1", &["--card", "B"]);
+    let second_pid = second.0.as_ref().unwrap().id();
+    until(|| (board()["local_motorcade"]["pid"] == second_pid).then_some(()));
+    let new = why("land");
+    assert_eq!(new["local_motorcade"]["roots"], json!(["B"]));
+    assert_ne!(new["local_motorcade"]["since"], since);
+    fs::write(
+        &record,
+        r#"{"pid":1,"roots":["fake"],"since":"old","extra":false}"#,
+    )
+    .unwrap();
+    for report in [board(), why("land")] {
+        let local = &report["local_motorcade"];
+        assert!(
+            local["error"].as_str().unwrap().contains("extra"),
+            "{report}"
+        );
+        assert!(
+            local.get("pid").is_none()
+                && local.get("since").is_none()
+                && local.get("roots").is_none()
+        );
+    }
+    second.stop();
+    ordinary();
+    assert!(!rig.path("home/gh-called").exists());
+}
+
 /// The standing loop logs each motorcade it waits for, and goes on after the last.
 #[test]
 fn a_waiting_loop_quotes_each_motorcades_words_and_then_goes_on() {
@@ -791,7 +1143,31 @@ fn a_waiting_loop_quotes_each_motorcades_words_and_then_goes_on() {
     calls(&api, BOARD, 1);
     let standing = rig.basic(vec![lane("build", &["next"], 1, 0)]).serve();
     let runner = rig.run(&standing, "1");
-    until(|| rig.status()["waiting_at"].as_u64());
+    let mut heartbeat = until(|| rig.status()["waiting_at"].as_u64());
+    let readers = start_views(false);
+    let board = || data(&rig, &readers, &["board"])["local_motorcade"].clone();
+    let hold = board();
+    assert_eq!(hold["starts"]["land"], "held");
+    assert!(hold["starts"].get("own").is_none());
+    assert_eq!(hold["pid"], first.0.as_ref().unwrap().id());
+    assert_eq!(hold["roots"], json!(["A", "B"]));
+    let since = pass_time(&format!("{PASS_LINE}{}", hold["since"].as_str().unwrap()));
+    assert!((rig.now..=heartbeat).contains(&since));
+    // The standing loop refreshes waiting_at once a minute, independently of the holder.
+    for _ in 0..2 {
+        let began = Instant::now();
+        while rig.status()["waiting_at"] == heartbeat {
+            assert!(began.elapsed() < Duration::from_secs(60) + WAIT);
+            thread::sleep(Duration::from_millis(250));
+        }
+        let next = rig.status()["waiting_at"].as_u64().unwrap();
+        assert!(next > heartbeat);
+        heartbeat = next;
+        assert_eq!(board(), hold);
+        let gate = data(&rig, &readers, &["why", "land"]);
+        assert_eq!(gate["local_motorcade"]["since"], hold["since"]);
+        assert_eq!(gate["local_motorcade"]["starts"]["land"], "held");
+    }
     let refused = text(&named(&rig, &api).output()).1;
     assert!(
         refused.contains(&format!("called with \"{WORDS}\"")),
