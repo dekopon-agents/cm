@@ -11,8 +11,8 @@ use super::{call, view, with};
 use crate::adjudicate::{card_id, hold_text, lane_queue};
 use crate::api;
 use crate::api::types::{
-    BandWord, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, PromiseWord, Receipt,
-    RoleView, StateView, StateWord, VerdictWord, WhyWord,
+    BandWord, CardLine, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Outside,
+    PromiseWord, Receipt, RoleView, StateView, StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
 use crate::lanes::{DISPUTES, Lanes, work_agent};
@@ -68,6 +68,10 @@ struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     for_card: Option<String>,
     waits_on: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outside: Vec<Outside>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date_advice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     machine_wait: Option<String>,
     #[serde(flatten)]
@@ -93,6 +97,20 @@ enum Role {
     },
 }
 
+impl Role {
+    fn date_advice(&self, line: &CardLine) -> String {
+        let work = match self {
+            Self::Work => Some(line.card.as_str()),
+            Self::Preflight { .. } | Self::Gate { .. } => line.subject.as_deref(),
+            Self::Bug { .. } => None,
+        };
+        let target = work.unwrap_or("the work card");
+        format!(
+            "The API checks dates at claim time. An operator with read and plan access can change them by re-pinning {target} with cm card repin."
+        )
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Place {
@@ -114,8 +132,8 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
-    async fn place(&mut self, card: &CardView) -> Result<Option<Place>, Error> {
-        let line = &card.line;
+    async fn place(&mut self, card: &mut CardView) -> Result<Option<Place>, Error> {
+        let line = &mut card.line;
         let queue = match self.queues.entry(line.lane.to_ascii_lowercase()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(lane_queue(self.epoch, &line.lane).await?),
@@ -123,6 +141,13 @@ impl Reads<'_> {
         let mut ahead = Vec::new();
         for row in &queue.cards {
             if same(&row.card, &line.card) {
+                // Either read can omit dates. When both supply them, a date
+                // may have passed or the card may have been re-pinned.
+                if line.outside.is_empty() {
+                    line.outside.clone_from(&row.outside);
+                } else if !row.outside.is_empty() && !dates(&line.outside).eq(dates(&row.outside)) {
+                    return Ok(None);
+                }
                 return Ok(if row.claimable {
                     Some(Place::Claimable {
                         count: ahead.len(),
@@ -238,6 +263,10 @@ impl Reads<'_> {
     }
 }
 
+fn dates(outside: &[Outside]) -> impl Iterator<Item = (&str, bool)> {
+    outside.iter().map(|d| (d.after.as_str(), d.met))
+}
+
 fn verdict(card: &CardView) -> Option<VerdictWord> {
     match &card.detail.standing {
         StateView::JudgedView(j) => Some(j.verdict),
@@ -341,7 +370,7 @@ async fn snapshot(
     let mut steps = Vec::new();
     let mut local_plan = None;
     let mut pending = vec![(0, None, view(epoch, card).await?)];
-    while let Some((depth, for_card, card)) = pending.pop() {
+    while let Some((depth, for_card, mut card)) = pending.pop() {
         let machine_wait = crate::run::machine_wait(&card).map(|w| w.to_string());
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
@@ -359,8 +388,9 @@ async fn snapshot(
         // A closed gate's line can still list its subject's waits.
         let mut queue = None;
         let mut waits_on = Vec::new();
+        let mut date_advice = None;
         if !matches!(card.line.state, StateWord::Shipped | StateWord::Cancelled) {
-            let Some(place) = reads.place(&card).await?.filter(|p| p.agrees(&card)) else {
+            let Some(place) = reads.place(&mut card).await?.filter(|p| p.agrees(&card)) else {
                 return Ok(None);
             };
             let children = reads.children(&card, &place).await?;
@@ -382,12 +412,17 @@ async fn snapshot(
                     .rev()
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
+            if matches!(place, Place::Held(_)) && card.line.outside.iter().any(|d| !d.met) {
+                date_advice = Some(role.date_advice(&card.line));
+            }
             queue = Some(place);
             waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
         }
         steps.push(Step {
             machine_wait,
             waits_on,
+            outside: card.line.outside,
+            date_advice,
             depth,
             for_card,
             card: card.line.card,
@@ -489,6 +524,8 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
                 }
             }
         });
+    } else {
+        report.next = report.steps.iter().rev().find_map(Step::date_wait);
     }
     Ok(Some(report))
 }
@@ -522,6 +559,19 @@ fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
 }
 
 impl Step {
+    fn date_wait(&self) -> Option<String> {
+        if !matches!(self.queue, Some(Place::Held(HoldView::OutsideHold(_)))) {
+            return None;
+        }
+        // UTC timestamps sort in time order without the Z, even with fractional seconds.
+        let last = self
+            .outside
+            .iter()
+            .filter(|d| !d.met)
+            .max_by_key(|d| d.after.trim_end_matches('Z'))?;
+        Some(format!("wait until {} for {}", last.after, self.card))
+    }
+
     fn decision(&self) -> Option<&str> {
         match self.queue.as_ref()? {
             Place::Claimable { .. }
@@ -609,6 +659,13 @@ impl Step {
                 row.push(' ');
                 row.push_str(short_name(name, Some(&self.card)));
             }
+        }
+        for (after, met) in dates(&self.outside) {
+            let status = if met { "met" } else { "unmet" };
+            row.push_str(&format!("\n{indent}  after {after}: {status}"));
+        }
+        if let Some(advice) = &self.date_advice {
+            row.push_str(&format!("\n{indent}  {advice}"));
         }
         row
     }
