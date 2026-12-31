@@ -259,23 +259,43 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
         let runner = rig.run_with(command, "60");
         calls(&api, ARCHIVE, 1);
         let log = text(&runner.stop()).1;
-        has(
-            &log,
-            &[
-                " DEBUG ",
-                r#"epoch="demo""#,
-                "API call",
-                "status=503",
-                "duration_ms=",
-            ],
-        );
-        // Stop may also let the loop report, send facts or begin the idle wait.
-        let calls = log
-            .lines()
-            .take_while(|line| !line.contains("{epoch}/loop"));
-        assert_eq!(log.matches("sending again").count(), 1, "{log}");
-        assert_eq!(calls.count(), 6, "{log}");
-        has(&log, &["API call", "{epoch}/events", "status=200"]);
+        let lines: Vec<_> = log.lines().collect();
+        let [cursor, first, retry, second, health, archive, reports @ ..] = lines.as_slice() else {
+            panic!("incomplete API log:\n{log}");
+        };
+        let call = |line: &str, method: &str, route: &str, status: u16| {
+            has(
+                line,
+                &[
+                    " DEBUG ",
+                    r#"epoch="demo""#,
+                    "API call",
+                    &format!(" method={method} "),
+                    &format!(r#" route="{route}" "#),
+                    &format!(" status={status} "),
+                    "duration_ms=",
+                ],
+            );
+        };
+        call(cursor, "GET", "/v1/epochs/{epoch}/events", 200);
+        for line in [first, second] {
+            call(line, "GET", "/v1/epochs/{epoch}/demand", 503);
+        }
+        has(retry, &[" INFO ", r#"epoch="demo""#, "sending again"]);
+        call(health, "GET", "/health", 200);
+        call(archive, "POST", "/v1/epochs/{epoch}/archive", 200);
+
+        // The interrupt can stop the closing reports after any completed call.
+        let closing = [
+            ("PUT", "/v1/epochs/{epoch}/loop"),
+            ("GET", "/v1/epochs/{epoch}/facts"),
+            ("PUT", "/v1/epochs/{epoch}/facts"),
+            ("GET", "/v1/epochs/{epoch}/events/wait"),
+        ];
+        assert!(reports.len() <= closing.len(), "{log}");
+        for (line, (method, route)) in reports.iter().zip(closing) {
+            call(line, method, route, 200);
+        }
     }
 }
 

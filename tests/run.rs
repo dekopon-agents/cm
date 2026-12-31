@@ -8,6 +8,8 @@
 #[path = "run/check.rs"]
 mod check;
 mod common;
+#[path = "run/direct_paths.rs"]
+mod direct_paths;
 #[path = "run/landing.rs"]
 mod landing_tests;
 

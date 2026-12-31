@@ -602,7 +602,14 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
             .find(|req| req.method == "POST")
     });
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
-    let record = until(|| spent(&rig).into_iter().next());
+    // The loop can retry the appended row before the session posts it.
+    let session = bearer(&posted);
+    let run = until(|| {
+        spend::posts(&api)
+            .into_iter()
+            .find(|req| bearer(req) == session)
+    })
+    .json();
     passes(&api, 2);
     let log = text(&runner.stop()).1;
     assert!(listed.lock().unwrap().is_empty());
@@ -611,30 +618,33 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     let folder = rig.path(&format!("adjudicate/sessions/{launch}"));
     // The move is the session's, not the loop's.
     let token = fs::read_to_string(folder.join("adjudicate-seen.jwt")).unwrap();
-    assert_eq!(bearer(&posted), token.trim());
+    assert!(session == token.trim(), "move used a different grant");
     let args = read(&folder, "args-seen");
     assert!(args.contains("--skip-git-repo-check\n"), "{args}");
     assert!(!args.contains("--output"), "{args}");
     assert!(read(&folder, "prompt-seen").contains(SKILL));
     assert!(!folder.join("personal").exists());
 
-    let run = requests(&api, "/runs")
-        .into_iter()
-        .find(|req| req.method == "POST")
-        .unwrap();
-    assert_eq!(bearer(&run), token.trim());
+    let record = spent(&rig).into_iter().next().unwrap();
     let why: toml::Table = toml::from_str(posted.json()["why"].as_str().unwrap()).unwrap();
     assert_eq!(
-        run.json()["packet_hash"],
+        run["packet_hash"],
         why["provenance"]["packet_sha256"].as_str().unwrap()
     );
-    assert_eq!(run.json()["generation"], 3);
-    assert_eq!(run.json()["record"], record["record"]);
+    assert_eq!(run["generation"], 3);
+    assert_eq!(run["record"], record["record"]);
     let rows = attempts(&rig.path("state"));
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
-    assert_eq!(run.json()["id"], row["attempt"]);
-    assert_eq!(run.json()["pins"], row["pins"]);
+    for post in spend::posts(&api) {
+        assert_eq!(post.json()["id"], row["attempt"]);
+        if bearer(&post) != session {
+            let grant = post.claims();
+            assert!(grant["sub"] == "adjudicate");
+            assert!(grant["scopes"] == json!(["run:record-decision:epoch"]));
+        }
+    }
+    assert_eq!(run["pins"], row["pins"]);
     assert_eq!(row["stage"], "adjudication");
     assert_eq!(row["launch"], launch.as_str());
     assert_eq!(row["generation"], 3);

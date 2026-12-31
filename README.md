@@ -600,6 +600,22 @@ lanes:
 2026-12-01 08:10 UTC plan build: it needs the build lane's model
 ```
 
+### Wait for one work card
+
+`cm card wait --card sample` uses the epoch's read token to read that card immediately
+and every 60 seconds. It prints one line with `card`, `outcome` and `reason`, or one
+object with `--json`. Use the exit status in a script.
+
+- **0 shipped** — the work itself shipped, even if it has since been archived.
+- **3 returned** — a completed stage sent it back for repair or merge. A return still
+  awaiting a claim counts on the first read. Later reads catch new returns even if a
+  builder has already reclaimed the card.
+- **4 stopped** — the work was cancelled, parked or blocked by its own bug on disputes.
+  The command names a replacement without following it.
+
+A current shipment or stop takes precedence over a return. A park lifted between reads
+can go unseen. An error, including a change of epoch lineage, exits 1. Usage errors exit 2.
+
 ## What a card still needs
 
 With read and plan access, hold a work card with a note. `cm card show`, `cm board`,
@@ -1014,6 +1030,13 @@ on its next pass after the named run exits, even if killed. A second named run r
 the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
 
+On the runner's machine and login, `cm board` and `cm why A` read the same state directory.
+They show the active motorcade's roots, pid and UTC takeover time alongside the API's answer.
+In JSON, `local_motorcade.starts` lists new starts held outside the family as `held` and
+uncertain ones as `unknown`. With `cm board --archived` this stays under `board`.
+The board uses only live rows. For missing subject or parent links, `cm why` can read up to
+eight more cards per snapshot. The owner's words stay in the log.
+
 While the standing loop waits it makes no passes, and its status file says each minute, under
 `waiting_at`, that it waits. SIGTERM ends it at once if nothing it started is running, and
 otherwise once that work has ended, whether or not the named run has. The named run goes on.
@@ -1273,9 +1296,21 @@ that says which. Ship reads the file again before each push, on the commit it pu
 onto, and waits for the workflows named there: if the file has gone, nothing lands and
 the next pass takes the queue, and a revert whose main no longer grants it asks instead.
 cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
-A pull request based on another branch lands nothing. A workflow with no run after
-five minutes counts as passed, since its path filters matched nothing. When the runs
-pass and the forge's own main holds the commit, ship closes the pull request with a
+A pull request based on another branch lands nothing.
+
+Ship checks named runs on the landed commit. For a push it made, ship compares
+that commit with its parent and reads the workflows from the landed tree. On restart
+it uses the workflow names from the verified parent's grant. If a
+uniquely named workflow's push paths exclude every change and the first listing
+shows no run, ship notes `excluded by paths` before waiting for other workflows.
+It understands literal files, `src/**` and `src/**/Cargo.toml` (including
+`src/Cargo.toml`). A listed run always takes precedence.
+If the paths match and the run is still missing after five minutes, ship finishes
+watching the other runs and asks for help. For a maintainer's merge, changed workflow
+definitions or filters and comparisons ship can't verify, a missing run still counts
+as passed after five minutes.
+
+When the runs pass and the forge's own main holds the commit, ship closes the pull request with a
 comment naming it. If the head or base has changed, ship leaves the pull request open
 and asks the maintainer to review the change. The commit stays on main.
 For a commit ship pushed, a red run lands a revert as a new commit

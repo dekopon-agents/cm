@@ -184,7 +184,7 @@ Codex
     /// Cards.
     #[command(
         subcommand,
-        after_help = "Read-only example from the planning checkout (one request for events)\n  cm card drafts --days 40 --settlements decisions.txt"
+        after_help = format!("{}\n\nRead-only example from the planning checkout (one request for events)\n  cm card drafts --days 40 --settlements decisions.txt", plan::WAIT_HELP)
     )]
     Card(CardCommand),
     /// Cards parked outside an epoch.
@@ -391,6 +391,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
     /// Live cards with disputes first, the lanes and the costs (read token).
+    ///
+    /// Shows a local motorcade only on the runner’s machine and login with the same state
+    /// directory. Uses no extra requests. Example: cm board --archived
     Board {
         /// Append the newest 50 finished cards, including archived ones.
         #[arg(long)]
@@ -414,6 +417,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     ///
     /// Builders do cards. Readers handle preflight, review and adjudication. Researchers run
     /// studies and evals. Later stages come from the local lane table configured for cm work.
+    ///
+    /// Shows a local motorcade only on the runner’s machine and login with the same state
+    /// directory. May read up to eight missing ancestors per snapshot. Example: cm why topic-1
     Why {
         card: Id,
         /// Lane table file. Defaults to the user's cm config or lanes.toml beside it.
@@ -994,6 +1000,18 @@ kind = "study"
         #[arg(long)]
         line: bool,
     },
+    /// Wait for one work card to ship, return for repair or merge, or stop (read).
+    ///
+    /// A cancellation, park or blocking bug on disputes stops the wait. An unclaimed
+    /// return counts immediately. After the first read, a new return counts even if
+    /// a builder has already reclaimed the card. A current shipment or stop wins.
+    /// Prints one line, or one object with card, outcome and reason with --json.
+    #[command(after_help = plan::WAIT_HELP)]
+    Wait {
+        /// Work card id, including archived work.
+        #[arg(long)]
+        card: Id,
+    },
     /// Show a work card's line and file its question on disputes at two failed builds.
     ///
     /// From the cards checkout, run `cm card stop --card topic` with any version.
@@ -1370,6 +1388,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             plan::show_card(&ctx, &card).await
         }
         Command::Card(CardCommand::Show { card, line: true }) => line::show(&ctx, &card).await,
+        Command::Card(CardCommand::Wait { card }) => return plan::wait(&ctx, &card).await,
         Command::Card(CardCommand::Stop { card }) => line::stop(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,

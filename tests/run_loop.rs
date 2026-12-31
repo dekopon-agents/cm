@@ -530,13 +530,18 @@ impl Drop for Runner {
 }
 
 #[track_caller]
-fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
+fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    wait_for("the runner", condition)
+}
+
+#[track_caller]
+fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
         if let Some(value) = condition() {
             return value;
         }
-        assert!(start.elapsed() < WAIT, "timed out waiting for the runner");
+        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(10));
     }
 }

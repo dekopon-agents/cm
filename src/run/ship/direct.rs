@@ -7,12 +7,15 @@
 //! never lands it twice. Once the runs pass, ship closes the pull request only if its head and
 //! base still match the review. After a revert it stays open for the merge that follows.
 
+mod paths;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use self::paths::Paths;
 use super::Step;
-use super::forge::{Forge, Pull, State};
+use super::forge::{Forge, Listed, Pull, State};
 use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Mark, Pass};
 use crate::error::{DIRECT_GRANT, Error};
 use crate::git::{self, Oid, Pushed};
@@ -39,8 +42,7 @@ impl Default for Landings {
     }
 }
 
-/// How many minutes a named workflow may show no run on the landed commit before it counts as
-/// passed: its path filters matched nothing, so it starts none.
+/// Minutes to allow a run to appear unless its paths exclude the push.
 const GRACE: u32 = 5;
 
 /// The one branch a direct landing writes, whatever the pull request's base says.
@@ -180,7 +182,7 @@ fn ended(conclusion: &str) -> Ended {
 
 /// What the runs on the landed commit show.
 enum Runs {
-    /// Each workflow's line for the receipt.
+    /// Run results for the receipt. Path exclusions are noted on the first listing.
     Passed(Vec<String>),
     /// The first red run, naming the workflow and commit.
     Red(String),
@@ -293,15 +295,15 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// `workflows` are for a landing an earlier pass made: a new one waits for those its parent
-    /// names.
+    /// Recover the workflow list the push used, even if main has since
+    /// changed the grant. An unproved range keeps the current list and grace.
     async fn land(&mut self, workflows: Vec<String>, wait: u32) -> Result<End, Halt> {
         let mut pull = self.patient(Step::Pull, Forge::pull).await?;
         let tip = git::remote_tip(self.forge.dir, MAIN)?;
-        let (landing, workflows) = match self.landed(&tip)? {
-            Some(landing) => (landing, workflows),
+        let (landing, pushed) = match self.landed(&tip)? {
+            Some(landing) => (landing, None),
             None => match self.put(&mut pull, &workflows, wait).await? {
-                Ok(put) => put,
+                Ok((landing, names)) => (landing, Some(names)),
                 Err(end) => {
                     if matches!(end, End::Fix(_) | End::Conflict(_)) {
                         self.clear_queue(&pull, false).await?;
@@ -317,7 +319,16 @@ impl Pass<'_> {
             }
             return self.revert(&landing, why).await;
         }
-        match self.runs(&landing.landed, &workflows, wait).await? {
+        let (workflows, after) = match pushed {
+            Some(names) => (names, Some(&landing.after)),
+            None if paths::verified_parent(self.forge.dir, &landing.landed, &landing.after)
+                && let Some(grant) = self.grant(&landing.after)? =>
+            {
+                (grant.workflows, Some(&landing.after))
+            }
+            None => (workflows, None),
+        };
+        match self.runs(&landing.landed, after, &workflows, wait).await? {
             Runs::Red(why) => self.revert(&landing, why).await,
             Runs::Passed(runs) => self.shipped(&landing, &runs).await,
         }
@@ -339,7 +350,7 @@ impl Pass<'_> {
                     })
                     .await?;
                 if let End::Accept(merge) = &end
-                    && let Runs::Red(why) = self.runs(merge, workflows, wait).await?
+                    && let Runs::Red(why) = self.runs(merge, None, workflows, wait).await?
                 {
                     return Ok(Some(End::Ask(format!(
                         "{why}. The maintainer merged this pull request and decides whether to revert it."
@@ -499,10 +510,15 @@ impl Pass<'_> {
         }
     }
 
-    /// Each named workflow's newest run on `landed`, read each minute until all passed, one is
-    /// red, or `wait` minutes run out; the forge's patience ends with them. A workflow with no
-    /// run after the grace minutes passed. With none named, nothing is read.
-    async fn runs(&mut self, landed: &Oid, workflows: &[String], wait: u32) -> Result<Runs, Halt> {
+    /// Only our own push has a known starting point. A listed run takes
+    /// precedence over its paths even if a later listing omits it.
+    async fn runs(
+        &mut self,
+        landed: &Oid,
+        mut after: Option<&Oid>,
+        workflows: &[String],
+        wait: u32,
+    ) -> Result<Runs, Halt> {
         if workflows.is_empty() {
             return Ok(Runs::Passed(vec![
                 "no workflow named to wait for".to_owned(),
@@ -511,22 +527,52 @@ impl Pass<'_> {
         let start = self.now();
         self.deadline = start + self.minute.saturating_mul(wait);
         let grace = self.minute.saturating_mul(GRACE);
+        let mut paths = BTreeMap::new();
+        let mut newest = BTreeMap::<_, Listed>::new();
         loop {
             let last = self.now() >= self.deadline;
             let listed = self.patient(Step::Workflows, |f| f.runs(landed)).await?;
+            for run in listed {
+                let name = &run.workflow_name;
+                if workflows.contains(name)
+                    && newest
+                        .get(name)
+                        .is_none_or(|old| run.database_id >= old.database_id)
+                {
+                    newest.insert(name.clone(), run);
+                }
+            }
+            if let Some(parent) = after.take()
+                && newest.len() < workflows.len()
+            {
+                paths = paths::for_push(self.forge.dir, landed, parent);
+                let excluded: Vec<_> = workflows
+                    .iter()
+                    .filter(|name| {
+                        !newest.contains_key(*name)
+                            && matches!(paths.get(*name), Some(Paths::Excluded))
+                    })
+                    .map(|name| format!("{name}: excluded by paths"))
+                    .collect();
+                if !excluded.is_empty() {
+                    let note = format!("runs on {landed}: {}", excluded.join("; "));
+                    if !self.notes.contains(&note) {
+                        self.note(note).await?;
+                    }
+                }
+            }
             let mut passed = Vec::new();
             let mut pending = Vec::new();
+            let mut missing = Vec::new();
             for name in workflows {
-                let newest = (listed.iter())
-                    .filter(|run| run.workflow_name == *name)
-                    .max_by_key(|run| run.database_id);
-                let Some(run) = newest else {
-                    if self.now().duration_since(start) >= grace {
-                        passed.push(format!(
+                let Some(run) = newest.get(name) else {
+                    match paths.get(name).copied().unwrap_or(Paths::Unknown) {
+                        Paths::Excluded => {}
+                        _ if self.now().duration_since(start) < grace => pending.push(name.clone()),
+                        Paths::Matched => missing.push(name.as_str()),
+                        Paths::Unknown => passed.push(format!(
                             "{name}: no run after {GRACE} minutes, counted as passed"
-                        ));
-                    } else {
-                        pending.push(name.clone());
+                        )),
                     }
                     continue;
                 };
@@ -550,6 +596,15 @@ impl Pass<'_> {
                 }
             }
             if pending.is_empty() {
+                if !missing.is_empty() {
+                    return Err(Halt::Out(format!(
+                        "landed as {landed}, but no run appeared for {} after {GRACE} minutes. The changed paths match. Check the workflows before retrying ship.",
+                        missing.join(", ")
+                    )));
+                }
+                if passed.is_empty() {
+                    passed.push("no runs required by paths".to_owned());
+                }
                 return Ok(Runs::Passed(passed));
             }
             if last {

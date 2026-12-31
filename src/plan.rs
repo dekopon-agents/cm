@@ -13,6 +13,7 @@ mod replace;
 pub(crate) mod study;
 mod sweep;
 mod trail;
+mod wait;
 mod why;
 pub use archive::{archive, unarchive};
 pub use first::first;
@@ -22,6 +23,7 @@ pub use packet::packet;
 pub use preview::{preview, subagent};
 pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
+pub use wait::{WAIT_HELP, wait};
 pub use why::why;
 
 use std::path::Path;
@@ -33,6 +35,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::reason::{Flag, Reason};
 use crate::run::landing::{self, Action};
+use crate::run::motorcade::{Ancestry, Lookup, Motorcade};
 use crate::tokens::Token;
 pub(crate) use header::Unheaded;
 use types::StateWord;
@@ -754,6 +757,17 @@ pub async fn note_answer(ctx: &Ctx, card: &Id, commit: String, note: String) -> 
     )?)
 }
 
+fn destination(cancelled: &types::StateViewCancelledView) -> String {
+    let mut text = String::new();
+    if let Some(mark) = &cancelled.moved {
+        text.push_str(&format!(", moved to {}", mark.to));
+    }
+    if let Some(mark) = &cancelled.superseded {
+        text.push_str(&format!(", replaced by {}", mark.by));
+    }
+    text
+}
+
 pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let seen = view(ctx.epoch()?, card).await?;
     ctx.show(&seen, || {
@@ -774,12 +788,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", moved from {}", moves::name(pin)));
         }
         if let types::StateView::CancelledView(cancelled) = &seen.detail.standing {
-            if let Some(mark) = &cancelled.moved {
-                text.push_str(&format!(", moved to {}", mark.to));
-            }
-            if let Some(mark) = &cancelled.superseded {
-                text.push_str(&format!(", replaced by {}", mark.by));
-            }
+            text.push_str(&destination(cancelled));
         }
         if let Some(replaces) = &seen.detail.replaces {
             let cards: Vec<&str> = replaces.cards.iter().map(replace::id).collect();
@@ -914,6 +923,35 @@ pub async fn copy(ctx: &Ctx) -> Result<(), Error> {
 pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), Some(true))?;
+    #[derive(serde::Serialize)]
+    struct Live<'a> {
+        #[serde(flatten)]
+        board: &'a types::Board,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        local_motorcade: Option<Motorcade>,
+    }
+    let ended = if archived {
+        Some(archive::ended(epoch, all).await?)
+    } else {
+        None
+    };
+    let mut local_motorcade = Motorcade::read(epoch);
+    if let Some(hold) = &mut local_motorcade {
+        let mut ancestry = Ancestry::default();
+        for line in &board.cards {
+            ancestry.record(line);
+        }
+        let starts = board
+            .cards
+            .iter()
+            .filter(|c| c.state == StateWord::Planned && !crate::line::person(&c.lane))
+            .map(|c| c.card.as_str());
+        hold.classify(&mut ancestry, starts, Lookup::Board).await;
+    }
+    let out = Live {
+        board: &board,
+        local_motorcade,
+    };
     let live = || {
         let mut rows: Vec<String> = board
             .cards
@@ -929,6 +967,9 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
                 }
                 text.push_str(&behind(&c.stale));
                 text.push_str(&crate::adjudicate::parking(&c.outside));
+                if let Some(start) = out.local_motorcade.as_ref().and_then(|m| m.start(&c.card)) {
+                    text.push_str(&format!(", {}", start.plain()));
+                }
                 text
             })
             .collect();
@@ -960,24 +1001,26 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
             let total = lane.setup_releases.filter(|&total| total > 0)?;
             Some(format!("{}: {total} setup releases", lane.lane))
         }));
+        if let Some(hold) = &out.local_motorcade {
+            rows.push(hold.plain());
+        }
         match crate::setup::Alert::for_epoch(epoch) {
             Ok(alerts) => rows.extend(alerts.iter().map(ToString::to_string)),
             Err(error) => eprintln!("cm board: cannot read local setup alerts: {error}"),
         }
         rows.join("\n")
     };
-    if !archived {
-        return ctx.show(&board, live);
-    }
-    let ended = archive::ended(epoch, all).await?;
+    let Some(ended) = ended else {
+        return ctx.show(&out, live);
+    };
     #[derive(serde::Serialize)]
     struct History<'a> {
-        board: &'a types::Board,
+        board: &'a Live<'a>,
         ended: &'a [types::EndedCard],
         left_out: u64,
     }
     let out = History {
-        board: &board,
+        board: &out,
         ended: &ended.cards,
         left_out: ended.left_out,
     };
