@@ -738,7 +738,7 @@
       },
       "CheckLine": {
         "additionalProperties": false,
-        "description": "A line of drafts, which is a card id less one trailing `-` and digits: its checks,\noldest first, how many judged `fix` count since its last reset, and how many may\nbefore it is refused another check.",
+        "description": "Checks on a line, oldest first, with the number judged `fix` since the last\nreset and the limit. A new check inherits the line of the registered work\ncard named by `follows` in the draft, or uses the full draft id when omitted.\nEarlier checks keep their recorded line.",
         "properties": {
           "checks": {
             "items": {
@@ -3483,6 +3483,10 @@
             "format": "uint64",
             "type": "integer"
           },
+          "report_pending": {
+            "description": "When true, include pending_cards on each row the loop can check.",
+            "type": "boolean"
+          },
           "wanted": {
             "items": {
               "$ref": "#/components/schemas/ReleaseFact"
@@ -4452,6 +4456,14 @@
         ],
         "title": "FormView_ShipForm",
         "type": "object"
+      },
+      "FreshnessWord": {
+        "description": "fresh: read in the last two hours. unread: not since, or never.",
+        "enum": [
+          "fresh",
+          "unread"
+        ],
+        "type": "string"
       },
       "GateCause": {
         "additionalProperties": false,
@@ -7702,6 +7714,49 @@
         "title": "QuotaCredential",
         "type": "object"
       },
+      "QuotaCredit": {
+        "additionalProperties": false,
+        "description": "Paid usage from the last successful API read for this login. Disabled credit has no amounts.",
+        "properties": {
+          "age_minutes": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/FreshnessWord"
+          },
+          "monthly_limit": {
+            "description": "Omitted when enabled without a monthly limit.",
+            "format": "double",
+            "type": "number"
+          },
+          "read_at": {
+            "description": "Unix seconds. A machine report can update the windows without updating credit.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "usd_cents": {
+            "description": "When enabled, true for US cents and false for unconverted vendor units.",
+            "type": "boolean"
+          },
+          "used_credits": {
+            "description": "Omitted when unknown. Zero means nothing has been used.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "read_at",
+          "age_minutes",
+          "freshness",
+          "enabled"
+        ],
+        "title": "QuotaCredit",
+        "type": "object"
+      },
       "QuotaLogin": {
         "additionalProperties": false,
         "properties": {
@@ -7737,11 +7792,14 @@
       },
       "QuotaReading": {
         "additionalProperties": false,
-        "description": "Only the windows reported together at read_at (Unix seconds).",
+        "description": "The latest windows. Their read_at (Unix seconds) and age_minutes apply only to the windows.\nOptional credit has its own read_at and age.",
         "properties": {
           "age_minutes": {
             "format": "uint64",
             "type": "integer"
+          },
+          "credit": {
+            "$ref": "#/components/schemas/QuotaCredit"
           },
           "read_at": {
             "format": "uint64",
@@ -8916,6 +8974,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "pending_cards": {
+            "description": "Local card IDs merged in this epoch and awaiting rollout. Send [] if clear.\nOmit when unreported or when GET did not request the list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "repo": {
             "type": "string"
