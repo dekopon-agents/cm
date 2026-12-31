@@ -1795,11 +1795,12 @@ deploys are paused. All matching images must agree by digest or tag and the
 workload must be healthy. The `cm-` tags in cm's repository use the version
 of the reporting process. Other rows without a pod deploy offer only `released`.
 
-A version matches itself or a build containing its source. A tag that only
-bumps Cargo versions uses its parent as the source. A tagged fix must itself
-be included. For a merge the loop checks ancestry through the tagged
-commit, counting marked reverts
-and reverts of reverts. An ordinary edit that undoes a change without a
+A version matches itself or a build containing its source. The loop uses a
+release commit's single parent as the source when the subject starts with
+`Release` and names the exact version, and the message names the parent's
+full commit ID. A tagged fix must itself be included. The loop checks
+ancestry through the observed tag, counting marked reverts and reverts
+of reverts. An ordinary edit that undoes a change without a
 `This reverts commit <SHA>` marker goes undetected.
 
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that

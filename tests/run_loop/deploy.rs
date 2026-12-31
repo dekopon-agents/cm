@@ -4201,6 +4201,23 @@ fn a_deploy_waits_on_grant_format_alone() {
 }
 
 #[test]
+fn a_newer_workload_includes_the_source_of_a_release_that_stamps_the_api() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    word::wanted_release(&forge);
+    let mut wait = word::fact("running", "live", "dekopon");
+    wait["version"] = json!("0.122.0");
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (api, _) = serve_with_facts(&rig, app, vec![], json!([wait]));
+    passes(&rig, &api, 1);
+    let reading = &word::reports(&api)[0]["readings"][0];
+    assert_eq!(reading["seen"], "0.123.0", "{reading}");
+    assert_eq!(reading["answer"], "yes", "{reading}");
+    assert_eq!(reading["reason"], format!("includes {}", sha(10)));
+}
+
+#[test]
 fn a_paused_deploy_still_reads_chart_images_and_wanted_hotfixes() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);

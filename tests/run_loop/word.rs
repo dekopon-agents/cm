@@ -538,10 +538,10 @@ pub(super) fn fact(key: &str, kind: &str, row: &str) -> Value {
     json!({"key":key,"kind":kind,"row":row,"repo":REPO,"since":1,"answer":"unknown"})
 }
 
-fn tag(forge: &Forge, version: &str, id: u32, parent: u32) {
+fn tag(forge: &Forge, version: &str, id: u32, parent: u32, message: &str) {
     forge.answer(
         &format!("repos/{REPO}/commits/refs/tags/v{version}"),
-        json!({"sha":sha(id),"parents":[{"sha":sha(parent)}]}),
+        json!({"sha":sha(id),"parents":[{"sha":sha(parent)}],"commit":{"message":message}}),
     );
 }
 
@@ -644,7 +644,8 @@ fn publication_and_the_running_loop_are_separate_readings() {
     for (version, id) in [("0.121.0", 1), ("0.122.0", 10)] {
         forge.answer(
             &format!("repos/{repo}/commits/refs/tags/cm-{version}"),
-            json!({"sha":sha(id),"parents":[{"sha":sha(id-1)}]}),
+            json!({"sha":sha(id),"parents":[{"sha":sha(id-1)}],
+                   "commit":{"message":format!("Release cm {version}\n\n{} with its version.",sha(id-1))}}),
         );
         compare(&forge, repo, 101, id, &[]);
     }
@@ -694,6 +695,35 @@ fn publication_and_the_running_loop_are_separate_readings() {
     );
 }
 
+pub(super) fn wanted_release(forge: &Forge) {
+    forge.answer(
+        &format!("repos/{REPO}/commits/refs/tags/v0.122.0"),
+        json!({"sha":sha(29),"parents":[{"sha":sha(10)}],
+        "commit":{"message":format!("Release v0.122.0 (chart 1.4.0)\n\nSource: {}", sha(10))},
+        "files":[
+            {"filename":"Cargo.toml","status":"modified","additions":1,"deletions":1,
+             "patch":"@@ -2 +2 @@\n-version = \"0.121.0\"\n+version = \"0.122.0\""},
+            {"filename":"openapi.yaml","status":"modified","additions":1,"deletions":1,
+             "patch":"@@ -3 +3 @@\n-  version: 0.121.0\n+  version: 0.122.0"}
+        ]}),
+    );
+    tag(
+        forge,
+        "0.123.0",
+        30,
+        20,
+        &format!("Release v0.123.0\n\nSource: {}", sha(20)),
+    );
+    compare(forge, REPO, 29, 30, &[]);
+    compare(
+        forge,
+        REPO,
+        10,
+        30,
+        &[(20, "more"), (30, "Release v0.123.0")],
+    );
+}
+
 #[test]
 fn sibling_version_commits_and_reverts_through_the_tag() {
     let (rig, forge, _) = counted(6, &SIX[..4]);
@@ -702,21 +732,10 @@ fn sibling_version_commits_and_reverts_through_the_tag() {
     let mut merge = fact("merge", "released", "dekopon");
     merge["commit"] = json!(sha(10));
     let api = fact_api(&rig, json!([version, merge]));
-    forge.answer(
-        &format!("repos/{REPO}/commits/refs/tags/v0.122.0"),
-        json!({"sha":sha(29),"parents":[{"sha":sha(10)}],"files":[
-            {"filename":"Cargo.toml","status":"modified","additions":1,"deletions":1,
-             "patch":"@@ -2 +2 @@\n-version = \"0.121.0\"\n+version = \"0.122.0\""}
-        ]}),
-    );
-    forge.history(
-        &format!("-at-{}", sha(29)),
-        &sha(10),
-        line(&[(sha(10), "card/demo/source")], &sha(9)),
-        None,
-    );
+    wanted_release(&forge);
     let read = |version: &str, head, changes: &[(u32, &str)], expected: &str| {
-        tag(&forge, version, head, changes[changes.len() - 2].0);
+        let parent = changes[changes.len() - 2].0;
+        tag(&forge, version, head, parent, changes.last().unwrap().1);
         publications(
             &forge,
             REPO,
@@ -795,17 +814,14 @@ fn a_future_version_without_a_tag_is_unmet_for_both_kinds() {
 }
 
 pub(super) fn wanted_hotfix(forge: &Forge) {
-    forge.answer(&format!("repos/{REPO}/commits/refs/tags/v0.122.0"),
-        json!({"sha":sha(29), "parents":[{"sha":sha(10)}],
-               "commit":{"message":format!("This reverts commit {}.",sha(10)), "committer":{"date":"2026-01-01T00:00:00Z"}},
-               "files":[{"filename":"src/main.rs","status":"modified","additions":0,"deletions":1,"patch":"@@ -1 +0 @@\n-fix()"}]}));
-    forge.history(
-        &format!("-at-{}", sha(29)),
-        &sha(10),
-        line(&[(sha(10), "card/demo/source")], &sha(9)),
-        None,
+    tag(
+        forge,
+        "0.122.0",
+        29,
+        10,
+        &format!("Revert change\n\nThis reverts commit {}.", sha(10)),
     );
-    tag(forge, "0.123.0", 10, 9);
+    tag(forge, "0.123.0", 10, 9, "main");
     compare(forge, REPO, 29, 10, &[]);
 }
 
@@ -821,6 +837,18 @@ fn a_wanted_hotfix_is_not_its_parent() {
     passes(&rig, &api, 1);
     let first = &reports(&api)[0]["readings"][0];
     assert_eq!(first["answer"], "no", "{first}");
+    for message in [
+        format!("Release v0.122.01\n\nSource: {}", sha(10)),
+        format!("Release v0.122.0\n\nSource: {}", sha(9)),
+        format!("Release v0.122.0\n\nThis reverts commit {}.", sha(10)),
+    ] {
+        tag(&forge, "0.122.0", 29, 10, &message);
+        passes(&rig, &api, 1);
+        let all = reports(&api);
+        let reading = &all.last().unwrap()["readings"][0];
+        assert_eq!(reading["answer"], "no", "{message}: {reading}");
+    }
+    wanted_hotfix(&forge);
     publications(
         &forge,
         REPO,

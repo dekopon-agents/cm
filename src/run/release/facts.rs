@@ -205,7 +205,7 @@ impl Evidence<'_> {
             if seen < wanted {
                 return Ok(Read::Unmet(format!("waiting for {wanted}, saw {seen}")));
             }
-            self.gh.tag(prefix, wanted).await?.source(wanted)
+            self.gh.tag(prefix, wanted).await?.source(prefix, wanted)
         } else if let Some(target) = &fact.commit {
             match git::Oid::parse(target) {
                 Ok(oid) => oid.to_string(),
@@ -223,7 +223,7 @@ impl Evidence<'_> {
 struct Tagged {
     sha: String,
     parents: Vec<Parent>,
-    files: Option<Vec<Edit>>,
+    commit: Message,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -231,71 +231,28 @@ struct Parent {
     sha: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Edit {
-    filename: String,
-    status: String,
-    additions: usize,
-    deletions: usize,
-    patch: Option<String>,
-}
-
 impl Tagged {
-    // Sibling release commits share a source. Only drop a single-parent
-    // version bump with complete patches. A tagged fix is its own source.
-    fn source(self, wanted: Version) -> String {
+    // The release tool stamps versions off main. Its message identifies
+    // the source even when it stamps generated files with no text patch.
+    fn source(self, prefix: &str, wanted: Version) -> String {
+        let message = &self.commit.message;
+        let version = wanted.to_string();
         if let [parent] = self.parents.as_slice()
-            && let Some(files) = self.files
-            && !files.is_empty()
-            && files.len() < 300
-            && files.iter().all(|edit| edit.version_only(wanted))
+            && let Some(title) = message
+                .lines()
+                .next()
+                .and_then(|s| s.strip_prefix("Release "))
+            && title.split_ascii_whitespace().any(|word| {
+                word == version
+                    || word.strip_prefix(prefix) == Some(version.as_str())
+                    || word.strip_prefix('v') == Some(version.as_str())
+            })
+            && message.contains(&parent.sha)
+            && super::paths::reverts(message).next().is_none()
         {
             return parent.sha.clone();
         }
         self.sha
-    }
-}
-
-impl Edit {
-    fn version_only(&self, wanted: Version) -> bool {
-        let Some(patch) = &self.patch else {
-            return false;
-        };
-        if self.status != "modified"
-            || self.additions == 0
-            || self.additions != self.deletions
-            || !matches!(
-                self.filename.rsplit('/').next(),
-                Some("Cargo.toml" | "Cargo.lock")
-            )
-        {
-            return false;
-        }
-        let mut added = 0;
-        let mut removed = 0;
-        for line in patch.lines() {
-            let (sign, text) = match line.as_bytes().first() {
-                Some(b'+') => ('+', &line[1..]),
-                Some(b'-') => ('-', &line[1..]),
-                _ => continue,
-            };
-            let Some(version) = text
-                .strip_prefix("version = \"")
-                .and_then(|s| s.strip_suffix('"'))
-                .and_then(Version::parse)
-            else {
-                return false;
-            };
-            if sign == '+' {
-                if version != wanted {
-                    return false;
-                }
-                added += 1;
-            } else {
-                removed += 1;
-            }
-        }
-        added == self.additions && removed == self.deletions
     }
 }
 
