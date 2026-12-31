@@ -174,7 +174,7 @@ fn an_unreadable_pass_does_not_restart_or_repeat_a_failed_start() {
             prior_start(&mut state.events, "build", rig.now - 10, "ready", 1);
         }
         let api = StandIn::start(move |req, _| {
-            if Some(req.path.as_str()) == failure {
+            if req.path.split('?').next() == failure {
                 return (403, problem("refused", "read failed"));
             }
             if req.path.ends_with("/starts") {
@@ -190,7 +190,11 @@ fn an_unreadable_pass_does_not_restart_or_repeat_a_failed_start() {
             usize::from(failure.is_none())
         );
         if let Some(path) = failure {
-            assert_eq!(requests(&api, path).len(), 1);
+            // A refused cursor leaves the ordinary tail to try without it.
+            assert_eq!(
+                requests(&api, path).len(),
+                if path == EVENTS { 2 } else { 1 }
+            );
         }
     };
     pass(0, None, 1, 0, false);

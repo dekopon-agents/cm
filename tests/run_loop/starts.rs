@@ -151,7 +151,11 @@ fn a_503_on_each_start_read_still_starts_the_card_in_one_pass() {
     const CARD: &str = "/v1/epochs/demo/cards/plain";
     let pending = RefCell::new(BTreeSet::from([DEMAND, EVENTS, BOARD, CARD]));
     let api = StandIn::start(move |req, _| {
-        if pending.borrow_mut().remove(req.path.as_str()) {
+        if req.path != EVENTS
+            && pending
+                .borrow_mut()
+                .remove(req.path.split('?').next().unwrap())
+        {
             return (503, problem("store", "read offline"));
         }
         if req.path == CARD {
@@ -169,7 +173,11 @@ fn a_503_on_each_start_read_still_starts_the_card_in_one_pass() {
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
     for path in [DEMAND, EVENTS, BOARD, CARD, "/v1/quota/accounts"] {
-        assert_eq!(requests(&api, path).len(), 2, "{path}: {log}");
+        assert_eq!(
+            requests(&api, path).len(),
+            if path == EVENTS { 3 } else { 2 },
+            "{path}: {log}"
+        );
     }
     assert!(!log.contains("Skipping starts"), "{log}");
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");

@@ -970,8 +970,10 @@ therefore never paused for agents that die before they claim.
 Start the runner with
 `cm --epoch <epoch> run --loop --key <file>`. Passes normally start 60 seconds apart.
 Set the interval with `--every <seconds>`. When an agent the loop started exits, the loop
-starts the next pass early. Passes always start at least ten seconds apart, even with a
-shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
+starts the next pass early. While idle it also holds one read open for events that can
+make work eligible. A wake checks demand again and can start workers without moving
+the next full pass or repeating its maintenance. Dispatches start at least ten seconds
+apart, even with a shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
 uses, or those you give with `--lanes <table>` and `--settings <file>`.
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
@@ -1015,7 +1017,8 @@ and archiving wait.
 
 With `--repo`, that family gets first use of free slots. Other starts in the repository
 wait on every lane, including review and ship. Other repositories use the remaining slots,
-even on the same lane. The motorcade runs the ordinary loop duties on each pass.
+even on the same lane. The motorcade keeps the ordinary loop's schedule for dispatch
+and maintenance.
 It checks each named card against the repository in its registered file before starting.
 It reads the pinned commit in the lane table's checkout, fetching it if needed. Gates and
 bugs follow their subject. A child has its own file and stays in the family even if its
@@ -1315,9 +1318,21 @@ that says which. Ship reads the file again before each push, on the commit it pu
 onto, and waits for the workflows named there: if the file has gone, nothing lands and
 the next pass takes the queue, and a revert whose main no longer grants it asks instead.
 cm refuses settings that still have `direct` or `workflows`, naming each line to delete.
-A pull request based on another branch lands nothing. A workflow with no run after
-five minutes counts as passed, since its path filters matched nothing. When the runs
-pass and the forge's own main holds the commit, ship closes the pull request with a
+A pull request based on another branch lands nothing.
+
+Ship checks named runs on the landed commit. For a push it made, ship compares
+that commit with its parent and reads the workflows from the landed tree. On restart
+it uses the workflow names from the verified parent's grant. If a
+uniquely named workflow's push paths exclude every change and the first listing
+shows no run, ship notes `excluded by paths` before waiting for other workflows.
+It understands literal files, `src/**` and `src/**/Cargo.toml` (including
+`src/Cargo.toml`). A listed run always takes precedence.
+If the paths match and the run is still missing after five minutes, ship finishes
+watching the other runs and asks for help. For a maintainer's merge, changed workflow
+definitions or filters and comparisons ship can't verify, a missing run still counts
+as passed after five minutes.
+
+When the runs pass and the forge's own main holds the commit, ship closes the pull request with a
 comment naming it. If the head or base has changed, ship leaves the pull request open
 and asks the maintainer to review the change. The commit stays on main.
 For a commit ship pushed, a red run lands a revert as a new commit

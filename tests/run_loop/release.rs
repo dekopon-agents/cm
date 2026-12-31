@@ -384,16 +384,18 @@ fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     let answers = settings.contains(&format!("{}/webhooks/check", api.url));
     let mut seen = requests(api, DEMAND).len();
-    let mut enough = seen + n + 1;
     let runner = start_by(rig, command);
-    until(|| {
-        let now = requests(api, DEMAND).len();
-        if answers && turn_open(rig) {
-            enough += now - seen;
-        }
-        seen = now;
-        (seen >= enough).then_some(())
-    });
+    // The first qualifying read opens a pass. Each subsequent one proves a whole pass.
+    let mut qualified = 0;
+    while qualified <= n {
+        let next = format!("qualifying demand read {} of {}", qualified + 1, n + 1);
+        qualified += wait_for(&next, || {
+            let now = requests(api, DEMAND).len();
+            let new = now - seen;
+            seen = now;
+            (new > 0 && (!answers || !turn_open(rig))).then_some(new)
+        });
+    }
     text(&runner.stop()).1
 }
 

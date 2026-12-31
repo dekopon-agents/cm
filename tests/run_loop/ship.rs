@@ -334,7 +334,13 @@ fn ship_cancelled_during_status_does_not_enqueue() {
     queued_ship(Finish::CancelDuringStatus);
 }
 
+#[test]
+fn ship_cancelled_during_the_merge_hint_skips_the_pull_and_verdict() {
+    queued_ship(Finish::CancelDuringHint);
+}
+
 enum Finish {
+    CancelDuringHint,
     Interrupt,
     Cancel,
     CancelDuringRead,
@@ -489,7 +495,11 @@ fn queued_ship(finish: Finish) {
         "headRefOid":head,"isMergeQueueEnabled":true,"mergeCommit":null,
         "mergeQueueEntry":null,"timelineItems":{"nodes":[]}});
     let save = |file: &str, pull: &Value| {
-        let reply = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+        let mut reply =
+            json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+        if matches!(finish, Finish::CancelDuringHint) {
+            reply["data"]["repository"]["databaseId"] = json!(42);
+        }
         fs::write(rig.path(file), reply.to_string()).unwrap();
     };
     save("home/open", &pull);
@@ -507,6 +517,7 @@ fn queued_ship(finish: Finish) {
 marker="$HOME/../logs/ship/$CM_RUN_WORKER_LAUNCH.setup.cancelled"
 case "$*" in
   *"query Pull"*)
+    if test -e "$HOME/hinted"; then touch "$HOME/read-merge"; exit 4; fi
     if test -e "$HOME/finish"; then
       touch "$HOME/read-merge"
       if test -e "$HOME/cancel-on-read"; then touch "$marker"; fi
@@ -514,6 +525,13 @@ case "$*" in
     elif test -e "$HOME/enqueued"; then touch "$HOME/waiting"; cat "$HOME/queued"
     else cat "$HOME/open"; fi ;;
   "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
+  "api repos/o/r/rules/branches/main --include --paginate")
+    printf 'HTTP/2.0 200 OK\nETag: "rules"\r\n\r\n[]' ;;
+  'api repos/o/r/rules/branches/main --include --paginate -H If-None-Match: "rules"')
+    printf 'HTTP/2.0 304 Not Modified\nETag: "rules"\r\n\r\n'; exit 1 ;;
+  "api repositories/42/pulls/7 --include")
+    touch "$marker" "$HOME/hinted"
+    printf 'HTTP/2.0 200 OK\nETag: "done"\r\n\r\n{"merged":true}' ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
   *"mutation Enqueue"*) echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}'
     touch "$HOME/enqueued" ;;
@@ -564,6 +582,9 @@ esac
     });
     let mut command = rig.cmd(&api);
     command.env("CM_SHIP_MINUTE_MS", "200");
+    if matches!(finish, Finish::CancelDuringHint) {
+        command.env("CM_TEST_SHIP_STEP", "1");
+    }
     if matches!(finish, Finish::CancelDuringStatus) {
         fs::write(rig.path("home/cancel-on-status"), "").unwrap();
     }
@@ -612,6 +633,7 @@ esac
             fs::write(ready, "").unwrap();
         }
         Finish::CancelDuringStatus => fs::write(ready, "").unwrap(),
+        Finish::CancelDuringHint => until(|| marker.exists().then_some(())),
     }
     until(|| match fs::File::open(&log).unwrap().try_lock() {
         Ok(()) => Some(()),
@@ -2013,4 +2035,45 @@ fn only_a_closed_hand_merge_can_stall_behind_other_work() {
     assert_eq!(stalls.len(), 1, "{log}");
     assert_eq!(stalls[0].json()["card"], BUG, "{log}");
     assert!(requests(&api, "/result").is_empty());
+}
+
+#[test]
+fn a_dispatch_before_the_boundary_keeps_the_hand_merge_and_machine_checks() {
+    let (rig, state, merge) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "open").unwrap();
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| match req.path.split('?').next().unwrap() {
+        EVENTS_WAIT => (200, first.replace(false).to_string()),
+        BOARD => held_gate("planned", BUG),
+        p if p.contains("/cards/") => gate(LAND),
+        p if p.ends_with("/triage/claims") => {
+            let mut reply = claimed(req, req.json()["base"].as_str().unwrap());
+            reply["card_kind"] = json!("bug");
+            (200, reply.to_string())
+        }
+        _ => state.answer(req),
+    });
+    let began = Instant::now();
+    let runner = rig.run(&api, "15");
+    calls(&api, EVENTS_WAIT, 2);
+    let reads = || {
+        fs::read_to_string(rig.path("home/reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(reads(), 1);
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    calls(&api, FACTS, 4);
+    assert_eq!(reads(), 2);
+    assert_eq!(requests(&api, &format!("/cards/{LAND}")).len(), 2);
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    assert!(requests(&api, "/starts").is_empty());
+    let answer = calls(&api, &format!("claim-{BUG}/result"), 1)[0].json();
+    assert!((20..26).contains(&began.elapsed().as_secs()));
+    runner.stop();
+    assert_eq!(answer["result"], "resume");
+    assert_eq!(answer["revision"]["commit"], merge);
+    assert_eq!(reads(), 2);
+    assert_eq!(requests(&api, "/triage/starts").len(), 1);
 }

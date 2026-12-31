@@ -15,7 +15,9 @@ mod migration;
 mod named;
 mod register;
 mod step_over;
+mod wake;
 mod word;
+pub(super) use wake::Turn;
 
 pub(super) use interrupt::Interrupt;
 use named::Scope;
@@ -94,13 +96,14 @@ fn interval(every: u64) -> Duration {
 }
 
 /// Whether anything this loop started is still running. Between passes only, as it reaps.
-fn working() -> bool {
-    spawn::reap_detached()
-        .map(|workers| workers.running)
-        .unwrap_or_else(|cause| {
-            tracing::warn!("cm run: reaping agents: {cause}");
-            true
-        })
+fn workers() -> spawn::Workers {
+    spawn::reap_detached().unwrap_or_else(|cause| {
+        tracing::warn!("cm run: reaping agents: {cause}");
+        spawn::Workers {
+            running: true,
+            ended: false,
+        }
+    })
 }
 
 pub(super) async fn run(
@@ -167,6 +170,9 @@ async fn passes(
     };
     let mut history = History::open(epoch)?;
     let mut events = None;
+    let mut cursor = None;
+    let mut checks = ShipChecks::default();
+    let mut schedule = wake::Schedule::new(every, minimum);
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
     let mut idle = Idle::default();
@@ -184,9 +190,16 @@ async fn passes(
         if interrupt.draining() {
             cleanup.stop().await;
         }
-        cleanup.next_pass();
-        // Counts a held pass too: a release watches only from one pass to the next.
-        pass += 1;
+        let workers = workers();
+        let draining = interrupt.draining();
+        let began = Instant::now();
+        let turn = schedule.begin(began, workers.ended, draining);
+        let maintain = turn != Turn::Dispatch;
+        if maintain {
+            cleanup.next_pass();
+            // Counts a held pass too: a release watches only from one pass to the next.
+            pass += 1;
+        }
         let tick = release::Tick {
             pass,
             every,
@@ -199,7 +212,7 @@ async fn passes(
                 // Only a pass can record how the work ended. A repository motorcade
                 // can also collect this loop's deploy answers while it owns the passes.
                 let unheard = releasers.values().any(release::Releaser::unheard);
-                if interrupt.draining() && !working() && !unheard {
+                if interrupt.draining() && !workers.running && !unheard {
                     scope.drained();
                     break;
                 }
@@ -210,9 +223,7 @@ async fn passes(
                 if !scoped {
                     word.say(epoch, None, &mut interrupt).await;
                 }
-                if image::idle(&mut interrupt, every.min(left)).await {
-                    break;
-                }
+                image::idle(&mut interrupt, schedule.until_pass().min(left)).await;
                 continue;
             };
             if waiting.waited() {
@@ -226,15 +237,10 @@ async fn passes(
             waiting = named::Waiting::default();
             Arc::new(lock)
         };
-        let draining = interrupt.draining();
-        // Reap exits during the minimum wait before reading demand. This pass
-        // covers them, while exits during the pass still wake the next one.
-        let workers_running = working();
         // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
         // deploy check still unanswered is a request of this process, not a child.
         let asking = releasers.values().any(release::Releaser::asking);
-        let last = draining && !workers_running && !asking;
-        let began = Instant::now();
+        let last = draining && !workers.running && !asking;
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
         // Refuse invalid release settings or old state before any work at boot. A bad
@@ -244,11 +250,11 @@ async fn passes(
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         let mut release_table = release::Table::default();
         let mut configured = false;
-        if let Ok(runner) = &mut runner {
+        if maintain && let Ok(runner) = &mut runner {
             configured = runner.release.is_some() || runner.release_each.is_some();
             release_table = runner.releases(table.as_ref().ok());
         }
-        let no_release = runner.is_ok() && !configured;
+        let no_release = maintain && runner.is_ok() && !configured;
         let mut unprepared = None;
         let releases = if scope.duties() && (starting || configured) {
             match release::prepare(&dir, &release_table) {
@@ -277,7 +283,8 @@ async fn passes(
         if starting && let Scope::Named(family) = &scope {
             family.validate(epoch, &files).await?;
         }
-        if let Ok(settings) = &runner
+        if maintain
+            && let Ok(settings) = &runner
             && let Some(machine) = &settings.machine
         {
             instructions.refresh(machine, Some(lanes));
@@ -348,7 +355,6 @@ async fn passes(
             refusals.logins.check(account);
         }
         let mut setup_holds = BTreeSet::new();
-        let mut ship_gates = None;
         let rows = releases
             .as_ref()
             .map_or(&[][..], |(rows, _)| rows.as_slice());
@@ -376,7 +382,12 @@ async fn passes(
         if !scope.duties() || draining || notices.spend_held() {
             notices.status.blocked_starts.clear();
         }
-        let pass = Pass {
+        if turn != Turn::Maintenance {
+            checks.deferred.clear();
+        }
+        let mut pass = Pass {
+            turn,
+            checks: &mut checks,
             word: &mut word,
             running,
             rows: fact_rows.as_deref().unwrap_or(rows),
@@ -399,7 +410,6 @@ async fn passes(
             cleanup,
             pass_lock: &pass_lock,
             files: &files,
-            ship_gates: &mut ship_gates,
             began: pass_time,
             every,
             key,
@@ -410,16 +420,34 @@ async fn passes(
         let elapsed = began.duration_since(started);
         let table = (config.is_ok() && !draining).then_some(&release_table.rows);
         let ((), passed) = tokio::join!(
-            settled.begin(rows, table, elapsed),
-            telemetry::pass(
-                pass.duties().then_some(epoch),
-                super::pass(ctx, epoch, &mut events, Mode::Loop(pass))
-            ),
+            async {
+                if maintain {
+                    settled.begin(rows, table, elapsed).await;
+                }
+            },
+            telemetry::pass(pass.duties().then_some(epoch), async {
+                if turn != Turn::Maintenance && pass.duties() && every > minimum && !draining {
+                    cursor = wake::Cursor::before_demand(epoch, &mut events).await;
+                    if pass.interrupted().await {
+                        return Ok(());
+                    }
+                }
+                super::pass(ctx, epoch, &mut events, Mode::Loop(pass)).await
+            }),
         );
         passed?;
+        if turn == Turn::Maintenance {
+            if !checks.ready.is_empty() {
+                schedule.request_dispatch();
+            }
+        } else {
+            // A scheduled answer is good for just the following dispatch.
+            checks.ready.clear();
+        }
         traces.refresh();
         // Warn about expiring idle Claude logins too, after starts.
-        if let Ok(config) = &config
+        if maintain
+            && let Ok(config) = &config
             && config.uses_claude(epoch)
             && !interrupt.halted().await
         {
@@ -447,7 +475,7 @@ async fn passes(
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
-        if scope.duties() && config.is_ok() {
+        if maintain && scope.duties() && config.is_ok() {
             if let Some((mut settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
@@ -524,11 +552,24 @@ async fn passes(
         }
         drop(timer);
         // The next owner must not overtake this report or open a competing facts pass.
-        if scope.duties() && !interrupt.stopped() {
-            word.say(epoch, ship_gates, &mut interrupt).await;
+        if maintain && scope.duties() && !interrupt.stopped() {
+            word.say(epoch, checks.gates.take(), &mut interrupt).await;
             if let (Some(closed), Some(rows)) = (closed, fact_rows) {
-                word.facts(epoch, &rows, running, closed, &mut interrupt)
+                let fresh = word
+                    .facts(epoch, &rows, running, closed, &mut interrupt)
                     .await;
+                // A pull can become claimable without generating an event.
+                if turn == Turn::Maintenance
+                    && let Some((_, demand)) = fresh
+                    && demand.lanes.iter().any(|row| {
+                        !row.claimable.is_empty()
+                            && row
+                                .capacity_left
+                                .is_some_and(|room| room > row.starts_pending)
+                    })
+                {
+                    schedule.request_dispatch();
+                }
             }
         }
         drop(pass_lock);
@@ -550,28 +591,22 @@ async fn passes(
             scope.drained();
             break;
         }
-        if let Some(refresh) = refresh
+        if maintain
+            && let Some(refresh) = refresh
             && refresh
                 .between_passes(&mut interrupt, began, minimum, cleanup)
                 .await
         {
             break;
         }
-        // A drain that began during the pass can already be on its last pass.
-        // On any early wake, count the minimum from the start, not the exit.
-        if (draining || !interrupt.draining())
-            && image::idle(&mut interrupt, every.saturating_sub(began.elapsed())).await
-        {
-            break;
+        if draining || !interrupt.draining() {
+            schedule.idle(&mut interrupt, epoch, cursor.as_ref()).await;
         }
         if interrupt.draining() {
             cleanup.stop().await;
-        }
-        if interrupt
-            .wait(minimum.saturating_sub(began.elapsed()))
-            .await
-        {
-            break;
+            if interrupt.wait(schedule.floor()).await {
+                break;
+            }
         }
     }
     Ok(())
@@ -674,6 +709,8 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
+    pub(super) turn: Turn,
+    checks: &'a mut ShipChecks,
     word: &'a mut word::Word,
     running: release::Version,
     rows: &'a [release::Release],
@@ -696,8 +733,6 @@ pub(super) struct Pass<'a> {
     cleanup: &'a mut cleanup::Cleaner,
     pass_lock: &'a Arc<crate::file_lock::FileLock>,
     files: &'a CardFiles,
-    /// The ship gates on the board, once a pass read it.
-    ship_gates: &'a mut Option<Vec<String>>,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -877,6 +912,16 @@ struct PlannedLane<'a> {
     budget: Budget,
 }
 
+#[derive(Default)]
+struct ShipChecks {
+    /// Gates on the board for this scheduled report.
+    gates: Option<Vec<String>>,
+    // Early dispatch can select a hand merge, but only scheduled turns
+    // consult the forge. A restored history cannot reuse a previous answer.
+    deferred: BTreeSet<(String, String)>,
+    ready: BTreeMap<(String, String), super::forge::Pull>,
+}
+
 enum Triage {
     Agent,
     Blocked(String),
@@ -971,6 +1016,40 @@ impl<'p> Pass<'p> {
         self.setups.starts(self.history, lane, self.began)
     }
 
+    async fn board(&mut self, epoch: &Id) -> Result<types::Board, Error> {
+        let board =
+            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
+        self.read(Read::Board, &board);
+        if self.turn != Turn::Dispatch
+            && let Ok(board) = &board
+        {
+            self.checks.gates = Some(word::ship_gates(&board.cards));
+        }
+        board
+    }
+
+    pub(super) async fn scheduled_checks(&mut self, epoch: &Id, events: &types::Events) {
+        if self.interrupted().await {
+            return;
+        }
+        let Ok(board) = self.board(epoch).await else {
+            return;
+        };
+        for (lineage, bug) in std::mem::take(&mut self.checks.deferred) {
+            if self.halted().await {
+                return;
+            }
+            if lineage == events.lineage
+                && let Ok((forge, _)) =
+                    Self::merge_question(epoch, &bug, events, &board.cards).await
+                && let Some(pull) = self.check_pull(&bug, &forge).await
+                && pull.state != super::forge::State::Open
+            {
+                self.checks.ready.insert((lineage, bug), pull);
+            }
+        }
+    }
+
     pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
@@ -1001,9 +1080,7 @@ impl<'p> Pass<'p> {
             self.notices.demand(lanes);
             return Ok(());
         }
-        let board =
-            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
-        self.read(Read::Board, &board);
+        let board = self.board(epoch).await;
         if self.interrupted().await {
             return Ok(());
         }
@@ -1012,7 +1089,6 @@ impl<'p> Pass<'p> {
             // Rebuild from actual selections. Publication rejoins consecutive
             // failures to their first observation under the status lock.
             self.notices.status.blocked_starts.clear();
-            *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
                 .lanes
@@ -1243,6 +1319,50 @@ impl<'p> Pass<'p> {
         }
     }
 
+    async fn merge_question<'a>(
+        epoch: &Id,
+        bug: &str,
+        events: &'a types::Events,
+        board: &[types::CardLine],
+    ) -> Result<(super::forge::Forge<'static>, &'a str), Triage> {
+        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
+            return Err(Triage::Agent);
+        };
+        // The board is newer than demand. A worker can already have taken
+        // the bug, or asked a question of its own.
+        let Some(row) = board.iter().find(|row| {
+            same(&row.card, bug) && same(&row.lane, super::TRIAGE) && row.waits_on.is_empty()
+        }) else {
+            return Err(Triage::Skip);
+        };
+        if row.state != types::StateWord::Planned
+            && !(row.state == types::StateWord::Working
+                && history::claim_lapsed(epoch, &events.lineage, bug).await)
+        {
+            return Err(Triage::Skip);
+        }
+        // A ship gate can have a custom name. Use the actual dependency.
+        if !board.iter().any(|row| {
+            same(&row.card, gate)
+                && same(&row.lane, SHIP)
+                && row.waits_on.iter().any(|w| same(&w.card, bug))
+        }) {
+            return Err(Triage::Agent);
+        }
+        Ok((forge, cause))
+    }
+
+    async fn check_pull(
+        &mut self,
+        bug: &str,
+        forge: &super::forge::Forge<'_>,
+    ) -> Option<super::forge::Pull> {
+        let read = forge.read_pull().await;
+        self.notices
+            .hand_merge(bug, forge, &read, !self.scope.priority(bug));
+        read.ok()
+    }
+
     async fn hand_merge(
         &mut self,
         ctx: &Ctx,
@@ -1252,36 +1372,25 @@ impl<'p> Pass<'p> {
         (events, board): (&types::Events, &[types::CardLine]),
         budget: &mut Budget,
     ) -> Triage {
-        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
-            return Triage::Agent;
+        let (forge, cause) = match Self::merge_question(epoch, bug, events, board).await {
+            Ok(question) => question,
+            Err(triage) => return triage,
         };
-        // The board is newer than demand. A worker can already have taken
-        // the bug, or asked a question of its own.
-        let Some(row) = board
-            .iter()
-            .find(|row| same(&row.card, bug) && same(&row.lane, lane) && row.waits_on.is_empty())
-        else {
-            return Triage::Skip;
-        };
-        if row.state != types::StateWord::Planned
-            && !(row.state == types::StateWord::Working
-                && history::claim_lapsed(epoch, &events.lineage, bug).await)
-        {
-            return Triage::Skip;
-        }
-        // A ship gate can have a custom name. Use the actual dependency.
-        if !board.iter().any(|row| {
-            same(&row.card, gate)
-                && same(&row.lane, SHIP)
-                && row.waits_on.iter().any(|w| same(&w.card, bug))
-        }) {
-            return Triage::Agent;
-        }
-        let read = forge.read_pull().await;
-        self.notices
-            .hand_merge(bug, &forge, &read, !self.scope.priority(bug));
-        let Ok(pull) = read else {
-            return Triage::Skip;
+        let pull = if self.turn == Turn::Dispatch {
+            let key = (events.lineage.clone(), bug.to_owned());
+            // Admission can still refuse this start. Keep the question for
+            // the next scheduled check until the board shows it resolved.
+            let pull = self.checks.ready.remove(&key);
+            self.checks.deferred.insert(key);
+            let Some(pull) = pull else {
+                return Triage::Skip;
+            };
+            pull
+        } else {
+            let Some(pull) = self.check_pull(bug, &forge).await else {
+                return Triage::Skip;
+            };
+            pull
         };
         match pull.state {
             super::forge::State::Closed => return Triage::Agent,

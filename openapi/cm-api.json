@@ -14237,6 +14237,67 @@
         "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's."
       }
     },
+    "/v1/epochs/{epoch}/events/wait": {
+      "get": {
+        "operationId": "wait_for_events",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "lineage",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Wait up to 50 seconds for a reason to check demand in this epoch.\nTrue means the lineage changed, a card opened, or a submit, verdict,\nrelease, lapse or force followed the cursor. The wait expires with\nfalse at the deadline or when the server shuts down.\nKeep the cursor for the next events read."
+      }
+    },
     "/v1/epochs/{epoch}/facts": {
       "get": {
         "operationId": "get_facts",
@@ -16387,6 +16448,11 @@
         ]
       },
       "GET /v1/epochs/{epoch}/events": {
+        "any_of": [
+          "event:read:all"
+        ]
+      },
+      "GET /v1/epochs/{epoch}/events/wait": {
         "any_of": [
           "event:read:all"
         ]
