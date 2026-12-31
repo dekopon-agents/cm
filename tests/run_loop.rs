@@ -2449,11 +2449,16 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         }
         api.answer(req)
     });
+    let release_facts = api.hold(1, |req| req.method == "PUT" && req.path == FACTS);
     let runner = rig.run(&api, "5");
     calls(&api, DEMAND, 1);
     thread::sleep(Duration::from_millis(5100));
-    let released = Instant::now();
     release.send(()).unwrap();
+    // The facts PUT is the last reply the first pass waits for.
+    assert_eq!(calls(&api, FACTS, 2)[1].method, "PUT");
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    let released = Instant::now();
+    release_facts.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
@@ -2463,7 +2468,10 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         .collect();
     assert_eq!(passes.len(), 2, "{stderr}");
     assert!(pass_time(passes[1]) >= pass_time(passes[0]) + 5, "{stderr}");
-    assert!(second.duration_since(released) < Duration::from_secs(4));
+    let gap = second
+        .checked_duration_since(released)
+        .expect("second demand arrived before the facts reply was released");
+    assert!(gap < Duration::from_secs(4), "gap between passes: {gap:?}");
     let paths: Vec<_> = api
         .requests()
         .into_iter()
