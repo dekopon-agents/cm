@@ -86,11 +86,13 @@ The workflow refuses a version below `Cargo.toml`'s at that commit and pushes th
 An older loop may publish a preview it finds. `release.yml` checks that the tag is on
 `main` or on a commit that changes only `Cargo.toml` and `Cargo.lock` on top of one that is.
 
-`cm-ci release-ci` uses the tagged commit on `main`, or its parent when the tag's tree is exactly
-what `version-commit` would make. It waits up to 15 minutes for the newest `ci.yml` push run on
-`main` at that source. If its latest attempt passed, the builds start. Otherwise, including when
-the tree differs or GitHub gives no answer, CI must pass on the tag first. After all builds pass,
-the workflow publishes and updates the Homebrew tap. The tap follows the newest release.
+Once `cm-ci check-tag` accepts the tag, the three builds start alongside `cm-ci release-ci`.
+It uses the tagged commit on `main`, or its parent when the tag's tree is exactly what
+`version-commit` would make. It waits up to 15 minutes for the newest `ci.yml` push run on
+`main` at that source. If its latest attempt passed, the release reuses it. Otherwise, including
+when the tree differs or GitHub gives no answer, CI runs on the tag. Only after all three builds
+and CI pass does the workflow attest the archives, publish and update the Homebrew tap.
+The tap follows the newest release.
 Neither release workflow saves Rust caches on tags.
 
 `cm-ci-X.Y.Z` tags on `main` release `cm-ci` through `release-cm-ci.yml`, at the version
