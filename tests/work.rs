@@ -61,11 +61,18 @@ fn api(
     claimed: Value,
     report: impl Fn(&Request, usize) -> Option<(u16, String)> + Send + 'static,
 ) -> StandIn {
+    api_with_claims(move |_| claimed.to_string(), report)
+}
+
+fn api_with_claims(
+    claim: impl Fn(&Request) -> String + Send + 'static,
+    report: impl Fn(&Request, usize) -> Option<(u16, String)> + Send + 'static,
+) -> StandIn {
     let store = std::sync::Mutex::new(Store::default());
     let runs = RunStore::default();
     StandIn::start(move |req, n| {
         if req.path.ends_with("/claims") {
-            return (200, claimed.to_string());
+            return (200, claim(req));
         }
         if let Some(answer) = report(req, n) {
             return answer;
@@ -1470,19 +1477,32 @@ enum Resolution {
     NoSnapshot,
 }
 
+impl Conflict {
+    fn operation(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Merge => ("merge", "MERGE_HEAD"),
+            Self::Rebase => ("rebase", "rebase-merge/stopped-sha"),
+            Self::Apply => ("rebase", "rebase-apply/rebasing"),
+            Self::Am => ("am", "rebase-apply/applying"),
+            Self::Pick => ("cherry-pick", "CHERRY_PICK_HEAD"),
+            Self::Revert => ("revert", "REVERT_HEAD"),
+        }
+    }
+
+    fn start(&self) -> &'static str {
+        match self {
+            Self::Merge => "git merge side",
+            Self::Rebase => "git rebase side",
+            Self::Apply => "git rebase --apply side",
+            Self::Am => "git format-patch -1 --stdout side | git am --3way",
+            Self::Pick => "git cherry-pick side",
+            Self::Revert => "git revert side",
+        }
+    }
+}
+
 fn interrupted_conflict(conflict: Conflict, resolution: Resolution) {
-    let (operation, start, marker) = match conflict {
-        Conflict::Merge => ("merge", "git merge side", "MERGE_HEAD"),
-        Conflict::Rebase => ("rebase", "git rebase side", "rebase-merge/stopped-sha"),
-        Conflict::Apply => ("rebase", "git rebase --apply side", "rebase-apply/rebasing"),
-        Conflict::Am => (
-            "am",
-            "git format-patch -1 --stdout side | git am --3way",
-            "rebase-apply/applying",
-        ),
-        Conflict::Pick => ("cherry-pick", "git cherry-pick side", "CHERRY_PICK_HEAD"),
-        Conflict::Revert => ("revert", "git revert side", "REVERT_HEAD"),
-    };
+    let start = conflict.start();
     let (command, before_kill) = match resolution {
         Resolution::Unstaged => ("work", ""),
         Resolution::Staged | Resolution::KeepModified => ("claim", "git add src.txt"),
@@ -1509,13 +1529,8 @@ git update-index --add --cacheinfo "160000,$(git rev-parse side),sub""#,
             "grep -q '^<<<<<<<' src.txt\necho resolved > src.txt",
         ),
     };
-    let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
-    let bin = forge(dir.path(), OPENS_ONE);
-    let first = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let script = format!(
-        r#"set -eu
-git checkout -qb side
+        r#"git checkout -qb side
 echo theirs > src.txt
 echo '# theirs' >> .gitignore
 git commit -qam theirs
@@ -1526,10 +1541,207 @@ git commit -qam ours
 test -n "$(git ls-files -u -- src.txt)"
 {resolve}
 {before_kill}
-kill -KILL "$$""#
+"#
     );
+    let why = match resolution {
+        Resolution::NoSnapshot => "cannot compare with AUTO_MERGE",
+        Resolution::KeepModified => "the index records a conflict resolution",
+        _ => "changes since AUTO_MERGE",
+    };
+    interrupted(conflict, &script, command, why, |work| {
+        let contents = match resolution {
+            Resolution::IndexOnly | Resolution::Submodule => {
+                format!("{}\n", sh(work, &["show", "AUTO_MERGE:src.txt"]))
+            }
+            Resolution::KeepModified => "theirs\n".to_owned(),
+            _ => "resolved\n".to_owned(),
+        };
+        assert_eq!(
+            std::fs::read_to_string(work.join("src.txt")).unwrap(),
+            contents,
+            "{start}"
+        );
+        if matches!(resolution, Resolution::KeepModified) {
+            assert_eq!(sh(work, &["show", ":src.txt"]), "theirs");
+            assert_eq!(sh(work, &["show", "AUTO_MERGE:src.txt"]), "theirs");
+        } else if command == "claim" {
+            assert_eq!(sh(work, &["show", ":src.txt"]), "resolved");
+        }
+    });
+}
+
+#[test]
+fn a_second_conflict_keeps_the_resolution_already_continued() {
+    for conflict in PATCH_CONFLICTS {
+        let start = match conflict {
+            Conflict::Pick => "git cherry-pick side~ side",
+            Conflict::Revert => "git revert side~ side",
+            Conflict::Am => "git format-patch -2 --stdout side | git am --3way",
+            _ => conflict.start(),
+        };
+        continued(conflict, start);
+    }
+    continued(Conflict::Am, "git format-patch -2 --stdout side | git am");
+}
+
+fn continued(conflict: Conflict, start: &str) {
+    let (operation, _) = conflict.operation();
+    let script = format!(
+        r#"echo base > second
+git add second
+git commit -qm base
+git checkout -qb side
+echo theirs > src.txt
+git commit -qam first
+echo another-theirs > second
+git commit -qam second
+git checkout -q card/demo/card-1
+echo ours > src.txt
+git commit -qam first
+echo another-ours > second
+git commit -qam second
+{start} && exit 1
+echo resolved > src.txt
+git add src.txt
+GIT_EDITOR=true git {operation} --continue && exit 1
+"#
+    );
+    interrupted(conflict, &script, "work", "earlier steps", |work| {
+        assert_eq!(sh(work, &["show", "HEAD:src.txt"]), "resolved", "{start}");
+        assert_eq!(std::fs::read(work.join("src.txt")).unwrap(), b"resolved\n");
+        if start.ends_with("git am") {
+            assert_eq!(
+                std::fs::read_to_string(work.join(".git/rebase-apply/next"))
+                    .unwrap()
+                    .trim(),
+                "2"
+            );
+            assert_eq!(sh(work, &["status", "--porcelain"]), "");
+        } else {
+            assert!(
+                !sh(work, &["ls-files", "-u", "--", "second"]).is_empty(),
+                "{start}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_revert_keeps_edits_staged_before_the_conflict() {
+    for file in ["new.txt", "src.txt"] {
+        let script = format!(
+            r#"git checkout -qb side
+echo theirs > src.txt
+git commit -qam theirs
+git checkout -q card/demo/card-1
+echo ours > src.txt
+git commit -qam ours
+echo staged > {file}
+git add {file}
+git revert -n side && exit 1
+"#
+        );
+        interrupted(
+            Conflict::Revert,
+            &script,
+            "work",
+            "staged before the revert",
+            |work| {
+                let at = if file == "src.txt" {
+                    ":2:src.txt"
+                } else {
+                    ":new.txt"
+                };
+                assert_eq!(sh(work, &["show", at]), "staged");
+                assert!(
+                    std::fs::read_to_string(work.join(file))
+                        .unwrap()
+                        .contains("staged")
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn an_abort_keeps_recreated_files_even_when_ignored() {
+    for conflict in PATCH_CONFLICTS {
+        recreated(conflict, true);
+    }
+    recreated(Conflict::Am, false);
+}
+
+fn recreated(conflict: Conflict, ignored: bool) {
+    // Reverting an addition removes the file just as picking a deletion does.
+    let (base, side, ours) = if matches!(conflict, Conflict::Revert) {
+        (
+            "echo settings >> .git/info/exclude",
+            "echo base > settings; git add -f settings",
+            "echo base > settings; git add -f settings",
+        )
+    } else {
+        (
+            "echo base > settings; git add settings; git commit -qm base",
+            "git rm -q settings",
+            "",
+        )
+    };
+    let ignore = if ignored && !matches!(conflict, Conflict::Revert) {
+        "echo settings >> .gitignore"
+    } else {
+        ""
+    };
+    let start = conflict.start();
+    let script = format!(
+        r#"{base}
+git checkout -qb side
+{side}
+{ignore}
+echo theirs > src.txt
+git commit -qam theirs
+git checkout -q card/demo/card-1
+{ours}
+echo ours > src.txt
+git commit -qam ours
+{start} && exit 1
+test ! -e settings
+test -n "$(git ls-files -u -- src.txt)"
+echo recreated > settings
+"#
+    );
+    interrupted(conflict, &script, "work", "settings", |work| {
+        assert_eq!(
+            std::fs::read(work.join("settings")).unwrap(),
+            b"recreated\n",
+            "{start}"
+        );
+        assert_eq!(sh(work, &["ls-files", "settings"]), "");
+        assert_eq!(
+            !sh(work, &["ls-files", "-oi", "--exclude-standard", "settings"]).is_empty(),
+            ignored
+        );
+    });
+}
+
+fn interrupted(conflict: Conflict, script: &str, command: &str, why: &str, check: impl Fn(&Path)) {
+    let (operation, marker) = conflict.operation();
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let first = reply("work", "claim-1", &base, FAR);
+    let mut second = reply("work", "claim-2", &base, FAR);
+    second["generation"] = json!(2);
+    let api = api_with_claims(
+        move |req| match req.json()["launch"].as_str() {
+            Some("launch-1") => first.to_string(),
+            Some("launch-2") => second.to_string(),
+            other => panic!("unexpected launch {other:?}"),
+        },
+        |_, _| None,
+    );
+    let script = format!("set -eu\n{script}\nkill -KILL \"$$\"");
     let out = run(
-        (&first.url, &tokens),
+        (&api.url, &tokens),
         &work,
         "lane-a",
         &[],
@@ -1538,21 +1750,14 @@ kill -KILL "$$""#
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
-    let sent = results(&first);
+    let sent = results(&api);
     assert_eq!(sent.len(), 1);
     assert!(sent[0].path.ends_with("/claims/claim-1/release"));
     assert_ne!(sent[0].json()["setup"], true);
     let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
     assert!(reason.contains("signal: 9"), "{reason}");
-    let source = || std::fs::read_to_string(work.join("src.txt")).unwrap();
-    let contents = match resolution {
-        Resolution::IndexOnly | Resolution::Submodule => {
-            format!("{}\n", sh(&work, &["show", "AUTO_MERGE:src.txt"]))
-        }
-        Resolution::KeepModified => "theirs\n".to_owned(),
-        _ => "resolved\n".to_owned(),
-    };
-    assert_eq!(source(), contents);
+    check(&work);
+    let head = sh(&work, &["rev-parse", "HEAD"]);
     let claim = || std::fs::read(work.join(".cm/claim.json")).unwrap();
     let previous = claim();
     let mark = || match conflict {
@@ -1568,16 +1773,6 @@ kill -KILL "$$""#
     }
     let index = || sh(&work, &["ls-files", "--stage"]);
     let staged = index();
-    if matches!(resolution, Resolution::KeepModified) {
-        assert_eq!(sh(&work, &["show", ":src.txt"]), "theirs");
-        assert_eq!(sh(&work, &["show", "AUTO_MERGE:src.txt"]), "theirs");
-    } else if command == "claim" {
-        assert_eq!(sh(&work, &["show", ":src.txt"]), "resolved");
-    }
-
-    let mut second = reply("work", "claim-2", &base, FAR);
-    second["generation"] = json!(2);
-    let next = api(second, |_, _| None);
     let mut args = vec![
         "--epoch",
         "demo",
@@ -1594,23 +1789,19 @@ kill -KILL "$$""#
     if command == "work" {
         args.extend(["--", "sh", "-c", "touch .cm/started"]);
     }
-    let out = cm_with_path(&next.url, &tokens, &bin, &args);
-    assert_eq!(source(), contents, "{start}");
-    assert_eq!(index(), staged, "{start}");
-    assert_eq!(mark(), original_mark, "{start}");
+    let out = cm_with_path(&api.url, &tokens, &bin, &args);
+    check(&work);
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head, "{script}");
+    assert_eq!(index(), staged, "{script}");
+    assert_eq!(mark(), original_mark, "{script}");
     assert_eq!(claim(), previous);
     assert!(!work.join(".cm/started").exists());
     assert!(!out.status.success(), "{:?}", text(&out));
-    let sent = results(&next);
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].path.ends_with("/claims/claim-2/release"));
-    let release = sent[0].json();
+    let sent = results(&api);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].path.ends_with("/claims/claim-2/release"));
+    let release = sent[1].json();
     assert_eq!(release["setup"], true);
-    let why = match resolution {
-        Resolution::NoSnapshot => "cannot compare with AUTO_MERGE",
-        Resolution::KeepModified => "the index records a conflict resolution",
-        _ => "changes since AUTO_MERGE",
-    };
     for message in [text(&out).1.as_str(), release["reason"].as_str().unwrap()] {
         assert!(message.contains(why), "{message}");
         assert!(message.contains(work.to_str().unwrap()), "{message}");

@@ -870,9 +870,124 @@ pub fn check_out(
     Ok(None)
 }
 
+/// AUTO_MERGE describes just the current conflict. An abort rolls the
+/// whole sequence back, including any resolutions already committed.
+fn check_rollback(dir: &Path, mark: &str, operation: &str) -> Result<(), Error> {
+    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let read = |path: &Path| {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        Oid::parse(text.trim_end())
+            .map_err(|why| Error::Input(format!("{}: {why}", path.display())))
+    };
+    let head = crate::git::head(dir)?;
+    let start = match operation {
+        "rebase" => read(&git_dir.join(mark).join("onto"))?,
+        "am" => Oid::parse(&git(dir, &["show-ref", "--verify", "--hash", "ORIG_HEAD"])?)
+            .map_err(Error::Input)?,
+        // A single cherry-pick or revert has no sequencer and resets to HEAD.
+        _ => {
+            let state = git_dir.join("sequencer");
+            if state.try_exists().map_err(|e| Error::io(&state, e))? {
+                read(&state.join("head"))?
+            } else {
+                head.clone()
+            }
+        }
+    };
+    if head != start {
+        return Err(Error::Input(format!(
+            "aborting could discard earlier steps since {start}"
+        )));
+    }
+    let restore = if operation == "rebase" {
+        read(&git_dir.join(mark).join("orig-head"))?
+    } else {
+        head
+    };
+    check_restored_paths(dir, &restore)?;
+    if operation == "revert" {
+        check_revert_index(dir)?;
+    }
+    Ok(())
+}
+
+/// A path removed from the index can be recreated, even as an ignored file.
+/// Check only paths the abort would bring back, including obstructing parents.
+fn check_restored_paths(dir: &Path, restore: &Oid) -> Result<(), Error> {
+    let deleted = crate::git::bytes(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--diff-filter=D",
+            "--ignore-submodules=none",
+            restore.as_str(),
+            "--",
+        ],
+    )?;
+    for name in deleted.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+        let path = Path::new(OsStr::from_bytes(name));
+        let restored = dir.join(path);
+        let mut current = dir.to_owned();
+        for part in path {
+            current.push(part);
+            match current.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(Error::io(&current, e)),
+                Ok(meta) if meta.is_dir() && current != restored => (),
+                Ok(_) => {
+                    return Err(Error::Input(format!(
+                        "aborting could overwrite {}",
+                        current.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A single revert -n leaves the same marks as a normal revert. Its snapshot
+/// includes pre-existing staged edits. Require the clean entries and our side
+/// of each conflict (stage 2) to match HEAD, including modes and deletions.
+fn check_revert_index(dir: &Path) -> Result<(), Error> {
+    let index = crate::git::bytes(
+        dir,
+        &[
+            "ls-files",
+            "-z",
+            "--format=%(stage) %(objectmode) %(objectname)%x09%(path)",
+        ],
+    )?;
+    let head = crate::git::bytes(
+        dir,
+        &[
+            "ls-tree",
+            "-rz",
+            "--format=%(objectmode) %(objectname)%x09%(path)",
+            "HEAD",
+        ],
+    )?;
+    let ours = index.split(|b| *b == 0).filter_map(|entry| {
+        entry
+            .strip_prefix(b"0 ")
+            .or_else(|| entry.strip_prefix(b"2 "))
+    });
+    if !ours.eq(head.split(|b| *b == 0).filter(|entry| !entry.is_empty())) {
+        return Err(Error::Input(
+            "the index may include work staged before the revert".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Even a successful abort can erase an unstaged resolution. Check both the
 /// working files and the index against Git's conflict snapshot first.
-fn check_abort(dir: &Path, operation: &str) -> Result<(), Error> {
+fn abort(dir: &Path, mark: &str, end: &[&str; 2]) -> Result<(), Error> {
+    let operation = end[0];
     let refuse = |why: &str| {
         Error::Input(format!(
             "{why}. Finish or put aside the {operation} in {} before retrying",
@@ -920,7 +1035,12 @@ fn check_abort(dir: &Path, operation: &str) -> Result<(), Error> {
     {
         return Err(refuse("the index records a conflict resolution"));
     }
-    Ok(())
+    if operation != "merge" {
+        check_rollback(dir, mark, operation).map_err(|error| refuse(&error.to_string()))?;
+    }
+    git(dir, end)
+        .map(drop)
+        .map_err(|error| refuse(&error.to_string()))
 }
 
 /// End previous operations. Stash changes only when switching branches or detaching.
@@ -928,10 +1048,11 @@ fn check_abort(dir: &Path, operation: &str) -> Result<(), Error> {
 fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
     for &(mark, is_ref, _, end) in IN_PROGRESS {
         if marked(dir, mark, is_ref)?.is_some() {
-            if let [operation, "--abort"] = end {
-                check_abort(dir, operation)?;
+            if end[1] == "--abort" {
+                abort(dir, mark, &end)?;
+            } else {
+                git(dir, &end)?;
             }
-            git(dir, &end)?;
         }
     }
     let here = match branch {
