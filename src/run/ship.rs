@@ -933,6 +933,15 @@ impl<'a> Pass<'a> {
         step: Step,
         call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
     ) -> Result<T, Halt> {
+        self.patient_at(self.head(), step, call).await
+    }
+
+    async fn patient_at<T>(
+        &self,
+        head: &str,
+        step: Step,
+        call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
+    ) -> Result<T, Halt> {
         let mut blocked = None;
         loop {
             self.check_cancelled()?;
@@ -940,7 +949,7 @@ impl<'a> Pass<'a> {
                 Ok(answer) => return Ok(answer),
                 Err(Failed::Other(why)) => {
                     if blocked.is_none() {
-                        blocked = Active::begin(self.status, self.head(), step);
+                        blocked = Active::begin(self.status, head, step);
                     }
                     if !self.wait().await {
                         return Err(Halt::Out(why));

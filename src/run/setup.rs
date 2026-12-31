@@ -270,7 +270,14 @@ impl History {
         let mut locks = Vec::new();
         for dir in self.directories(lane)? {
             match mode.take(&log_path(&dir, launch)) {
-                Ok(Some(file)) => locks.push(file),
+                Ok(Some(file)) => {
+                    // Cleanup can hold the same exclusive lock as a worker
+                    // through an API call. Retire a killed ship's step first.
+                    if matches!(mode, LogLock::Exclusive) && same(lane, super::SHIP) {
+                        super::blocked::clear(&setup::path(&dir, launch));
+                    }
+                    locks.push(file);
+                }
                 Ok(None) => return Ok(Vec::new()),
                 Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -442,6 +449,7 @@ impl History {
                     log,
                 })
             })
+            .filter(super::blocked::Ship::current)
             .collect()
     }
 

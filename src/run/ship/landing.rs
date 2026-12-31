@@ -409,7 +409,9 @@ impl Pass<'_> {
                 self.queue().arming().is_some() || queue.settled(current, dequeued)
             } else {
                 queue.settled(
-                    &self.patient(Step::EarlierPull, |_| previous.pull()).await?,
+                    &self
+                        .patient_at(queue.head, Step::EarlierPull, |_| previous.pull())
+                        .await?,
                     false,
                 )
             };

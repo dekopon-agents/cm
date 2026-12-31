@@ -5,7 +5,7 @@ const FIRST: u64 = 1_767_225_600;
 const CHECK: &str = "blue~check~1";
 const SHIP: &str = "red~ship~1";
 
-fn at(rig: &Rig, api: &StandIn, now: u64) -> Command {
+pub(super) fn at(rig: &Rig, api: &StandIn, now: u64) -> Command {
     let mut cmd = rig.cmd(api);
     let clock = rig.path("clock");
     fs::write(&clock, now.to_string()).unwrap();
@@ -58,7 +58,7 @@ fn quiet(rig: &Rig, now: u64) {
     assert!(line.contains("kind=yield"), "{line}");
 }
 
-fn wake(rig: &Rig, since: u64, card: &str, lane: &str, step: &str) -> Value {
+pub(super) fn wake(rig: &Rig, since: u64, card: &str, lane: &str, step: &str) -> Value {
     let wake: Value = serde_json::from_str(&watch(rig, since + 900, true)).unwrap();
     assert_eq!(wake["kind"], "blocked", "{wake}");
     assert_eq!(wake["card"], card);
@@ -163,6 +163,61 @@ fn only_selected_starts_keep_their_first_opportunity() {
         }
     }
     wake(&rig, since + 2200, SHIP, "ship", "start");
+}
+
+#[test]
+fn an_unreadable_pass_does_not_restart_or_repeat_a_failed_start() {
+    let rig = Rig::new();
+    let pass = |offset, failure, room, pending, claimed| {
+        let mut state = rig.basic(vec![lane("build", &["ready"], room, pending)]);
+        if claimed {
+            prior_start(&mut state.events, "build", rig.now - 10, "ready", 1);
+        }
+        let api = StandIn::start(move |req, _| {
+            if Some(req.path.as_str()) == failure {
+                return (403, problem("refused", "read failed"));
+            }
+            if req.path.ends_with("/starts") {
+                return (409, problem("nothing_claimable", "try again"));
+            }
+            state.answer(req)
+        });
+        let runner = rig.run_with(at(&rig, &api, FIRST + offset), "60");
+        calls(&api, "/health", 1);
+        runner.stop();
+        assert_eq!(
+            requests(&api, "/starts").len(),
+            usize::from(failure.is_none())
+        );
+        if let Some(path) = failure {
+            assert_eq!(requests(&api, path).len(), 1);
+        }
+    };
+    pass(0, None, 1, 0, false);
+    for (offset, path) in [(720, DEMAND), (780, BOARD), (840, EVENTS)] {
+        pass(offset, Some(path), 1, 0, false);
+    }
+    quiet(&rig, FIRST + 899);
+    pass(900, None, 1, 0, false);
+    wake(&rig, FIRST, "ready", "build", "start");
+    for (offset, path) in [(960, DEMAND), (1020, EVENTS), (1080, BOARD)] {
+        pass(offset, Some(path), 1, 0, false);
+        quiet(&rig, FIRST + offset);
+    }
+    pass(1140, None, 1, 0, false);
+    quiet(&rig, FIRST + 1950);
+
+    // Partial reads can still show that the seat went away or a claim landed.
+    pass(2000, Some(EVENTS), 0, 0, false);
+    assert!(rig.status()["blocked_starts"].is_null());
+    pass(2100, None, 1, 0, false);
+    quiet(&rig, FIRST + 2999);
+    wake(&rig, FIRST + 2100, "ready", "build", "start");
+    pass(3100, Some(EVENTS), 1, 1, false);
+    assert!(rig.status()["blocked_starts"].is_null());
+    pass(3200, None, 1, 0, false);
+    pass(3300, Some(BOARD), 1, 0, true);
+    assert!(rig.status()["blocked_starts"].is_null());
 }
 
 #[test]
@@ -306,6 +361,98 @@ fn a_dead_or_superseded_ship_cannot_speak_for_a_new_claim() {
 }
 
 #[test]
+fn closing_a_dead_ship_does_not_make_its_last_step_live() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    let worker = live_checks(&rig);
+    let mut state = rig.basic(vec![lane("ship", &[], 0, 0)]);
+    prior_start(&mut state.events, "ship", rig.now - 10, SHIP, 1);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with(SHIP) {
+            return ship::gate(SHIP);
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    runner.stop();
+    assert_eq!(rig.status()["ship_workers"][0]["launch"], "old-2");
+    drop(worker);
+    let read = api.hold(1, |r| r.path.ends_with(SHIP));
+    let cleanup = rig.run(&api, "60");
+    calls(&api, SHIP, 1);
+    quiet(&rig, FIRST + 900);
+    drop(read);
+    cleanup.stop();
+}
+
+#[test]
+fn two_loops_share_the_earliest_refused_start() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            return (409, problem("nothing_claimable", "try again"));
+        }
+        state.answer(req)
+    });
+    let other = "other.toml";
+    fs::copy(rig.path("settings.toml"), rig.path(other)).unwrap();
+    for (n, settings) in [other, "settings.toml"].into_iter().enumerate() {
+        let cmd = at(&rig, &api, FIRST + n as u64 * 60);
+        let runner = rig.run_with_settings(cmd, "60", settings, &[]);
+        calls(&api, "/health", n + 1);
+        runner.stop();
+    }
+    let both = ["--loop", other];
+    let first = poll(&rig, FIRST + 900, false, &both);
+    assert!(first.contains("since=2026-01-01T00:00:00Z"), "{first}");
+    let later = poll(&rig, FIRST + 960, false, &both);
+    assert!(later.contains("kind=yield"), "{later}");
+}
+
+#[test]
+fn two_settings_paths_report_one_shared_ship_step_once() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    let _worker = live_checks(&rig);
+    let mut state = rig.basic(vec![lane("ship", &[], 0, 0)]);
+    prior_start(&mut state.events, "ship", rig.now - 10, SHIP, 1);
+    let api = state.serve();
+    create(&rig.path("beside"));
+    let other = "beside/settings.toml";
+    fs::write(
+        rig.path(other),
+        default_harnesses() + "[lanes.ship]\nceiling = 0\n",
+    )
+    .unwrap();
+    for (n, settings) in ["settings.toml", other].into_iter().enumerate() {
+        let runner = rig.run_with_settings(rig.cmd(&api), "60", settings, &[]);
+        calls(&api, "/health", n + 1);
+        runner.stop();
+    }
+    let beside: Value =
+        serde_json::from_slice(&fs::read(rig.path("beside/settings.toml.status.json")).unwrap())
+            .unwrap();
+    assert_eq!(beside["ship_workers"][0]["launch"], "old-2");
+    assert_eq!(rig.status()["ship_workers"], beside["ship_workers"]);
+    let both = ["--loop", other];
+    let first = poll(&rig, FIRST + 900, false, &both);
+    assert!(first.contains("step=checks"), "{first}");
+    for offset in [901, 902] {
+        let next = poll(&rig, FIRST + offset, false, &both);
+        assert!(next.contains("kind=yield"), "{next}");
+    }
+    fs::write(
+        rig.path("logs/ship/old-2.setup.step"),
+        json!({"step":"checks","since":FIRST+1000,"expected_head":"a".repeat(40)}).to_string(),
+    )
+    .unwrap();
+    assert!(poll(&rig, FIRST + 1900, false, &both).contains("step=checks"));
+    quiet(&rig, FIRST + 1901);
+}
+
+#[test]
 fn a_lease_seen_to_have_lapsed_needs_no_lapse_event() {
     let rig = Rig::new();
     ship::configure(&rig, 1);
@@ -313,6 +460,8 @@ fn a_lease_seen_to_have_lapsed_needs_no_lapse_event() {
     let _worker = live_checks(&rig);
     let mut state = rig.basic(vec![lane("ship", &["other"], 1, 0)]);
     prior_start(&mut state.events, "ship", rig.now - 90, "older", 3);
+    let mut full = rig.basic(vec![lane("ship", &[], 0, 0)]);
+    full.events.clone_from(&state.events);
     let mut view = expired_view(&state.events[1]["launch"], rig.now);
     view["line"]["lane"] = json!("ship");
     let api = StandIn::start(move |req, _| {
@@ -327,6 +476,14 @@ fn a_lease_seen_to_have_lapsed_needs_no_lapse_event() {
     assert_eq!(requests(&api, "/cards/older").len(), 1);
     assert!(requests(&api, "/starts").is_empty());
     quiet(&rig, FIRST + 900);
+
+    // No candidate and no budget check on the next pass, even across a restart.
+    let api = full.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    runner.stop();
+    assert!(requests(&api, "/cards/older").is_empty());
+    quiet(&rig, FIRST + 960);
 }
 
 #[test]
@@ -371,6 +528,8 @@ case "$gate-$op-$n" in
     check-pull-2) wait_for retry; echo "different failure" >&2; exit 1 ;;
     check-pull-3) wait_for recover ;;
     check-checks-1) echo '[{"name":"test","state":"IN_PROGRESS","bucket":"pending","link":""}]'; exit 8 ;;
+    check-checks-2) echo unreadable >&2; exit 2 ;;
+    check-checks-3) wait_for checks ;;
     check-pull-4) wait_for again; echo "unavailable again" >&2; exit 1 ;;
     check-pull-5) wait_for green ;;
     ship-pull-1) wait_for start-ship ;;
@@ -486,10 +645,16 @@ esac
     wake(&rig, now + 4700, CHECK, "ship", "pull");
     assert_eq!(requests(&api, "/result").len(), 1);
     go("green");
+    wait("checks");
+    let checks = wake(&rig, now + 5600, CHECK, "ship", "checks");
+    assert_eq!(checks["expected_head"], head);
+    assert_eq!(checks["reason"], "cannot read the checks");
+    assert_eq!(requests(&api, "/result").len(), 1);
+    go("checks");
     let results = calls(&api, "/result", 2);
     assert_eq!(results[1].json()["verdict"], "accept");
-    quiet(&rig, now + 6499);
-    let passed = wake(&rig, now + 5600, CHECK, "ship", "check_verdict");
+    quiet(&rig, now + 7399);
+    let passed = wake(&rig, now + 6500, CHECK, "ship", "check_verdict");
     assert_eq!(passed["expected_head"], head);
     assert_eq!(
         passed["reason"],
@@ -505,7 +670,7 @@ esac
             .exists())
         .then_some(())
     });
-    quiet(&rig, now + 7500);
+    quiet(&rig, now + 8400);
     runner.stop();
     assert_eq!(requests(&api, "/result").len(), 2);
     assert_eq!(requests(&api, "/starts").len(), 2);
@@ -520,7 +685,7 @@ esac
     };
     assert_eq!(
         sequence("check"),
-        "pull pull pull rules checks pull pull rules checks pull rules"
+        "pull pull pull rules checks pull pull rules checks checks pull rules"
     );
     assert_eq!(
         sequence("ship"),

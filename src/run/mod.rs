@@ -489,6 +489,7 @@ async fn pass(
         }
         pass.read(wait::Read::Demand, &result);
         if let Ok((_, demand)) = &result {
+            pass.still_claimable(&demand.lanes);
             tracing::debug!(lanes = demand.lanes.len(), "demand read");
             for row in &demand.lanes {
                 tracing::debug!(

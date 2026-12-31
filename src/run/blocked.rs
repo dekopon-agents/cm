@@ -36,13 +36,15 @@ pub(crate) struct Start {
 }
 
 impl Start {
+    pub(crate) fn same_attempt(&self, other: &Self) -> bool {
+        self.lineage == other.lineage
+            && same(&self.card, &other.card)
+            && same(&self.lane, &other.lane)
+            && self.generation == other.generation
+    }
+
     pub(super) fn resume(&mut self, previous: &[Self]) {
-        if let Some(old) = previous.iter().find(|old| {
-            old.lineage == self.lineage
-                && same(&old.card, &self.card)
-                && same(&old.lane, &self.lane)
-                && old.generation == self.generation
-        }) {
+        if let Some(old) = previous.iter().find(|old| self.same_attempt(old)) {
             // Preserve spelling too. Watch remembers the whole cause.
             self.clone_from(old);
         }
@@ -60,10 +62,34 @@ pub(crate) struct Ship {
 }
 
 impl Ship {
+    fn closed(&self) -> PathBuf {
+        self.log.with_extension("setup.closed")
+    }
+
+    // A card read can prove the lease ended without an event. Keep that
+    // observation with the launch, shared by every loop that finds its log.
+    // It says nothing about start budgets or whether to stop the worker.
+    pub(super) fn retire(&self) {
+        if let Err(error) = setup::write(&self.closed(), &self.lineage) {
+            super::logging::diagnostic!("cm run: cannot retire ship observation: {error}");
+        }
+    }
+
+    pub(super) fn current(&self) -> bool {
+        match setup::read::<String>(&self.closed()) {
+            Ok(Some((_, lineage))) => lineage != self.lineage,
+            Ok(None) => true,
+            Err(error) => {
+                super::logging::diagnostic!("cm run: cannot check ship observation: {error}");
+                false
+            }
+        }
+    }
+
     /// The loop joins launches to open claims. Check the log again at the
     /// poll, since a killed worker can leave its last step behind.
     pub(crate) fn blocked(&self) -> Result<Option<Progress>, Error> {
-        if !worker_running(&self.log, SHIP, &self.launch) {
+        if !worker_running(&self.log, SHIP, &self.launch) || !self.current() {
             return Ok(None);
         }
         let status = self.log.with_extension("setup.json");
@@ -132,24 +158,31 @@ pub(super) struct Active(PathBuf);
 
 impl Active {
     pub(super) fn begin(status: Option<&Path>, head: &str, step: Step) -> Option<Self> {
-        let path = path(status?);
+        let status = status?;
         let progress = Progress {
             step,
             expected_head: head.to_owned(),
             since: now(),
         };
-        if let Err(error) = setup::write(&path, &progress) {
+        if let Err(error) = setup::write(&path(status), &progress) {
             super::logging::diagnostic!("cm run: cannot record ship step: {error}");
             return None;
         }
-        Some(Self(path))
+        Some(Self(status.to_owned()))
     }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
-            super::logging::diagnostic!("cm run: cannot clear {}: {error}", self.0.display());
-        }
+        clear(&self.0);
+    }
+}
+
+pub(super) fn clear(status: &Path) {
+    let path = path(status);
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        super::logging::diagnostic!("cm run: cannot clear {}: {error}", path.display());
     }
 }

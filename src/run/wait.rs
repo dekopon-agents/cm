@@ -124,9 +124,21 @@ pub(super) fn one_line(detail: impl Display) -> String {
 impl Notices {
     pub(super) fn new(epoch: &Id, dir: &Path, path: &Path) -> Result<Self, Error> {
         let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
-        let (since, demand_at, releases, ship_workers) = match previous {
-            Some((_, s)) => (s.since, s.demand_at, s.releases, s.ship_workers),
-            None => (tokens::now(), None, Releases::default(), Vec::new()),
+        let (since, demand_at, releases, ship_workers, blocked_starts) = match previous {
+            Some((_, s)) => (
+                s.since,
+                s.demand_at,
+                s.releases,
+                s.ship_workers,
+                s.blocked_starts,
+            ),
+            None => (
+                tokens::now(),
+                None,
+                Releases::default(),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
         Ok(Self {
             dir: dir.to_owned(),
@@ -136,7 +148,7 @@ impl Notices {
                 demand_at,
                 waiting_at: None,
                 running: Vec::new(),
-                blocked_starts: Vec::new(),
+                blocked_starts,
                 ship_workers,
                 preceptor: None,
                 held_since_reset: None,
@@ -175,6 +187,7 @@ impl Notices {
     /// Says that this loop waits for a motorcade. One started with the same settings writes the
     /// same file. Keep its workers, but the standing loop has no turn to start.
     pub(super) fn waiting(&mut self, path: &Path) -> Result<(), Error> {
+        self.status.blocked_starts.clear();
         let now = Some(tokens::now());
         let _alone = self.alone()?;
         if let Some(mut written) = self.written(path)? {
@@ -182,7 +195,6 @@ impl Notices {
             written.waiting_at = now;
             return setup::write(path, &written);
         }
-        self.status.blocked_starts.clear();
         self.status.waiting_at = now;
         setup::write(path, &self.status)
     }

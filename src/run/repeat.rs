@@ -362,8 +362,10 @@ async fn passes(
                     .cloned()
                     .collect()
             });
-        // Only a fresh selection with permission can continue a failed start.
-        notices.status.blocked_starts.clear();
+        // A failed read leaves selection unknown. A hold still ends the turn.
+        if !matches!(scope, Scope::Standing) || draining || notices.spend_held() {
+            notices.status.blocked_starts.clear();
+        }
         let pass = Pass {
             word: &mut word,
             running,
@@ -855,6 +857,7 @@ struct PlannedLane<'a> {
 enum Triage {
     Agent,
     Blocked(String),
+    Refused(u64),
     Skip,
 }
 
@@ -885,6 +888,19 @@ impl<'p> Pass<'p> {
 
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
+    }
+
+    // Demand can rule a start out even if events or the board then fail.
+    pub(super) fn still_claimable(&mut self, lanes: &[types::LaneDemand]) {
+        self.notices.status.blocked_starts.retain(|start| {
+            lanes.iter().any(|row| {
+                same(&row.lane, &start.lane)
+                    && row
+                        .capacity_left
+                        .is_some_and(|room| room > row.starts_pending)
+                    && row.claimable.iter().any(|card| same(card, &start.card))
+            })
+        });
     }
 
     pub(super) fn read<T>(&mut self, read: Read, result: &Result<T, Error>) {
@@ -964,6 +980,9 @@ impl<'p> Pass<'p> {
         }
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
+            // Rebuild from actual selections. Publication rejoins consecutive
+            // failures to their first observation under the status lock.
+            self.notices.status.blocked_starts.clear();
             *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
@@ -1047,13 +1066,19 @@ impl<'p> Pass<'p> {
             return Ok(());
         } else {
             // The board gates starts. Demand and events still suffice for stalls.
-            super::pending_cards(
+            let pending = super::pending_cards(
                 lanes,
                 &events.entries,
                 demand,
                 Some(self.history),
                 self.targets,
-            )
+            );
+            self.notices.status.blocked_starts.retain(|start| {
+                start.lineage == events.lineage
+                    && start.generation == history.generation(&start.card)
+                    && !pending.iter().any(|card| same(card, &start.card))
+            });
+            pending
         };
         if self.halted().await {
             return Ok(());
@@ -1239,6 +1264,8 @@ impl<'p> Pass<'p> {
             }
         };
         // Finish a confirmed start even if a stop arrives during the claim.
+        let opportunity = super::blocked::now();
+        let mut reserved = false;
         let resume = async {
             let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
             let start = tracing::info_span!("start", lane, card = bug, %launch);
@@ -1247,7 +1274,18 @@ impl<'p> Pass<'p> {
                 if self.halted().await || self.spend_held() {
                     return Ok(());
                 }
-                confirm_start(epoch, lane, &launch, |at| budget.reserve(at), run, &start).await?;
+                confirm_start(
+                    epoch,
+                    lane,
+                    &launch,
+                    |at| {
+                        reserved = true;
+                        budget.reserve(at);
+                    },
+                    run,
+                    &start,
+                )
+                .await?;
                 let reason = format!(
                     "Ship asked for a hand merge because {cause}. The maintainer merged {}#{} as {merge}. Ship can now check its tree.",
                     forge.repo, forge.number
@@ -1258,6 +1296,9 @@ impl<'p> Pass<'p> {
         };
         if let Err(error) = resume.await {
             tracing::info!(card = bug, "cm run: cannot resume ship: {error}");
+            if !reserved && budget.slots() > 0 {
+                return Triage::Refused(opportunity);
+            }
         }
         Triage::Skip
     }
@@ -1358,10 +1399,13 @@ impl<'p> Pass<'p> {
                     .await;
                 if same(lane, SHIP) {
                     // A lease can have ended without a lapse event.
-                    self.notices
-                        .status
-                        .ship_workers
-                        .retain(|ship| history.working(&ship.launch).is_some());
+                    self.notices.status.ship_workers.retain(|ship| {
+                        if history.working(&ship.launch).is_some() {
+                            return true;
+                        }
+                        ship.retire();
+                        false
+                    });
                 }
             }
             let mut budget = history.budget(&events.entries, lane, demand, limit, self.history);
@@ -1393,6 +1437,10 @@ impl<'p> Pass<'p> {
                         Triage::Agent => agents.push(bug),
                         Triage::Blocked(reason) => {
                             self.block_cards(lane, std::iter::once(bug), reason)
+                        }
+                        Triage::Refused(since) => {
+                            self.failed_start(events, &history, lane, bug, since);
+                            in_flight.insert(bug);
                         }
                         Triage::Skip => {
                             in_flight.insert(bug);

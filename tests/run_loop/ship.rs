@@ -1097,7 +1097,7 @@ fn a_repository_with_no_queue_holds_its_own_card_and_not_the_lane() {
 /// reviewed head as one commit there and waits for the named workflow, with no queue.
 #[test]
 fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
-    let (rig, result, head, before) = loop_lands("");
+    let (rig, result, head, before) = loop_lands("", false);
     let origin = rig.path("one/origin.git");
     let landed = sh(&origin, &["rev-parse", "refs/heads/main"]);
     assert_eq!(result["verdict"], "accept", "{result}");
@@ -1114,7 +1114,7 @@ fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
 /// The loop hands its ship worker `direct_wait_minutes`, with no other ship setting beside it.
 #[test]
 fn the_loop_bounds_a_direct_landings_wait_by_the_settings() {
-    let (rig, result, ..) = loop_lands("direct_wait_minutes = 2\n");
+    let (rig, result, ..) = loop_lands("direct_wait_minutes = 2\n", false);
     let reason = result["reason"].as_str().unwrap();
     assert!(
         reason.contains("the runs of ci on it did not finish in 2 minutes"),
@@ -1123,10 +1123,17 @@ fn the_loop_bounds_a_direct_landings_wait_by_the_settings() {
     assert!(!rig.path("home/one-closed").exists());
 }
 
+#[test]
+fn direct_workflow_read_retries_wake_before_the_landing_receipt() {
+    let (rig, result, ..) = loop_lands("", true);
+    assert_eq!(result["verdict"], "accept", "{result}");
+    assert!(rig.path("home/one-closed").exists());
+}
+
 /// A loop's one ship to a repository that grants direct commits: what it reported, the
 /// reviewed head, and main before it. Its run is in progress at the first read, and passes at
-/// the second unless `setting`, a line for `[lanes.ship]`, is given.
-fn loop_lands(setting: &str) -> (Rig, Value, String, String) {
+/// the next successful read unless `setting`, a line for `[lanes.ship]`, is given.
+fn loop_lands(setting: &str, retry: bool) -> (Rig, Value, String, String) {
     let rig = Rig::new();
     configure(&rig, 6);
     ship_capacity(&rig, 1);
@@ -1138,6 +1145,9 @@ fn loop_lands(setting: &str) -> (Rig, Value, String, String) {
     rig.settings(&settings);
     if !setting.is_empty() {
         fs::write(rig.path("home/stuck"), "").unwrap();
+    }
+    if retry {
+        fs::write(rig.path("home/retry"), "").unwrap();
     }
     let grant = "repository = 'O/one'\nworkflows = ['ci']\n";
     let files = [("source", "one"), (DIRECT_GRANT.0, grant)];
@@ -1165,7 +1175,15 @@ case "$*" in
     if test -e "$HOME/stuck" || ! test -e "$HOME/listed"; then
       touch "$HOME/listed"
       echo '[{"databaseId":1,"workflowName":"ci","status":"in_progress","conclusion":""}]'
+    elif test -f "$HOME/retry" && ! test -f "$HOME/failed"; then
+      touch "$HOME/failed"
+      echo unavailable >&2
+      exit 1
     else
+      if test -f "$HOME/retry"; then
+        touch "$HOME/retrying"
+        while test -d "$HOME" && ! test -f "$HOME/recovered"; do sleep .02; done
+      fi
       echo '[{"databaseId":1,"workflowName":"ci","status":"completed","conclusion":"success"}]'
     fi ;;
   "api repos/O/one/compare/"*"...main --jq .status") echo ahead ;;
@@ -1174,17 +1192,19 @@ case "$*" in
 esac
 "#,
     );
-    let state = rig.basic(Vec::new());
+    let state = RefCell::new(rig.basic(vec![lane("ship", &["one"], 1, 0)]));
+    let now = rig.now;
     let reviewed = head.clone();
     let api = StandIn::start(move |req, _| {
         let path = req.path.as_str();
-        if path == DEMAND {
-            return (
-                200,
-                json!({"lanes":[lane("ship", &["one"], 1, 0)]}).to_string(),
-            );
-        }
+        let mut state = state.borrow_mut();
         if path.ends_with(CLAIM) {
+            let launch = &req.json()["launch"];
+            let mut start = start_event(2, "ship", now);
+            start["launch"] = launch.clone();
+            state
+                .events
+                .extend([start, claim_event(3, "ship", now, launch, "one", 1)]);
             return ship_claim("one", "one", "O/one", &reviewed);
         }
         if path.ends_with("/landing") {
@@ -1204,7 +1224,7 @@ esac
             json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
         )
     });
-    let mut command = rig.cmd(&api);
+    let mut command = blocked::at(&rig, &api, now);
     command
         .env("CM_SHIP_MINUTE_MS", "200")
         .env("GIT_AUTHOR_NAME", "t")
@@ -1212,6 +1232,18 @@ esac
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
     let runner = rig.run_with(command, "1");
+    if retry {
+        until(|| rig.path("home/retrying").exists().then_some(()));
+        until(|| {
+            rig.status()["ship_workers"][0]["launch"]
+                .is_string()
+                .then_some(())
+        });
+        let wake = blocked::wake(&rig, now, "one", "ship", "workflows");
+        assert_eq!(wake["expected_head"], head);
+        assert!(requests(&api, "/result").is_empty());
+        fs::write(rig.path("home/recovered"), "").unwrap();
+    }
     let reported = || {
         let sent = [
             requests(&api, "claim-one/result"),
@@ -1327,6 +1359,29 @@ fn held_gate(state: &str, bug: &str) -> (u16, String) {
         {"lane":"triage","card":bug,"subject":LAND,"state":state,"stale":[],"waits_on":[]}
     ]);
     (200, b.to_string())
+}
+
+#[test]
+fn a_refused_resume_counts_only_after_the_hand_merge() {
+    let (rig, state, _) = hand_merge_ask();
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        BOARD => held_gate("planned", BUG),
+        p if p.ends_with("/starts") => (409, problem("nothing_claimable", "try again")),
+        _ => state.answer(req),
+    });
+    for (i, pull) in ["open", "merged", "merged"].into_iter().enumerate() {
+        fs::write(rig.path("home/state"), pull).unwrap();
+        let runner = rig.run_with(blocked::at(&rig, &api, 1000 * (i as u64 + 1)), "60");
+        calls(&api, "/health", i + 1);
+        runner.stop();
+        assert_eq!(requests(&api, "/starts").len(), i);
+        if i == 0 {
+            assert!(rig.status()["blocked_starts"].is_null());
+        } else {
+            assert_eq!(rig.status()["blocked_starts"][0]["since"], 2000);
+        }
+    }
+    assert!(requests(&api, "/claims").is_empty());
 }
 
 #[test]
