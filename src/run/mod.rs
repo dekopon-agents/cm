@@ -7,6 +7,7 @@ mod history;
 pub(crate) mod instructions;
 pub(crate) mod logging;
 mod login;
+pub(crate) mod motorcade;
 pub(crate) mod operator;
 mod refusal;
 mod release;

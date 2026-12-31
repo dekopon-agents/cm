@@ -388,6 +388,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     #[command(hide = true)]
     AdjudicateWorker(run::AdjudicateWorker),
     /// Live cards with disputes first, the lanes and the costs (read token).
+    ///
+    /// Shows a local motorcade only on the runner’s machine and login with the same state
+    /// directory. Uses no extra requests. Example: cm board --archived
     Board {
         /// Append the newest 50 finished cards, including archived ones.
         #[arg(long)]
@@ -411,6 +414,9 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
     ///
     /// Builders do cards. Readers handle preflight, review and adjudication. Researchers run
     /// studies and evals. Later stages come from the local lane table configured for cm work.
+    ///
+    /// Shows a local motorcade only on the runner’s machine and login with the same state
+    /// directory. May read up to eight missing ancestors per snapshot. Example: cm why topic-1
     Why {
         card: Id,
         /// Lane table file. Defaults to the user's cm config or lanes.toml beside it.

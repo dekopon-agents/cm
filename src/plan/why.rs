@@ -17,11 +17,14 @@ use crate::api::types::{
 };
 use crate::id::{Id, same};
 use crate::lanes::{DISPUTES, Lanes, work_agent};
+use crate::run::motorcade::{Ancestry, Lookup, Motorcade, Start};
 use crate::{Ctx, Error};
 
 #[derive(Serialize)]
 struct Report {
     steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_motorcade: Option<Motorcade>,
     local_plan: Option<Plan>,
     demand: Option<DemandRead>,
     next: Option<String>,
@@ -362,10 +365,11 @@ impl Reads<'_> {
         Ok(None)
     }
 
-    fn swaps<'a>(&'a self, steps: &'a [Step]) -> Vec<(&'a Step, &'a str)> {
+    fn swaps<'a>(&'a self, report: &'a Report) -> Vec<(&'a Step, &'a str)> {
         let mut swaps = Vec::new();
-        for step in steps {
-            if !matches!(step.role, Role::Work)
+        for step in &report.steps {
+            if report.start(step).is_some()
+                || !matches!(step.role, Role::Work)
                 || step.state != StateWord::Planned
                 || !matches!(step.queue, Some(Place::Claimable { count: 1.., .. }))
             {
@@ -542,6 +546,12 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
     let table = ctx.lane_table(lanes).map(|(_, table)| table);
     for _ in 0..2 {
         if let Some(report) = snapshot(epoch, card, &table).await? {
+            // A gate read or an ancestry lookup can straddle two motorcades.
+            match (&report.local_motorcade, Motorcade::read(epoch)) {
+                (None, None) => {}
+                (Some(before), Some(now)) if before.same_holder(&now) => {}
+                _ => continue,
+            }
             return ctx.show(&report, || report.plain());
         }
     }
@@ -562,8 +572,18 @@ async fn snapshot(
     };
     let mut steps = Vec::new();
     let mut local_plan = None;
-    let mut pending = vec![(0, None, view(epoch, card).await?)];
+    let first = view(epoch, card).await?;
+    let lineage = first.lineage.clone();
+    let mut local_motorcade = Motorcade::read(epoch);
+    let mut ancestry = Ancestry::default();
+    let mut pending = vec![(0, None, first)];
     while let Some((depth, for_card, mut card)) = pending.pop() {
+        if local_motorcade.is_some() {
+            if card.lineage != lineage {
+                return Ok(None);
+            }
+            ancestry.record(&card.line);
+        }
         let machine_wait = crate::run::machine_wait(&card).map(|w| w.to_string());
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
@@ -670,8 +690,25 @@ async fn snapshot(
     }) {
         return Ok(None);
     }
+    if let Some(hold) = &mut local_motorcade {
+        let starts = steps
+            .iter()
+            .filter(|s| s.new_start())
+            .map(|s| s.card.as_str());
+        hold.classify(
+            &mut ancestry,
+            starts,
+            Lookup::Why {
+                epoch,
+                lineage: &lineage,
+                remaining: 8,
+            },
+        )
+        .await;
+    }
     let report = Report {
         steps,
+        local_motorcade,
         local_plan,
         demand: None,
         next: None,
@@ -687,7 +724,7 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
     }
     // Even claimable work can still be working under a lapsed lease. Check
     // planned state once, only if the queue contains a possible swap.
-    let swaps = reads.swaps(&report.steps);
+    let swaps = reads.swaps(&report);
     if !swaps.is_empty() {
         let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
         let planned = |lane: &str, name: &str| {
@@ -723,19 +760,25 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
         .or_else(|| report.steps.iter().find(|s| s.waiting_here()))
     {
         let (card, lane) = (&step.card, &step.lane);
-        report.next = Some(match &step.queue {
-            Some(Place::Held(HoldView::LastAttemptHold(_))) => {
+        report.next = Some(match (&step.queue, report.start(step)) {
+            (Some(Place::Held(HoldView::LastAttemptHold(_))), _) => {
                 format!("the next claim files a cap bug and skips {card}")
             }
-            Some(Place::Held(HoldView::CappedHold(hold))) => {
+            (Some(Place::Held(HoldView::CappedHold(hold))), _) => {
                 if hold.counter == api::types::CounterWord::Rounds {
                     format!("wait for {DISPUTES} on {card}")
                 } else {
                     format!("wait for a decision on {card}")
                 }
             }
+            (Some(Place::Claimable { .. }), Some(Start::Held)) => {
+                format!("wait for the local motorcade to end before {card} can start on {lane}")
+            }
+            (Some(Place::Claimable { .. }), Some(Start::Unknown)) => {
+                format!("check the local motorcade before expecting a start for {card} on {lane}")
+            }
             _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
-            other => {
+            (other, _) => {
                 report.demand = Some(DemandRead::read().await);
                 let who = match step.role {
                     Role::Gate { .. } if same(lane, crate::run::SHIP) => "script",
@@ -786,6 +829,12 @@ fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
 }
 
 impl Step {
+    fn new_start(&self) -> bool {
+        !crate::line::person(&self.lane)
+            && (self.state == StateWord::Planned
+                || matches!(self.queue, Some(Place::Claimable { .. })))
+    }
+
     fn date_wait(&self) -> Option<String> {
         if !matches!(self.queue, Some(Place::Held(HoldView::OutsideHold(_)))) {
             return None;
@@ -819,7 +868,7 @@ impl Step {
         )
     }
 
-    fn plain(&self) -> String {
+    fn plain(&self, start: Option<Start>) -> String {
         let indent = "  ".repeat(self.depth);
         let card = short_name(&self.card, self.for_card.as_deref());
         let status = |verdict| match verdict {
@@ -884,6 +933,9 @@ impl Step {
             }
         }
         row.push_str(&crate::adjudicate::parking(&self.outside));
+        if let Some(start) = start {
+            row.push_str(&format!("\n{indent}  {}", start.plain()));
+        }
         if let Some(report) = &self.loop_report {
             let state = if report.closed { "closed" } else { "open" };
             row.push_str(&format!(
@@ -909,8 +961,19 @@ impl Step {
 }
 
 impl Report {
+    fn start(&self, step: &Step) -> Option<Start> {
+        self.local_motorcade.as_ref()?.start(&step.card)
+    }
+
     fn plain(&self) -> String {
-        let mut rows = self.steps.iter().map(Step::plain).collect::<Vec<_>>();
+        let mut rows = self
+            .steps
+            .iter()
+            .map(|s| s.plain(self.start(s)))
+            .collect::<Vec<_>>();
+        if let Some(hold) = &self.local_motorcade {
+            rows.push(hold.plain());
+        }
         match &self.local_plan {
             Some(Plan::Unknown(reason)) => {
                 rows.push(format!("local plan: later stages unknown ({reason})"))

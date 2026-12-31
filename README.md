@@ -983,6 +983,13 @@ on its next pass after the named run exits, even if killed. A second named run r
 the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
 
+On the runner's machine and login, `cm board` and `cm why A` read the same state directory.
+They show the active motorcade's roots, pid and UTC takeover time alongside the API's answer.
+In JSON, `local_motorcade.starts` lists new starts held outside the family as `held` and
+uncertain ones as `unknown`. With `cm board --archived` this stays under `board`.
+The board uses only live rows. For missing subject or parent links, `cm why` can read up to
+eight more cards per snapshot. The owner's words stay in the log.
+
 While the standing loop waits it makes no passes, and its status file says each minute, under
 `waiting_at`, that it waits. SIGTERM ends it at once if nothing it started is running, and
 otherwise once that work has ended, whether or not the named run has. The named run goes on.
