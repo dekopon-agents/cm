@@ -7,7 +7,7 @@ use std::path::Path;
 use super::Pass;
 use crate::api::{
     self, Client,
-    types::{self, Problem, ProblemPlainCode, Receipt},
+    types::{self, Problem, ProblemPlainCode},
 };
 use crate::card_files::CardFiles;
 use crate::error::Error;
@@ -55,7 +55,7 @@ impl Pass<'_> {
         }
         let prefix = crate::card_files::prefix(epoch);
         let paths = git::files(root, &tip, &prefix)?;
-        let taken = taken(events);
+        let taken = crate::card_files::taken(events);
         let questions = if taken.is_empty() || paths.is_empty() {
             BTreeSet::new()
         } else {
@@ -128,27 +128,6 @@ impl Pass<'_> {
         }
         Ok(())
     }
-}
-
-/// The live board omits finished work. Use the complete history already read for this pass.
-fn taken(events: &types::Events) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for row in &events.entries {
-        ids.extend(row.opened.iter().map(|name| name.to_ascii_lowercase()));
-        match &row.receipt {
-            Some(Receipt::Created(r)) => {
-                ids.insert(r.card.to_ascii_lowercase());
-            }
-            Some(Receipt::Superseded(r)) => {
-                ids.insert(r.card.to_ascii_lowercase());
-            }
-            Some(Receipt::Cancelled(r)) => {
-                ids.extend(r.cards.iter().map(|name| name.to_ascii_lowercase()))
-            }
-            _ => {}
-        }
-    }
-    ids
 }
 
 struct Scan<'a> {
