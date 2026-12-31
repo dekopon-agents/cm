@@ -1517,7 +1517,8 @@ fn handover_waits_for_the_sweeps_git_process() {
 case " $* " in
     *" --check "*) touch "$HOME/checked" ;;
     *" run --loop "*)
-        if kill -0 "$(head -1 "$HOME/checks")" 2>/dev/null; then touch "$HOME/orphan"; fi ;;
+        if kill -0 "$(head -1 "$HOME/checks")" 2>/dev/null; then touch "$HOME/orphan"; fi
+        cp "$HOME/checks" "$HOME/checks-at-handover" ;;
 esac
 "#,
     );
@@ -1525,10 +1526,20 @@ esac
     until(|| rig.path("home/checked").is_file().then_some(()));
     thread::sleep(Duration::from_secs(1));
     assert!(brew.lines("loops").is_empty());
-    assert_eq!(brew.lines("checks").len(), 1);
+    let held = brew.lines("checks");
+    assert_eq!(held.len(), 1, "{held:?}");
     fs::write(rig.path("home/continue"), "").unwrap();
     until(|| (brew.lines("loops").len() == 1 && !done.join(".git").exists()).then_some(()));
     let log = text(&runner.stop()).1;
+    assert_eq!(brew.lines("loops").len(), 1, "{log}");
     assert!(!rig.path("home/orphan").exists(), "{log}");
-    assert_eq!(brew.lines("checks").len(), 2, "{log}");
+    assert_eq!(brew.lines("checks-at-handover"), held, "{log}");
+    // A pass during the final checks can make the new loop check origin again.
+    let checks = brew.lines("checks");
+    assert!(checks.len() > held.len(), "{checks:?}: {log}");
+    assert_eq!(
+        brew.lines("check-paths"),
+        vec!["trees.noindex/build/done"; checks.len()],
+        "{log}"
+    );
 }
