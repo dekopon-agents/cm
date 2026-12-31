@@ -802,14 +802,16 @@ fn data(rig: &Rig, api: &StandIn, args: &[&str]) -> Value {
 }
 
 // The readers get a separate request log so a write or an extra card read is visible.
-fn start_views() -> StandIn {
+fn start_views(full: bool) -> StandIn {
     let mut views = Vec::new();
     for id in [
-        "a", "bug", "child", "front", "next", "change", "busy", "lost", "later",
+        "a", "bug", "child", "front", "next", "change", "busy", "lost", "later", "retry",
     ] {
         let mut view = expired_view(&json!("running"), 4_000_000_000);
         view["line"] = card(id, "build");
-        if id != "busy" {
+        if matches!(id, "busy" | "retry") {
+            view["line"]["state"] = json!("working");
+        } else {
             view["detail"]["standing"] = json!({"kind":"planned"});
         }
         match id {
@@ -830,7 +832,7 @@ fn start_views() -> StandIn {
                     json!({"kind":"bug","why":"fault","filed":{"kind":"fault","body":"ab12"}});
             }
             "child" => view["line"]["parent"] = json!("BUG"),
-            "busy" => view["line"]["state"] = json!("working"),
+            "retry" => view["detail"]["standing"]["lease_until"] = json!(1),
             "lost" => view["line"]["parent"] = json!("absent"),
             "later" => {
                 view["line"]["outside"] = json!([{"after":"2099-01-01T00:00:00Z","met":false}])
@@ -847,6 +849,7 @@ fn start_views() -> StandIn {
         ("later", json!({"kind":"outside"})),
         ("lost", Value::Null),
         ("child", Value::Null),
+        ("retry", Value::Null),
     ] {
         let mut row: Value = serde_json::from_str(&queue("build", &[id])).unwrap();
         let row = &mut row["cards"][0];
@@ -855,6 +858,17 @@ fn start_views() -> StandIn {
             row["hold"] = hold;
         }
         build["cards"].as_array_mut().unwrap().push(row.take());
+    }
+    let mut ship: Value = serde_json::from_str(&queue("ship", &["land", "own"])).unwrap();
+    if full {
+        for lane in [&mut build, &mut ship] {
+            for row in lane["cards"].as_array_mut().unwrap() {
+                if row["claimable"] == true {
+                    row["claimable"] = json!(false);
+                    row["hold"] = json!({"kind":"full"});
+                }
+            }
+        }
     }
     StandIn::start(move |req, _| {
         assert_eq!(req.method, "GET");
@@ -869,7 +883,7 @@ fn start_views() -> StandIn {
             return (200, build.to_string());
         }
         if path.ends_with("/ship/queue") {
-            return (200, queue("ship", &["land", "own"]));
+            return (200, ship.to_string());
         }
         if path == "/health" {
             return health("0.2.11");
@@ -886,12 +900,60 @@ fn start_views() -> StandIn {
     })
 }
 
+fn waiting_motorcade(rig: &Rig) -> StandIn {
+    let state = rig.basic(vec![lane("build", &["A", "B"], 0, 0)]);
+    serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "build"), card("B", "build")])),
+        _ => state.answer(req),
+    })
+}
+
+#[test]
+fn why_keeps_full_visible_without_promising_a_start_when_a_slot_opens() {
+    let rig = Rig::new();
+    let api = start_views(true);
+    let runner = waiting_motorcade(&rig);
+    let holder = named(&rig, &runner);
+    calls(&runner, BOARD, 1);
+    let held = "wait for the local motorcade to end";
+    for (query, target, membership, advice) in [
+        ("next", "next", "held", held),
+        ("retry", "retry", "held", held),
+        ("change", "land", "held", held),
+        ("land", "land", "held", held),
+        ("lost", "lost", "unknown", "check the local motorcade"),
+    ] {
+        let args = ["why", query];
+        let answer = data(&rig, &api, &args);
+        assert_eq!(answer["local_motorcade"]["starts"][target], membership);
+        let step = answer["steps"].as_array().unwrap().last().unwrap();
+        assert_eq!(step["queue"]["held"]["kind"], "full");
+        let next = answer["next"].as_str().unwrap();
+        assert!(
+            next.starts_with(advice) && next.contains(target),
+            "{answer}"
+        );
+        let text = read(&rig, &api, "demo", &args);
+        assert!(text.contains("held: full") && text.contains(next), "{text}");
+        assert!(!text.contains("free a slot"), "{text}");
+    }
+    let ordinary = "wait for a script to free a slot on ship";
+    assert_eq!(
+        data(&rig, &api, &["why", "busy"])["next"],
+        "wait for the builder on busy (build)"
+    );
+    assert_eq!(data(&rig, &api, &["why", "own"])["next"], ordinary);
+    holder.stop();
+    assert_eq!(data(&rig, &api, &["why", "land"])["next"], ordinary);
+}
+
 #[test]
 fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
     let rig = Rig::new();
     token(&rig.path("tokens"), "other", "read", None);
     tool(&rig.path("bin"), "gh", "touch \"$HOME/gh-called\"; exit 1");
-    let api = start_views();
+    let api = start_views(false);
     let board = || data(&rig, &api, &["board"]);
     let why = |card| data(&rig, &api, &["why", card]);
     let ordinary = || {
@@ -915,12 +977,7 @@ fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
         .open(dir.join("passes.lock"))
         .unwrap();
     pass.lock_shared().unwrap();
-    let state = rig.basic(vec![lane("build", &["A", "B"], 0, 0)]);
-    let runner = serve(move |req| match req.path.as_str() {
-        "/health" => health("0.2.11"),
-        BOARD => live(json!([card("A", "build"), card("B", "build")])),
-        _ => state.answer(req),
-    });
+    let runner = waiting_motorcade(&rig);
     let mut first = named(&rig, &runner);
     until(|| {
         fs::read_to_string(dir.join("named.lock"))
@@ -1087,7 +1144,7 @@ fn a_waiting_loop_quotes_each_motorcades_words_and_then_goes_on() {
     let standing = rig.basic(vec![lane("build", &["next"], 1, 0)]).serve();
     let runner = rig.run(&standing, "1");
     let mut heartbeat = until(|| rig.status()["waiting_at"].as_u64());
-    let readers = start_views();
+    let readers = start_views(false);
     let board = || data(&rig, &readers, &["board"])["local_motorcade"].clone();
     let hold = board();
     assert_eq!(hold["starts"]["land"], "held");

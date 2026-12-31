@@ -771,10 +771,10 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
                     format!("wait for a decision on {card}")
                 }
             }
-            (Some(Place::Claimable { .. }), Some(Start::Held)) => {
+            (_, Some(Start::Held)) => {
                 format!("wait for the local motorcade to end before {card} can start on {lane}")
             }
-            (Some(Place::Claimable { .. }), Some(Start::Unknown)) => {
+            (_, Some(Start::Unknown)) => {
                 format!("check the local motorcade before expecting a start for {card} on {lane}")
             }
             _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
@@ -830,9 +830,13 @@ fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
 
 impl Step {
     fn new_start(&self) -> bool {
+        // A lapsed claim still says working, even when only capacity holds its next start.
         !crate::line::person(&self.lane)
             && (self.state == StateWord::Planned
-                || matches!(self.queue, Some(Place::Claimable { .. })))
+                || matches!(
+                    self.queue,
+                    Some(Place::Claimable { .. } | Place::Held(HoldView::FullHold(_)))
+                ))
     }
 
     fn date_wait(&self) -> Option<String> {
