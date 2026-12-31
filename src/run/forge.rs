@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
@@ -613,8 +615,40 @@ struct Reply {
 }
 
 fn invoke(dir: &Path, class: Class, args: &[&str]) -> Result<Reply, Failed> {
-    let (command, out) =
-        gh_output(dir, class, args).map_err(|e| Failed::Other(unsigned(&e.to_string())))?;
+    reply(gh_output(dir, class, args))
+}
+
+/// A read on the blocking pool. Dropping the future on Stop or timeout
+/// tells the process runner to terminate and reap the command group.
+pub(super) async fn query<T: DeserializeOwned + Serialize>(args: &[&str]) -> Result<T, Failed> {
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel = Cancel(Arc::default());
+    let flag = cancel.0.clone();
+    let owned: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+    let text = tokio::task::spawn_blocking(move || {
+        let args: Vec<_> = owned.iter().map(String::as_str).collect();
+        reply(crate::worktree::gh_fed(
+            Path::new("."),
+            Class::Local,
+            &args,
+            None,
+            &flag,
+        ))?
+        .success()
+    })
+    .await
+    .map_err(|e| Failed::Other(format!("reading the forge: {e}")))??;
+    read(&text, &args.join(" "))
+}
+
+fn reply(output: Result<(String, std::process::Output), crate::Error>) -> Result<Reply, Failed> {
+    let (command, out) = output.map_err(|e| Failed::Other(unsigned(&e.to_string())))?;
     let said = unsigned(String::from_utf8_lossy(&out.stderr).trim());
     let failure = match out.status.code() {
         Some(0) => None,

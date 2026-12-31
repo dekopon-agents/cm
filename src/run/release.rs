@@ -95,6 +95,8 @@ pub(super) struct Release {
     bump: Option<Fixed>,
     /// `owner/name` on the forge.
     repository: String,
+    /// Public OCI repository API for rows published to a registry.
+    registry: Option<facts::Registry>,
     /// The card merges that cut a release.
     every: NonZeroU32,
     /// The dispatch workflow's file name or id.

@@ -155,7 +155,8 @@ struct ReleaseWait {
     key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     age_seconds: Option<u64>,
-    advice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advice: Option<String>,
     #[serde(skip)]
     description: String,
 }
@@ -187,7 +188,7 @@ fn agrees(a: &[Outside], b: &[Outside]) -> bool {
         })
 }
 
-fn release_waits(line: &CardLine, role: &Role) -> Vec<ReleaseWait> {
+fn release_waits(line: &CardLine, role: &Role, held: bool) -> Vec<ReleaseWait> {
     let now = crate::tokens::now();
     let mut waits = Vec::new();
     for wait in releases(&line.outside) {
@@ -237,15 +238,21 @@ fn release_waits(line: &CardLine, role: &Role) -> Vec<ReleaseWait> {
             if age_seconds.is_none() {
                 description.push_str(", no reading yet");
             }
-            let work = role.work(line);
-            let action = if wait.claim.is_some() {
-                format!("lift the builder's wait with cm unpark {work}")
-            } else {
-                format!("change the wait in the card file by re-pinning {work} with cm card repin")
-            };
-            let advice = format!(
-                "The loop checks again next pass. An operator with read and plan access can {action}."
-            );
+            let advice = (held && !wait.met).then(|| {
+                let work = role.work(line);
+                let action = if wait.claim.is_some() {
+                    let owner = match role {
+                        Role::Preflight { .. } => work,
+                        _ => &line.card,
+                    };
+                    format!("lift the builder's wait with cm unpark {owner}")
+                } else {
+                    format!("change the wait in the card file by re-pinning {work} with cm card repin")
+                };
+                format!(
+                    "The loop checks again next pass. An operator with read and plan access can {action}."
+                )
+            });
             waits.push(ReleaseWait {
                 key: fact.key.clone(),
                 age_seconds,
@@ -555,7 +562,7 @@ async fn snapshot(
         }
         steps.push(Step {
             loop_report,
-            release_waits: release_waits(&card.line, &role),
+            release_waits: release_waits(&card.line, &role, matches!(queue, Some(Place::Held(_)))),
             machine_wait,
             waits_on,
             outside: card.line.outside,
@@ -809,10 +816,10 @@ impl Step {
             row.push_str(&format!("\n{indent}  {advice}"));
         }
         for wait in &self.release_waits {
-            row.push_str(&format!(
-                "\n{indent}  {}\n{indent}  {}",
-                wait.description, wait.advice
-            ));
+            row.push_str(&format!("\n{indent}  {}", wait.description));
+            if let Some(advice) = &wait.advice {
+                row.push_str(&format!("\n{indent}  {advice}"));
+            }
         }
         row
     }

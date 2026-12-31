@@ -89,6 +89,7 @@ const DEMAND: &str = "/v1/epochs/demo/demand";
 const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const UNREGISTERED: &str = "/v1/epochs/demo/unregistered";
+const FACTS: &str = "/v1/epochs/demo/facts";
 const LOOP: &str = "/v1/epochs/demo/loop";
 const ARCHIVE: &str = "/v1/epochs/demo/archive";
 const WAIT: Duration = Duration::from_secs(30);
@@ -665,10 +666,10 @@ impl Api {
                 }
                 health
             }
-            "/v1/epochs/demo/facts" if req.method == "GET" => {
+            FACTS if req.method == "GET" => {
                 json!({"lineage":"l-1","at":1,"pass":1,"wanted":[]})
             }
-            "/v1/epochs/demo/facts" => json!({"lanes":[]}),
+            FACTS => json!({"lanes":[]}),
             LOOP | UNREGISTERED => json!({"epoch": "demo", "at": 1}),
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
             ARCHIVE => json!({"cards": [], "left": 0}),
@@ -2379,7 +2380,7 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(
-        &paths[..7],
+        &paths[..9],
         [
             DEMAND,
             DEMAND,
@@ -2387,6 +2388,8 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
             "/v1/copies",
             ARCHIVE,
             LOOP,
+            FACTS,
+            FACTS,
             DEMAND
         ]
     );
@@ -2456,7 +2459,7 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         .map(|req| req.path.split('?').next().unwrap().to_owned())
         .collect();
     assert_eq!(
-        &paths[..8],
+        &paths[..10],
         [
             DEMAND,
             EVENTS,
@@ -2465,6 +2468,8 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
             "/v1/copies",
             ARCHIVE,
             LOOP,
+            FACTS,
+            FACTS,
             DEMAND
         ]
     );

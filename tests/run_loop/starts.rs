@@ -85,7 +85,7 @@ fn only_claimable_cards_start_when_demand_includes_outside_waits() {
     let wanted = row["outside"]["offline"][0]["facts"].clone();
     let state = rig.basic(vec![row]);
     let api = StandIn::start(move |req, _| {
-        if req.path != "/v1/epochs/demo/facts" {
+        if req.path != FACTS {
             return state.answer(req);
         }
         let body = if req.method == "GET" {

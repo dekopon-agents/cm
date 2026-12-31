@@ -434,8 +434,6 @@ fn run_token(req: &Request) -> bool {
     claims["scopes"] == crate::common::scopes("run") && claims["sub"] == "run"
 }
 
-pub(super) const FACTS: &str = "/v1/epochs/demo/facts";
-
 pub(super) fn reports(api: &StandIn) -> Vec<Value> {
     let calls = requests(api, FACTS);
     assert!(calls.iter().all(run_token));
@@ -458,7 +456,7 @@ pub(super) fn answer(req: &Request, pass: usize, wanted: &Value) -> Reply<String
 #[test]
 fn full_reports_follow_each_pass_through_reopening_loss_and_missing_routes() {
     let rig = Rig::new();
-    deploy::each::plugins(&rig, &["wind", "sun"]);
+    deploy::each::plugins(&rig, &["wind", "sun", "cm"]);
     let settings = rig.path("settings.toml");
     let open = fs::read_to_string(&settings).unwrap();
     rig.settings(&open.replace("[lanes.build]", "[lanes.build]\nceiling = 0"));
@@ -500,7 +498,8 @@ fn full_reports_follow_each_pass_through_reopening_loss_and_missing_routes() {
         assert_eq!(
             *report,
             json!({"lineage":"l-1","at":100+pass,"pass":pass,
-            "rows":[{"name":"sun","repo":"acme/plugin-sun","kinds":["released"]},
+            "rows":[{"name":"cm","repo":"acme/plugin-cm","kinds":["released"]},
+                    {"name":"sun","repo":"acme/plugin-sun","kinds":["released"]},
                     {"name":"wind","repo":"acme/plugin-wind","kinds":["released"]}],
             "closed":closed,"readings":[]})
         );
@@ -546,7 +545,7 @@ fn tag(forge: &Forge, version: &str, id: u32, parent: u32) {
     );
 }
 
-pub(super) fn compare(forge: &Forge, target: u32, head: u32, changes: &[(u32, &str)]) {
+fn compare(forge: &Forge, repo: &str, target: u32, head: u32, changes: &[(u32, &str)]) {
     let commits: Vec<_> = changes
         .iter()
         .map(|(id, msg)| json!({"sha":sha(*id),"commit":{"message":msg}}))
@@ -557,7 +556,7 @@ pub(super) fn compare(forge: &Forge, target: u32, head: u32, changes: &[(u32, &s
         "ahead"
     };
     let path = format!(
-        "repos/{REPO}/compare/{}...{}?per_page=100&page=1",
+        "repos/{repo}/compare/{}...{}?per_page=100&page=1",
         sha(target),
         sha(head)
     );
@@ -567,35 +566,88 @@ pub(super) fn compare(forge: &Forge, target: u32, head: u32, changes: &[(u32, &s
     );
 }
 
-#[test]
-fn publication_and_the_running_loop_are_separate_readings() {
+fn cm_repo() -> &'static str {
+    env!("CARGO_PKG_REPOSITORY")
+        .strip_prefix("https://github.com/")
+        .unwrap()
+}
+
+fn loop_release() -> (Rig, Forge) {
     let (rig, forge, _) = counted(6, &SIX[..4]);
+    let repo = cm_repo();
     rig.settings(
         &fs::read_to_string(rig.path("settings.toml"))
             .unwrap()
-            .replace("[release.dekopon]", "[release.cm]"),
+            .replace("[release.dekopon]", "[release.runner]")
+            .replace(REPO, repo)
+            .replace("tag_prefix = \"v\"", "tag_prefix = \"cm-\"")
+            .replace("chart_tag_prefix = \"chart-\"", ""),
     );
-    let mut published = fact("publication", "released", "cm");
+    forge.answer(&runs_path(repo), json!({"workflow_runs":[]}));
+    forge.answer(
+        &format!("repos/{repo}/git/matching-refs/tags/cm-"),
+        json!([[{"ref":"refs/tags/cm-0.122.0","object":{"sha":sha(10),"type":"commit"}}]]),
+    );
+    forge.history_for(
+        repo,
+        "",
+        &sha(9),
+        line(&merges(100, &SIX[..4]), &sha(10)),
+        None,
+    );
+    (rig, forge)
+}
+
+fn loop_fact(key: &str, kind: &str) -> Value {
+    let mut f = fact(key, kind, "runner");
+    f["repo"] = json!(cm_repo());
+    f
+}
+
+fn publication_path(repo: &str) -> String {
+    format!("publications-{}", repo.replace('/', "-"))
+}
+
+pub(super) fn publications(forge: &Forge, repo: &str, nodes: Value) {
+    forge.answer(
+        &publication_path(repo),
+        json!({"data":{"repository":{"releases":{
+            "nodes":nodes, "pageInfo":{"hasNextPage":false}
+        }}}}),
+    );
+}
+
+#[test]
+fn publication_and_the_running_loop_are_separate_readings() {
+    let (rig, forge) = loop_release();
+    let repo = cm_repo();
+    let mut published = loop_fact("publication", "released");
     published["version"] = json!("0.122.0");
-    let mut live = fact("running", "live", "cm");
+    let mut live = loop_fact("running", "live");
     live["version"] = json!("0.122.0");
-    let mut later = fact("later", "live", "cm");
+    let mut later = loop_fact("later", "live");
     later["card"] = json!("next");
     later["commit"] = json!(sha(101));
-    let mut missing = fact("missing", "live", "cm");
+    let mut missing = loop_fact("missing", "live");
     missing["card"] = json!("library");
-    let mut gone = fact("gone", "live", "cm");
+    let mut gone = loop_fact("gone", "live");
     gone["card"] = json!("lost");
     gone["commit"] = json!(sha(404));
     let api = fact_api(&rig, json!([published, live, later, missing, gone]));
-    let path = format!("repos/{REPO}/releases?per_page=100");
-    forge.answer(&path, json!([[{"tag_name":"v0.122.0","draft":true}]]));
+    let path = publication_path(repo);
+    publications(
+        &forge,
+        repo,
+        json!([{"tagName":"cm-0.122.0","isDraft":true}]),
+    );
     forge.slow(&path, 1);
-    tag(&forge, "0.121.0", 1, 0);
-    tag(&forge, "0.122.0", 10, 9);
-    compare(&forge, 10, 1, &[]);
-    compare(&forge, 101, 1, &[]);
-    compare(&forge, 101, 10, &[]);
+    for (version, id) in [("0.121.0", 1), ("0.122.0", 10)] {
+        forge.answer(
+            &format!("repos/{repo}/commits/refs/tags/cm-{version}"),
+            json!({"sha":sha(id),"parents":[{"sha":sha(id-1)}]}),
+        );
+        compare(&forge, repo, 101, id, &[]);
+    }
     let read = |version: &str| {
         let mut cmd = rig.cmd(&api);
         cmd.env("CM_RUN_VERSION", version);
@@ -606,7 +658,7 @@ fn publication_and_the_running_loop_are_separate_readings() {
         let report = &all[before];
         assert_eq!(
             report["rows"],
-            json!([{"name":"cm","repo":REPO,"kinds":["released","live"]}])
+            json!([{"name":"runner","repo":repo,"kinds":["released","live"]}])
         );
         report["readings"].clone()
     };
@@ -615,7 +667,11 @@ fn publication_and_the_running_loop_are_separate_readings() {
     assert_eq!(draft[0]["offset"], 0);
     assert!(draft[1]["offset"].as_u64().unwrap() >= 1);
     forge.slow(&path, 0);
-    forge.answer(&path, json!([[{"tag_name":"v0.122.0","draft":false}]]));
+    publications(
+        &forge,
+        repo,
+        json!([{"tagName":"cm-0.122.0","isDraft":false}]),
+    );
     let old = read("0.121.0");
     assert_eq!(old[0]["answer"], "yes", "{old}");
     assert_eq!(old[1]["answer"], "no", "{old}");
@@ -646,7 +702,13 @@ fn sibling_version_commits_and_reverts_through_the_tag() {
     let mut merge = fact("merge", "released", "dekopon");
     merge["commit"] = json!(sha(10));
     let api = fact_api(&rig, json!([version, merge]));
-    tag(&forge, "0.122.0", 29, 10);
+    forge.answer(
+        &format!("repos/{REPO}/commits/refs/tags/v0.122.0"),
+        json!({"sha":sha(29),"parents":[{"sha":sha(10)}],"files":[
+            {"filename":"Cargo.toml","status":"modified","additions":1,"deletions":1,
+             "patch":"@@ -2 +2 @@\n-version = \"0.121.0\"\n+version = \"0.122.0\""}
+        ]}),
+    );
     forge.history(
         &format!("-at-{}", sha(29)),
         &sha(10),
@@ -655,11 +717,12 @@ fn sibling_version_commits_and_reverts_through_the_tag() {
     );
     let read = |version: &str, head, changes: &[(u32, &str)], expected: &str| {
         tag(&forge, version, head, changes[changes.len() - 2].0);
-        forge.answer(
-            &format!("repos/{REPO}/releases?per_page=100"),
-            json!([[{"tag_name":format!("v{version}"),"draft":false}]]),
+        publications(
+            &forge,
+            REPO,
+            json!([{"tagName":format!("v{version}"),"isDraft":false}]),
         );
-        compare(&forge, 10, head, changes);
+        compare(&forge, REPO, 10, head, changes);
         let before = reports(&api).len();
         passes(&rig, &api, 1);
         let all = reports(&api);
@@ -699,4 +762,187 @@ fn stopping_during_either_facts_call_leaves_the_next_pass_to_start_fresh() {
         assert_eq!(requests(&api, FACTS)[nth].method, "GET");
         assert_eq!(reports(&api).last().unwrap()["rows"], json!([]));
     }
+}
+
+#[test]
+fn a_future_version_without_a_tag_is_unmet_for_both_kinds() {
+    let (rig, forge) = loop_release();
+    let repo = cm_repo();
+    let mut published = loop_fact("publication", "released");
+    let mut live = loop_fact("running", "live");
+    published["version"] = json!("0.123.0");
+    live["version"] = json!("0.123.0");
+    publications(
+        &forge,
+        repo,
+        json!([{"tagName":"cm-0.122.0","isDraft":false}]),
+    );
+    let api = fact_api(&rig, json!([published, live]));
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_RUN_VERSION", "0.122.0");
+    passes_by(&rig, &api, 1, cmd);
+    let readings = &reports(&api)[0]["readings"];
+    for i in 0..2 {
+        assert_eq!(readings[i]["answer"], "no", "{readings}");
+        assert_eq!(readings[i]["seen"], "0.122.0");
+        assert!(readings[i]["reason"].as_str().unwrap().contains("0.123.0"));
+    }
+    assert!(
+        !fs::read_to_string(rig.path("home/gh-calls"))
+            .unwrap()
+            .contains("refs/tags/cm-0.123.0")
+    );
+}
+
+pub(super) fn wanted_hotfix(forge: &Forge) {
+    forge.answer(&format!("repos/{REPO}/commits/refs/tags/v0.122.0"),
+        json!({"sha":sha(29), "parents":[{"sha":sha(10)}],
+               "commit":{"message":format!("This reverts commit {}.",sha(10)), "committer":{"date":"2026-01-01T00:00:00Z"}},
+               "files":[{"filename":"src/main.rs","status":"modified","additions":0,"deletions":1,"patch":"@@ -1 +0 @@\n-fix()"}]}));
+    forge.history(
+        &format!("-at-{}", sha(29)),
+        &sha(10),
+        line(&[(sha(10), "card/demo/source")], &sha(9)),
+        None,
+    );
+    tag(forge, "0.123.0", 10, 9);
+    compare(forge, REPO, 29, 10, &[]);
+}
+
+#[test]
+fn a_wanted_hotfix_is_not_its_parent() {
+    let (rig, forge, _) = counted(6, &SIX[..4]);
+    let mut version = fact("version", "released", "dekopon");
+    version["version"] = json!("0.122.0");
+    let api = fact_api(&rig, json!([version]));
+    wanted_hotfix(&forge);
+    let newest = json!({"tagName":"v0.123.0","isDraft":false});
+    publications(&forge, REPO, json!([newest]));
+    passes(&rig, &api, 1);
+    let first = &reports(&api)[0]["readings"][0];
+    assert_eq!(first["answer"], "no", "{first}");
+    publications(
+        &forge,
+        REPO,
+        json!([newest, {"tagName":"v0.122.0","isDraft":false}]),
+    );
+    passes(&rig, &api, 1);
+    let reports = reports(&api);
+    let published = &reports.last().unwrap()["readings"][0];
+    assert_eq!(published["answer"], "yes", "{published}");
+    assert_eq!(published["seen"], "0.122.0");
+}
+
+#[test]
+fn a_registry_publication_needs_no_github_release() {
+    let (rig, forge, _) = counted(6, &SIX[..4]);
+    publications(&forge, REPO, json!([]));
+    let registry = StandIn::start(|req, n| {
+        assert_eq!(req.path, "/v2/acme/app/tags/list");
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.header("authorization"), None);
+        match n {
+            0 => (
+                200,
+                json!({"name":"acme/app", "tags":["v0.121.0"]}).to_string(),
+            ),
+            1 => (
+                200,
+                json!({"name":"acme/app", "tags":["latest","v0.122.0"]}).to_string(),
+            ),
+            _ => (503, "offline".into()),
+        }
+    });
+    configure_with(
+        &rig,
+        6,
+        &format!("registry = \"{}/v2/acme/app\"", registry.url),
+    );
+    let mut version = fact("version", "released", "dekopon");
+    version["version"] = json!("0.122.0");
+    let api = fact_api(&rig, json!([version]));
+    passes(&rig, &api, 3);
+    let reports = reports(&api);
+    for (report, answer) in reports.iter().zip(["no", "yes", "unknown"]) {
+        assert_eq!(report["readings"][0]["answer"], answer, "{report}");
+    }
+    assert_eq!(reports[1]["readings"][0]["seen"], "0.122.0");
+    assert!(
+        reports[2]["readings"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("503")
+    );
+}
+
+#[test]
+fn a_slow_forge_can_be_stopped_or_time_out_without_losing_other_readings() {
+    let (rig, forge) = loop_release();
+    let mut live = loop_fact("running", "live");
+    live["version"] = json!("0.122.0");
+    let mut published = loop_fact("publication", "released");
+    published["version"] = json!("0.122.0");
+    let mut later = published.clone();
+    later["key"] = json!("later");
+    later["version"] = json!("0.123.0");
+    let api = fact_api(&rig, json!([live, published, later]));
+    publications(
+        &forge,
+        cm_repo(),
+        json!([{"tagName":"cm-0.122.0","isDraft":false}]),
+    );
+    let held = forge.hold(&publication_path(cm_repo()));
+    let runner = rig.run(&api, "60");
+    held.entered();
+    runner.stop();
+    assert!(reports(&api).is_empty());
+
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_RUN_VERSION", "0.122.0")
+        .env("CM_TEST_FACTS_MS", "500");
+    let runner = rig.run_with(cmd, "60");
+    calls(&api, FACTS, 3);
+    runner.stop();
+    held.release();
+    let report = &reports(&api)[0];
+    assert_eq!(report["closed"], json!([]));
+    let samples = &report["readings"];
+    assert_eq!(samples[0]["answer"], "yes", "{samples}");
+    assert_eq!(samples[1]["answer"], "unknown");
+    assert!(samples[1]["reason"].as_str().unwrap().contains("timed out"));
+    assert_eq!(samples[2]["answer"], "unknown");
+    passes(&rig, &api, 1);
+    assert_eq!(reports(&api)[1]["readings"][1]["answer"], "yes");
+}
+
+#[test]
+fn rows_in_one_repository_share_the_publication_pages() {
+    let (rig, forge, _) = counted(6, &SIX[..4]);
+    pair(&rig, REPO, None);
+    pair_tags(&forge, REPO, "0.1.2", "0.4.2", &sha(10));
+    let mut first = fact("one", "released", "cm");
+    first["version"] = json!("0.1.2");
+    let mut second = fact("two", "released", "cm-ci");
+    second["version"] = json!("0.4.2");
+    let api = fact_api(&rig, json!([first, second]));
+    let path = publication_path(REPO);
+    for (page, tag, more) in [("", "cm-0.1.2", true), ("-second", "cm-ci-0.4.2", false)] {
+        forge.answer(
+            &format!("{path}{page}"),
+            json!({"data":{"repository":{"releases":{
+                "nodes":[{"tagName":tag,"isDraft":false}],
+                "pageInfo":{"hasNextPage":more, "endCursor":"second"}
+            }}}}),
+        );
+    }
+    let runner = rig.run(&api, "60");
+    calls(&api, FACTS, 2);
+    runner.stop();
+    let report = &reports(&api)[0];
+    for i in 0..2 {
+        assert_eq!(report["rows"][i]["kinds"], json!(["released"]));
+        assert_eq!(report["readings"][i]["answer"], "yes", "{report}");
+    }
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(calls.matches("query ReleaseFacts").count(), 2);
 }

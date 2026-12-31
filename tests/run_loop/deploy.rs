@@ -134,7 +134,7 @@ fn deployed(merge: &str) -> Value {
 fn tree(digest: &str, init: &str) -> Value {
     json!({"nodes": [
         {"kind": "Deployment", "name": "example-app", "group": "apps"},
-        {"kind": "Pod", "name": "example-app-7c9d", "images": [
+        {"kind": "Pod", "name": "example-app-7c9d", "health":{"status":"Healthy"}, "images": [
             format!("ghcr.io/example-org/example-app@{init}"),
             format!("ghcr.io/example-org/example-app@{digest}")]}
     ]})
@@ -267,7 +267,7 @@ fn serve_with_facts(rig: &Rig, argo: Argo, lanes: Vec<Value>, wanted: Value) -> 
     let questions = questions(rig);
     let api = StandIn::start_with(move |req, _| {
         let path = req.path.as_str();
-        if path == word::FACTS {
+        if path == FACTS {
             if req.method == "GET" {
                 pass.set(pass.get() + 1);
             }
@@ -744,17 +744,14 @@ fn live_follows_the_workload_after_deploy_even_when_the_journal_stays_put() {
     running["version"] = json!("0.123.0");
     let mut published = word::fact("published", "released", "dekopon");
     published["version"] = json!("0.123.0");
-    forge.answer(&format!("repos/{REPO}/releases?per_page=100"),json!([[
-        {"tag_name":"v0.123.0","draft":false,"body":format!("## Container images\n- {IMAGE}@{}",new())},
-        {"tag_name":"v0.122.0","draft":false,"body":format!("## Container images\n- {}@{}",IMAGE.replace("123","122"),old())}
-    ]]));
-    forge.history(
-        &format!("-at-{}", sha(30)),
-        &sha(20),
-        line(&[(sha(20), "card/demo/source")], &sha(10)),
-        None,
+    word::publications(
+        &forge,
+        REPO,
+        json!([
+            {"tagName":"v0.123.0","isDraft":false,"description":format!("## Container images\n- {IMAGE}@{}",new())},
+            {"tagName":"v0.122.0","isDraft":false,"description":format!("## Container images\n- {}@{}",IMAGE.replace("123","122"),old())}
+        ]),
     );
-    word::compare(&forge, 20, 10, &[]);
     let (api, scene) = serve_with_facts(&rig, live(&merge), vec![], json!([running, published]));
     let runner = start(&rig, &api);
     until(|| word::said(&api).last()?["releases"][0].get("live").cloned());
@@ -782,6 +779,14 @@ fn live_follows_the_workload_after_deploy_even_when_the_journal_stays_put() {
     let mut sick = live(&merge);
     sick.tree["nodes"][1]["health"] = json!({"status":"Degraded"});
     check(sick, "no", "yes", Some("0.123.0"));
+    let mut unknown = live(&merge);
+    unknown.app.as_object_mut().unwrap().remove("status");
+    check(unknown, "unknown", "yes", Some("0.123.0"));
+    for status in [Value::Null, json!({"status":""})] {
+        let mut unknown = live(&merge);
+        unknown.tree["nodes"][1]["health"] = status;
+        check(unknown, "unknown", "yes", Some("0.123.0"));
+    }
     let mut silent = live(&merge);
     silent.fault = Some(Fault::Silent);
     check(silent, "unknown", "yes", None);
@@ -4193,4 +4198,34 @@ fn a_deploy_waits_on_grant_format_alone() {
     let log = passes(&rig, &api, 3);
     has(&log, "x-cm-grants.format");
     assert!(deploy_writes(&rig).is_empty());
+}
+
+#[test]
+fn a_paused_deploy_still_reads_chart_images_and_wanted_hotfixes() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut live_now = word::fact("running", "live", "dekopon");
+    live_now["version"] = json!("0.123.0");
+    let mut hotfix = word::fact("hotfix", "live", "dekopon");
+    hotfix["version"] = json!("0.122.0");
+    word::wanted_hotfix(&forge);
+    word::publications(
+        &forge,
+        REPO,
+        json!([
+            {"tagName":"v0.123.0","isDraft":false,"description":format!("## Container images\n- {IMAGE}-1.4.1@{}",new())}
+        ]),
+    );
+    let (api, _) = serve_with_facts(&rig, live(&merge), vec![], json!([live_now, hotfix]));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &settings
+            .replace("enabled = true", "enabled = false")
+            .replace("example-app:v{core}", "example-app:v{core}-{chart}"),
+    );
+    passes(&rig, &api, 1);
+    let report = &word::reports(&api)[0];
+    assert_eq!(report["rows"][0]["kinds"], json!(["released", "live"]));
+    assert_eq!(report["readings"][0]["answer"], "yes", "{report}");
+    assert_eq!(report["readings"][1]["answer"], "no", "{report}");
 }

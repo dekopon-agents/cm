@@ -455,6 +455,10 @@ fn is_digest(word: &str) -> bool {
 /// with a word that is exactly `image`, the `sha256:` digest written after it or beside it. A
 /// tag that only starts with `image` is another image.
 fn digest(body: &str, image: &str) -> Option<String> {
+    image_digest(body, |word| word == image)
+}
+
+fn image_digest(body: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
     body.lines()
         .skip_while(|line| !line.contains("Container images"))
         .skip(1)
@@ -466,7 +470,7 @@ fn digest(body: &str, image: &str) -> Option<String> {
                 .collect();
             let named = words
                 .iter()
-                .any(|word| word.split('@').next() == Some(image));
+                .any(|word| word.split('@').next().is_some_and(&matches));
             named
                 .then(|| {
                     words
@@ -1547,10 +1551,6 @@ impl Gh<'_> {
         self.api(&format!("repos/{}/commits/refs/tags/{tag}", self.repo))
     }
 
-    pub(super) fn tag_commit(&self, tag: &str) -> Result<String, Unread> {
-        Ok(self.tagged(tag)?.sha)
-    }
-
     /// The first parent of `sha`: `main` before the merge.
     fn parent(&self, sha: &str) -> Result<String, Unread> {
         let path = format!("repos/{}/commits/{sha}", self.repo);
@@ -1947,17 +1947,17 @@ impl Tree {
 #[derive(Clone)]
 pub(super) struct Workload {
     pub(super) version: Version,
-    pub(super) unhealthy: Option<String>,
+    pub(super) problem: Option<Read>,
 }
 
 impl Settings {
     pub(super) fn has_pods(&self) -> bool {
-        self.enabled && !self.no_pod
+        !self.no_pod
     }
 
     pub(super) async fn running<'a>(
         &self,
-        publications: impl Fn() -> Result<&'a BTreeMap<Version, String>, Read>,
+        publications: impl Future<Output = Result<BTreeMap<Version, &'a str>, Read>>,
     ) -> Result<Workload, Read> {
         let unread = |e: Problem| Read::Unread(e.to_string());
         let argo = Argo::new(self).map_err(unread)?;
@@ -1965,16 +1965,21 @@ impl Settings {
         let app = argo.app(name).await.map_err(unread)?;
         let tree = argo.tree(name).await.map_err(unread)?;
         let repo = repository(&self.image);
-        let mut unhealthy = (!app.healthy()).then(|| format!("{name} is not healthy"));
+        let mut problem = None;
+        let mut health = |who: &str, health: Option<&Health>| match health
+            .map(|h| h.status.as_str())
+        {
+            Some("Healthy") => (),
+            None | Some("" | "Unknown") => {
+                problem.get_or_insert_with(|| Read::Unread(format!("missing health for {who}")));
+            }
+            Some(status) => problem = Some(Read::Unmet(format!("{who} is {status}"))),
+        };
+        health(name, app.status.as_ref().and_then(|s| s.health.as_ref()));
         let mut images = BTreeSet::new();
         let mut digests = BTreeSet::new();
         for (pod, image) in tree.images(repo) {
-            if let Some(health) = &pod.health
-                && !health.status.is_empty()
-                && health.status != "Healthy"
-            {
-                unhealthy = Some(format!("pod {} is {}", pod.name, health.status));
-            }
+            health(&format!("pod {}", pod.name), pod.health.as_ref());
             if let Some((_, hash)) = image.split_once('@') {
                 digests.insert(hash);
             }
@@ -1983,13 +1988,25 @@ impl Settings {
         if digests.len() > 1 {
             return Err(Read::Unmet(format!("{name} runs mixed digests of {repo}")));
         }
+        let releases = if digests.is_empty() {
+            BTreeMap::new()
+        } else {
+            publications.await?
+        };
         let mut version = None;
         for image in images {
             // A digest takes precedence over a mutable tag on the same reference.
             let found = if let Some((_, hash)) = image.split_once('@') {
-                publications()?.iter().rev().find_map(|(&v, body)| {
+                releases.iter().rev().find_map(|(&v, body)| {
                     let tag = self.image.replace("{core}", &v.to_string());
-                    (digest(body, &tag).as_deref() == Some(hash)).then_some(v)
+                    let found = image_digest(body, |word| {
+                        unfill(&tag, word).is_some_and(|holes| {
+                            holes
+                                .iter()
+                                .all(|(i, value)| *i == 1 && Version::parse(value).is_some())
+                        })
+                    });
+                    (found.as_deref() == Some(hash)).then_some(v)
                 })
             } else {
                 unfill(&self.image, image).and_then(|holes| {
@@ -2011,7 +2028,7 @@ impl Settings {
         }
         let version =
             version.ok_or_else(|| Read::Unmet(format!("no pod in {name} runs {repo}")))?;
-        Ok(Workload { version, unhealthy })
+        Ok(Workload { version, problem })
     }
 }
 

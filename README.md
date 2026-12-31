@@ -1781,13 +1781,21 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
 On every standing pass the loop reports all configured releases and all
 lanes whose own ceiling is zero. It checks requested `released` waits against
-non-draft GitHub releases. For `live` it reads the app and pods in Argo CD
-each pass, including between deploys. All matching images must agree by
-digest or tag and the workload must be healthy. The `cm` row uses the version
+non-draft GitHub releases by default. For a row that publishes to a public
+OCI registry, set `registry = "https://registry.example/v2/org/app"` in
+that release table. The loop reads the repository's `tags/list` endpoint
+without credentials and matches `tag_prefix` followed by the version.
+A Git tag alone never establishes publication.
+
+For `live` the loop reads the app and pods in Argo CD each pass, even when
+deploys are paused. All matching images must agree by digest or tag and the
+workload must be healthy. The `cm-` tags in cm's repository use the version
 of the reporting process. Other rows without a pod deploy offer only `released`.
 
-A version matches itself or a build containing its source. For a merge the
-loop checks ancestry through the tagged commit, counting marked reverts
+A version matches itself or a build containing its source. A tag that only
+bumps Cargo versions uses its parent as the source. A tagged fix must itself
+be included. For a merge the loop checks ancestry through the tagged
+commit, counting marked reverts
 and reverts of reverts. An ordinary edit that undoes a change without a
 `This reverts commit <SHA>` marker goes undetected.
 

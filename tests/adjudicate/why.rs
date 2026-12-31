@@ -1410,9 +1410,11 @@ fn the_effective_answer_and_the_last_reading_can_differ() {
                 "s ago, pass 3",
                 &format!("saw {seen}"),
                 reason,
-                "next pass",
-                "operator with read and plan access",
-                "cm unpark a",
+                if answer == "yes" {
+                    ""
+                } else {
+                    "next pass. An operator with read and plan access can lift the builder's wait with cm unpark a"
+                },
                 if date_met {
                     "land on ship"
                 } else {
@@ -1425,7 +1427,7 @@ fn the_effective_answer_and_the_last_reading_can_differ() {
         let info = &step["release_waits"][0];
         assert_eq!(info["key"], "lib-1");
         assert!(info["age_seconds"].as_u64().unwrap() > 1_000_000_000);
-        assert!(info["advice"].as_str().unwrap().contains("cm unpark a"));
+        assert_eq!(info.get("advice").is_some(), answer != "yes");
         assert_eq!(step.get("date_advice").is_none(), date_met);
     }
     let mut q = queue("review", &[("a", json!({"kind":"outside"}))]);
@@ -1460,4 +1462,22 @@ fn a_changed_release_target_or_reading_retries_the_snapshot() {
         assert_eq!(data["steps"][0]["outside"], json!([wait]));
         assert_eq!(api.requests().len(), 4, "{field}");
     }
+}
+
+#[test]
+fn a_gate_that_gave_back_its_claim_is_itself_unparked() {
+    let mut gate = gate_on("a", "work", vec![]);
+    gate["line"]["lane"] = json!("review");
+    gate["line"]["state"] = json!("planned");
+    let mut wait = release_waits("no")[0].clone();
+    wait["claim"] = json!("claim-1");
+    gate["line"]["outside"] = json!([wait]);
+    let data = explain(
+        vec![gate],
+        vec![queue("review", &[("a", json!({"kind":"outside"}))])],
+        None,
+        &["released lib 1.2.3", "cm unpark a."],
+    );
+    let advice = &data["steps"][0]["release_waits"][0]["advice"];
+    assert!(advice.as_str().unwrap().contains("cm unpark a."));
 }
