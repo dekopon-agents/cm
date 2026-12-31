@@ -527,6 +527,12 @@
       "ChangeView": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/ChangeView_ParkView"
+          },
+          {
+            "$ref": "#/components/schemas/ChangeView_Nothing"
+          },
+          {
             "$ref": "#/components/schemas/ChangeView_LandingView"
           },
           {
@@ -544,7 +550,9 @@
             "landing": "#/components/schemas/ChangeView_LandingView",
             "lane": "#/components/schemas/ChangeView_LaneTo",
             "model": "#/components/schemas/ChangeView_ModelTo",
-            "swap": "#/components/schemas/ChangeView_SwapOf"
+            "park": "#/components/schemas/ChangeView_ParkView",
+            "swap": "#/components/schemas/ChangeView_SwapOf",
+            "unpark": "#/components/schemas/ChangeView_Nothing"
           },
           "propertyName": "kind"
         },
@@ -620,6 +628,45 @@
           "kind"
         ],
         "title": "ChangeView_ModelTo",
+        "type": "object"
+      },
+      "ChangeView_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "unpark"
+            ],
+            "example": "unpark",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ChangeView_Nothing",
+        "type": "object"
+      },
+      "ChangeView_ParkView": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "park"
+            ],
+            "example": "park",
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "note"
+        ],
+        "title": "ChangeView_ParkView",
         "type": "object"
       },
       "ChangeView_SwapOf": {
@@ -2178,6 +2225,10 @@
           "front": {
             "type": "string"
           },
+          "gave": {
+            "description": "A true value means the free give-back was spent.",
+            "type": "boolean"
+          },
           "generation": {
             "format": "uint64",
             "type": "integer"
@@ -2254,6 +2305,12 @@
       "EditBody": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/EditBody_ParkBody"
+          },
+          {
+            "$ref": "#/components/schemas/EditBody_UnparkBody"
+          },
+          {
             "$ref": "#/components/schemas/EditBody_ToLane"
           },
           {
@@ -2263,10 +2320,42 @@
         "discriminator": {
           "mapping": {
             "lane": "#/components/schemas/EditBody_ToLane",
-            "swap": "#/components/schemas/EditBody_SwapWith"
+            "park": "#/components/schemas/EditBody_ParkBody",
+            "swap": "#/components/schemas/EditBody_SwapWith",
+            "unpark": "#/components/schemas/EditBody_UnparkBody"
           },
           "propertyName": "change"
         },
+        "type": "object"
+      },
+      "EditBody_ParkBody": {
+        "additionalProperties": false,
+        "properties": {
+          "change": {
+            "enum": [
+              "park"
+            ],
+            "example": "park",
+            "type": "string"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "note",
+          "edits",
+          "lineage"
+        ],
+        "title": "EditBody_ParkBody",
         "type": "object"
       },
       "EditBody_SwapWith": {
@@ -2333,6 +2422,32 @@
           "reason"
         ],
         "title": "EditBody_ToLane",
+        "type": "object"
+      },
+      "EditBody_UnparkBody": {
+        "additionalProperties": false,
+        "properties": {
+          "change": {
+            "enum": [
+              "unpark"
+            ],
+            "example": "unpark",
+            "type": "string"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "edits",
+          "lineage"
+        ],
+        "title": "EditBody_UnparkBody",
         "type": "object"
       },
       "Ended": {
@@ -3071,8 +3186,14 @@
             "format": "uint64",
             "type": "integer"
           },
+          "note": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
+          },
+          "until": {
+            "$ref": "#/components/schemas/UntilBody"
           },
           "usage": {
             "$ref": "#/components/schemas/Usage"
@@ -3336,6 +3457,14 @@
           "some",
           "most",
           "all"
+        ],
+        "type": "string"
+      },
+      "FactKind": {
+        "enum": [
+          "live",
+          "released",
+          "pull"
         ],
         "type": "string"
       },
@@ -6620,6 +6749,14 @@
           "after": {
             "type": "string"
           },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "claim": {
+            "description": "Claim that gave the card back.",
+            "type": "string"
+          },
           "facts": {
             "items": {
               "$ref": "#/components/schemas/ReleaseFact"
@@ -6631,6 +6768,16 @@
           },
           "met": {
             "type": "boolean"
+          },
+          "note": {
+            "type": "string"
+          },
+          "parked": {
+            "description": "Actor who parked the work.",
+            "type": "string"
+          },
+          "pull": {
+            "type": "string"
           },
           "released": {
             "type": "string"
@@ -6881,6 +7028,7 @@
         "discriminator": {
           "mapping": {
             "adoption_not_allowed": "#/components/schemas/Problem_Plain",
+            "already_met": "#/components/schemas/Problem_Plain",
             "already_worked": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
             "always_ask": "#/components/schemas/Problem_Plain",
@@ -7102,6 +7250,7 @@
               "ring",
               "no_open_claim",
               "stale_call",
+              "already_met",
               "fact_source",
               "wrong_lane",
               "lane_full",
@@ -7300,6 +7449,12 @@
         ],
         "title": "Pruned",
         "type": "object"
+      },
+      "PullWord": {
+        "enum": [
+          "pull"
+        ],
+        "type": "string"
       },
       "QueueLine": {
         "additionalProperties": false,
@@ -8663,20 +8818,25 @@
         "additionalProperties": false,
         "description": "Give the claim back with a reason and any reported usage.",
         "properties": {
+          "note": {
+            "description": "Required with until. The next worker receives it with the reading.",
+            "type": "string"
+          },
           "reason": {
+            "description": "Required unless giving back until a fact holds.",
             "type": "string"
           },
           "setup": {
             "description": "Set true only if worktree setup failed before the harness started.\nThis spends no attempt. Omit for a normal release.",
             "type": "boolean"
           },
+          "until": {
+            "$ref": "#/components/schemas/UntilBody"
+          },
           "usage": {
             "$ref": "#/components/schemas/Usage"
           }
         },
-        "required": [
-          "reason"
-        ],
         "title": "ReleaseBody",
         "type": "object"
       },
@@ -8696,10 +8856,13 @@
             "type": "string"
           },
           "kind": {
-            "$ref": "#/components/schemas/ReleaseKind"
+            "$ref": "#/components/schemas/FactKind"
           },
           "last": {
             "$ref": "#/components/schemas/FactReading"
+          },
+          "pull": {
+            "type": "string"
           },
           "reason": {
             "type": "string"
@@ -8718,7 +8881,7 @@
             "type": "string"
           },
           "wanted_by": {
-            "description": "Work cards asking this question, on GET facts.",
+            "description": "Cards asking this question, on GET facts.",
             "items": {
               "type": "string"
             },
@@ -8728,7 +8891,6 @@
         "required": [
           "key",
           "kind",
-          "row",
           "repo",
           "since",
           "answer"
@@ -11017,6 +11179,17 @@
         "title": "UnregisteredFile",
         "type": "object"
       },
+      "UntilBody": {
+        "description": "One condition or \"pull\" for the ship gate's own pull request.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PullWord"
+          },
+          {
+            "$ref": "#/components/schemas/WaitFor"
+          }
+        ]
+      },
       "Usage": {
         "additionalProperties": false,
         "description": "The tokens the harness reported for the claim.",
@@ -11330,7 +11503,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.12.0"
+    "version": "0.2.15"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -12123,7 +12296,7 @@
     },
     "/v1/epochs/{epoch}/cards/{card}/edit": {
       "post": {
-        "description": "A lane move drops review accepts. If both lanes name a preflight, the\npreflight card stays on its own lane with its place, any claim and any\nverdict. A move never clears a refusal. Moving to a lane with no preflight\ncancels a live preflight. Moving from one with none to one that names a\npreflight opens one.",
+        "description": "An editor or owner can park work with a note, or unpark any card to\nlift its park and any give-back. Use the edit count on the card you read.\nOnly an editor can move or swap.\n\nA lane move drops review accepts. If both lanes name a preflight, the\npreflight card stays on its own lane with its place, any claim and any\nverdict. A move never clears a refusal. Moving to a lane with no preflight\ncancels a live preflight. Moving from one with none to one that names a\npreflight opens one.",
         "operationId": "edit_card",
         "parameters": [
           {
@@ -12179,7 +12352,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Move a planned card to another lane, or swap it with a card on its belt."
+        "summary": "Park, unpark, move or swap a planned card."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/force": {
@@ -13364,6 +13537,7 @@
     },
     "/v1/epochs/{epoch}/claims/{claim}/release": {
       "post": {
+        "description": "Send a reason for a plain release or a setup failure. To wait for one\nfact, send until and a note instead. The first such return is free,\neach later one spends an attempt. The next claim consumes the wait.",
         "operationId": "release",
         "parameters": [
           {
@@ -16288,7 +16462,8 @@
       },
       "POST /v1/epochs/{epoch}/cards/{card}/edit": {
         "any_of": [
-          "card:edit:all"
+          "card:edit:all",
+          "card:force:all"
         ]
       },
       "POST /v1/epochs/{epoch}/cards/{card}/force": {

@@ -347,7 +347,9 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
     )
 }
 
-enum Edit {
+pub(crate) enum Edit {
+    Park(String),
+    Unpark,
     Lane(Id, Reason),
     Swap(Id),
     /// The model the card is to name, or `None` for none.
@@ -374,9 +376,29 @@ pub async fn edit(
             ));
         }
     };
+    apply_edit(ctx, card, edit).await
+}
+
+pub(crate) async fn apply_edit(ctx: &Ctx, card: &Id, edit: Edit) -> Result<(), Error> {
+    if matches!(&edit, Edit::Park(note) if note.trim().is_empty()) {
+        return Err(Error::Input(
+            "Give --note with a reason for parking the card.".to_owned(),
+        ));
+    }
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
     let body = match edit {
+        Edit::Park(note) => types::EditBody::ParkBody(types::EditBodyParkBody {
+            change: types::EditBodyParkBodyChange::Park,
+            edits: seen.detail.edits,
+            lineage: seen.lineage,
+            note,
+        }),
+        Edit::Unpark => types::EditBody::UnparkBody(types::EditBodyUnparkBody {
+            change: types::EditBodyUnparkBodyChange::Unpark,
+            edits: seen.detail.edits,
+            lineage: seen.lineage,
+        }),
         Edit::Lane(lane, reason) => types::EditBody::ToLane(types::EditBodyToLane {
             change: types::EditBodyToLaneChange::Lane,
             edits: seen.detail.edits,
@@ -766,6 +788,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
+        text.push_str(&crate::adjudicate::parking(&line.outside));
         if let Some(mark) = &line.archived {
             text.push_str(&format!(
                 "\narchived by {} at {}: {}",
@@ -904,6 +927,7 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
                     text.push_str(&format!(" waits on {}", waits.join(" ")));
                 }
                 text.push_str(&behind(&c.stale));
+                text.push_str(&crate::adjudicate::parking(&c.outside));
                 text
             })
             .collect();

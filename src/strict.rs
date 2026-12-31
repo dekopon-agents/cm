@@ -160,6 +160,15 @@ fn unknown(document: &Value, schema: &Value, value: &Value, at: &str, keys: &mut
     }
     match value {
         Value::Object(map) => {
+            // UntilBody is an untagged choice between a word and an object.
+            if let Some(choices) = schema["oneOf"].as_array()
+                && let Some(object) = choices
+                    .iter()
+                    .map(|s| resolve(document, s))
+                    .find(|s| s["type"] == "object")
+            {
+                return unknown(document, object, value, at, keys);
+            }
             for (key, inner) in map {
                 let property = schema["properties"]
                     .get(key)

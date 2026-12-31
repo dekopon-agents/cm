@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 
 use crate::Out;
 use crate::api::types::{
-    CardKind, EngineRow, FindingBody, Pin, RecipePin, RemedyWord, VerdictWord,
+    CardKind, EngineRow, FindingBody, Pin, RecipePin, RemedyWord, VerdictWord, WaitFor,
 };
 use crate::error::Error;
 use crate::permissions::{self, Line};
@@ -815,6 +815,44 @@ mod tests {
     use std::process::ExitStatus;
 
     #[test]
+    fn a_wait_needs_just_one_fact_and_a_note() {
+        for result in [
+            json!({"until":{"live":"app"}}),
+            json!({"until":{"live":" "},"note":"check"}),
+            json!({"until":{"released":"lib","version":""},"note":"check"}),
+            json!({"until":{"after":""},"note":"check"}),
+            json!({"until":{"released":"lib"},"note":" "}),
+            json!({"until":{"live":"app","after":"2030-01-01T00:00:00Z"},"note":"check"}),
+            json!({"until":{"live":"app","released":"lib"},"note":"check"}),
+            json!({"until":{"after":"2030-01-01T00:00:00Z","version":"1"},"note":"check"}),
+            json!({"until":{"version":"1"},"note":"check"}),
+            json!({"until":{"live":"app"},"note":"check","ask":"why?"}),
+            json!({"until":{"live":"app"},"note":"check","summary":"done"}),
+            json!({"until":{"live":"app"},"note":"check","adopt":["rule/r=rule.md"]}),
+            json!({"until":{"live":"app","unexpected":true},"note":"check"}),
+            json!({"until":"pull","note":"check"}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(super::RESULT);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, result.to_string()).unwrap();
+            let super::Outcome::Invalid(reason) =
+                super::said(dir.path(), super::CardKind::Work, "worker")
+            else {
+                panic!("accepted {result}");
+            };
+            let cause = if result["until"].is_string() {
+                "does not match"
+            } else if result["until"].get("unexpected").is_some() {
+                "unexpected"
+            } else {
+                "needs one condition"
+            };
+            assert!(reason.contains(cause), "{result}: {reason}");
+        }
+    }
+
+    #[test]
     fn codex_refusal_needs_the_exact_event_and_message_prefix_at_normal_exit() {
         check_codex_refusal(
             "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
@@ -991,6 +1029,11 @@ mod tests {
     }
 }
 
+pub const WAIT_HELP: &str = r#"On a work branch, wait for a fact. Ask for a decision. A wait pushes the branch without opening a pull request and frees the builder. The first wait is free. Each later wait spends an attempt.
+Set live or released to a release name, optionally with version, or set after to a UTC date and time. Give the next builder a note. Leave the other fields null.
+Example .cm/result.json
+{"summary":null,"ask":null,"adopt":null,"until":{"live":"app","released":null,"version":"1.2.3","after":null},"note":"Run the smoke test once the app is live."}"#;
+
 /// The JSON Schema of the result a kind of card reports, in the form a strict structured
 /// output takes (Codex's `--output-schema`): one object, every key required, a key that may
 /// go unused typed with `null`. [`said`] also accepts omitted null keys for work and bug cards.
@@ -999,12 +1042,21 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
     let (properties, required): (_, &[&str]) = match kind {
         CardKind::Work => (
             serde_json::json!({
-                "summary": text("What changed and how it was tested, for the repository's readers: the commit message, and the pull request's title (its first line) and body. Never a cmrn: reference. Null with an ask."),
-                "ask": text("A question only a person can answer, in place of a summary. Null with a summary."),
+                "summary": text("What changed and how it was tested, for the repository's readers: the commit message, and the pull request's title (its first line) and body. Never a cmrn: reference. Null with an ask or a wait."),
+                "ask": text("A question only a person can answer. Null with a summary or a wait."),
+                "until": {"type": ["object", "null"], "description": WAIT_HELP,
+                    "additionalProperties": false, "required": ["live", "released", "version", "after"],
+                    "properties": {
+                        "live": text("Release to wait for in production."),
+                        "released": text("Release to wait for on publication."),
+                        "version": text("Optional version for live or released."),
+                        "after": text("UTC timestamp, for example 2030-01-01T00:00:00Z."),
+                    }},
+                "note": text("With until, tell the next builder what to do when the wait ends. Otherwise null."),
                 "adopt": {"type": ["array", "null"], "items": {"type": "string"},
                     "description": "Template, rule or skill files the submission makes the accepted revisions, each as <kind>/<id>=<path>. For direct claims only. Null when unused."},
             }),
-            &["summary", "ask", "adopt"],
+            &["summary", "ask", "adopt", "until", "note"],
         ),
         CardKind::Bug => (
             serde_json::json!({
@@ -1038,12 +1090,14 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
         "required": required, "properties": properties})
 }
 
-/// A work card's result: a summary with optional adoptions, or an ask.
+/// A work card's result: a summary with optional adoptions, an ask or a wait.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Worked {
     summary: Option<String>,
     ask: Option<String>,
+    until: Option<WaitFor>,
+    note: Option<String>,
     #[serde(default)]
     adopt: Option<Vec<String>>,
 }
@@ -1082,6 +1136,10 @@ pub enum Outcome {
     /// The file was read but did not match the required result.
     Invalid(String),
     Ask(String),
+    Wait {
+        until: WaitFor,
+        note: String,
+    },
     Submit {
         summary: String,
         adopt: Vec<String>,
@@ -1095,8 +1153,19 @@ pub enum Outcome {
     Result(Option<Decision>),
 }
 
+pub(crate) fn valid_wait(wait: &WaitFor, note: &str) -> bool {
+    !note.trim().is_empty()
+        && match (&wait.live, &wait.released, &wait.after, &wait.version) {
+            (Some(name), None, None, version) | (None, Some(name), None, version) => {
+                !name.trim().is_empty() && version.as_ref().is_none_or(|v| !v.trim().is_empty())
+            }
+            (None, None, Some(date), None) => !date.trim().is_empty(),
+            _ => false,
+        }
+}
+
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
-/// does not match, or sets both of its pair or neither, is no result.
+/// does not match, or gives anything other than one outcome, is no result.
 pub fn said(dir: &Path, kind: CardKind, agent: &str) -> Outcome {
     let path = dir.join(RESULT);
     let text = match std::fs::read(&path) {
@@ -1116,16 +1185,31 @@ pub fn said(dir: &Path, kind: CardKind, agent: &str) -> Outcome {
                 summary,
                 ask,
                 adopt,
-            }) => match (summary, ask) {
-                (Some(summary), None) => Outcome::Submit {
+                until,
+                note,
+            }) => match (summary, ask, until, note) {
+                (Some(summary), None, None, None) => Outcome::Submit {
                     summary,
                     adopt: adopt.unwrap_or_default(),
                 },
-                (None, Some(ask)) if adopt.is_none_or(|entries| entries.is_empty()) => {
+                (None, Some(ask), None, None)
+                    if adopt.as_ref().is_none_or(|entries| entries.is_empty()) =>
+                {
                     Outcome::Ask(ask)
                 }
-                (None, Some(_)) => Outcome::Invalid(format!("{RESULT} sets adopt with an ask")),
-                _ => neither("summary and ask"),
+                (None, Some(_), None, None) => {
+                    Outcome::Invalid(format!("{RESULT} sets adopt with an ask"))
+                }
+                (None, None, Some(until), Some(note))
+                    if adopt.as_ref().is_none_or(|entries| entries.is_empty())
+                        && valid_wait(&until, &note) =>
+                {
+                    Outcome::Wait { until, note }
+                }
+                (_, _, None, None) => neither("summary and ask"),
+                _ => Outcome::Invalid(format!(
+                    "{RESULT} needs one condition in until and a nonblank note. Use live or released with an optional version, or after alone. Leave summary, ask and adopt null."
+                )),
             },
             Err(e) => unmatched(e),
         },

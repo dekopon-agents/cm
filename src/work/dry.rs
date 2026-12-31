@@ -183,6 +183,7 @@ fn show(ctx: &Ctx, card: &str, launch: &Id, said: &Said, took: Duration) -> Resu
         Said::Verdict(verdict) => ("verdict", Some(verdict.to_string()), None),
         Said::BugResult(result) => ("bug result", result.map(|word| word.to_string()), None),
         Said::Ask => ("ask", None, None),
+        Said::Wait => ("waiting", None, None),
         Said::GivenBack(why) => ("given back", None, Some(one_line(why))),
         Said::Cancelled => ("cancelled", None, None),
     };

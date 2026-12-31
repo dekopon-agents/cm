@@ -652,6 +652,7 @@ impl Step {
                 row.push_str(short_name(name, Some(&self.card)));
             }
         }
+        row.push_str(&crate::adjudicate::parking(&self.outside));
         for (after, met) in dates(&self.outside) {
             let status = if met { "met" } else { "unmet" };
             row.push_str(&format!("\n{indent}  after {after}: {status}"));

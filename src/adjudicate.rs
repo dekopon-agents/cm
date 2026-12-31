@@ -96,12 +96,30 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
                 (None, false) => "held".to_owned(),
             };
             format!(
-                "{} {} {}/{} {held}",
-                line.position, line.card, line.seat.band, line.seat.position
+                "{} {} {}/{} {held}{}",
+                line.position,
+                line.card,
+                line.seat.band,
+                line.seat.position,
+                parking(&line.outside)
             )
         }));
         rows.join("\n")
     })
+}
+
+/// A park is visible even when the queue names a different hold first.
+pub(crate) fn parking(outside: &[types::Outside]) -> String {
+    let mut text = String::new();
+    for wait in outside {
+        if let Some(actor) = &wait.parked {
+            text.push_str(&format!(", parked by {actor}"));
+            if let Some(note) = &wait.note {
+                text.push_str(&format!(": {}", crate::reason::one_line(note)));
+            }
+        }
+    }
+    text
 }
 
 pub(crate) fn dates(outside: &[types::Outside]) -> impl Iterator<Item = (&str, bool)> {

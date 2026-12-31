@@ -44,8 +44,8 @@ pub(crate) async fn close(held: &Held, files: Option<Files>) -> Result<Closed, E
         if let Some((_, recorded)) = setup::read::<String>(refusal)? {
             reason = recorded;
             refused = kept.map(|_| dir);
-        } else if let Some(kept) = kept {
-            match kept.send(Duration::ZERO).await {
+        } else if let Some(mut kept) = kept {
+            match kept.resend(dir, Duration::ZERO).await {
                 Ok(_) => {
                     Unsent::remove(dir)?;
                     return Ok(Closed::Sent(kept.report.route()));

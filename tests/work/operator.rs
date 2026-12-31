@@ -4059,3 +4059,29 @@ fn late_worker_refusal_stops_the_first_start_or_recorded_claim() {
         assert!(api.other_requests().is_empty());
     }
 }
+
+#[test]
+fn codex_can_return_the_wait_from_the_work_help_without_a_patch() {
+    let op = Operator::new(false, FILES);
+    forge(op.dir.path(), OPENS_ONE);
+    let help = cm_command().args(["work", "--help"]).output().unwrap();
+    let help = text(&help).0;
+    let example = help.lines().find(|line| line.starts_with('{')).unwrap();
+    let (work, report, runs) =
+        codex_runs(&op, &format!("printf '%s' '{example}' > \"$3\"; exit 0"));
+    assert_eq!(runs, 1);
+    let schema: Value =
+        serde_json::from_slice(&std::fs::read(work.join(".cm/result.schema.json")).unwrap())
+            .unwrap();
+    let description = schema["properties"]["until"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("wait for a fact. Ask for a decision"));
+    assert!(description.contains("Each later wait spends an attempt"));
+    assert!(help.contains(description));
+    assert!(report.path.ends_with("/release"));
+    assert_eq!(
+        report.json(),
+        json!({"until":{"live":"app","version":"1.2.3"},"note":"Run the smoke test once the app is live."})
+    );
+}

@@ -219,3 +219,47 @@ fn grant_format_must_be_present_numeric_and_match() {
     live.as_object_mut().unwrap().remove("x-cm-grants");
     assert!(refused(live).contains("x-cm-grants.format"));
 }
+
+#[test]
+fn parking_and_the_earlier_release_shapes_are_both_readable() {
+    let mut before = document();
+    let schemas = &mut before["components"]["schemas"];
+    assert_eq!(
+        schemas["EditBody_ParkBody"]["properties"]["change"]["enum"],
+        json!(["park"])
+    );
+    assert_eq!(
+        schemas["EditBody_UnparkBody"]["properties"]["change"]["enum"],
+        json!(["unpark"])
+    );
+    assert_eq!(
+        schemas["ReleaseBody"]["properties"]["until"]["$ref"],
+        "#/components/schemas/UntilBody"
+    );
+    for name in ["parked", "at", "claim", "note", "pull"] {
+        assert!(
+            schemas["Outside"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(name)
+                .is_some()
+        );
+    }
+    schemas["ReleaseBody"]["required"] = json!(["reason"]);
+    for name in ["ReleaseBody", "EventView_ReleaseView"] {
+        for field in ["until", "note"] {
+            schemas[name]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+    }
+    schemas["ReleaseFact"]["properties"]["kind"]["$ref"] =
+        json!("#/components/schemas/ReleaseKind");
+    schemas["ReleaseFact"]["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("row"));
+    accepted(before);
+    accepted(document());
+}
