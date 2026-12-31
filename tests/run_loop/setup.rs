@@ -171,12 +171,16 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
         state.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/starts", 6);
+    for start in 1..=6 {
+        eprintln!("waiting for build start {start} of 6");
+        calls(&api, "/starts", start);
+    }
     runner.stop();
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 6);
     // The last worker outlives the loop, and its origin comes back below.
     let last = starts[5].json()["launch"].as_str().unwrap().to_owned();
+    eprintln!("waiting for the sixth worker's setup record");
     until(|| {
         rig.path(&format!("logs/build/{last}.setup.json"))
             .exists()
