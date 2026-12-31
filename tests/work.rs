@@ -14,6 +14,8 @@ mod operator;
 mod shape;
 #[path = "work/supervision.rs"]
 mod supervision;
+#[path = "work/wait.rs"]
+mod wait;
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -424,23 +426,23 @@ fn a_finished_result_stops_waiting_ten_minutes_before_its_lease_ends() {
 /// A card cancelled after its harness ended is not published, not even when the network returns.
 #[test]
 fn a_card_cancelled_while_its_fetch_waits_is_never_pushed() {
-    cancelled_before_its_push("fetch", &[]);
+    cancelled_before_its_push("fetch", &[], CHANGES);
 }
 
 #[test]
 fn a_card_cancelled_while_its_pull_request_read_waits_is_never_pushed() {
-    cancelled_before_its_push("list", &[]);
+    cancelled_before_its_push("list", &[], CHANGES);
 }
 
 /// A direct card's fetch is made once, so the cancellation comes during it.
 #[test]
 fn a_direct_card_cancelled_during_its_fetch_is_never_pushed() {
-    cancelled_before_its_push("none", &["--direct"]);
+    cancelled_before_its_push("none", &["--direct"], CHANGES);
 }
 
 /// Cancels the card once the read `down` has failed. That read then works again, so only the
 /// cancellation keeps the work from being pushed.
-fn cancelled_before_its_push(down: &str, more: &[&str]) {
+fn cancelled_before_its_push(down: &str, more: &[&str], script: &str) {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
@@ -474,7 +476,7 @@ exec git "$@""#
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
         )
-        .args(["sh", "-c", CHANGES])
+        .args(["sh", "-c", script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -3151,14 +3153,14 @@ fn each_result_reads_in_its_strict_form() {
         (
             "summary",
             "work",
-            r#"{"summary":"Change","ask":null,"adopt":null}"#,
+            r#"{"summary":"Change","ask":null,"adopt":null,"until":null,"note":null}"#,
             "/result",
             "submission",
         ),
         (
             "work ask",
             "work",
-            r#"{"summary":null,"ask":"q","adopt":null}"#,
+            r#"{"summary":null,"ask":"q","adopt":null,"until":null,"note":null}"#,
             "/asks",
             "",
         ),
@@ -3451,7 +3453,7 @@ fn a_result_written_as_an_array_is_no_result() {
             "review",
             r#"{"verdict":"fix","findings":[["r1","t"]],"blocked":null}"#,
         ),
-        ("lane-a", "work", r#"["s",null]"#),
+        ("lane-a", "work", r#"["s",null,null,null,null]"#),
         ("triage", "bug", r#"["none",null,null]"#),
     ] {
         let dir = tempfile::tempdir().unwrap();

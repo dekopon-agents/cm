@@ -506,3 +506,96 @@ fn card_show_says_when_nothing_is_recorded() {
         "{out}"
     );
 }
+
+#[test]
+fn park_and_unpark_use_the_observed_edit_and_show_the_hold_until_lifted() {
+    let dir = tokens();
+    let edits = std::cell::Cell::new(3);
+    let api = StandIn::start(move |req, _| {
+        let n = edits.get();
+        let outside = json!([{"met":false, "parked":"editor", "note":"Maintenance", "at":100}]);
+        let mut card = view();
+        card["detail"]["edits"] = json!(n);
+        if n == 4 {
+            card["line"]["outside"] = outside.clone();
+        }
+        let path = req.path.split('?').next().unwrap();
+        if path == CARD {
+            (200, card.to_string())
+        } else if path == format!("{CARD}/edit") {
+            let expected = match n {
+                3 => json!({"change":"park","edits":3,"lineage":"l-1","note":"Maintenance"}),
+                4 => json!({"change":"unpark","edits":4,"lineage":"l-1"}),
+                _ => return (409, problem("stale_edit", "Read the card again")),
+            };
+            assert_eq!(req.json(), expected);
+            edits.set(n + 1);
+            receipt("edited")
+        } else if path.ends_with("/queue") {
+            let mut queue: Value =
+                serde_json::from_str(&common::queue("build", &["card-9"])).unwrap();
+            if n == 4 {
+                let row = &mut queue["cards"][0];
+                row["claimable"] = json!(false);
+                row["hold"] = json!({"kind":"outside"});
+                row["outside"] = outside;
+            }
+            (200, queue.to_string())
+        } else if common::board_read(req) {
+            let mut board: Value = serde_json::from_str(&common::empty_board()).unwrap();
+            board["cards"] = json!([card["line"]]);
+            (200, board.to_string())
+        } else {
+            (404, problem("no_path", "unexpected request"))
+        }
+    });
+    let call = |args: &[&str]| {
+        let out = cm_command()
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["--epoch", "demo"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {:?}", text(&out));
+        text(&out).0
+    };
+    call(&["park", "card-9", "--note", "Maintenance"]);
+    let queue = &["queue", "--lane", "build"][..];
+    for args in [
+        &["card", "show", "--card", "card-9"][..],
+        &["board"],
+        queue,
+        &["why", "card-9"],
+    ] {
+        let text = call(args);
+        assert!(text.contains("parked by editor: Maintenance"), "{text}");
+        assert!(!text.contains("claimable"), "{text}");
+    }
+    call(&["unpark", "card-9"]);
+    assert_eq!(call(queue), "build: 1 cards\n1 card-9 work/1 claimable\n");
+    let out = run(&api, dir.path(), dir.path(), &["unpark", "card-9"]);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("stale_edit: Read the card again"));
+    assert_eq!(api.writes().len(), 3);
+}
+
+#[test]
+fn parking_requires_a_note_before_any_call_and_both_commands_give_examples() {
+    let dir = tokens();
+    let api = api(view(), receipt("edited"));
+    for args in [&["park", "card-9"][..], &["park", "card-9", "--note", "  "]] {
+        let out = run(&api, dir.path(), dir.path(), args);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("--note"), "{:?}", text(&out));
+    }
+    for (command, example) in [
+        ("park", "cm park card-9 --note"),
+        ("unpark", "cm unpark card-9"),
+    ] {
+        let out = run(&api, dir.path(), dir.path(), &[command, "--help"]);
+        assert!(text(&out).0.contains(example));
+    }
+    assert!(api.requests().is_empty());
+}

@@ -1536,3 +1536,74 @@ fn a_card_the_api_does_not_serve_fails_the_packet_named() {
         "{err}"
     );
 }
+
+#[test]
+fn a_park_is_visible_behind_a_different_queue_hold() {
+    let outside = json!([
+        {"met":false,"live":"app","claim":"c","note":"Try later","at":1},
+        {"met":false,"parked":"editor","note":"Wait for\nmaintenance","at":2}
+    ]);
+    let mut card = subject_view();
+    card["detail"]["gave"] = json!(true);
+    card["line"]["outside"] = outside.clone();
+    let mut queue: Value = serde_json::from_str(&common::queue("build", &["a"])).unwrap();
+    let row = &mut queue["cards"][0];
+    row["outside"] = outside.clone();
+    row["claimable"] = json!(false);
+    row["hold"] = json!({"kind":"capped","counter":"attempts"});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/cards/a" => (200, card.to_string()),
+        "/v1/epochs/demo/lanes/build/queue" => (200, queue.to_string()),
+        _ => (404, problem("no_path", "unexpected request")),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let run = |args: &[&str]| {
+        cm_command()
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["--epoch", "demo"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&["queue", "--lane", "build"][..], &["why", "a"]] {
+        let out = run(args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let words = text(&out).0;
+        assert!(
+            words.contains("held: capped on attempts, parked by editor: Wait for maintenance"),
+            "{words}"
+        );
+    }
+    assert_eq!(
+        json_of(&run(&["why", "a", "--json"]))["steps"][0]["outside"],
+        outside
+    );
+}
+
+#[test]
+fn wait_and_park_events_round_trip_and_unknown_wait_keys_are_refused() {
+    let mut page = json!({"lineage":"l-1","page":"all","entries":[
+        {"seq":1,"at":1,"actor":"worker","verb":"release",
+         "event":{"verb":"release","card":"a","generation":1,"reason":"",
+            "until":{"released":"lib"},"note":"Run checks"},
+         "receipt":{"kind":"released","card":"a"}},
+        {"seq":2,"at":2,"actor":"editor","verb":"edit",
+         "event":{"verb":"edit","card":"a","edits":0,"change":{"kind":"park","note":"Maintenance"}},
+         "receipt":{"kind":"edited","card":"a"}},
+        {"seq":3,"at":3,"actor":"editor","verb":"edit",
+         "event":{"verb":"edit","card":"a","edits":1,"change":{"kind":"unpark"}},
+         "receipt":{"kind":"edited","card":"a"}}
+    ]});
+    assert_eq!(json_of(&events(&page)), page);
+    page["entries"][0]["event"]["until"]["extra"] = json!(true);
+    let out = events(&page);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("$.entries[0].event.until.extra"),
+        "{:?}",
+        text(&out)
+    );
+}

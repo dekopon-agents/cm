@@ -869,3 +869,35 @@ fn a_missing_report_permission_keeps_the_claim_across_restart_until_remint() {
     assert_eq!(requests(&api, "/claims").len(), 1);
     assert!(requests(&api, "/release").is_empty());
 }
+
+#[test]
+fn a_restarted_loop_asks_once_for_a_refused_wait() {
+    let rig = Rig::new();
+    let api = build(&rig);
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"printf '{"until":{"live":"app"},"note":"Run checks"}' > .cm/result.json"#,
+    );
+    refuse(&rig, "release", 503);
+    let mut command = rig.cmd(&api);
+    command.env("CM_PATIENCE_SECONDS", "0");
+    let launch = first_worker_ends(&rig, "build", &api, command);
+    let kept = rig.path(&format!("trees.noindex/build/{launch}/.cm/unsent.json"));
+    assert!(kept.exists());
+    refuse(&rig, "release", 409);
+    one_pass(&rig, &api);
+    let releases = requests(&api, "/claim-1/release");
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].json()["until"], json!({"live":"app"}));
+    assert_eq!(releases[0].body, releases[1].body);
+    let asks = requests(&api, "/claim-1/asks");
+    assert_eq!(asks.len(), 1);
+    assert!(
+        asks[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the stand-in refused it")
+    );
+    assert!(!kept.exists());
+}

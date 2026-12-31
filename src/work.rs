@@ -235,7 +235,9 @@ impl Report {
     pub(crate) fn release(types::Closing { reason, usage }: types::Closing) -> Self {
         Self::Release {
             body: types::ReleaseBody {
-                reason,
+                reason: Some(reason),
+                until: None,
+                note: None,
                 usage,
                 setup: None,
             },
@@ -245,11 +247,46 @@ impl Report {
     pub(crate) fn setup_release(reason: String, usage: Option<types::Usage>) -> Self {
         Self::Release {
             body: types::ReleaseBody {
-                reason,
+                reason: Some(reason),
+                until: None,
+                note: None,
                 usage,
                 setup: Some(true),
             },
         }
+    }
+
+    /// Only a final refusal of the wait leaves us free to ask on the same claim.
+    /// A lost reply can mean the release already succeeded.
+    fn refused_wait(&self, error: &Error) -> Option<Self> {
+        use types::ProblemPlainCode as Code;
+        let (Self::Release { body }, Error::Refused(types::Problem::Plain(problem))) =
+            (self, error)
+        else {
+            return None;
+        };
+        if body.until.is_none()
+            || matches!(
+                problem.code,
+                Code::NotHolder
+                    | Code::NoOpenClaim
+                    | Code::NoSuchClaim
+                    | Code::EpochClosed
+                    | Code::KeyReused
+            )
+        {
+            return None;
+        }
+        let note = body.note.as_deref()?;
+        Some(Self::Ask {
+            body: types::Closing {
+                reason: format!(
+                    "The API refused the wait ({}: {}). How should work continue? {note}",
+                    problem.code, problem.sentence
+                ),
+                usage: body.usage.clone(),
+            },
+        })
     }
 
     fn replaces(&self) -> bool {
@@ -321,8 +358,7 @@ impl Report {
     }
 }
 
-/// `.cm/unsent.json`: a report that never reached the API, with the claim and token it goes
-/// with, kept until `cm work --resend` gets an answer.
+/// `.cm/unsent.json`: a report awaiting a final answer, with the claim and signer it goes with.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Unsent {
@@ -346,8 +382,47 @@ impl Unsent {
     fn read(dir: &Path) -> Result<Self, Error> {
         let path = dir.join(worktree::UNSENT);
         let text = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        crate::strict::from_slice(&text)
-            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+        let kept: Self = crate::strict::from_slice(&text)
+            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
+        if let Report::Release { body } = &kept.report {
+            match (&body.reason, &body.setup, &body.until, &body.note) {
+                (Some(_), _, None, None) => {}
+                (None, None, Some(types::UntilBody::WaitFor(wait)), Some(note))
+                    if harness::valid_wait(wait, note) => {}
+                _ => {
+                    return Err(Error::Input(format!(
+                        "{}: a release needs either a reason or one wait with a note and no setup",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    async fn resend(&mut self, dir: &Path, patience: Duration) -> Result<types::Written, Error> {
+        let answer = self.send(patience).await;
+        if let Err(error) = &answer
+            && self.save_ask(dir, error)?
+        {
+            return self.send(patience).await;
+        }
+        answer
+    }
+
+    /// On both first delivery and resend, replace a refused wait before sending
+    /// the ask. A restart after a lost ask receipt must resend only the ask.
+    fn save_ask(&mut self, dir: &Path, error: &Error) -> Result<bool, Error> {
+        let Some(ask) = self.report.refused_wait(error) else {
+            return Ok(false);
+        };
+        let wait = std::mem::replace(&mut self.report, ask);
+        if let Err(why) = setup::write(&dir.join(worktree::UNSENT), self) {
+            self.report = wait;
+            eprintln!("cm: {error}");
+            return Err(why);
+        }
+        Ok(true)
     }
 
     /// Sends the report as it was kept, for up to `patience`. A receipt or an
@@ -423,7 +498,10 @@ fn left(card: &str, report: &Report) {
             ),
             types::RevisionBody::CommitBody(commit) => format!("{} is on main", commit.commit),
         },
-        Report::Release { body } => format!("the release's reason: {}", body.reason),
+        Report::Release { body } => match &body.reason {
+            Some(reason) => format!("the release's reason: {reason}"),
+            None => "the branch was pushed before the wait".to_owned(),
+        },
         Report::SubmitResult { .. } | Report::Ask { .. } => return,
     };
     eprintln!("cm: card {card}: {said}");
@@ -643,38 +721,8 @@ async fn delivered_in(
     delivery: Delivery<'_>,
     site: ReportSite<'_>,
 ) -> Result<types::Written, Error> {
-    let account = telemetry::account();
-    let launch = telemetry::Launch {
-        card: Some(site.card),
-        ..held.launch(account.as_deref())
-    };
-    let trace = Reserved::new();
-    let error = match answered(held, signer, &report, launch, &trace, api::patience()).await {
-        Err(error) => error,
-        answer => return answer,
-    };
-    let Some(dir) = site.dir else {
-        return Err(error);
-    };
-    left(site.card, &report);
-    // A forge call while checking a replacement can fail before the API
-    // has a final answer. Preserve the completed result for the next pass.
-    let check_failed = report.replaces() && matches!(error, Error::Tool { .. });
-    let keep = match (delivery, &error) {
-        (Delivery::Worker(Some(status)), Error::Refused(problem)) => {
-            if let Err(why) = setup::write(&setup::refusal(status), &report.refusal(problem)) {
-                eprintln!("cm work: could not record the report refusal: {why}");
-            }
-            return Err(error);
-        }
-        (Delivery::Hand, _) => error.retried(),
-        (Delivery::Worker(_), _) => error.unfinal(),
-    };
-    if !keep && !check_failed {
-        return Err(error);
-    }
-    let route = report.route();
-    let unsent = Unsent {
+    let mut trace = Reserved::new();
+    let mut unsent = Unsent {
         signer,
         epoch: held.epoch().clone(),
         lane: held.lane().clone(),
@@ -683,13 +731,74 @@ async fn delivered_in(
         card: site.card.to_owned(),
         report,
         trace: trace.carrier(),
-        card_kind: launch.card_kind,
-        account,
+        card_kind: held.launch(None).card_kind,
+        account: telemetry::account(),
     };
+    // A restart during the first call must find the wait and its usage.
+    let saved = match (&unsent.report, site.dir) {
+        (Report::Release { body }, Some(dir)) if body.until.is_some() => Some(unsent.keep(dir)?),
+        _ => None,
+    };
+    let answer = loop {
+        let launch = telemetry::Launch {
+            card: Some(site.card),
+            ..held.launch(unsent.account.as_deref())
+        };
+        let answer = answered(
+            held,
+            signer,
+            &unsent.report,
+            launch,
+            &trace,
+            api::patience(),
+        )
+        .await;
+        if let (Err(error), Some(dir)) = (&answer, site.dir)
+            && unsent.save_ask(dir, error)?
+        {
+            trace = Reserved::new();
+            continue;
+        }
+        break answer;
+    };
+    let Some(dir) = site.dir else {
+        return answer;
+    };
+    if let Err(error) = &answer {
+        left(site.card, &unsent.report);
+        if let (Delivery::Worker(Some(status)), Error::Refused(problem)) = (&delivery, error)
+            && let Err(why) = setup::write(&setup::refusal(status), &unsent.report.refusal(problem))
+        {
+            eprintln!("cm work: could not record the report refusal: {why}");
+        }
+    }
+    let error = match answer {
+        Ok(_) | Err(Error::Refused(_)) => {
+            if saved.is_some() {
+                Unsent::remove(dir)?;
+            }
+            return answer;
+        }
+        Err(error) => error,
+    };
+    // A forge call while checking a replacement can fail before the API
+    // has a final answer. Preserve the completed result for the next pass.
+    let check_failed = unsent.report.replaces() && matches!(error, Error::Tool { .. });
+    let keep = match delivery {
+        Delivery::Hand => error.retried(),
+        Delivery::Worker(_) => error.unfinal(),
+    };
+    if saved.is_none() && !keep && !check_failed {
+        return Err(error);
+    }
     eprintln!("cm: {error}");
-    let path = unsent.keep(dir)?;
+    let path = match saved {
+        Some(path) => path,
+        None => unsent.keep(dir)?,
+    };
     Err(Error::Unsent(format!(
-        "{route} got no final answer; kept in {}",
+        "{} got no final answer; kept in {}",
+        unsent.report.route(),
         path.display()
     )))
 }
@@ -1957,6 +2066,111 @@ fn cancelled(marker: Option<&Path>) -> Result<bool, Error> {
     }
 }
 
+/// A branch ready for the same guarded push whether submitting or waiting.
+struct Branch<'a> {
+    dir: &'a Path,
+    target: &'a types::Target,
+    repo: worktree::Destination,
+    head: Oid,
+    tip: Oid,
+    start: Option<&'a Oid>,
+}
+
+impl<'a> Branch<'a> {
+    async fn prepare(
+        dir: &'a Path,
+        file: &ClaimFile,
+        target: &'a types::Target,
+        merge: Option<(&Oid, &'a Oid)>,
+        summary: &str,
+        bounds: Bounds<'a>,
+    ) -> Result<Self, Pushing> {
+        let name = target.branch.as_str();
+        worktree::idle(dir, Some(name))?;
+        crate::git::resets_push_urls(dir)?;
+        let repo = worktree::forge_repo(dir)?;
+        if merge.is_some() {
+            repo.confirm_merge_on_origin(dir)?;
+        }
+        let mut head = match bounds.own {
+            Some(merge::Own::Submits(own)) => own.clone(),
+            Some(merge::Own::Behind(_)) | None => {
+                worktree::commit_all(dir, summary)?;
+                file.head(dir)?
+            }
+        };
+        let tip = bounds.reread(|| crate::git::main_tip(dir)).await?;
+        if let Some((accepted, _)) = merge
+            && !worktree::merge_history(dir, accepted, &head, &tip)?
+        {
+            return Err(Error::Input(format!(
+                "the first commit after {accepted} on the first-parent line to {head} must merge main, with the accepted head as its first parent"
+            ))
+            .into());
+        }
+        let mut start = merge.map(|(_, start)| start);
+        if let Some(merge::Own::Behind(tried)) = bounds.own
+            && bounds.reread(|| crate::git::remote_tip(dir, name)).await? == *tried
+        {
+            head = merge::joined(dir, &head, tried)?;
+            start = Some(tried);
+        }
+        Ok(Self {
+            dir,
+            target,
+            repo,
+            head,
+            tip,
+            start,
+        })
+    }
+
+    async fn push(&self, bounds: Bounds<'_>) -> Result<Option<u64>, Pushing> {
+        let Self {
+            dir,
+            target,
+            repo,
+            head,
+            tip,
+            start,
+        } = self;
+        let name = target.branch.as_str();
+        let listed = bounds
+            .reread(|| match target.pull {
+                Some(number) => worktree::adopted(dir, repo, number, name).map(Some),
+                None => worktree::proposed(dir, repo, name, head),
+            })
+            .await?;
+        if start.is_some() && listed.is_none() {
+            return Err(
+                Error::Input(format!("the merge branch {name} has no open pull request")).into(),
+            );
+        }
+        worktree::unleaked(dir, tip, head)?;
+        // `reread` has just looked for a cancellation, so the push needs no look of its own.
+        worktree::push_to(dir, repo, name, head, *start)?;
+        Ok(listed)
+    }
+}
+
+async fn save_branch(held: &Held, bounds: Bounds<'_>) -> Result<(), Pushing> {
+    let unsupported = || {
+        Error::Input(
+            "Only work on a card branch can wait. Ask for help with direct or merge work."
+                .to_owned(),
+        )
+    };
+    let Held::Worktree { dir, file } = held else {
+        return Err(unsupported().into());
+    };
+    let Place::Branch(target) = file.place()? else {
+        return Err(unsupported().into());
+    };
+    let branch = Branch::prepare(dir, file, target, None, "Save work in progress", bounds).await?;
+    branch.push(bounds).await?;
+    Ok(())
+}
+
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
 /// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
@@ -1989,60 +2203,22 @@ async fn worked(
         }
         _ => None,
     };
-    let branch = match &place {
-        Place::Branch(target) | Place::Merge(target, _) => Some(target.branch.as_str()),
-        Place::Detached { .. } => None,
-    };
-    worktree::idle(dir, branch)?;
     match &place {
         Place::Branch(target) | Place::Merge(target, _) => {
-            let name = target.branch.as_str();
-            crate::git::resets_push_urls(dir)?;
-            let repo = worktree::forge_repo(dir)?;
-            if merge.is_some() {
-                repo.confirm_merge_on_origin(dir)?;
-            }
-            let mut head = match bounds.own {
-                Some(merge::Own::Submits(own)) => own.clone(),
-                Some(merge::Own::Behind(_)) | None => {
-                    worktree::commit_all(dir, summary)?;
-                    file.head(dir)?
-                }
-            };
-            let tip = bounds.reread(|| crate::git::main_tip(dir)).await?;
-            if let Some((accepted, _)) = merge
-                && !worktree::merge_history(dir, accepted, &head, &tip)?
-            {
-                return Err(Error::Input(format!(
-                    "the first commit after {accepted} on the first-parent line to {head} must merge main, with the accepted head as its first parent"
-                ))
-                .into());
-            }
-            let mut start = merge.map(|(_, start)| start);
-            if let Some(merge::Own::Behind(tried)) = bounds.own
-                && bounds.reread(|| crate::git::remote_tip(dir, name)).await? == *tried
-            {
-                head = merge::joined(dir, &head, tried)?;
-                start = Some(tried);
-            }
-            let merge_base = crate::git::merge_base(dir, &tip, &head)?;
-            let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
-            let listed = bounds
-                .reread(|| match target.pull {
-                    Some(number) => worktree::adopted(dir, &repo, number, name).map(Some),
-                    None => worktree::proposed(dir, &repo, name, &head),
-                })
-                .await?;
-            if merge.is_some() && listed.is_none() {
-                return Err(Error::Input(format!(
-                    "the merge branch {name} has no open pull request"
-                ))
-                .into());
-            }
-            worktree::unleaked(dir, &tip, &head)?;
-            // `reread` has just looked for a cancellation, so the push needs no look of its own.
-            worktree::push_to(dir, &repo, name, &head, start)?;
-            let pull = worktree::opened(dir, &repo, name, &head, listed, title, summary)?;
+            let branch = Branch::prepare(dir, file, target, merge, summary, bounds).await?;
+            let head = &branch.head;
+            let merge_base = crate::git::merge_base(dir, &branch.tip, head)?;
+            let patch = worktree::patch_id(dir, &merge_base, head, merge.is_some())?;
+            let listed = branch.push(bounds).await?;
+            let pull = worktree::opened(
+                dir,
+                &branch.repo,
+                &target.branch,
+                head,
+                listed,
+                title,
+                summary,
+            )?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
                     head: head.to_string(),
@@ -2055,6 +2231,7 @@ async fn worked(
             ))
         }
         Place::Detached { commit, .. } => {
+            worktree::idle(dir, None)?;
             worktree::direct_destination(dir)?;
             worktree::commit_all(dir, summary)?;
             if crate::git::ancestor(dir, &file.head(dir)?, commit)? {
@@ -2970,6 +3147,7 @@ enum Said {
     Verdict(types::VerdictWord),
     BugResult(Option<types::RemedyWord>),
     Ask,
+    Wait,
     /// The claim was given back, for this reason.
     GivenBack(String),
     /// Nothing: the loop cancelled the card.
@@ -3335,6 +3513,7 @@ async fn one(
                 Outcome::Invalid(_) => Err(Failure::InvalidResult),
                 Outcome::Blocked(_) => Err(Failure::Blocked),
                 Outcome::Ask(_) => Ok("ask"),
+                Outcome::Wait { .. } => Ok("wait"),
                 Outcome::Submit { .. } => Ok("submit"),
                 Outcome::Verdict { .. } => Ok("verdict"),
                 Outcome::Result(_) => Ok("bug_result"),
@@ -3389,6 +3568,7 @@ async fn one(
         };
         match ending {
             Err(category) => trace.failed(category),
+            Ok(_) if matches!(said, Said::Ask) => trace.outcome("ask"),
             Ok(kind) => trace.outcome(kind),
         }
         ctx.answer_on(out, &written)?;
@@ -3482,6 +3662,22 @@ async fn report_worker(
             }
         }
         Outcome::Ask(ask) => Ok((Report::Ask { body: closing(ask) }, Said::Ask)),
+        Outcome::Wait { until, note } => match save_branch(held, bounds).await {
+            Ok(()) => Ok((
+                Report::Release {
+                    body: types::ReleaseBody {
+                        reason: None,
+                        setup: None,
+                        until: Some(types::UntilBody::WaitFor(until)),
+                        note: Some(note),
+                        usage: usage.clone(),
+                    },
+                },
+                Said::Wait,
+            )),
+            Err(Pushing::Cancelled) => return Ok(None),
+            Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => Err(stop),
+        },
         Outcome::Submit { summary, adopt } => {
             return submitted((held, card, delivery), summary, adopt, usage, bounds).await;
         }
@@ -3505,6 +3701,9 @@ async fn report_worker(
     };
     match report {
         Ok((report, said)) => match delivered(held, Signer::Lane, report, delivery).await {
+            Ok(written) if matches!(written.receipt, types::Receipt::Asked(_)) => {
+                Ok(Some((written, Said::Ask)))
+            }
             Ok(written) => Ok(Some((written, said))),
             Err(stop @ Error::Landing(_)) => stopped((held, card), stop, Stop::Work(usage))
                 .await
@@ -3592,9 +3791,9 @@ async fn stopped<T>((held, card): (&Held, &str), stop: Error, phase: Stop<'_>) -
 /// submission with what it left pushed. With no answer, or a refusal a renewed token or a
 /// newer cm may change, the file stays.
 async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
-    let kept = Unsent::read(dir)?;
+    let mut kept = Unsent::read(dir)?;
     let path = dir.join(worktree::UNSENT);
-    let answer = kept.send(api::patience()).await;
+    let answer = kept.resend(dir, api::patience()).await;
     if answer.is_err() {
         left(&kept.card, &kept.report);
     }

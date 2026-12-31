@@ -240,6 +240,7 @@ Codex
     /// in a fresh clone and submits its resolution to the existing pull request.
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
+    #[command(after_help = harness::WAIT_HELP)]
     Work(work::WorkArgs),
     /// Review a pull request or commit range in a fresh clone, without a claim.
     /// Ask the API for a login in provider-wide order after cloning (read and lane tokens).
@@ -395,6 +396,17 @@ cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\
         #[arg(long, requires = "archived")]
         all: bool,
     },
+    /// Hold a work card until someone unparks it (read and plan tokens).
+    #[command(after_help = "Example: cm park card-9 --note \"Wait for the maintenance window\"")]
+    Park {
+        card: Id,
+        /// Tell the next builder why the card is on hold.
+        #[arg(long)]
+        note: String,
+    },
+    /// Lift a park and any wait a builder set. Other holds still apply (read and plan tokens).
+    #[command(after_help = "Example: cm unpark card-9")]
+    Unpark { card: Id },
     /// What holds a card, its gates and the next action (read token).
     ///
     /// Builders do cards. Readers handle preflight, review and adjudication. Researchers run
@@ -1360,6 +1372,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
         Command::Lapse(args) => work::lapse(&ctx, args).await,
         Command::Child(args) => work::child(&ctx, args).await,
+        Command::Park { card, note } => plan::apply_edit(&ctx, &card, plan::Edit::Park(note)).await,
+        Command::Unpark { card } => plan::apply_edit(&ctx, &card, plan::Edit::Unpark).await,
         Command::Why { card, lanes } => plan::why(&ctx, &card, lanes.as_deref()).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,

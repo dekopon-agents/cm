@@ -537,3 +537,26 @@ echo '{"ask":"Which one?"}' > .cm/result.json"#,
         ".claude-testing\n.claude-second\n"
     );
 }
+
+#[test]
+fn waiting_for_dates_does_not_count_as_two_failed_workers() {
+    let lane = Lane::new(&["a", "b"], EMPTY, false)
+        .harness(r#"printf '{"until":{"after":"2030-01-01T00:00:00Z"},"note":"Try again"}' > .cm/result.json"#);
+    let out = lane.run(&["--cards", "2"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        lines(&out)
+            .iter()
+            .filter(|s| s.contains("waiting,"))
+            .count(),
+        2
+    );
+    let releases = lane.sent("/release");
+    assert_eq!(releases.len(), 2);
+    for release in releases {
+        assert_eq!(
+            release.json()["until"],
+            json!({"after":"2030-01-01T00:00:00Z"})
+        );
+    }
+}

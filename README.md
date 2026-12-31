@@ -570,6 +570,15 @@ lanes:
 
 ## What a card still needs
 
+With read and plan access, hold a work card with a note. `cm card show`, `cm board`,
+`cm queue` and `cm why` show who parked it and why. Unparking also clears a builder's
+wait. Dependencies and other holds still apply.
+
+```sh
+cm park card-9 --note "Wait for the maintenance window"
+cm unpark card-9
+```
+
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
 dependencies and preflight. Each card names its waits. Shared dependencies are
 expanded once, indented under the first card that needs them. A suffix like
@@ -664,6 +673,20 @@ For a `codex exec` command without an explicit last-message option, cm sets
 does not already specify a schema. An explicit last-message option or a wrapper can continue
 to arrange for the result to appear in `.cm/result.json`.
 
+On a work branch, use a wait for a fact and an ask for a decision. A wait names
+one release with `live` or `released` and an optional `version`, or a UTC timestamp
+with `after`. Give the next builder a note. For example, a wrapper can write
+
+```json
+{"until":{"released":"lib","version":"1.2.3"},"note":"Run the compatibility tests."}
+```
+
+cm pushes the branch without opening a pull request and releases the claim with its usage.
+The first wait costs no attempt. Each later wait spends an attempt. All waits count
+toward the loop’s hourly ceiling. A failed push gives back the claim with the error.
+If the API refuses the wait, cm asks with the refusal. Before sending the wait or the
+resulting ask, cm saves it in `.cm/unsent.json` so a restart can send the same report.
+
 Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
 `findings`. Set it to `null` if you checked anything. If you could check nothing,
 set it to a string explaining why. cm then ignores the verdict and findings and
@@ -705,7 +728,7 @@ build is empty: no card on it can be claimed now
 
 Two claims in a row that are given back end the run with an error that names both cards, their
 launches and the reasons: something is wrong with the machine, not with the cards. A submission, a
-verdict, a bug card's result or an ask in between starts that count again. What ends a plain
+verdict, a bug card's result, a wait or an ask in between starts that count again. What ends a plain
 `cm work` before its claim, such as an account at its reserve, ends the run with the same error,
 and so does a report kept unsent.
 

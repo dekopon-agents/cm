@@ -174,6 +174,25 @@ fn dates_stay_visible_after_the_api_lifts_the_hold() {
 }
 
 #[test]
+fn a_builders_date_is_lifted_by_unparking() {
+    for pinned in [false, true] {
+        let mut q = queue("build", &[("a", json!({"kind":"outside"}))]);
+        q["cards"][0]["outside"] = json!([
+            {"after":"2030-01-01T00:00:00Z","met":!pinned},
+            {"after":"2030-02-01T00:00:00Z","met":false,"claim":"c"}
+        ]);
+        let data = explain(
+            vec![work("a", "build", &[])],
+            vec![q],
+            None,
+            &["cm unpark a", "next: wait until 2030-02-01T00:00:00Z for a"],
+        );
+        let advice = data["steps"][0]["date_advice"].as_str().unwrap();
+        assert_eq!(advice.contains("cm card repin"), pinned, "{advice}");
+    }
+}
+
+#[test]
 fn release_and_live_holds_without_dates_give_no_date_advice() {
     for wait in release_waits("unknown").as_array().unwrap() {
         let mut q = queue("review", &[("a", json!({"kind":"outside"}))]);
