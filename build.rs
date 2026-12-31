@@ -132,6 +132,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     println!("cargo:rustc-env=CM_BUILD_REVISION={revision}");
     let mut document: Value = serde_json::from_str(&std::fs::read_to_string(DOCUMENT)?)?;
+    // Progenitor omits an empty inline map on serialization. Name the map so
+    // LaneDemand keeps Some({}) distinct from None on strict read-back.
+    let schemas = &mut document["components"]["schemas"];
+    schemas["OutsideByCard"] = std::mem::replace(
+        &mut schemas["LaneDemand"]["properties"]["outside"],
+        serde_json::json!({"$ref": "#/components/schemas/OutsideByCard"}),
+    );
     let paths = document["paths"].as_object_mut().ok_or("no paths")?;
     for operation in paths.values_mut().filter_map(Value::as_object_mut) {
         for operation in operation.values_mut() {

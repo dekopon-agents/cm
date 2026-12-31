@@ -111,6 +111,7 @@ pub(crate) fn hold_text(hold: &types::HoldView) -> String {
         H::SubmittedHold(_) => "submitted".to_owned(),
         H::PausedHold(h) => format!("paused by {}", h.bugs.join(" ")),
         H::WaitsHold(h) => format!("waits on {}", h.cards.join(" ")),
+        H::OutsideHold(_) => "waiting for a date".to_owned(),
         H::CappedHold(h) => format!("capped on {}", h.counter),
         H::PreflightHold(_) => "preflight".to_owned(),
         H::LastAttemptHold(_) => "last_attempt".to_owned(),

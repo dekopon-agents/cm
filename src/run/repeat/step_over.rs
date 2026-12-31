@@ -247,6 +247,7 @@ mod tests {
         [LaneDemand {
             lane: "merge".to_owned(),
             claimable: cards.iter().map(|&card| card.to_owned()).collect(),
+            outside: None,
             capacity_left: Some(1),
             starts_pending: 0,
             starts_unclaimed: 0,
