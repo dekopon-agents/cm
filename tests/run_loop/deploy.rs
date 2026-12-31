@@ -4372,6 +4372,68 @@ also_counts = ["bump/"]"#,
 }
 
 #[test]
+fn pending_cards_decode_merged_and_direct_child_branches() {
+    use release_paths::{Did::*, main_line};
+
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    advance(&forge);
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (api, _) = serve_report(&rig, app, vec![], json!([]), Some(true));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    word::tag(
+        &forge,
+        "0.123.0",
+        30,
+        20,
+        &format!("Release 0.123.0 publish {}", sha(20)),
+    );
+    let mut nodes = main_line(
+        &[
+            (23, From("card/other/parent%7Eaway")),
+            (22, Landed),
+            (21, From("card/demo/parent%7Echild%2Eone")),
+        ],
+        20,
+    );
+    nodes[1]["message"] = json!(
+        nodes[1]["message"]
+            .as_str()
+            .unwrap()
+            .replace("one~ship", "Parent~Child.two~ship")
+    );
+    forge.history("", &sha(20), nodes, None);
+    let pull = format!("repos/{REPO}/pulls/5");
+    forge.answer(
+        &pull,
+        json!({"head":{"ref":"card/demo/parent%7Echild%2Etwo"}}),
+    );
+    let log = passes(&rig, &api, 1);
+    let report = &word::reports(&api)[0];
+    assert_eq!(
+        report["rows"][0]["pending_cards"],
+        json!(["parent~child.one", "Parent~Child.two"]),
+        "{report} {log}"
+    );
+    // An adopted branch without an epoch cannot establish where the card belongs.
+    forge.answer(&pull, json!({"head":{"ref":"card/adopted"}}));
+    let n = word::reports(&api).len();
+    let log = passes(&rig, &api, 1);
+    let report = &word::reports(&api)[n];
+    assert_eq!(
+        report["rows"][0].get("pending_cards"),
+        None,
+        "{report} {log}"
+    );
+    assert!(
+        log.contains("no epoch in card branch name adopted"),
+        "{log}"
+    );
+}
+
+#[test]
 fn unknown_pending_cards_leave_other_rows_and_wait_readings_intact() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);
@@ -4444,7 +4506,14 @@ jobs = ["build"]
         assert_eq!(rows[2].get("pending_cards"), None);
         log
     };
-    assert!(check("yes", None).contains("first-parent"));
+    let log = check("yes", None);
+    assert!(
+        log.contains(&format!(
+            "release source for {} on main's first-parent line",
+            sha(99)
+        )),
+        "{log}"
+    );
     scene.argo.lock().unwrap().tree = Value::Null;
     assert!(check("unknown", None).contains("500"));
     *scene.argo.lock().unwrap() = app;
@@ -4458,4 +4527,15 @@ jobs = ["build"]
     assert!(check("yes", None).contains("timed out"));
     held.release();
     check("yes", Some(json!([])));
+    scene.argo.lock().unwrap().app["status"]["health"]["status"] = json!("Progressing");
+    forge.history(
+        "",
+        &sha(20),
+        line(&[(sha(21), "card/demo/next")], &sha(20)),
+        None,
+    );
+    check("no", Some(json!(["next"])));
+    scene.argo.lock().unwrap().tree["nodes"][1]["images"] =
+        json!([IMAGE, IMAGE.replace("123", "122")]);
+    check("no", None);
 }

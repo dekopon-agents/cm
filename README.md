@@ -1796,11 +1796,12 @@ workload must be healthy. The `cm-` tags in cm's repository use the version
 of the reporting process. Other rows without a pod deploy offer only `released`.
 
 When the facts API asks for pending cards, the loop checks each live row even
-without waits. It walks `main` from the running build to the tip, including
-merges beyond the newest tag. It checks the row's paths and reads the pull
-request for a direct landing to identify its epoch. A checked row with no
-pending cards sends `[]`. A publish-only row or one the loop cannot check
-omits the list.
+without waits. When the images agree on a version, the loop can report
+pending cards even while the app is progressing. It walks `main` from the
+running build to the tip, including merges beyond the newest tag.
+It checks the row's paths and reads the pull request for a direct landing
+to identify its epoch. A checked row with no pending cards sends `[]`.
+A publish-only row or one the loop cannot check omits the list.
 
 A version matches itself or a build containing its source. The loop uses a
 release commit's single parent as the source when the subject starts with

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
@@ -31,10 +32,9 @@ impl Evidence<'_> {
             if Instant::now() >= deadline {
                 return Err(Read::Unread("facts reading deadline passed".into()));
             }
+            // Health also gates a live wait. For this range we only need the
+            // version, which running returns only when the images agree.
             let workload = self.running(running).await?;
-            if let Some(problem) = workload.problem {
-                return Err(problem);
-            }
             self.since(epoch, workload.version)
                 .await
                 .map_err(|why| Read::Unread(why.to_string()))
@@ -78,14 +78,14 @@ impl Evidence<'_> {
                 continue;
             }
             seen.insert(key);
-            cards.push(card.to_owned());
+            cards.push(card);
         }
         Ok(PendingCards(cards))
     }
 
-    async fn local_card<'a>(&self, epoch: &Id, node: &'a Node) -> Result<Option<&'a str>, Problem> {
+    async fn local_card(&self, epoch: &Id, node: &Node) -> Result<Option<String>, Problem> {
         if let Some(name) = node.merged_card(&self.row.card_prefix) {
-            return Ok(local_name(epoch, name));
+            return local_name(epoch, name);
         }
         let Some(card) = paths::landed(&node.message) else {
             return Ok(None);
@@ -93,7 +93,7 @@ impl Evidence<'_> {
         // Ship writes the local gate, without its epoch. Check the named pull's
         // branch in this repository before attributing the landing.
         if card.contains('/') {
-            return Ok(local_name(epoch, card));
+            return local_name(epoch, card);
         }
         let (_, number) = paths::body(&node.message)
             .filter_map(|line| line.strip_prefix("Pull request: "))
@@ -107,18 +107,41 @@ impl Evidence<'_> {
         })?;
         let path = format!("repos/{}/pulls/{number}", self.gh.repo);
         let pull: Pull = forge::query(&["api", &path]).await?;
-        let named = pull
-            .head
-            .branch
-            .strip_prefix(&self.row.card_prefix)
-            .and_then(|name| local_name(epoch, name));
-        Ok(named.is_some_and(|name| same(name, card)).then_some(card))
+        let branch = &pull.head.branch;
+        let name = branch.strip_prefix(&self.row.card_prefix).ok_or_else(|| {
+            forge::Failed::Other(format!("cannot identify the card on branch {branch}"))
+        })?;
+        let Some(named) = local_name(epoch, name)? else {
+            return Ok(None);
+        };
+        if !same(&named, card) {
+            return Err(forge::Failed::Other(format!(
+                "branch {branch} disagrees with card {card} on {}",
+                node.oid
+            ))
+            .into());
+        }
+        Ok(Some(card.to_owned()))
     }
 }
 
-fn local_name<'a>(epoch: &Id, name: &'a str) -> Option<&'a str> {
-    let (owner, card) = name.split_once('/')?;
-    (same(owner, epoch.as_str()) && card.parse::<Id>().is_ok()).then_some(card)
+// Target escapes the epoch and card separately. Only a known foreign epoch
+// rules a card out. An adopted or shortened name can leave its identity unknown.
+fn local_name(epoch: &Id, name: &str) -> Result<Option<String>, Problem> {
+    let (owner, card) = name
+        .split_once('/')
+        .ok_or_else(|| forge::Failed::Other(format!("no epoch in card branch name {name}")))?;
+    let decode = |part: &str| {
+        percent_decode_str(part)
+            .decode_utf8()
+            .map_err(|why| forge::Failed::Other(format!("invalid branch name {name}: {why}")))?
+            .parse::<Id>()
+            .map_err(forge::Failed::Other)
+    };
+    if decode(owner)? != *epoch {
+        return Ok(None);
+    }
+    Ok(Some(decode(card)?.into()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -130,4 +153,20 @@ struct Pull {
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_cards_decode_the_epoch_before_comparing_it() {
+        let epoch = "Demo.v1".parse().unwrap();
+        let local = |name| local_name(&epoch, name).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(local("demo%2Ev1/a%7Eb").as_deref(), Some("a~b"));
+        assert_eq!(local("demo%2Ev2/a%7Eb"), None);
+        for name in ["demo%2Ev1/a%2Fb", "demo%2Ev1/a%-0123456789abcdef"] {
+            assert!(local_name(&epoch, name).is_err(), "{name}");
+        }
+    }
 }

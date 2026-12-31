@@ -1077,8 +1077,8 @@ impl fmt::Display for Problem {
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
             Self::Unreached(commit) => write!(
                 f,
-                "neither the release's commit {commit} nor its parent is on main's \
-                 first-parent line within {} commits",
+                "could not reach the release source for {commit} on main's first-parent line \
+                 within {} commits",
                 PAGES * 100
             ),
             Self::Floor { run, failed, floor } => write!(
