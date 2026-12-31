@@ -773,10 +773,10 @@ enum CardCommand {
     /// follows = "topic" in the header or give --follows topic. The header and flags must
     /// agree on lane and follows. A card on disputes or mac takes neither line option.
     ///
-    /// With a predecessor, before anything is pushed or registered, cm counts the refusals of that
-    /// card's line. Once the line was refused twice (a preflight's fix, or a review's round
-    /// cap) since it last shipped or the owner last answered for it, nothing is registered: the
-    /// line is printed as `cm card show --line` prints it, and its stop card `<line>-stopped`
+    /// With a predecessor, cm counts builds that spent their review rounds since the line
+    /// last shipped or the owner last answered. Preflight fixes don't count. At two, the
+    /// new version is neither pushed nor registered. The line is printed as
+    /// `cm card show --line` prints it, and its stop card `<line>-stopped`
     /// is queued on main for disputes unless one is waiting. With run, cm also registers it.
     ///
     /// A header that doesn't close, doesn't parse or names another card is refused, changing
@@ -976,13 +976,26 @@ kind = "study"
     Show {
         #[arg(long)]
         card: Id,
-        /// Print the card's line instead: a row per version, oldest first, with its refusals;
-        /// each answer of the owner's where it falls; and last the refusals since the line
-        /// last shipped or was answered, which stop it at two. Run it in the checkout that
-        /// holds the card files: a stop card is known by the class in its file. With --json,
-        /// the API's read.
+        /// Print the versions, refusal reasons and owner answers in order. Only builds
+        /// that spent their review rounds since the last ship or answer count toward two.
+        /// Run in the cards checkout to identify answered stop cards. With --json, print
+        /// the API's read. This files nothing. See `cm card stop` to file the question.
         #[arg(long)]
         line: bool,
+    },
+    /// Show a work card's line and file its question on disputes at two failed builds.
+    ///
+    /// From the cards checkout, run `cm card stop --card topic` with any version.
+    /// The read token gets the history. Only builds that spent their review rounds
+    /// since the last ship or owner answer count. Preflight fixes stay visible.
+    ///
+    /// Below two, cm only prints the line and count. At two, it names any waiting
+    /// question. Otherwise it needs Git access to push the question to origin/main
+    /// and the run token to register it on disputes. If registration is unconfirmed,
+    /// run the same command again. No draft is needed and the versions stay unchanged.
+    Stop {
+        #[arg(long)]
+        card: Id,
     },
     /// Agent work by kind for one card, or by shipped card with medians (read, gh).
     Work {
@@ -1345,6 +1358,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             plan::show_card(&ctx, &card).await
         }
         Command::Card(CardCommand::Show { card, line: true }) => line::show(&ctx, &card).await,
+        Command::Card(CardCommand::Stop { card }) => line::stop(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,

@@ -2543,23 +2543,37 @@ cm refuses a predecessor together with `--new-line` before pushing. A card on `d
 or `mac` is no version of a line and takes neither. The card of `cm decide replace` follows the card its
 yield is filed on.
 
-`cm card show --card <card> --line` prints the line of any of its cards:
+`cm card show --card <card> --line` prints the line of any of its cards without filing anything.
+This line has one failed build.
 
 ```text
 v1 topic build cancelled; preflight, topic~bug~1: fizzle: the file it edits is generated
 v2 topic-2 build cancelled; round cap, topic-2~bug~1: Round three said fix.
-owner (0123456): keep the first half and try once more
-v3 topic-3 build planned; preflight, topic-3~bug~1: fizzle: acceptance 2 can't be run
-refusals since the owner's answer on topic-2: 1
+refusals since the line began: 1
 ```
 
-A refusal is a preflight's `fix` or a review that spent the round cap, with its bug card and
-reason. With `--json` it is the API's read. The line of an epoch whose events were pruned is
-unavailable.
+Each version shows every refusal with its bug card and reason, including preflight fixes.
+Only builds that spent their review rounds count. The count restarts when a version ships,
+when the owner's answer is noted on a version, or at the filing of a stop card the owner has
+since answered, whichever is latest. With `--json`, `show --line` prints the API's read.
+The line of an epoch whose events were pruned is unavailable.
 
-Before `cm card create` or `cm child` registers a card that follows another, it counts the
-line's refusals since the newest of three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
-the owner has since answered. Below two it goes on, and prints the owner's answer if the count
+From the checkout holding the cards, an operator can ask the owner before drafting another
+version. Any work version on the line will do.
+
+```sh
+cm card stop --card topic-2
+```
+
+The `read` token gets the history. On the example above, `stop` prints the same rows and
+count and writes nothing. At two failed builds it names the question already waiting or
+uses Git to publish the question alone to `origin/main` and the `run` token to register it
+on `disputes`. If registration is unconfirmed, cm names the queued question and reports
+the cause. Repeat the command to reuse the file. The checkout and work versions stay
+unchanged.
+
+Before `cm card create` or `cm child` registers a card that follows another, it checks the
+same count. Below two it goes on, and prints the owner's answer if the count
 restarts from one. At two it refuses the new version and prints the line. Unless a stop
 card is already waiting, cm publishes `store/factory/cards/<epoch>/<line>-stopped.md` on main
 with `lane = "disputes"`. A child queues it for the loop. A planner with run access can

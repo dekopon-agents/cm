@@ -39,6 +39,15 @@ struct Card {
     shipped: Option<usize>,
 }
 
+#[derive(Default)]
+enum Registration {
+    #[default]
+    Ready,
+    Down,
+    /// Another caller registered the name on this lane first.
+    Taken(&'static str),
+}
+
 /// The epoch `demo`, as the API keeps it.
 #[derive(Default)]
 struct World {
@@ -52,8 +61,7 @@ struct World {
     work: PathBuf,
     /// Whether the epoch's events were pruned.
     pruned: bool,
-    /// Whether the API takes no `cm card create` for now.
-    down: bool,
+    registration: Registration,
     /// Whether the API gives no events for now.
     mute: bool,
 }
@@ -264,7 +272,7 @@ impl World {
         let refusals: Vec<&Value> = versions
             .iter()
             .flat_map(|c| &c.refusals)
-            .filter(|r| r["seq"].as_u64().unwrap() > since)
+            .filter(|r| r["why"] == "cap_rounds" && r["seq"].as_u64().unwrap() > since)
             .collect();
         let cards: Vec<Value> = versions
             .iter()
@@ -338,18 +346,22 @@ impl World {
                 Some(_) => ok(self.line_view(card)),
                 None => unknown(),
             },
-            ("POST", ["cards", _, "register"]) if self.down => {
-                (503, json!({"error": "unavailable"}).to_string())
-            }
             ("POST", ["cards", card, "register"]) => {
                 quota::assert_scope(req, "run");
                 assert_eq!(req.json(), json!({"lane":"disputes"}));
+                if matches!(self.registration, Registration::Down) {
+                    return (503, problem("github_timeout", "read timed out"));
+                }
                 let tip = sh(&self.work, &["rev-parse", "origin/main"]);
                 let path = sh(
                     &self.work,
                     &["diff-tree", "--no-commit-id", "--name-only", "-r", &tip],
                 );
                 let pin = self.pin_of(card, &tip, &path);
+                if let Registration::Taken(lane) = self.registration {
+                    self.create_pinned(card, lane, None, pin);
+                    return (409, problem("card_exists", "already filed"));
+                }
                 self.create_pinned(card, "disputes", None, pin);
                 written(json!({"kind":"created","card":card}))
             }
@@ -443,7 +455,6 @@ impl Rig {
 
     /// As `new`, with `more` files on main too.
     fn with_files(more: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let mut files: Vec<(String, String)> = ["x", "x-2", "x-3", "x-4", "y", "y-2", "z", "z-2"]
             .iter()
             .map(|id| (format!("cards/demo/{id}.md"), card_file("demo", id)))
@@ -453,7 +464,12 @@ impl Rig {
             .iter()
             .map(|(p, t)| (p.as_str(), t.as_str()))
             .collect();
-        let work = repository(dir.path(), &files);
+        Self::from_files(&files)
+    }
+
+    fn from_files(files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), files);
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "read", None);
         token(&tokens, "demo", "plan", None);
@@ -571,6 +587,10 @@ impl Rig {
         text(&out).0
     }
 
+    fn stop(&self, card: &str) -> Output {
+        self.run(&["card", "stop", "--card", card])
+    }
+
     /// The cards the stand-in was asked to create, as `<card> on <lane>`, with the card each
     /// follows.
     fn created(&self) -> Vec<String> {
@@ -613,11 +633,11 @@ impl Rig {
     }
 }
 
-/// `x` refused by its preflight, and `y`, which follows it, at its round cap.
+/// Both `x` and its successor `y` spent their review rounds.
 fn twice_refused(rig: &Rig) {
     rig.with(|w| {
         w.create("x", None);
-        w.refuse("x");
+        w.cap("x");
         w.get("x").state = "cancelled";
         w.create("y", Some("x"));
         w.cap("y");
@@ -625,7 +645,7 @@ fn twice_refused(rig: &Rig) {
 }
 
 /// The line `twice_refused` leaves, as cm prints it.
-const TWICE: &str = "v1 x lane-a cancelled; preflight, x~bug~1: fizzle: x cannot work as written\nv2 y lane-a planned; round cap, y~bug~1: still wrong\nrefusals since the line began: 2";
+const TWICE: &str = "v1 x lane-a cancelled; round cap, x~bug~1: still wrong\nv2 y lane-a planned; round cap, y~bug~1: still wrong\nrefusals since the line began: 2";
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -736,7 +756,7 @@ fn follows_is_sent_and_a_new_line_or_a_persons_card_reads_no_line() {
     registers(&rig.child("z-2", "mac", &[]));
     assert!(rig.api.requests().iter().all(|r| r.method == "PUT"));
     // One refusal: the next version registers, by either command.
-    rig.with(|w| w.refuse("x-3"));
+    rig.with(|w| w.cap("x-3"));
     registers(&rig.create("x-2", "x-3"));
     registers(&rig.child("z", "lane-a", &["--follows", "x-2"]));
     assert_eq!(
@@ -750,6 +770,196 @@ fn follows_is_sent_and_a_new_line_or_a_persons_card_reads_no_line() {
             "z on lane-a after x-2",
         ]
     );
+}
+
+#[test]
+fn stop_shows_preflight_reasons_but_counts_only_spent_build_rounds() {
+    let rig = Rig::new();
+    rig.with(|w| {
+        w.create("x", None);
+        w.refuse("x");
+        w.create("y", Some("x"));
+        w.cap("y");
+    });
+    let before = rig.origin_main();
+    std::fs::remove_file(rig.tokens.join("demo/@run.jwt")).unwrap();
+    let out = rig.stop("y");
+    assert_eq!(registers(&out), "");
+    assert_eq!(
+        text(&out).0,
+        "v1 x lane-a planned; preflight, x~bug~1: fizzle: x cannot work as written\n\
+         v2 y lane-a planned; round cap, y~bug~1: still wrong\n\
+         refusals since the line began: 1\n"
+    );
+    assert!(rig.api.writes().is_empty());
+    assert_eq!(rig.origin_main(), before);
+}
+
+#[test]
+fn stop_counts_only_caps_after_a_ship_or_recorded_answer() {
+    for restart in ["x shipped", "the owner's answer on x"] {
+        let rig = Rig::new();
+        rig.with(|w| {
+            w.create("x", None);
+            w.cap("x");
+        });
+        if restart == "x shipped" {
+            rig.with(|w| w.ship("x"));
+        } else {
+            registers(&rig.answer("x", "try again"));
+        }
+        rig.with(|w| {
+            w.create("y", Some("x"));
+            w.cap("y");
+        });
+        let before = rig.origin_main();
+        let writes = rig.api.writes().len();
+        let out = rig.stop("x");
+        registers(&out);
+        let shown = text(&out).0;
+        assert_eq!(shown.matches("round cap").count(), 2, "{shown}");
+        assert!(
+            shown.ends_with(&format!("refusals since {restart}: 1\n")),
+            "{shown}"
+        );
+        assert_eq!(rig.api.writes().len(), writes);
+        assert_eq!(rig.origin_main(), before);
+    }
+}
+
+#[test]
+fn stop_from_either_version_files_one_question_without_a_draft() {
+    for (first, other) in [("x", "y"), ("y", "x")] {
+        let y = card_file("demo", "y").replace("o/r", "current/repo");
+        let rig = Rig::from_files(&[
+            ("cards/demo/x.md", &card_file("demo", "x")),
+            ("cards/demo/y.md", &y),
+        ]);
+        twice_refused(&rig);
+        std::fs::remove_file(rig.tokens.join("demo/@plan.jwt")).unwrap();
+        let local = rig.work.join("cards/demo/y.md");
+        std::fs::write(&local, "local edits").unwrap();
+        let before = rig.origin_main();
+        let versions = rig.with(|w| w.line_view("x"));
+        assert_eq!(rig.shown(first), format!("{TWICE}\n"));
+        assert!(rig.api.writes().is_empty());
+        assert_eq!(rig.origin_main(), before);
+
+        let out = rig.stop(first);
+        assert_eq!(registers(&out), "");
+        let shown = text(&out).0;
+        assert!(
+            shown.starts_with(&format!("{TWICE}\nfiled x-stopped on disputes")),
+            "{shown}"
+        );
+        assert!(!shown.contains("register this version"), "{shown}");
+        let pushed = rig.origin_main();
+        assert_eq!(
+            sh(&rig.work, &["diff", "--name-only", &before, &pushed]),
+            "store/factory/cards/demo/x-stopped.md"
+        );
+        let question = rig.stop_text();
+        assert!(question.contains("repo = \"current/repo\""), "{question}");
+
+        let again = rig.stop(other);
+        assert_eq!(registers(&again), "");
+        let shown = text(&again).0;
+        assert!(
+            shown.starts_with(&format!("{TWICE}\nx-stopped is already waiting")),
+            "{shown}"
+        );
+        assert!(!shown.contains("register this version"), "{shown}");
+        assert_eq!(rig.created(), ["x-stopped on disputes"]);
+        assert_eq!(rig.api.writes().len(), 1);
+        assert_eq!(rig.with(|w| w.line_view("y")), versions);
+        assert_eq!(rig.origin_main(), pushed);
+        assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
+        assert_eq!(sh(&rig.work, &["status", "--short"]), "M cards/demo/y.md");
+        assert_eq!(std::fs::read_to_string(local).unwrap(), "local edits");
+    }
+}
+
+#[test]
+fn stop_retries_an_unconfirmed_registration_without_another_push() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    rig.with(|w| w.registration = Registration::Down);
+    let out = rig.stop("y");
+    let why = fails(&out, "queued x-stopped on main, registration unconfirmed");
+    assert!(why.contains("read timed out"), "{why}");
+    assert!(!why.contains("register this version"), "{why}");
+    assert_eq!(text(&out).0, format!("{TWICE}\n"));
+    let queued = rig.origin_main();
+    assert!(
+        rig.origin_holds("store/factory/cards/demo/x-stopped.md")
+            .is_some()
+    );
+
+    rig.with(|w| w.registration = Registration::Ready);
+    let retry = rig.stop("x");
+    registers(&retry);
+    assert!(text(&retry).0.contains("filed x-stopped on disputes"));
+    assert_eq!(
+        rig.created(),
+        ["x-stopped on disputes", "x-stopped on disputes"]
+    );
+    assert_eq!(rig.origin_main(), queued);
+}
+
+#[test]
+fn stop_checks_a_racing_registration_and_counts_from_the_answered_question() {
+    for lane in ["lane-a", "disputes"] {
+        let rig = Rig::new();
+        twice_refused(&rig);
+        rig.with(|w| w.registration = Registration::Taken(lane));
+        let out = rig.stop("x");
+        if lane != "disputes" {
+            let why = fails(&out, "registration unconfirmed");
+            assert!(why.contains("different file or destination"), "{why}");
+            assert_eq!(text(&out).0, format!("{TWICE}\n"));
+            continue;
+        }
+        registers(&out);
+        assert!(text(&out).0.contains("filed x-stopped on disputes"));
+        let pushed = rig.origin_main();
+        rig.with(|w| w.answer("x-stopped", "go on"));
+        let after = rig.run(&["--json", "card", "stop", "--card", "y"]);
+        registers(&after);
+        let report: Value = serde_json::from_slice(&after.stdout).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "line": rig.with(|w| w.line_view("y")),
+                "count": 0, "since": "x-stopped was filed", "question": null
+            })
+        );
+        assert_eq!(rig.api.writes().len(), 1);
+        assert_eq!(rig.origin_main(), pushed);
+    }
+}
+
+#[test]
+fn stop_fails_without_publishing_when_history_or_the_pin_is_unreadable() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    let before = rig.origin_main();
+    rig.with(|w| w.pruned = true);
+    fails(&rig.stop("x"), "history_unavailable");
+    rig.with(|w| {
+        w.pruned = false;
+        w.mute = true;
+    });
+    fails(&rig.stop("y"), "the API failed");
+    rig.with(|w| {
+        w.mute = false;
+        w.get("y").file = World::pin("y", &w.pin, b"elsewhere");
+    });
+    let out = rig.stop("x");
+    let why = fails(&out, "could not file x-stopped");
+    assert!(why.contains("no file at"), "{why}");
+    assert_eq!(text(&out).0, format!("{TWICE}\n"));
+    assert!(rig.api.writes().is_empty());
+    assert_eq!(rig.origin_main(), before);
 }
 
 #[test]
@@ -819,14 +1029,14 @@ fn a_shipped_stop_card_answers_the_refusals_it_was_filed_for() {
         "{stderr}"
     );
     // z refused is one refusal, though the API, which knows no stop card, counts three.
-    rig.with(|w| w.refuse("z"));
+    rig.with(|w| w.cap("z"));
     let shown = rig.shown("z");
     assert!(
         shown.ends_with("\nrefusals since x-stopped was filed: 1\n"),
         "{shown}"
     );
     registers(&rig.create("x-4", "z"));
-    rig.with(|w| w.refuse("x-4"));
+    rig.with(|w| w.cap("x-4"));
     let stderr = refused(&rig.create("z-2", "x-4"));
     assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
     assert_eq!(
@@ -848,7 +1058,7 @@ fn a_refusal_between_a_stop_cards_filing_and_its_shipping_still_counts() {
     // Registered some other way while the stop card waits, and refused before it ships.
     rig.with(|w| {
         w.create("z", Some("y"));
-        w.refuse("z");
+        w.cap("z");
     });
     rig.ship("x-stopped", "go on");
     let shown = rig.shown("z");
@@ -857,7 +1067,7 @@ fn a_refusal_between_a_stop_cards_filing_and_its_shipping_still_counts() {
         "{shown}"
     );
     registers(&rig.create("x-4", "z"));
-    rig.with(|w| w.refuse("x-4"));
+    rig.with(|w| w.cap("x-4"));
     let stderr = refused(&rig.create("z-2", "x-4"));
     assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
 }
@@ -921,7 +1131,7 @@ fn answered_beside_the_stop_card() -> Rig {
     registers(&rig.answer("y", "go on"));
     for (card, follows) in [("z", "y"), ("x-4", "z")] {
         registers(&rig.create(card, follows));
-        rig.with(|w| w.refuse(card));
+        rig.with(|w| w.cap(card));
     }
     let stderr = refused(&rig.create("z-2", "x-4"));
     assert!(stderr.contains("filed x-stopped-2 on disputes"), "{stderr}");
@@ -984,11 +1194,11 @@ fn show_line_prints_each_version_the_answers_between_them_and_the_count() {
     let shown = rig.shown("x");
     assert_eq!(
         shown,
-        "v1 x lane-a cancelled; preflight, x~bug~1: fizzle: x cannot work as written\n\
+        "v1 x lane-a cancelled; round cap, x~bug~1: still wrong\n\
          v2 y lane-a planned; round cap, y~bug~1: still wrong\n\
          owner (0123456): keep the first half\n\
          v3 z lane-a planned; preflight, z~bug~1\n\
-         refusals since the owner's answer on y: 1\n"
+         refusals since the owner's answer on y: 0\n"
     );
     // Any card of the line reads the same, and --json gives the API's read.
     assert_eq!(rig.shown("z"), shown);
@@ -1362,7 +1572,7 @@ fn a_card_named_like_the_stop_card_on_another_lane_is_not_one() {
 /// `z` refused while the API takes no card: `id`'s file is on main, unregistered. The same
 /// command again registers that file and pushes nothing.
 fn finishes_the_filing_of(rig: &Rig, id: &str) {
-    rig.with(|w| w.down = true);
+    rig.with(|w| w.registration = Registration::Down);
     let stderr = refused(&rig.create("z", "y"));
     assert!(
         stderr.contains(&format!("queued {id} on main, registration unconfirmed: ")),
@@ -1376,7 +1586,7 @@ fn finishes_the_filing_of(rig: &Rig, id: &str) {
     assert!(held.starts_with(&name), "{held}");
     assert!(!stderr.contains("to file by hand"), "{stderr}");
 
-    rig.with(|w| w.down = false);
+    rig.with(|w| w.registration = Registration::Ready);
     let stderr = refused(&rig.create("z", "y"));
     assert!(
         stderr.contains(&format!("filed {id} on disputes in epoch demo")),

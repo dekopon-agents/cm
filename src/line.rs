@@ -1,8 +1,8 @@
 //! A card line: the versions of one work card, as the API keeps them. Every registration
 //! says which card it follows, or that it starts a line. Before `cm card create` or `cm child`
-//! registers a card that follows another, the line's refusals since it last shipped or the
-//! owner last answered for it are counted. At two cm registers nothing, and puts one question
-//! to the owner instead: a stop card on the `disputes` lane holding the line. For `cm decide
+//! registers a successor, cm counts builds that spent their review rounds since the last
+//! ship or owner answer. At two, cm refuses the successor and files a question on `disputes`.
+//! An operator can file it before drafting a successor with `cm card stop`. For `cm decide
 //! replace`, the adjudicator escalates the yield instead of filing.
 
 use std::fmt;
@@ -299,21 +299,26 @@ async fn count(
     })
 }
 
+/// Read a version's line and keep the checkout used to count it for any filing.
+async fn read_line(epoch: &Id, card: &str, mut checkout: Checkout) -> Result<Filing, Error> {
+    let read = with(epoch, "read")?;
+    let line = call!(read, get_card_line, epoch.as_str(), card).map_err(|why| {
+        Error::Input(format!(
+            "the line of {card} in epoch {epoch} can't be read, so its refusals can't be counted: {why}"
+        ))
+    })?;
+    let counted = count(&read, epoch, line, &mut checkout, None).await?;
+    Ok(Filing { counted, checkout })
+}
+
 /// The line of `follows`, which a card registered from `file` would join, once it was refused
 /// twice. Below that, print the answer that restarted the count, if any.
 async fn stopped(epoch: &Id, follows: &str, file: &Path) -> Result<Option<Filing>, Error> {
-    let read = with(epoch, "read")?;
-    let line = call!(read, get_card_line, epoch.as_str(), follows).map_err(|why| {
-        Error::Input(format!(
-            "the line of {follows} in epoch {epoch} can't be read, so its refusals can't be counted: {why}"
-        ))
-    })?;
-    let mut checkout = Checkout::of(file);
-    let counted = count(&read, epoch, line, &mut checkout, None).await?;
-    if counted.refusals >= STOPS_AT {
-        return Ok(Some(Filing { counted, checkout }));
+    let filing = read_line(epoch, follows, Checkout::of(file)).await?;
+    if filing.counted.refusals >= STOPS_AT {
+        return Ok(Some(filing));
     }
-    match &counted.restart {
+    match &filing.counted.restart {
         Restart::Stopped { card, answer } => {
             eprintln!("The owner answered {card}, the stop card of this line: {answer}");
         }
@@ -347,18 +352,50 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path, source: Source<'_>) ->
         return Ok(());
     };
     let line = filing.counted.text(Rows::Live);
-    let (card, end) = match filing.waiting()? {
-        Some(card) => (card, End::Waiting),
-        None => filing.file(source).await,
-    };
     Err(Error::LineStopped(Box::new(Stopped {
         line,
-        stop: Some(Stop {
-            card,
-            epoch: epoch.clone(),
-            end,
-        }),
+        stop: Some(filing.question(source).await?),
     })))
+}
+
+/// An operator can ask before there is a draft. Report the count even if filing fails.
+pub async fn stop(ctx: &Ctx, card: &Id) -> Result<(), Error> {
+    let mut filing = read_line(ctx.epoch()?, card.as_str(), Checkout::here()).await?;
+    let result = if filing.counted.refusals >= STOPS_AT {
+        filing
+            .question(Source::Hand)
+            .await
+            .and_then(Stop::report)
+            .map(Some)
+    } else {
+        Ok(None)
+    };
+    let counted = &filing.counted;
+    let question = match &result {
+        Ok(question) => question.as_deref(),
+        Err(_) => None,
+    };
+    #[derive(serde::Serialize)]
+    struct Report<'a> {
+        line: &'a LineView,
+        since: String,
+        count: usize,
+        question: Option<&'a str>,
+    }
+    let report = Report {
+        line: &counted.line,
+        since: counted.restart.to_string(),
+        count: counted.refusals,
+        question,
+    };
+    ctx.show(&report, || {
+        let line = counted.text(Rows::Live);
+        match question {
+            Some(status) => format!("{line}\n{status}"),
+            None => line,
+        }
+    })?;
+    result.map(|_| ())
 }
 
 /// Keep the refusal on the board even if the question cannot be filed.
@@ -497,37 +534,53 @@ enum End {
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "the card line's versions:\n{}", self.line)?;
-        let Some(Stop { card, epoch, end }) = &self.stop else {
+        let Some(stop) = &self.stop else {
             return f.write_str(
                 "This line has been refused twice. It is the owner's. Escalate the yield with `cm escalate`. No stop card was filed.",
             );
         };
+        let Stop { card, epoch, end } = stop;
         write!(
             f,
-            "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}."
+            "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}.\n{stop}"
         )?;
-        match end {
-            End::Pending(why) => return write!(f, "\n{why}"),
-            End::Queued => {
-                return write!(
-                    f,
-                    "\nqueued {card} on main for the loop to register on {DISPUTES} in epoch {epoch}"
-                );
-            }
-            End::Filed => write!(f, "\nfiled {card} on {DISPUTES} in epoch {epoch}")?,
-            End::Waiting => write!(f, "\n{card} is already waiting: nothing filed")?,
-            End::Unfiled { text, why } => {
-                return write!(
-                    f,
-                    "\ncould not file {card}: {why}\nits text, to file by hand:\n{text}"
-                );
-            }
+        if !matches!(end, End::Filed | End::Waiting) {
+            return Ok(());
         }
         // How the operator records an answer the owner has already given to the stop card.
         write!(
             f,
             "\nIf the owner has already answered, the operator records it with: cm --epoch {epoch} answer --card {card} ship --commit <commit that holds the answer> --summary \"<the answer>\". Then register this version again."
         )
+    }
+}
+
+impl Stop {
+    fn report(self) -> Result<String, Error> {
+        match self.end {
+            End::Pending(why) => Err(*why),
+            End::Unfiled { .. } => Err(Error::Input(self.to_string())),
+            End::Filed | End::Waiting | End::Queued => Ok(self.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { card, epoch, end } = self;
+        match end {
+            End::Pending(why) => why.fmt(f),
+            End::Queued => write!(
+                f,
+                "queued {card} on main for the loop to register on {DISPUTES} in epoch {epoch}"
+            ),
+            End::Filed => write!(f, "filed {card} on {DISPUTES} in epoch {epoch}"),
+            End::Waiting => write!(f, "{card} is already waiting: nothing filed"),
+            End::Unfiled { text, why } => write!(
+                f,
+                "could not file {card}: {why}\nits text, to file by hand:\n{text}"
+            ),
+        }
     }
 }
 
@@ -738,6 +791,18 @@ impl Checkout {
 }
 
 impl Filing {
+    async fn question(&mut self, source: Source<'_>) -> Result<Stop, Error> {
+        let (card, end) = match self.waiting()? {
+            Some(card) => (card, End::Waiting),
+            None => self.file(source).await,
+        };
+        Ok(Stop {
+            card,
+            epoch: self.counted.epoch.clone(),
+            end,
+        })
+    }
+
     /// The line's stop card filed since the restart that waits for the owner, if any.
     fn waiting(&mut self) -> Result<Option<String>, Error> {
         for made in &self.counted.live {
