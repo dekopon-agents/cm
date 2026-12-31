@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use opentelemetry::trace::FutureExt;
 use tokio::time::timeout;
+use tracing::Instrument;
 
 use super::Interrupt;
 use crate::api::{
@@ -244,7 +246,11 @@ impl Word {
     ) -> tokio::task::JoinHandle<Report> {
         let releases = self.releases.clone();
         let epoch = epoch.clone();
-        tokio::spawn(async move { Self::report(&epoch, &rows, &releases, running, closed).await })
+        tokio::spawn(
+            async move { Self::report(&epoch, &rows, &releases, running, closed).await }
+                .with_current_context()
+                .in_current_span(),
+        )
     }
 
     async fn report(

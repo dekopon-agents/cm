@@ -1009,6 +1009,50 @@ fn a_registry_publication_needs_no_github_release() {
 }
 
 #[test]
+fn worker_exits_add_no_github_reads_during_a_held_facts_report() {
+    let (rig, forge) = loop_release();
+    drain::hold_workers(&rig);
+    let state = rig.basic(vec![lane("build", &["first", "second"], 2, 0)]);
+    let wanted = ["one", "two"].map(|key| {
+        let mut fact = loop_fact(key, "released");
+        fact["version"] = json!("0.122.0");
+        fact
+    });
+    let wanted = json!(wanted);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path == FACTS {
+            return answer(req, 1, &wanted, None);
+        }
+        state.answer(req).into()
+    });
+    publications(&forge, cm_repo(), json!([]));
+    let held = forge.hold(&publication_path(cm_repo()));
+    let runner = rig.run(&api, "60");
+    held.entered();
+    let began = Instant::now();
+    calls(&api, "/claims", 2);
+    let reads = || fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    let before = reads();
+    assert_eq!(before.matches("query ReleaseTips").count(), 1);
+    assert_eq!(before.matches("query ReleaseFacts").count(), 1);
+    assert_eq!(before.lines().count(), 5, "{before}");
+
+    // Cross the ten-second floor, well before the scheduled minute.
+    drain::let_go(&rig);
+    calls(&api, "/asks", 2);
+    thread::sleep(Duration::from_secs(15).saturating_sub(began.elapsed()));
+    assert_eq!(reads(), before);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    let passes = requests(&api, DEMAND).len();
+    held.release();
+    calls(&api, FACTS, 2);
+    runner.stop();
+    assert_eq!(reads(), before);
+    assert_eq!(reports(&api)[0]["readings"].as_array().unwrap().len(), 2);
+    assert_eq!(passes, 2);
+}
+
+#[test]
 fn a_parked_pull_does_not_make_workers_wait_for_publications() {
     let (rig, forge) = loop_release();
     let mut parked = lane("ship", &[], 1, 0);

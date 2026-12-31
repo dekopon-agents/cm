@@ -831,6 +831,12 @@ fn a_drain_goes_on_with_the_deploy_in_flight() {
     let runner = start(&rig, &api);
     drain::held(&rig, &api);
     until(|| (deploy_writes(&rig).len() == 1).then_some(()));
+    // Demand can advance before the deploy reaches the live check.
+    until(|| {
+        journal(&rig, "deploy")["dekopon"]["flight"]["stage"]["live"]["spent"]
+            .is_object()
+            .then_some(())
+    });
     drain::drain(&runner, &api);
     // Every check holds from here on but the turn. The drain asks none, and however long it
     // lasts takes nothing from the minutes left.
