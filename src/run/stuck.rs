@@ -72,6 +72,8 @@ pub(super) enum Stood {
     Idle(Option<String>),
     /// At a step. Two passes stood at the same one when `key` is the same.
     Step { key: String, what: String },
+    /// A hold before opening a deploy can outlast the release it first held.
+    Held { key: &'static str, what: String },
     /// A ship that has not landed counts from release readiness, across retries.
     Behind { since: u64, what: String },
     /// On an error, which says nothing about the step it was at. Errors of one `key` are the
@@ -124,6 +126,16 @@ impl Standing {
         now.saturating_sub(self.since) >= STALL
     }
 
+    fn was_told(&self, part: Part, told: &[Stuck]) -> bool {
+        told.iter().any(|s| {
+            s.part == part
+                && s.state == State::Stalled
+                && s.since == self.since
+                && s.version == self.version
+                && s.what == self.what
+        })
+    }
+
     /// Keeps the clock while the key and version hold. What a ripe one says stays as it was
     /// told.
     fn go_on(was: Option<Self>, key: &str, version: &str, what: String, now: u64) -> Self {
@@ -159,10 +171,25 @@ impl Clock {
         stood: Stood,
         version: &str,
         now: u64,
+        told: &[Stuck],
     ) -> impl Iterator<Item = &Standing> {
         match stood {
             Stood::Idle(_) => *self = Self::default(),
             Stood::Stopping => {}
+            Stood::Held { key, what } => {
+                // The pass that first reaches two hours still gets to name the latest release.
+                let previous = self.step.take().filter(|s| s.key == key);
+                self.step = Some(match previous {
+                    Some(step) if step.was_told(Part::Deploy, told) => step,
+                    previous => Standing {
+                        key: key.to_owned(),
+                        version: version.to_owned(),
+                        what: one_line(&what),
+                        since: previous.map_or(now, |s| s.since),
+                    },
+                });
+                self.error = None;
+            }
             Stood::Behind { since, what } => {
                 let mut step =
                     Standing::go_on(self.step.take(), "ship", version, one_line(&what), now);
@@ -284,7 +311,7 @@ impl Releases {
                 self.stuck
                     .push(stuck(State::Waiting, version, &what, since));
             }
-            for ripe in clock.observe(report.stood, version, now) {
+            for ripe in clock.observe(report.stood, version, now, &was) {
                 self.stuck
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
             }
@@ -328,7 +355,7 @@ impl Releases {
                 what: why.to_owned(),
             };
             let [release, _] = self.clocks.entry(name.clone()).or_default();
-            for ripe in release.observe(stood, UNKNOWN, now) {
+            for ripe in release.observe(stood, UNKNOWN, now, &[]) {
                 self.stuck.push(Stuck {
                     release: name.clone(),
                     part: Part::Release,
