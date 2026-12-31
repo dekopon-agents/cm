@@ -836,9 +836,14 @@ kind = "study"
         #[arg(long, conflicts_with_all = ["swap", "model"])]
         reason: Option<String>,
     },
-    /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
-    /// order, and print the cards it passed, the cards being worked on its lane and the
-    /// cards it relies on that have not shipped (plan, read).
+    /// Move a waiting work card to the front of its lane and show what it still waits for (plan, read).
+    ///
+    /// The cards it passes keep their order. Show them alongside work in progress,
+    /// unshipped dependencies and any remaining waits for cards, UTC dates,
+    /// releases or deployments, even if it is already first. Use cm why to follow the chain.
+    #[command(
+        after_help = "For example:\n  cm card first --card card-9 --dry-run\n  cm why card-9"
+    )]
     First {
         #[arg(long)]
         card: Id,

@@ -28,6 +28,10 @@ struct First {
     working: Vec<String>,
     /// The cards it relies on that have not shipped.
     relies_on: Vec<Relied>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waits_on: Vec<types::Wait>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outside: Vec<types::Outside>,
 }
 
 #[derive(Serialize)]
@@ -79,16 +83,20 @@ pub async fn first(ctx: &Ctx, card: &Id, dry_run: bool) -> Result<(), Error> {
         }
         passed.reverse();
     }
+    let relies_on = unshipped(epoch, &lane.seen).await?;
+    let line = lane.seen.line;
     let out = First {
-        card: lane.seen.line.card.clone(),
-        lane: lane.seen.line.lane.clone(),
+        card: line.card,
+        lane: line.lane,
         dry_run,
         passed: match dry_run {
             true => lane.ahead,
             false => passed,
         },
         working: lane.working,
-        relies_on: unshipped(epoch, &lane.seen).await?,
+        relies_on,
+        waits_on: line.waits_on,
+        outside: line.outside.into_iter().filter(|wait| !wait.met).collect(),
     };
     ctx.show(&out, || plain(&out))
 }
@@ -274,6 +282,39 @@ fn plain(out: &First) -> String {
             format!("it relies on, not yet shipped: {}", held.join(" "))
         }
     });
+    for wait in &out.waits_on {
+        if !out.relies_on.iter().any(|r| same(&r.card, &wait.card)) {
+            rows.push(format!("it still waits for {} on {}", wait.card, wait.lane));
+        }
+    }
+    for wait in &out.outside {
+        rows.push(match (&wait.after, &wait.released, &wait.live) {
+            (Some(after), _, _) => format!("it still waits until {after}"),
+            (_, Some(row), _) => {
+                let version = wait
+                    .version
+                    .as_ref()
+                    .map_or(String::new(), |v| format!(" {v}"));
+                format!("it still waits for {row}{version} to be released")
+            }
+            (_, _, Some(row)) => format!("it still waits for {row} to go live"),
+            _ => "it still waits for an outside condition".to_owned(),
+        });
+        for fact in &wait.facts {
+            let mut reading = format!("  {}: {}", fact.repo, fact.answer);
+            if let Some(reason) = &fact.reason {
+                reading.push_str(&format!(" ({reason})"));
+            }
+            if let Some(last) = &fact.last {
+                if let Some(seen) = &last.seen {
+                    reading.push_str(&format!(", last saw {seen}"));
+                } else if let Some(reason) = &last.reason {
+                    reading.push_str(&format!(", last check: {reason}"));
+                }
+            }
+            rows.push(reading);
+        }
+    }
     rows.join("\n")
 }
 
