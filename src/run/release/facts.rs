@@ -453,6 +453,7 @@ async fn readings(
         tokio::task::yield_now().await;
         let offset = received.elapsed().as_secs();
         let name = fact.row.as_deref().unwrap_or("");
+        let lookup = name.to_ascii_lowercase();
         let mut seen = None;
         let read = async {
             if tokio::time::Instant::now() >= deadline {
@@ -464,7 +465,7 @@ async fn readings(
                 FactKind::Released => ReleaseKind::Released,
             };
             match evidence
-                .get(name)
+                .get(lookup.as_str())
                 .filter(|e| e.gh.repo.eq_ignore_ascii_case(&fact.repo))
             {
                 None => Read::Unread(format!("no release {name} for {}", fact.repo)),
@@ -500,7 +501,7 @@ async fn readings(
         }
         if fact.kind != FactKind::Pull
             && answer != Answer::Yes
-            && let Some(row) = stands.get(name)
+            && let Some(row) = stands.get(&lookup)
         {
             reason.push_str(&format!(". {}", row.stands));
         }

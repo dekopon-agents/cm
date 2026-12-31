@@ -627,6 +627,97 @@ pub(super) fn publications(forge: &Forge, repo: &str, nodes: Value) {
 }
 
 #[test]
+fn release_readings_and_blockers_ignore_row_case() {
+    let (rig, forge) = loop_release();
+    let repo = cm_repo();
+    publications(
+        &forge,
+        repo,
+        json!([{"tagName":"cm-0.122.0","isDraft":false}]),
+    );
+    let state = rig.basic(vec![]);
+    let pass = Cell::new(0);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path != FACTS {
+            return state.answer(req).into();
+        }
+        if req.method == "GET" {
+            pass.set(pass.get() + 1);
+        }
+        let version = |key, kind, row: &str, target: &str| {
+            let mut f = loop_fact(key, kind);
+            f["row"] = json!(row);
+            f["version"] = json!(target);
+            f
+        };
+        let (live, published) = if pass.get() == 1 {
+            ("Runner", "RUNNER")
+        } else {
+            ("runner", "runner")
+        };
+        let mut shared = version("Shared", "live", live, "0.122.0");
+        shared["wanted_by"] = json!(["first", "second"]);
+        let mut released = version("Published", "released", published, "0.122.0");
+        released["repo"] = json!(repo.to_ascii_uppercase());
+        let mut other = version("Other", "live", live, "0.122.0");
+        other["repo"] = json!(REPO);
+        let wanted = json!([
+            shared,
+            released,
+            version("NextLive", "live", live, "0.123.0"),
+            version("NextRelease", "released", published, "0.123.0"),
+            other,
+            version("Absent", "live", "Missing", "0.122.0")
+        ]);
+        answer(req, pass.get(), &wanted, None)
+    });
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_RUN_VERSION", "0.122.0");
+    let log = passes_by(&rig, &api, 2, cmd);
+    let reports = reports(&api);
+    assert!(reports.len() >= 2, "{log}");
+    let words = said(&api);
+    let blocker = words[0]["releases"][0]["stands"].as_str().unwrap();
+    assert!(blocker.contains("4 of 6"), "{blocker}");
+    for (report, (pass, row)) in reports.iter().zip([(1, "Runner"), (2, "runner")]) {
+        assert_eq!(report["pass"], pass);
+        assert_eq!(
+            report["rows"],
+            json!([{"name":"runner","repo":repo,"kinds":["released","live"]}])
+        );
+        let readings = report["readings"].as_array().unwrap();
+        assert_eq!(readings.len(), 6, "{report}");
+        let reading = |key: &str| readings.iter().find(|r| r["key"] == key).unwrap();
+        for key in ["Shared", "Published"] {
+            let r = reading(key);
+            assert_eq!(r["answer"], "yes", "{r}");
+            assert_eq!(r["seen"], "0.122.0");
+            assert_eq!(r["reason"], "found 0.122.0");
+        }
+        for key in ["NextLive", "NextRelease"] {
+            let r = reading(key);
+            assert_eq!(r["answer"], "no", "{r}");
+            assert_eq!(r["seen"], "0.122.0");
+            assert_eq!(
+                r["reason"],
+                format!("waiting for 0.123.0, saw 0.122.0. {blocker}")
+            );
+        }
+        let other = reading("Other");
+        assert_eq!(other["answer"], "unknown", "{other}");
+        assert!(
+            other["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("no release {row} for {REPO}"))
+        );
+        let absent = reading("Absent");
+        assert_eq!(absent["answer"], "unknown", "{absent}");
+        assert_eq!(absent["reason"], format!("no release Missing for {repo}"));
+    }
+}
+
+#[test]
 fn publication_and_the_running_loop_are_separate_readings() {
     let (rig, forge) = loop_release();
     let repo = cm_repo();
