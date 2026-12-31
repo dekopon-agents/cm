@@ -5,7 +5,7 @@ use super::*;
 
 /// One commit on `main`.
 #[derive(Clone, Copy)]
-enum Did {
+pub(super) enum Did {
     /// Merged a pull request from a card's branch.
     Merged,
     /// Merged a pull request from this branch.
@@ -22,7 +22,7 @@ enum Did {
 }
 
 /// The commits `(number, what it did)`, newest first, down to `below`.
-fn main_line(commits: &[(u32, Did)], below: u32) -> Vec<Value> {
+pub(super) fn main_line(commits: &[(u32, Did)], below: u32) -> Vec<Value> {
     let head = sha(7);
     (commits.iter().enumerate())
         .map(|(i, (n, did))| {
@@ -101,7 +101,7 @@ impl Forge {
         self.history("", &sha(9), main_line(commits, 10), None);
     }
 
-    fn files(&self, commit: u32, files: &[&str]) {
+    pub(super) fn files(&self, commit: u32, files: &[&str]) {
         let files: Vec<Value> = files.iter().map(|f| json!({"filename": f})).collect();
         self.answer(
             &format!("repos/{REPO}/commits/{}?per_page=100", sha(commit)),

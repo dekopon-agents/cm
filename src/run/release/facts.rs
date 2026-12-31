@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{self, StreamExt};
 use percent_encoding::utf8_percent_encode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -12,10 +13,13 @@ use super::condition::Read;
 use super::deploy::Workload;
 use super::{Data, Failed, Gh, PAGES, PART, PageInfo, Release, Reverted, Version, forge};
 use crate::api::types::{
-    Answer, FactKind, FactSample, LoopRelease, ReleaseFact, ReleaseKind, ReleaseRow,
+    Answer, FactKind, FactPass, FactReport, FactSample, LoopRelease, ReleaseFact, ReleaseKind,
+    ReleaseRow,
 };
 use crate::git::{self, unsigned};
+use crate::id::Id;
 
+mod pending;
 mod registry;
 pub(super) use registry::Registry;
 
@@ -80,7 +84,7 @@ impl Release {
             .map(Live::Pods)
     }
 
-    pub(in crate::run) fn fact_row(&self) -> ReleaseRow {
+    fn fact_row(&self) -> ReleaseRow {
         let mut kinds = vec![ReleaseKind::Released];
         if self.live().is_some() {
             kinds.push(ReleaseKind::Live);
@@ -89,7 +93,7 @@ impl Release {
             name: self.name.clone(),
             repo: self.repository.clone(),
             kinds,
-            pending_cards: Vec::new(),
+            pending_cards: None,
         }
     }
 }
@@ -185,15 +189,22 @@ impl Evidence<'_> {
                     .map(healthy)
                     .ok_or_else(|| Read::Unmet("no published release yet".into()))
             }
-            ReleaseKind::Live => match self.row.live() {
-                Some(Live::Loop) => Ok(healthy(running)),
-                Some(Live::Pods(settings)) => self
-                    .live
-                    .get_or_init(|| settings.running(self.publications()))
-                    .await
-                    .clone(),
-                None => Err(Read::Unread("no workload to check".into())),
-            },
+            ReleaseKind::Live => self.running(running).await,
+        }
+    }
+
+    async fn running(&self, running: Version) -> Result<Workload, Read> {
+        match self.row.live() {
+            Some(Live::Loop) => Ok(Workload {
+                version: running,
+                problem: None,
+            }),
+            Some(Live::Pods(settings)) => self
+                .live
+                .get_or_init(|| settings.running(self.publications()))
+                .await
+                .clone(),
+            None => Err(Read::Unread("no workload to check".into())),
         }
     }
 
@@ -357,13 +368,15 @@ async fn pull(fact: &ReleaseFact, pulls: &mut BTreeMap<(String, u64), Read>) -> 
     read
 }
 
-pub(in crate::run) async fn readings(
+pub(in crate::run) async fn report(
+    epoch: &Id,
     rows: &[Release],
     stands: &BTreeMap<String, LoopRelease>,
     running: Version,
-    wanted: Vec<ReleaseFact>,
-    received: Instant,
-) -> Vec<FactSample> {
+    closed: Vec<String>,
+    pass: FactPass,
+) -> FactReport {
+    let received = Instant::now();
     let publications: BTreeMap<_, _> = rows
         .iter()
         .map(|r| (r.repository.to_ascii_lowercase(), Publications::new()))
@@ -394,6 +407,46 @@ pub(in crate::run) async fn readings(
         Err(_) => limit,
     };
     let deadline = tokio::time::Instant::from_std(received) + limit;
+    let mut rows: Vec<_> = rows.iter().map(Release::fact_row).collect();
+    let pending = async {
+        if pass.report_pending != Some(true) {
+            return;
+        }
+        // A stalled row must not hold up the other rows or the wanted readings.
+        let live = rows
+            .iter_mut()
+            .filter(|row| row.kinds.contains(&ReleaseKind::Live));
+        stream::iter(live)
+            .for_each_concurrent(4, |row| {
+                let e = &evidence[row.name.as_str()];
+                async move {
+                    row.pending_cards = e.pending(epoch, running, deadline).await;
+                }
+            })
+            .await;
+    };
+    let (readings, ()) = tokio::join!(
+        readings(&evidence, stands, running, pass.wanted, received, deadline),
+        pending,
+    );
+    FactReport {
+        lineage: pass.lineage,
+        at: pass.at,
+        pass: pass.pass,
+        closed,
+        readings,
+        rows,
+    }
+}
+
+async fn readings(
+    evidence: &BTreeMap<&str, Evidence<'_>>,
+    stands: &BTreeMap<String, LoopRelease>,
+    running: Version,
+    wanted: Vec<ReleaseFact>,
+    received: Instant,
+    deadline: tokio::time::Instant,
+) -> Vec<FactSample> {
     let mut pulls = BTreeMap::new();
     let mut readings = Vec::with_capacity(wanted.len());
     for fact in wanted {

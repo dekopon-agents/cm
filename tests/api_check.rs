@@ -271,9 +271,14 @@ fn full_facts_documents_before_and_after_the_queue_report_are_accepted() {
     let old: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
     let new = document();
     assert_eq!(old["info"]["version"], "0.12.0");
-    let report = "/components/schemas/LaneQueue/properties/loop_report";
-    assert!(old.pointer(report).is_none());
-    assert!(new.pointer(report).is_some());
+    for property in [
+        "/components/schemas/LaneQueue/properties/loop_report",
+        "/components/schemas/FactPass/properties/report_pending",
+        "/components/schemas/ReleaseRow/properties/pending_cards",
+    ] {
+        assert!(old.pointer(property).is_none());
+        assert!(new.pointer(property).is_some());
+    }
     for live in [old, new] {
         accepted(live.clone());
         for method in ["get", "put"] {

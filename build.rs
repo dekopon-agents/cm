@@ -134,10 +134,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut document: Value = serde_json::from_str(&std::fs::read_to_string(DOCUMENT)?)?;
     std::fs::write(out.join("cm-api.json"), serde_json::to_vec(&document)?)?;
 
-    // Progenitor omits empty inline maps on serialization. Name them so
-    // strict read-back keeps Some({}) distinct from None.
+    // Progenitor omits empty inline collections on serialization. Name them so
+    // strict read-back keeps Some({}) and Some([]) distinct from None.
     let schemas = &mut document["components"]["schemas"];
     for (schema, field, name) in [
+        ("ReleaseRow", "pending_cards", "PendingCards"),
         ("LaneDemand", "outside", "OutsideByCard"),
         ("EventView_ClaimEvent", "readings", "ClaimReadings"),
     ] {

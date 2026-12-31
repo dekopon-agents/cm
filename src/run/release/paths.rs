@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Commit, Failed, Gh};
+use super::{Commit, Failed, Gh, forge};
 use crate::line;
 
 /// `paths` in the settings: path prefixes, each with a leading `!` to exclude it. A file is
@@ -41,6 +41,29 @@ impl Paths {
             .partition(|e| e.starts_with('!'));
         (only.is_empty() || only.iter().any(|prefix| file.starts_with(prefix)))
             && !not.iter().any(|entry| file.starts_with(&entry[1..]))
+    }
+
+    fn touches(&self, pages: &[Changed]) -> bool {
+        pages
+            .iter()
+            .flat_map(|page| &page.files)
+            .flatten()
+            .any(|f| f.names().any(|name| self.select(name)))
+    }
+
+    pub(super) async fn changed(&self, gh: &Gh<'_>, oid: &str) -> Result<bool, Failed> {
+        let path = gh.files_path(oid);
+        let pages: Vec<Changed> = forge::query(&["api", &path, "--paginate", "--slurp"]).await?;
+        if pages.is_empty() || pages.iter().any(|page| page.files.is_none()) {
+            return Err(Failed::Other(format!("missing file list for {oid}")));
+        }
+        Ok(self.touches(&pages))
+    }
+}
+
+impl Gh<'_> {
+    fn files_path(&self, oid: &str) -> String {
+        format!("repos/{}/commits/{oid}?per_page=100", self.repo)
     }
 }
 
@@ -106,13 +129,8 @@ impl Touched {
         if let Some(touches) = self.commits.get(oid) {
             return Ok(*touches);
         }
-        let path = format!("repos/{}/commits/{oid}?per_page=100", gh.repo);
-        let pages: Vec<Changed> = gh.slurp(&path)?;
-        let touches = pages
-            .iter()
-            .flat_map(|page| &page.files)
-            .flatten()
-            .any(|f| f.names().any(|name| self.paths.select(name)));
+        let pages: Vec<Changed> = gh.slurp(&gh.files_path(oid))?;
+        let touches = self.paths.touches(&pages);
         self.commits.insert(oid.to_owned(), touches);
         Ok(touches)
     }
@@ -143,7 +161,7 @@ impl Touched {
 }
 
 /// The lines under a commit message's title.
-fn body(message: &str) -> impl Iterator<Item = &str> {
+pub(super) fn body(message: &str) -> impl Iterator<Item = &str> {
     message.lines().skip(1).map(str::trim_end)
 }
 

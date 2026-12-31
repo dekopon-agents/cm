@@ -4,7 +4,7 @@
 //! loop from a dead one. Nothing here is read back.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use tokio::time::timeout;
 
@@ -249,17 +249,7 @@ impl Word {
     ) -> Result<(SystemTime, api::types::Demand), Error> {
         let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
         let pass = call!(client, get_facts, epoch.as_str())?;
-        let received = Instant::now();
-        let readings =
-            release::facts::readings(rows, &self.releases, running, pass.wanted, received).await;
-        let body = api::types::FactReport {
-            lineage: pass.lineage,
-            at: pass.at,
-            pass: pass.pass,
-            closed,
-            readings,
-            rows: rows.iter().map(Release::fact_row).collect(),
-        };
+        let body = release::facts::report(epoch, rows, &self.releases, running, closed, pass).await;
         let requested = SystemTime::now();
         let demand = call!(client, put_facts, epoch.as_str(), &body)?;
         Ok((requested, demand))
