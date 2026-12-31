@@ -1489,11 +1489,20 @@ fn failed_handover_retries_an_interrupted_nested_checkout() {
     );
     until(|| rig.path("home/checked").is_file().then_some(()));
     thread::sleep(Duration::from_secs(1));
+    let outer = "trees.noindex/build/done";
+    let inner = "trees.noindex/build/done/.cm/inner";
+    assert_eq!(brew.lines("check-paths"), [outer]);
     fs::write(rig.path("home/continue"), "").unwrap();
-    drain::more_passes(&api, 3);
+    until(|| (!done.join(".git").exists() && !nested.exists()).then_some(()));
+    cleanup::swept(rig);
     let log = text(&runner.stop()).1;
     assert!(log.contains("cm 0.31.0 did not start"), "{log}");
-    assert_eq!(brew.lines("checks").len(), 3, "{log}");
+    // A pass during the final checks can invalidate a whole pair of proofs.
+    let paths = brew.lines("check-paths");
+    assert!(paths.len() >= 3, "{paths:?}: {log}");
+    for pair in paths[1..].chunks(2) {
+        assert_eq!(pair, [outer, inner], "{paths:?}: {log}");
+    }
     assert!(!done.join(".git").exists() && !nested.exists(), "{log}");
 }
 

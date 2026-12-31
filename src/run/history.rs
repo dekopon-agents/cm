@@ -171,6 +171,13 @@ impl History {
             .get(&start.launch.as_deref()?.to_ascii_lowercase())
     }
 
+    pub(super) fn generation(&self, card: &str) -> u64 {
+        self.latest
+            .get(&card.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(super) fn claimed_card(&self, launch: &str) -> Option<&str> {
         self.launches.get(launch).map(|(card, _)| card.as_str())
     }

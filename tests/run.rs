@@ -648,9 +648,6 @@ fn serve(api: Api, tokens: &Path) -> (StandIn, Arc<Mutex<Api>>) {
     let state = Arc::new(Mutex::new(api));
     let held = state.clone();
     let standin = StandIn::start_with(move |req, _| {
-        if req.method == "STOP" {
-            return Reply::Stop;
-        }
         let mut api = held.lock().unwrap();
         if req.path.ends_with("/landing")
             && let Some(failure) = api.landing_failure.take()
@@ -747,12 +744,6 @@ fn ship_args(
     }
     let out = command.output().unwrap();
     let requests = standin.requests();
-    // A replay starts a fresh API per case. Release its listener before the next case.
-    use std::io::Write;
-    std::net::TcpStream::connect(standin.url.strip_prefix("http://").unwrap())
-        .unwrap()
-        .write_all(b"STOP / HTTP/1.0\r\n\r\n")
-        .unwrap();
     let report = requests
         .iter()
         .find_map(|r| {

@@ -74,41 +74,19 @@ fn serve_with(
     service: Api,
     answer: impl Fn(&Request) -> Option<(u16, String)> + Send + 'static,
 ) -> StandIn {
-    let reads = RefCell::new(BTreeMap::new());
+    let saw_later = Cell::new(false);
     StandIn::start(move |req, _| {
         if let Some(reply) = answer(req) {
             return reply;
         }
         if let Some(name) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
-            let mut view = expired_view(&json!(name), 1);
-            view["line"]["card"] = json!(name);
-            view["line"]["lane"] = json!("build");
-            let mut reads = reads.borrow_mut();
-            let count = reads.entry(name.to_owned()).or_insert(0);
-            *count += 1;
-            let state = match name {
-                "later" if *count == 1 => "submitted",
-                "reopened" if *count > 1 => "submitted",
-                _ => name,
+            // The adjudicator session finishes on its second pass with an unlocked log.
+            let state = if name == "later" && !saw_later.replace(true) {
+                "submitted"
+            } else {
+                name
             };
-            view["line"]["state"] = json!(match state {
-                "submitted" | "cancelled" => state,
-                _ => "shipped",
-            });
-            view["detail"]["standing"] = match state {
-                "judged" => json!({"kind": "judged", "verdict": "accept"}),
-                "cancelled" => json!({"kind": "cancelled"}),
-                "submitted" => {
-                    json!({"kind": "submitted", "stage": 1, "submission": {"adopts": []}})
-                }
-                "unreadable" => return (404, problem("no_path", "no card")),
-                "done" => json!({"kind": "done", "submission": {"adopts": []}}),
-                _ => json!({"kind": "forced", "submission": {"adopts": []}}),
-            };
-            if name == "restored" || (name == "changed-lineage" && *count > 1) {
-                view["lineage"] = json!("other");
-            }
-            return (200, view.to_string());
+            return card_reply(name, state);
         }
         if req.path.ends_with("/claims") {
             let mut claim = claimed(req, &service.base);
@@ -117,6 +95,30 @@ fn serve_with(
         }
         service.answer(req)
     })
+}
+
+fn card_reply(name: &str, state: &str) -> (u16, String) {
+    let mut view = expired_view(&json!(name), 1);
+    view["line"]["card"] = json!(name);
+    view["line"]["lane"] = json!("build");
+    view["line"]["state"] = json!(match state {
+        "submitted" | "cancelled" => state,
+        _ => "shipped",
+    });
+    view["detail"]["standing"] = match state {
+        "judged" => json!({"kind": "judged", "verdict": "accept"}),
+        "cancelled" => json!({"kind": "cancelled"}),
+        "submitted" => {
+            json!({"kind": "submitted", "stage": 1, "submission": {"adopts": []}})
+        }
+        "unreadable" => return (404, problem("no_path", "no card")),
+        "done" => json!({"kind": "done", "submission": {"adopts": []}}),
+        _ => json!({"kind": "forced", "submission": {"adopts": []}}),
+    };
+    if state == "restored" {
+        view["lineage"] = json!("other");
+    }
+    (200, view.to_string())
 }
 
 // The shared pass lock now covers both the pass and any unfinished sweep.
@@ -251,12 +253,38 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
         &["update-ref", "refs/remotes/origin/main", "HEAD"],
     );
     commit(&rig.path("work"), &[("new", "advanced")], "Advance origin");
-    let api = serve(service);
+    let terminal = rig.path("home/terminal");
+    let later = tree("later/.git");
+    let (read, terminal_read) = mpsc::channel();
+    let api = serve_with(service, move |req| {
+        req.path.ends_with("/cards/later").then(|| {
+            if terminal.is_file() {
+                read.send(later.is_dir()).unwrap();
+                card_reply("later", "forced")
+            } else {
+                card_reply("later", "submitted")
+            }
+        })
+    });
+    let first = api.hold(1, |req| req.path.ends_with("/cards/later"));
     let runner = rig.run(&api, "1");
     calls(&api, "/cards/later", 1);
-    assert!(tree("later/.git").exists());
     assert!(!tree("later/cache").exists());
+    first.send(()).unwrap();
+    swept(&rig);
+    assert!(tree("later/.git").is_dir());
+
+    fs::write(rig.path("home/terminal"), "").unwrap();
+    assert!(
+        terminal_read.recv_timeout(WAIT).unwrap(),
+        "checkout removed before the terminal read"
+    );
     calls(&api, "/cards/unreadable", 2);
+    until(|| {
+        gone.iter()
+            .all(|name| !tree(name).join(".git").exists())
+            .then_some(())
+    });
     swept(&rig);
     let stderr = text(&runner.stop()).1;
     for name in gone {
@@ -297,7 +325,6 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
     }
     // A card that could not be read is asked for again.
     assert!(keeping(&stderr, "unreadable").len() > 1, "{stderr}");
-    assert_eq!(requests(&api, "/cards/later").len(), 2);
     let restarted = pass(&rig, &api, requests(&api, "/health").len() + 1);
     mode(0o755);
     for (name, reason) in uncleared {
@@ -411,6 +438,7 @@ esac
     );
     let runner = rig.run_with(command, "1");
     calls(&api, "/health", 2);
+    until(|| (!rig.path("trees.noindex/build/done/.git").exists()).then_some(()));
     swept(&rig);
     let stderr = text(&runner.stop()).1;
     for name in names {
@@ -425,6 +453,12 @@ esac
             assert!(tree.join(".git").is_dir(), "{name}: {stderr}");
             assert!(second.join(".git").is_dir());
             assert!(second.join("source").is_file());
+            if name == "during" {
+                assert_eq!(fs::read_to_string(tree.join("source")).unwrap(), "late\n");
+            }
+            if name == "late" {
+                assert_eq!(sh(&tree, &["log", "-1", "--format=%s"]), "late");
+            }
             let keeping = format!("keeping trees.noindex/build/{name}:");
             assert_eq!(stderr.matches(&keeping).count(), 1, "{stderr}");
         }
@@ -1534,20 +1568,29 @@ fn a_worker_exit_starts_the_next_card_while_origin_is_still_busy() {
         r#"
 case " $* " in
     *" ls-remote --refs "*)
+        echo $$ > "$HOME/checking"
         echo "$2" >> "$HOME/checks"
-        case "$2" in
-            */done) sleep 20; touch "$HOME/returned" ;;
-        esac ;;
+        i=0
+        while [ ! -f "$HOME/continue" ]; do
+            [ -d "$HOME" ] && [ "$i" -lt 600 ] || exit 1
+            sleep .05
+            i=$((i + 1))
+        done ;;
 esac
 "#,
     );
-    // The timer is later than the ten-second floor plus the observation window.
-    let runner = rig.run_with(command, "16");
+    // Leave room for the ten-second floor and both request waits. The timer starts before demand.
+    let every = WAIT * 3;
+    let launched = Instant::now();
+    let runner = rig.run_with(command, &every.as_secs().to_string());
     calls(&api, DEMAND, 1);
     let first = Instant::now();
     drain::held(&rig, &api);
     let checks = rig.path("home/checks");
     until(|| checks.exists().then_some(()));
+    let pid = fs::read_to_string(rig.path("home/checking")).unwrap();
+    // Add the card only after the first pass has finished registration.
+    calls(&api, LOOP, 1);
     register::push(
         &rig,
         &[(
@@ -1562,18 +1605,20 @@ esac
     let claim = calls(&api, "/claims", 2)[1].json();
     let registered = calls(&api, "/planned/register", 1)[0].json();
     let elapsed = wake.elapsed();
+    let since_launch = launched.elapsed();
     let counts =
         [DEMAND, UNREGISTERED, "/starts", "/claims", LOOP].map(|path| requests(&api, path).len());
     let releases = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     let during = fs::read_to_string(&checks).unwrap();
-    let blocked = !rig.path("home/returned").exists();
+    assert!(alive(pid.trim()), "origin check {pid} ended before release");
+    fs::write(rig.path("home/continue"), "").unwrap();
     calls(&api, "/asks", 2);
     until(|| (!done.join(".git").exists() && !later.join(".git").exists()).then_some(()));
     swept(&rig);
     let stderr = text(&runner.stop()).1;
     assert!(
-        elapsed < Duration::from_secs(2) && blocked,
-        "{elapsed:?} {counts:?} {during} {stderr}"
+        since_launch < every,
+        "periodic pass possible after {since_launch:?}: {elapsed:?} {counts:?} {during} {stderr}"
     );
     eprintln!("claim and registration after {elapsed:?}, requests {counts:?}");
     assert!(releases.contains("/git/matching-refs/tags/v"), "{releases}");
@@ -1643,6 +1688,7 @@ esac
 pub(super) const HOLD_ORIGIN: &str = r#"
 case " $* " in
     *" ls-remote --refs "*)
+        echo "$2" >> "$HOME/check-paths"
         echo $$ >> "$HOME/checks"
         while [ ! -f "$HOME/continue" ] && [ -d "$HOME" ]; do sleep .05; done ;;
 esac
@@ -1650,21 +1696,29 @@ esac
 
 #[test]
 fn a_new_pass_during_publication_rechecks_terminal_state_and_lineage() {
-    for (name, check) in [
-        ("reopened", "ls-remote --refs"),
-        ("changed-lineage", "ls-remote --refs"),
-        ("reopened", "reflog show"),
+    for (name, check, changed) in [
+        ("reopened", "ls-remote --refs", "submitted"),
+        ("changed-lineage", "ls-remote --refs", "restored"),
+        ("reopened", "reflog show", "submitted"),
     ] {
         let rig = scene();
         let mut service = rig.basic(vec![]);
         let tree = claim_clone(&rig, &mut service, "build", name);
-        let api = serve(service);
+        let checks = rig.path("home/checks");
+        let card = format!("/cards/{name}");
+        let api = serve_with(service, {
+            let card = card.clone();
+            move |req| {
+                (req.path.ends_with(&card) && checks.is_file()).then(|| card_reply(name, changed))
+            }
+        });
         let script = HOLD_ORIGIN.replace("ls-remote --refs", check);
         let runner = rig.run_with(rig.git_wrapper(&api, &script), "1");
         until(|| rig.path("home/checks").exists().then_some(()));
         calls(&api, DEMAND, requests(&api, DEMAND).len() + 1);
+        let before = requests(&api, &card).len();
         fs::write(rig.path("home/continue"), "").unwrap();
-        calls(&api, &format!("/cards/{name}"), 2);
+        calls(&api, &card, before + 1);
         swept(&rig);
         let stderr = text(&runner.stop()).1;
         assert!(tree.join(".git").exists(), "{name}: {stderr}");
@@ -1812,7 +1866,7 @@ fn stop_during_publication(signal: &str, passes: usize) {
     let trees = ["done", "judged"].map(|name| claim_clone(&rig, &mut service, "build", name));
     let api = serve(service);
     let command = rig.git_wrapper(&api, HOLD_ORIGIN);
-    let mut runner = rig.run_with(command, "1");
+    let mut runner = rig.run_with(command, "60");
     until(|| rig.path("home/checks").is_file().then_some(()));
     calls(&api, LOOP, 1);
     runner.signal(signal);

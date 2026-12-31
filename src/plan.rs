@@ -1,6 +1,7 @@
 //! The plan, run, read and admin commands on the generated client.
 
 mod archive;
+pub(crate) mod drafts;
 mod first;
 mod header;
 pub mod ideas;
@@ -12,6 +13,7 @@ mod replace;
 pub(crate) mod study;
 mod sweep;
 mod trail;
+mod wait;
 mod why;
 pub use archive::{archive, unarchive};
 pub use first::first;
@@ -21,6 +23,7 @@ pub use packet::packet;
 pub use preview::{preview, subagent};
 pub use replace::{NotReplaced, Replaces};
 pub use sweep::repin_behind;
+pub use wait::{WAIT_HELP, wait};
 pub use why::why;
 
 use std::path::Path;
@@ -753,6 +756,17 @@ pub async fn note_answer(ctx: &Ctx, card: &Id, commit: String, note: String) -> 
     )?)
 }
 
+fn destination(cancelled: &types::StateViewCancelledView) -> String {
+    let mut text = String::new();
+    if let Some(mark) = &cancelled.moved {
+        text.push_str(&format!(", moved to {}", mark.to));
+    }
+    if let Some(mark) = &cancelled.superseded {
+        text.push_str(&format!(", replaced by {}", mark.by));
+    }
+    text
+}
+
 pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let seen = view(ctx.epoch()?, card).await?;
     ctx.show(&seen, || {
@@ -773,12 +787,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", moved from {}", moves::name(pin)));
         }
         if let types::StateView::CancelledView(cancelled) = &seen.detail.standing {
-            if let Some(mark) = &cancelled.moved {
-                text.push_str(&format!(", moved to {}", mark.to));
-            }
-            if let Some(mark) = &cancelled.superseded {
-                text.push_str(&format!(", replaced by {}", mark.by));
-            }
+            text.push_str(&destination(cancelled));
         }
         if let Some(replaces) = &seen.detail.replaces {
             let cards: Vec<&str> = replaces.cards.iter().map(replace::id).collect();
