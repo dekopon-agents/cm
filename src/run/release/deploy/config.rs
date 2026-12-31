@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -87,9 +88,9 @@ struct Files {
 }
 
 impl Files {
-    fn fetch(folder: &Path) -> Result<Self, Error> {
+    fn fetch(folder: &Path, cancelled: &AtomicBool) -> Result<Self, Error> {
         let (root, folder) = git::folder(folder)?;
-        let main = git::main_tip(&root)?;
+        let main = git::main_tip_until(&root, cancelled)?;
         Ok(Self {
             root,
             folder: folder.trim_end_matches('/').to_owned(),
@@ -194,7 +195,7 @@ pub(super) fn collect(
     if cards.is_empty() {
         return Ok(Ok(Config::default()));
     }
-    let files = match Files::fetch(folder) {
+    let files = match Files::fetch(folder, source.cancelled) {
         Ok(files) => files,
         Err(why) => {
             let cards: Vec<String> = cards.iter().map(Landed::to_string).collect();

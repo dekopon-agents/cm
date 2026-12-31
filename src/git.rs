@@ -8,6 +8,7 @@ use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -924,6 +925,21 @@ fn remote_tip_with(
 /// The remote main's tip, by object id, fetched now. The only way cm learns it.
 pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
     remote_tip(dir, "main")
+}
+
+/// Cancel only the network fetch. Even an interrupted fetch may have written
+/// its private ref, so the local update-ref must still run.
+pub(crate) fn main_tip_until(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Error> {
+    remote_tip_with(dir, "main", Fetch::Ordinary, |args, class| {
+        if class != Class::Network {
+            return run_class(dir, args, class);
+        }
+        Ok(command(dir, class)?.args(args).start_until(
+            &shown(dir, args),
+            Mode::run(class),
+            cancelled,
+        )?)
+    })
 }
 
 pub(crate) enum PublicationSource {
