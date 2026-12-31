@@ -15,6 +15,7 @@
 mod direct;
 pub(crate) mod landing;
 mod machine;
+mod observe;
 
 pub(crate) use direct::Landings;
 pub(super) use direct::merged;
@@ -430,6 +431,8 @@ enum Next {
 enum Flow {
     End(End),
     Wait,
+    Armed { entry: String, at: Instant },
+    Queued(String),
     PendingChecks { missing: Vec<String> },
     Failed(String),
     Decide(Box<Pull>),
@@ -658,6 +661,7 @@ struct Pass<'a> {
     reviewed: Oid,
     notes: Vec<String>,
     refusals: BTreeMap<String, String>,
+    poll: std::cell::RefCell<forge::Poll>,
     deadline: Instant,
     minute: Duration,
     #[cfg(debug_assertions)]
@@ -703,6 +707,7 @@ impl<'a> Pass<'a> {
             reviewed: named.reviewed,
             notes,
             refusals: BTreeMap::new(),
+            poll: Default::default(),
             deadline,
             minute,
             #[cfg(debug_assertions)]
@@ -716,6 +721,7 @@ impl<'a> Pass<'a> {
             Err(Halt::Out(why)) => self.out(why).await,
             Err(halt) => Err(halt),
         };
+        self.poll.get_mut().report();
         Self::ended(end)
     }
 
@@ -915,14 +921,7 @@ impl<'a> Pass<'a> {
 
     /// Waits a minute, or what is left of the two hours; false once they have run out.
     async fn wait(&self) -> bool {
-        #[cfg(debug_assertions)]
-        if let Some(clock) = &self.stepped {
-            clock.set((clock.get() + self.minute).min(self.deadline));
-            return clock.get() < self.deadline;
-        }
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        tokio::time::sleep(left.min(self.minute)).await;
-        Instant::now() < self.deadline
+        self.wait_until(self.now() + self.minute).await
     }
 
     /// A forge read, or the status post, which is the same each time: made again each minute
@@ -932,8 +931,12 @@ impl<'a> Pass<'a> {
             self.check_cancelled()?;
             match call(&self.forge) {
                 Ok(answer) => return Ok(answer),
-                Err(Failed::Other(why)) if !self.wait().await => return Err(Halt::Out(why)),
-                Err(Failed::Other(_)) => {}
+                Err(Failed::Other(why)) => {
+                    self.poll.borrow_mut().stop(&why);
+                    if !self.next_read(self.now() + self.minute).await? {
+                        return Err(Halt::Out(why));
+                    }
+                }
                 Err(auth @ Failed::Auth(_)) => return Err(auth.into()),
             }
         }
@@ -955,8 +958,9 @@ impl<'a> Pass<'a> {
     async fn steps(&mut self) -> Result<End, Halt> {
         let mut pull = self.patient(Forge::pull).await?;
         let mut failed = None;
+        let mut schedule = observe::Schedule::new(self.now());
         loop {
-            let missing = match self.step(pull, failed.take()).await? {
+            let (missing, hint) = match self.step(pull, failed.take()).await? {
                 Flow::End(end) => return Ok(end),
                 Flow::Decide(read) => {
                     pull = *read;
@@ -967,10 +971,15 @@ impl<'a> Pass<'a> {
                     pull = self.patient(Forge::pull).await?;
                     continue;
                 }
-                Flow::Wait => Vec::new(),
-                Flow::PendingChecks { missing } => missing,
+                Flow::Wait => (Vec::new(), None),
+                Flow::PendingChecks { missing } => (missing, Some(forge::Hint::Checks)),
+                Flow::Armed { entry, at } => {
+                    schedule.armed(entry, at);
+                    (Vec::new(), None)
+                }
+                Flow::Queued(entry) => (Vec::new(), schedule.queued(&entry)),
             };
-            if !self.wait().await {
+            if !schedule.observe(self, hint).await? {
                 return Err(Halt::Out(if missing.is_empty() {
                     "two hours ran out".to_owned()
                 } else {
@@ -1009,7 +1018,13 @@ impl<'a> Pass<'a> {
                     Flow::Wait
                 }
             },
-            Next::Wait => Flow::Wait,
+            Next::Wait => match pull.merge_queue_entry {
+                Some(ref entry) => {
+                    self.poll.borrow_mut().observe(&pull);
+                    Flow::Queued(entry.id.clone())
+                }
+                None => Flow::Wait,
+            },
             Next::Adopt(entry) => {
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
                     .await?;
@@ -1334,6 +1349,18 @@ impl<'a> Pass<'a> {
         Ok(Some(attempts))
     }
 
+    async fn rules(&self, pull: &Pull) -> Result<Rules, Halt> {
+        let rules = self
+            .patient(|f| self.poll.borrow_mut().rules(f, pull))
+            .await?;
+        // A successful last request can exhaust the allowance too.
+        let delayed = self.poll.borrow().delayed();
+        if delayed && !self.next_read(self.now()).await? {
+            return Err(Halt::Out("two hours ran out".into()));
+        }
+        Ok(rules)
+    }
+
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
     /// they are `R`'s; then the arm, or with no queue the wait for a merge by hand, the one
     /// re-run, a fix or an ask. That read decides on all it holds, as any read does, and the
@@ -1341,7 +1368,7 @@ impl<'a> Pass<'a> {
     /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
     /// and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let rules = self.patient(|f| f.rules(before)).await?;
+        let rules = self.rules(before).await?;
         let checks = self.classify(&rules).await?;
         // GitHub can resolve UNKNOWN to CONFLICTING while we read the checks.
         let conflict = |pull: &Pull| match checks {
@@ -1364,9 +1391,7 @@ impl<'a> Pass<'a> {
             return Ok(Flow::Decide(Box::new(pull)));
         }
         // A retarget or a change to branch protection or rulesets can invalidate the list.
-        if before.base_ref_name != pull.base_ref_name
-            || rules != self.patient(|f| f.rules(&pull)).await?
-        {
+        if before.base_ref_name != pull.base_ref_name || rules != self.rules(&pull).await? {
             return Ok(Flow::Wait);
         }
         if let Some(end) = conflict(&pull) {
@@ -1493,9 +1518,10 @@ impl<'a> Pass<'a> {
         self.mark(Mark::Set).await?;
         match self.write(|f| f.enqueue(&pull.id, reviewed))? {
             Ok(entry) => {
+                let at = self.now();
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
                     .await?;
-                Ok(Flow::Wait)
+                Ok(Flow::Armed { entry, at })
             }
             Err(why) => Ok(Flow::Failed(format!("the enqueue failed: {why}"))),
         }

@@ -4,6 +4,10 @@
 //! head, and nothing here runs `gh pr merge` or arms auto-merge. A direct landing pushes with
 //! Git, and here only reads main and closes the pull request.
 
+mod poll;
+
+pub(super) use poll::{Hint, Poll};
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -35,7 +39,7 @@ impl std::fmt::Display for Failed {
 }
 
 const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!, $cursor: String) { viewer { login } \
-repository(owner: $owner, name: $name) { pullRequest(number: $number) { id title state mergeable \
+repository(owner: $owner, name: $name) { databaseId pullRequest(number: $number) { id title state mergeable \
 baseRefName baseRef { branchProtectionRule { requiredStatusCheckContexts } \
 refUpdateRule { requiredStatusCheckContexts } } \
 headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
@@ -303,6 +307,8 @@ pub struct Pull {
     timeline_items: Nodes<Removal>,
     #[serde(skip)]
     pub viewer: String,
+    #[serde(skip)]
+    repository_id: Option<u64>,
 }
 
 impl Pull {
@@ -371,6 +377,7 @@ struct PullErrors {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
+    database_id: Option<u64>,
     pull_request: Pull,
 }
 
@@ -716,6 +723,7 @@ impl Reply {
         };
         let mut pull = data.data.repository.pull_request;
         pull.viewer = data.data.viewer.login;
+        pull.repository_id = data.data.repository.database_id;
         Ok(pull)
     }
 }
@@ -858,17 +866,27 @@ impl Forge<'_> {
         Ok(pull)
     }
 
+    fn rules_path(&self, pull: &Pull) -> String {
+        let branch = utf8_percent_encode(&pull.base_ref_name, NON_ALPHANUMERIC);
+        format!("repos/{}/rules/branches/{branch}", self.repo)
+    }
+
     /// Rulesets can require checks even when both GraphQL rules are null. Read the
     /// rules in force on the base branch, including checks that have yet to report.
     pub fn rules(&self, pull: &Pull) -> Result<Rules, Failed> {
-        let branch = utf8_percent_encode(&pull.base_ref_name, NON_ALPHANUMERIC);
-        let path = format!("repos/{}/rules/branches/{branch}", self.repo);
+        let path = self.rules_path(pull);
         let text = match self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"]) {
             Err(Failed::Other(said)) if no_rules(&said) => return Ok(Rules::Unavailable),
             read => read?,
         };
         let pages: Vec<Vec<BranchRule>> = read(&text, &path)?;
         let mut required = pull.protection_checks();
+        required.extend(Self::contexts(pages, &path)?);
+        Ok(Rules::Required(required))
+    }
+
+    fn contexts(pages: Vec<Vec<BranchRule>>, path: &str) -> Result<BTreeSet<String>, Failed> {
+        let mut required = BTreeSet::new();
         for rule in pages.into_iter().flatten() {
             if rule.kind != "required_status_checks" {
                 continue;
@@ -880,7 +898,7 @@ impl Forge<'_> {
             };
             required.extend(checks.into_iter().map(|check| check.context));
         }
-        Ok(Rules::Required(required))
+        Ok(required)
     }
 
     /// The checks reported so far on the pull request's head: the required ones, or every one

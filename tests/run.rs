@@ -10,6 +10,8 @@ mod check;
 mod common;
 #[path = "run/landing.rs"]
 mod landing_tests;
+#[path = "run/observe.rs"]
+mod observe;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,6 +46,8 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
+        if a.get("out", "").startswith("HTTP/2.0 304 "):
+            open(os.path.join(d, "unchanged"), "a").write(key + "\n")
         if "sh" in a:
             subprocess.run(["sh", "-ec", a["sh"]], check=True)
         if "enqueuer" in a.get("out", ""):
@@ -644,6 +648,9 @@ fn serve(api: Api, tokens: &Path) -> (StandIn, Arc<Mutex<Api>>) {
     let state = Arc::new(Mutex::new(api));
     let held = state.clone();
     let standin = StandIn::start_with(move |req, _| {
+        if req.method == "STOP" {
+            return Reply::Stop;
+        }
         let mut api = held.lock().unwrap();
         if req.path.ends_with("/landing")
             && let Some(failure) = api.landing_failure.take()
@@ -729,11 +736,23 @@ fn ship_args(
     let mut args = vec!["--worktree", world.checkout.to_str().unwrap()];
     args.extend_from_slice(extra);
     let mut command = run_command(world, &standin.url, &args);
+    if calls.iter().any(|(call, _)| call.contains("--include")) {
+        // The stepped clock can use real seconds for Retry-After.
+        command
+            .env("CM_TEST_SHIP_STEP", "trace")
+            .env("CM_SHIP_MINUTE_MS", "60000");
+    }
     if retry {
         command.env("CM_PATIENCE_SECONDS", "5");
     }
     let out = command.output().unwrap();
     let requests = standin.requests();
+    // A replay starts a fresh API per case. Release its listener before the next case.
+    use std::io::Write;
+    std::net::TcpStream::connect(standin.url.strip_prefix("http://").unwrap())
+        .unwrap()
+        .write_all(b"STOP / HTTP/1.0\r\n\r\n")
+        .unwrap();
     let report = requests
         .iter()
         .find_map(|r| {
