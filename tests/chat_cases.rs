@@ -35,6 +35,7 @@ struct Run {
     out: String,
     err: String,
     calls: Vec<Value>,
+    finished_ms: u128,
 }
 
 impl Run {
@@ -76,6 +77,7 @@ fn play(scenario: &str, cases: &str, exit: i32) -> Run {
         .arg(root.join("cases.toml"))
         .output()
         .unwrap();
+    let finished_ms = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
     let (out, err) = text(&output);
     let log = fs::read_to_string(root.join("calls")).unwrap_or_default();
     assert!(!format!("{out}{err}{log}").contains("page-only-sentinel"));
@@ -84,7 +86,12 @@ fn play(scenario: &str, cases: &str, exit: i32) -> Run {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    Run { out, err, calls }
+    Run {
+        out,
+        err,
+        calls,
+        finished_ms,
+    }
 }
 
 #[test]
@@ -126,9 +133,11 @@ fn a_long_pause_does_not_end_the_case() {
     let polls = run.calls("conversations.replies");
     assert!(polls.len() >= 12);
     assert!(polls[6]["time"].as_u64().unwrap() - polls[0]["time"].as_u64().unwrap() > 10000);
+    // The stand-in logs the request before the final read can finish the quiet period.
+    let quiet_ms = run.finished_ms - u128::from(polls[6]["time"].as_u64().unwrap());
     assert!(
-        polls.last().unwrap()["time"].as_u64().unwrap() - polls[6]["time"].as_u64().unwrap()
-            >= 9900
+        quiet_ms >= 9900,
+        "only {quiet_ms} ms since the answer changed"
     );
 }
 
