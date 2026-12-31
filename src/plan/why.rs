@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{call, view, with};
-use crate::adjudicate::{card_id, hold_text, lane_queue};
+use crate::adjudicate::{card_id, dates, held_text, lane_queue, unmet_dates};
 use crate::api;
 use crate::api::types::{
     BandWord, CardLine, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Outside,
@@ -263,10 +263,6 @@ impl Reads<'_> {
     }
 }
 
-fn dates(outside: &[Outside]) -> impl Iterator<Item = (&str, bool)> {
-    outside.iter().map(|d| (d.after.as_str(), d.met))
-}
-
 fn verdict(card: &CardView) -> Option<VerdictWord> {
     match &card.detail.standing {
         StateView::JudgedView(j) => Some(j.verdict),
@@ -412,7 +408,7 @@ async fn snapshot(
                     .rev()
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
-            if matches!(place, Place::Held(_)) && card.line.outside.iter().any(|d| !d.met) {
+            if matches!(place, Place::Held(_)) && unmet_dates(&card.line.outside).next().is_some() {
                 date_advice = Some(role.date_advice(&card.line));
             }
             queue = Some(place);
@@ -564,12 +560,8 @@ impl Step {
             return None;
         }
         // UTC timestamps sort in time order without the Z, even with fractional seconds.
-        let last = self
-            .outside
-            .iter()
-            .filter(|d| !d.met)
-            .max_by_key(|d| d.after.trim_end_matches('Z'))?;
-        Some(format!("wait until {} for {}", last.after, self.card))
+        let last = unmet_dates(&self.outside).max_by_key(|after| after.trim_end_matches('Z'))?;
+        Some(format!("wait until {last} for {}", self.card))
     }
 
     fn decision(&self) -> Option<&str> {
@@ -636,7 +628,7 @@ impl Step {
             Some(Place::Held(HoldView::LastAttemptHold(_))) => {
                 row.push_str(", claim lapsed on last attempt")
             }
-            Some(Place::Held(h)) => row.push_str(&format!(", held: {}", hold_text(h))),
+            Some(Place::Held(h)) => row.push_str(&format!(", {}", held_text(h, &self.outside))),
             Some(Place::Claimable { count: 0, .. }) => row.push_str(", claimable"),
             Some(Place::Claimable { ahead, count }) => {
                 const PREVIEW: usize = 3;

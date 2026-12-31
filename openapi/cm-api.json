@@ -97,6 +97,14 @@
         ],
         "type": "string"
       },
+      "Answer": {
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ArchiveBody": {
         "additionalProperties": false,
         "description": "Give exactly one of 1 to 500 local card names or a cutoff in Unix seconds.",
@@ -2807,6 +2815,12 @@
           "launch": {
             "type": "string"
           },
+          "readings": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FactReading"
+            },
+            "type": "object"
+          },
           "verb": {
             "enum": [
               "claim"
@@ -2901,6 +2915,12 @@
       "EventView_FactView": {
         "additionalProperties": false,
         "properties": {
+          "previous": {
+            "$ref": "#/components/schemas/Answer"
+          },
+          "reading": {
+            "$ref": "#/components/schemas/FactReading"
+          },
           "source": {
             "type": "string"
           },
@@ -3318,6 +3338,149 @@
           "all"
         ],
         "type": "string"
+      },
+      "FactPass": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "description": "API time in Unix seconds. Echo this unchanged.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "pass": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "wanted": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseFact"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lineage",
+          "at",
+          "pass",
+          "wanted"
+        ],
+        "title": "FactPass",
+        "type": "object"
+      },
+      "FactReading": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/Answer"
+          },
+          "pass": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "seen": {
+            "type": "string"
+          },
+          "since": {
+            "description": "When this run of the same answer began.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "start": {
+            "description": "Unix seconds at the recorded start of this reading.",
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "answer",
+          "start",
+          "pass",
+          "since"
+        ],
+        "title": "FactReading",
+        "type": "object"
+      },
+      "FactReport": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "closed": {
+            "description": "All lanes closed in the loop settings.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "pass": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "readings": {
+            "items": {
+              "$ref": "#/components/schemas/FactSample"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "All configured releases, even when wanted was empty.",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lineage",
+          "at",
+          "pass",
+          "rows",
+          "closed",
+          "readings"
+        ],
+        "title": "FactReport",
+        "type": "object"
+      },
+      "FactSample": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/Answer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "offset": {
+            "description": "Whole stopwatch seconds from receiving GET to starting this reading.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Required for unknown.",
+            "type": "string"
+          },
+          "seen": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "offset",
+          "answer"
+        ],
+        "title": "FactSample",
+        "type": "object"
       },
       "FaultReported": {
         "additionalProperties": false,
@@ -6457,12 +6620,26 @@
           "after": {
             "type": "string"
           },
+          "facts": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseFact"
+            },
+            "type": "array"
+          },
+          "live": {
+            "type": "string"
+          },
           "met": {
             "type": "boolean"
+          },
+          "released": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
           }
         },
         "required": [
-          "after",
           "met"
         ],
         "title": "Outside",
@@ -7873,6 +8050,12 @@
             ],
             "example": "cancelled",
             "type": "string"
+          },
+          "repin": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -8049,6 +8232,12 @@
             ],
             "example": "forced",
             "type": "string"
+          },
+          "repin": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "state": {
             "$ref": "#/components/schemas/StateView"
@@ -8489,6 +8678,93 @@
           "reason"
         ],
         "title": "ReleaseBody",
+        "type": "object"
+      },
+      "ReleaseFact": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/Answer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "last": {
+            "$ref": "#/components/schemas/FactReading"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "row": {
+            "type": "string"
+          },
+          "since": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          },
+          "wanted_by": {
+            "description": "Work cards asking this question, on GET facts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "row",
+          "repo",
+          "since",
+          "answer"
+        ],
+        "title": "ReleaseFact",
+        "type": "object"
+      },
+      "ReleaseKind": {
+        "enum": [
+          "live",
+          "released"
+        ],
+        "type": "string"
+      },
+      "ReleaseRow": {
+        "additionalProperties": false,
+        "properties": {
+          "kinds": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseKind"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "repo",
+          "kinds"
+        ],
+        "title": "ReleaseRow",
         "type": "object"
       },
       "ReloadCauseWord": {
@@ -10846,11 +11122,17 @@
         "properties": {
           "after": {
             "type": "string"
+          },
+          "live": {
+            "type": "string"
+          },
+          "released": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
           }
         },
-        "required": [
-          "after"
-        ],
         "title": "WaitFor",
         "type": "object"
       },
@@ -11048,7 +11330,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.12.0"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -11492,7 +11774,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A matching accepted draft\ncheck skips preflight only when the file omits `waits_for` (`check_draft`).\nFor example, `waits_for = [{ after = \"2026-12-31T05:00:00Z\" }]` holds\npreflight, build and merge until that UTC time. All dates must be met."
+        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A matching accepted draft\ncheck skips preflight only when the file omits `waits_for` (`check_draft`).\nFor example, `waits_for = [{ after = \"2026-12-31T05:00:00Z\" }]` holds\npreflight, build and merge until that UTC time. All conditions must hold.\nUse `waits_for = [{ live = \"app\" }, { released = \"lib\", version = \"0.225.0\" }]`\nfor a running app with every dependency in its repository and a published\nlibrary at that version or a descendant. The loop must report both rows first."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/bugs": {
@@ -13692,6 +13974,94 @@
         "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's."
       }
     },
+    "/v1/epochs/{epoch}/facts": {
+      "get": {
+        "operationId": "get_facts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactPass"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Begin a release pass. Start the stopwatch on receipt. Each wanted\nkey asks about one version or merged commit and its descendants."
+      },
+      "put": {
+        "operationId": "put_facts",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/FactReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Demand"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Echo lineage, at and pass. Send the release rows even with no readings.\nFor at 100 and a reading begun 5 seconds after receipt, send offset 5.\nIts start is 105 even if this report arrives at 130. Returns current demand."
+      }
+    },
     "/v1/epochs/{epoch}/forecasts": {
       "get": {
         "operationId": "list_forecasts",
@@ -15758,6 +16128,11 @@
           "event:read:all"
         ]
       },
+      "GET /v1/epochs/{epoch}/facts": {
+        "any_of": [
+          "demand:read:epoch"
+        ]
+      },
       "GET /v1/epochs/{epoch}/forecasts": {
         "any_of": [
           "forecast:read:all"
@@ -16153,6 +16528,11 @@
           "clobber:scan:epoch"
         ]
       },
+      "PUT /v1/epochs/{epoch}/facts": {
+        "any_of": [
+          "loop:report:epoch"
+        ]
+      },
       "PUT /v1/epochs/{epoch}/loop": {
         "any_of": [
           "loop:report:epoch"
@@ -16517,6 +16897,7 @@
       "progress": "progress:read:all",
       "queue": "queue:read:all",
       "quota": "quota:read",
+      "run_spend": "run:read:all",
       "yields": "yield:read:all"
     }
   }

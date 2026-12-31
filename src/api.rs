@@ -33,7 +33,7 @@ pub use generated::{Client, types};
 include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 
 /// The document the client was generated from.
-pub const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
+pub const DOCUMENT: &str = include_str!(concat!(env!("OUT_DIR"), "/cm-api.json"));
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -498,6 +498,28 @@ fn jittered(wait: Duration, spare: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{Duration, Private, jittered, private};
+
+    #[test]
+    fn the_reader_omits_only_the_facts_route() {
+        let mut published: serde_json::Value =
+            serde_json::from_str(include_str!("../openapi/cm-api.json")).unwrap();
+        let paths = published["paths"].as_object_mut().unwrap();
+        let facts = paths.remove("/v1/epochs/{epoch}/facts").unwrap();
+        for method in ["get", "put"] {
+            let id = facts[method]["operationId"].as_str().unwrap();
+            assert_eq!(super::route(id), "unknown");
+        }
+        for (path, item) in paths {
+            for operation in item.as_object().unwrap().values() {
+                assert_eq!(
+                    super::route(operation["operationId"].as_str().unwrap()),
+                    path
+                );
+            }
+        }
+        let embedded: serde_json::Value = serde_json::from_str(super::DOCUMENT).unwrap();
+        assert_eq!(embedded, published);
+    }
 
     #[test]
     fn retry_waits_spread_over_the_next_half_step() {
