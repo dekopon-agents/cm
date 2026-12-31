@@ -51,7 +51,7 @@ fn three_lanes_record_starts_together_within_room_and_hourly_limits() {
     }
 }
 
-fn check_launches(api: &StandIn, name: &str, cards: &[&str]) {
+pub(super) fn check_launches(api: &StandIn, name: &str, cards: &[&str]) {
     let starts = requests(api, &format!("/{name}/starts"));
     let claims = requests(api, &format!("/{name}/claims"));
     assert_eq!(starts.len(), cards.len());
