@@ -3309,17 +3309,7 @@ async fn one(
             }
             Ran::Exited(status) => format!("the {agent}'s command ended with {status}"),
         };
-        let mut outcome = harness::said(dir, kind, agent);
-        if matches!(
-            outcome,
-            Outcome::Verdict {
-                verdict: types::VerdictWord::Accept | types::VerdictWord::Fix,
-                ..
-            }
-        ) && let Some(reason) = run.no_command.take()
-        {
-            outcome = Outcome::Blocked(reason);
-        }
+        let mut outcome = harness::said(dir, kind, agent, &run);
         let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
             && let Some(kit) = &plan.kit
             && kit.harness == "codex-exec"

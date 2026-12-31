@@ -70,7 +70,7 @@ pub struct Run {
     /// How many commands the harness's judge refused.
     pub(crate) refused: u64,
     /// Why this invocation cannot supply a review or preflight verdict.
-    pub(crate) no_command: Option<String>,
+    no_command: Option<String>,
 }
 
 pub(crate) enum Refusal {
@@ -270,7 +270,8 @@ pub fn ran(
 ) -> Result<Run, Error> {
     let mut command = command.laid(dir, !matches!(ends, Ends::WithWrite { .. }))?;
     let commands = match (ends, launch.card_kind) {
-        (Ends::WithResult { .. }, Some(CardKind::Review | CardKind::Preflight)) => {
+        (Ends::WithResult { .. }, Some(CardKind::Review | CardKind::Preflight))
+        | (Ends::Draft { .. }, _) => {
             let harness = ends.configured_harness().or(match launch.account {
                 Some("codex") => Some("codex-exec"),
                 _ if launch.claude(None) => Some("claude-print"),
@@ -1097,7 +1098,7 @@ pub enum Outcome {
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
 /// does not match, or sets both of its pair or neither, is no result.
-pub fn said(dir: &Path, kind: CardKind, agent: &str) -> Outcome {
+pub fn said(dir: &Path, kind: CardKind, agent: &str, run: &Run) -> Outcome {
     let path = dir.join(RESULT);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
@@ -1162,6 +1163,10 @@ pub fn said(dir: &Path, kind: CardKind, agent: &str) -> Outcome {
                 Ok(Judged {
                     blocked: Some(why), ..
                 }) => Outcome::Blocked(why),
+                Ok(Judged {
+                    verdict: VerdictWord::Accept | VerdictWord::Fix,
+                    ..
+                }) if let Some(reason) = &run.no_command => Outcome::Blocked(reason.clone()),
                 Ok(Judged {
                     verdict,
                     findings,
