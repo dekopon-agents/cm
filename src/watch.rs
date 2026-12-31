@@ -16,12 +16,16 @@ use crate::error::Error;
 use crate::id::{Id, same};
 use crate::lanes::DISPUTES;
 use crate::plan::{call, view, with};
-use crate::run::{Account, Status, Stuck};
+use crate::run::{Account, SHIP, Status, Stuck, blocked::Step, stamp};
 use crate::{setup, tokens};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// A local runner's settings file. Repeat for each loop.
+    /// A local runner's settings file. Repeat for each loop. An eligible start,
+    /// check or ship step stuck for --stale seconds wakes once with kind=blocked,
+    /// card, lane, step, first observation in UTC, reason and (for forge work)
+    /// expected head.
+    /// Pending CI, machine, manual merge and queue waits do not count.
     #[arg(long = "loop", value_name = "SETTINGS")]
     loops: Vec<PathBuf>,
     /// Append ships, routine work on disputes and heartbeats here.
@@ -79,6 +83,20 @@ enum Cause {
         settings: PathBuf,
         #[serde(flatten)]
         stuck: Stuck,
+    },
+    Blocked {
+        settings: PathBuf,
+        lineage: String,
+        card: String,
+        lane: String,
+        generation: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        launch: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
+        step: Step,
+        since: String,
+        reason: String,
     },
     ApiDown,
 }
@@ -215,6 +233,41 @@ impl Local {
                 settings: settings.clone(),
                 stuck: stuck.clone(),
             });
+        }
+        let now = crate::run::blocked::now();
+        for start in &status.blocked_starts {
+            if now.saturating_sub(start.since) >= stale {
+                active.push(Cause::Blocked {
+                    settings: settings.clone(),
+                    lineage: start.lineage.clone(),
+                    card: start.card.clone(),
+                    lane: start.lane.clone(),
+                    generation: start.generation,
+                    launch: None,
+                    expected_head: None,
+                    step: Step::Start,
+                    since: stamp(start.since),
+                    reason: Step::Start.reason().to_owned(),
+                });
+            }
+        }
+        for ship in &status.ship_workers {
+            if let Some(progress) = ship.blocked()?
+                && now.saturating_sub(progress.since) >= stale
+            {
+                active.push(Cause::Blocked {
+                    settings: settings.clone(),
+                    lineage: ship.lineage.clone(),
+                    card: ship.card.clone(),
+                    lane: SHIP.to_owned(),
+                    generation: ship.generation,
+                    launch: Some(ship.launch.clone()),
+                    expected_head: Some(progress.expected_head),
+                    step: progress.step,
+                    since: stamp(progress.since),
+                    reason: progress.step.reason().to_owned(),
+                });
+            }
         }
         Ok(active)
     }

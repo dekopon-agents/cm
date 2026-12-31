@@ -415,6 +415,36 @@ impl History {
         }
     }
 
+    pub(super) fn live_ships(
+        &self,
+        claims: &super::history::History,
+        lineage: &str,
+    ) -> Vec<super::blocked::Ship> {
+        self.running_ships
+            .iter()
+            .filter_map(|(launch, log)| {
+                let (card, generation) = claims.working(launch)?;
+                let log = match std::path::absolute(log) {
+                    Ok(log) => log,
+                    Err(error) => {
+                        super::logging::diagnostic!(
+                            "cm run: cannot locate {}: {error}",
+                            log.display()
+                        );
+                        return None;
+                    }
+                };
+                Some(super::blocked::Ship {
+                    lineage: lineage.to_owned(),
+                    card: card.clone(),
+                    generation: *generation,
+                    launch: launch.clone(),
+                    log,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn running_ships(&self) -> usize {
         self.running_ships.len()
     }
@@ -621,7 +651,7 @@ pub(crate) async fn wait_for_claims(logs: &[PathBuf]) -> Result<(), Error> {
     Ok(())
 }
 
-fn worker_running(log: &Path, lane: &str, launch: &str) -> bool {
+pub(super) fn worker_running(log: &Path, lane: &str, launch: &str) -> bool {
     matches!(worker_state(log, lane, launch), Worker::Running)
 }
 

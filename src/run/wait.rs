@@ -55,6 +55,10 @@ pub(crate) struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_at: Option<u64>,
     pub running: Vec<Running>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_starts: Vec<super::blocked::Start>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ship_workers: Vec<super::blocked::Ship>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preceptor: Option<Preceptor>,
     pub held_since_reset: Option<u64>,
@@ -120,9 +124,9 @@ pub(super) fn one_line(detail: impl Display) -> String {
 impl Notices {
     pub(super) fn new(epoch: &Id, dir: &Path, path: &Path) -> Result<Self, Error> {
         let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
-        let (since, demand_at, releases) = match previous {
-            Some((_, s)) => (s.since, s.demand_at, s.releases),
-            None => (tokens::now(), None, Releases::default()),
+        let (since, demand_at, releases, ship_workers) = match previous {
+            Some((_, s)) => (s.since, s.demand_at, s.releases, s.ship_workers),
+            None => (tokens::now(), None, Releases::default(), Vec::new()),
         };
         Ok(Self {
             dir: dir.to_owned(),
@@ -132,6 +136,8 @@ impl Notices {
                 demand_at,
                 waiting_at: None,
                 running: Vec::new(),
+                blocked_starts: Vec::new(),
+                ship_workers,
                 preceptor: None,
                 held_since_reset: None,
                 unread: BTreeSet::new(),
@@ -154,21 +160,29 @@ impl Notices {
         // A loop that waits for this one can write the same file, and only it sets the time.
         let _alone = self.alone()?;
         match self.written(path) {
-            Ok(written) => self.status.waiting_at = written.and_then(|s| s.waiting_at),
+            Ok(Some(written)) => {
+                self.status.waiting_at = written.waiting_at;
+                for start in &mut self.status.blocked_starts {
+                    start.resume(&written.blocked_starts);
+                }
+            }
+            Ok(None) => self.status.waiting_at = None,
             Err(error) => tracing::info!("cm run: replacing the status file: {error}"),
         }
         setup::write(path, &self.status)
     }
 
     /// Says that this loop waits for a motorcade. One started with the same settings writes the
-    /// same file, so everything else in it stays.
+    /// same file. Keep its workers, but the standing loop has no turn to start.
     pub(super) fn waiting(&mut self, path: &Path) -> Result<(), Error> {
         let now = Some(tokens::now());
         let _alone = self.alone()?;
         if let Some(mut written) = self.written(path)? {
+            written.blocked_starts.clear();
             written.waiting_at = now;
             return setup::write(path, &written);
         }
+        self.status.blocked_starts.clear();
         self.status.waiting_at = now;
         setup::write(path, &self.status)
     }

@@ -2489,6 +2489,12 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   sign-out wakes separately with `kind=signed_out`, the account and the command
   to run on this host. Only a positive login status clears it. The watch uses
   these reports without checking gauges itself.
+- At `--stale` seconds, `kind=blocked` names a card the loop keeps selecting but
+  cannot start, or a live check or ship gate retrying one operation or waiting for
+  its acceptance receipt. The line gives the lane, step, first observation in UTC,
+  reason and, for a gate worker, expected head. A failed read says nothing about
+  whether checks passed. Time waiting for a turn, capacity, admission, CI, a
+  machine, a manual merge or the merge queue does not count.
 - Three consecutive setup failures on a model lane wake the watch with `kind=setup_hold`,
   the lane and the latest reason. This includes reviews and preflights where no command ran.
   Check the harness error in the launch log. The loop retries automatically.

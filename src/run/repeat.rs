@@ -362,6 +362,8 @@ async fn passes(
                     .cloned()
                     .collect()
             });
+        // Only a fresh selection with permission can continue a failed start.
+        notices.status.blocked_starts.clear();
         let pass = Pass {
             word: &mut word,
             running,
@@ -946,6 +948,7 @@ impl<'p> Pass<'p> {
         });
         self.stepped_over.refresh(lanes);
         self.history.stop_cancelled(&history);
+        self.notices.status.ship_workers = self.history.live_ships(&history, &events.lineage);
         // Before a pass can return early. A named run does this too: it keeps the standing loop
         // from its passes.
         self.close_ended(epoch, &events.lineage, &history).await;
@@ -1111,6 +1114,28 @@ impl<'p> Pass<'p> {
                 "cm run: idle: {lane} nothing claimable for {}m",
                 seconds / 60
             );
+        }
+    }
+
+    fn failed_start(
+        &mut self,
+        events: &types::Events,
+        history: &history::History,
+        lane: &str,
+        card: &str,
+        since: u64,
+    ) {
+        if self.standing() {
+            self.notices
+                .status
+                .blocked_starts
+                .push(super::blocked::Start {
+                    lineage: events.lineage.clone(),
+                    card: card.to_owned(),
+                    lane: lane.to_owned(),
+                    generation: history.generation(card),
+                    since,
+                });
         }
     }
 
@@ -1331,6 +1356,13 @@ impl<'p> Pass<'p> {
                 history
                     .resolve_leases(epoch, lane, events, demand.received)
                     .await;
+                if same(lane, SHIP) {
+                    // A lease can have ended without a lapse event.
+                    self.notices
+                        .status
+                        .ship_workers
+                        .retain(|ship| history.working(&ship.launch).is_some());
+                }
             }
             let mut budget = history.budget(&events.entries, lane, demand, limit, self.history);
             if budget.slots() == 0 {
@@ -1472,6 +1504,7 @@ impl<'p> Pass<'p> {
                     },
                 };
                 plan.room -= 1;
+                let opportunity = super::blocked::now();
                 let account_name = worker.permission().map(Permission::account);
                 let launch = match Id::random() {
                     Ok(launch) => launch,
@@ -1482,6 +1515,7 @@ impl<'p> Pass<'p> {
                             account = account_name.as_deref(),
                             "cm run: starts: {lane}: no launch randomness: {error}"
                         );
+                        self.failed_start(events, &history, lane, card, opportunity);
                         plan.room = 0;
                         continue;
                     }
@@ -1493,6 +1527,7 @@ impl<'p> Pass<'p> {
                 {
                     Ok(run) => run,
                     Err(error) => {
+                        self.failed_start(events, &history, lane, card, opportunity);
                         start.in_scope(|| {
                             tracing::info!(
                                 "cm run: starts: {lane} launch={launch} card={card}: {error}"
@@ -1524,6 +1559,7 @@ impl<'p> Pass<'p> {
                     launch,
                     start,
                     trace,
+                    opportunity,
                     setup,
                 };
                 sent.push(begin(pending.record(epoch, run)).await);
@@ -1537,12 +1573,16 @@ impl<'p> Pass<'p> {
                     launch,
                     start,
                     trace,
+                    opportunity,
                     setup,
                 } = pending;
                 let lane = plan.row.lane.as_str();
                 if let Some(at) = reserved_at {
                     plan.budget.reserve(at);
                     self.targets.remember(&launch, lane, card, at);
+                } else {
+                    // A retry or a lost reply may already have reserved a seat.
+                    self.failed_start(events, &history, lane, card, opportunity);
                 }
                 let _start = start.enter();
                 let started = confirmed.and_then(|()| {
@@ -2717,6 +2757,7 @@ struct PendingStart<'a, 's> {
     launch: Id,
     start: tracing::Span,
     trace: telemetry::Reserved,
+    opportunity: u64,
     setup: Starts,
 }
 

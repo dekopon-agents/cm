@@ -1,6 +1,7 @@
 //! One pass of starts, faults, stalls and the daily copy. A one-off pass prints
 //! counts and optionally works the ship lane. The standing loop also archives old work.
 
+pub(crate) mod blocked;
 pub(crate) mod forge;
 mod gauge;
 mod history;
@@ -1286,6 +1287,17 @@ async fn claim_ship(
             text,
         };
         verdict(word, vec![finding], None)
+    };
+    // Only the script can establish a pass. Keep the observation through
+    // all delivery retries, including a request whose receipt is delayed.
+    let _delivery = match (&end, &claimed.judges) {
+        (End::Passed, Some(types::RevisionBody::PullBody(pull))) => {
+            blocked::Active::begin(status, &pull.head, blocked::Step::CheckVerdict)
+        }
+        (End::Accept(_), Some(types::RevisionBody::PullBody(pull))) => {
+            blocked::Active::begin(status, &pull.head, blocked::Step::ShipVerdict)
+        }
+        _ => None,
     };
     let (report, stop) = match end {
         End::Cancelled => return Ok(()),

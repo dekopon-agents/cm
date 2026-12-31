@@ -20,7 +20,7 @@ ceiling = {ceiling}
     );
 }
 
-fn ship_capacity(rig: &Rig, capacity: u32) {
+pub(super) fn ship_capacity(rig: &Rig, capacity: u32) {
     let table = format!(
         r#"[files]
 

@@ -6,6 +6,8 @@
 mod adjudicate;
 #[path = "run_loop/archive.rs"]
 mod archive;
+#[path = "run_loop/blocked.rs"]
+mod blocked;
 #[path = "run_loop/claude.rs"]
 mod claude;
 #[path = "run_loop/cleanup.rs"]
@@ -3799,6 +3801,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
     assert_eq!(attempts.len(), 2, "{stderr}");
     assert_eq!(attempts[0].json(), attempts[1].json());
     assert!(stderr.contains("retry refused"), "{stderr}");
+    assert!(rig.status()["blocked_starts"].is_null());
     assert!(
         stderr.contains("build held (hourly ceiling 1 for wasted starts, frees by"),
         "{stderr}"
