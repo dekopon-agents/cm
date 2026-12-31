@@ -39,7 +39,10 @@ pub(super) fn let_go(rig: &Rig) {
 /// Whole passes that began after this call.
 pub(super) fn more_passes(api: &StandIn, n: usize) {
     let seen = requests(api, DEMAND).len();
-    calls(api, DEMAND, seen + n + 1);
+    // The first read opens a pass. Give each following read its own wait.
+    for advance in 1..=n + 1 {
+        calls(api, DEMAND, seen + advance);
+    }
 }
 
 /// SIGTERM, and passes that began once the loop had read it.
