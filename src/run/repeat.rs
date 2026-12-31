@@ -15,7 +15,9 @@ mod migration;
 mod named;
 mod register;
 mod step_over;
+mod wake;
 mod word;
+pub(super) use wake::Turn;
 
 pub(super) use interrupt::Interrupt;
 use named::Scope;
@@ -94,13 +96,14 @@ fn interval(every: u64) -> Duration {
 }
 
 /// Whether anything this loop started is still running. Between passes only, as it reaps.
-fn working() -> bool {
-    spawn::reap_detached()
-        .map(|workers| workers.running)
-        .unwrap_or_else(|cause| {
-            tracing::warn!("cm run: reaping agents: {cause}");
-            true
-        })
+fn workers() -> spawn::Workers {
+    spawn::reap_detached().unwrap_or_else(|cause| {
+        tracing::warn!("cm run: reaping agents: {cause}");
+        spawn::Workers {
+            running: true,
+            ended: false,
+        }
+    })
 }
 
 pub(super) async fn run(
@@ -166,6 +169,8 @@ async fn passes(
     };
     let mut history = History::open(epoch)?;
     let mut events = None;
+    let mut cursor = None;
+    let mut schedule = wake::Schedule::new(every, minimum);
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
     let mut idle = Idle::default();
@@ -184,9 +189,16 @@ async fn passes(
         if interrupt.draining() {
             cleanup.stop().await;
         }
-        cleanup.next_pass();
-        // Counts a held pass too: a release watches only from one pass to the next.
-        pass += 1;
+        let workers = workers();
+        let draining = interrupt.draining();
+        let began = Instant::now();
+        let turn = schedule.begin(began, workers.ended, draining);
+        let maintain = turn != Turn::Dispatch;
+        if maintain {
+            cleanup.next_pass();
+            // Counts a held pass too: a release watches only from one pass to the next.
+            pass += 1;
+        }
         let tick = release::Tick {
             pass,
             every,
@@ -197,16 +209,14 @@ async fn passes(
                 // No pass can record how its work ended. The motorcade's own passes do, but for
                 // a deploy check's answer: that waits here for a pass of this loop.
                 let unheard = releasers.values().any(release::Releaser::unheard);
-                if interrupt.draining() && !working() && !unheard {
+                if interrupt.draining() && !workers.running && !unheard {
                     scope.drained();
                     break;
                 }
                 let left = waiting.look(&dir, epoch, || notices.waiting(&status))?;
                 // A long motorcade must not look like a dead loop.
                 word.say(epoch, None, &mut interrupt).await;
-                if image::idle(&mut interrupt, every.min(left)).await {
-                    break;
-                }
+                image::idle(&mut interrupt, schedule.until_pass().min(left)).await;
                 continue;
             };
             waiting = named::Waiting::default();
@@ -214,15 +224,10 @@ async fn passes(
         } else {
             None
         };
-        let draining = interrupt.draining();
-        // Reap exits during the minimum wait before reading demand. This pass
-        // covers them, while exits during the pass still wake the next one.
-        let workers_running = working();
         // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
         // deploy check still unanswered is a request of this process, not a child.
         let asking = releasers.values().any(release::Releaser::asking);
-        let last = draining && !workers_running && !asking;
-        let began = Instant::now();
+        let last = draining && !workers.running && !asking;
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
         // Refuse invalid release settings or old state before any work at boot. A bad
@@ -232,11 +237,11 @@ async fn passes(
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         let mut release_table = release::Table::default();
         let mut configured = false;
-        if let Ok(runner) = &mut runner {
+        if maintain && let Ok(runner) = &mut runner {
             configured = runner.release.is_some() || runner.release_each.is_some();
             release_table = runner.releases(table.as_ref().ok());
         }
-        let no_release = runner.is_ok() && !configured;
+        let no_release = maintain && runner.is_ok() && !configured;
         let mut unprepared = None;
         let releases = if matches!(scope, Scope::Standing) && (starting || configured) {
             match release::prepare(&dir, &release_table) {
@@ -265,7 +270,8 @@ async fn passes(
         if starting && let Scope::Named(family) = &scope {
             family.validate(epoch).await?;
         }
-        if let Ok(settings) = &runner
+        if maintain
+            && let Ok(settings) = &runner
             && let Some(machine) = &settings.machine
         {
             instructions.refresh(machine, Some(lanes));
@@ -366,7 +372,8 @@ async fn passes(
         if !matches!(scope, Scope::Standing) || draining || notices.spend_held() {
             notices.status.blocked_starts.clear();
         }
-        let pass = Pass {
+        let mut pass = Pass {
+            turn,
             word: &mut word,
             running,
             rows: fact_rows.as_deref().unwrap_or(rows),
@@ -400,16 +407,26 @@ async fn passes(
         let elapsed = began.duration_since(started);
         let table = (config.is_ok() && !draining).then_some(&release_table.rows);
         let ((), passed) = tokio::join!(
-            settled.begin(rows, table, elapsed),
-            telemetry::pass(
-                pass.standing().then_some(epoch),
-                super::pass(ctx, epoch, &mut events, Mode::Loop(pass))
-            ),
+            async {
+                if maintain {
+                    settled.begin(rows, table, elapsed).await;
+                }
+            },
+            telemetry::pass(pass.standing().then_some(epoch), async {
+                if turn != Turn::Maintenance && pass.standing() && every > minimum && !draining {
+                    cursor = wake::Cursor::before_demand(epoch, &mut events).await;
+                    if pass.interrupted().await {
+                        return Ok(());
+                    }
+                }
+                super::pass(ctx, epoch, &mut events, Mode::Loop(pass)).await
+            }),
         );
         passed?;
         traces.refresh();
         // Warn about expiring idle Claude logins too, after starts.
-        if let Ok(config) = &config
+        if maintain
+            && let Ok(config) = &config
             && config.uses_claude(epoch)
             && !interrupt.halted().await
         {
@@ -440,7 +457,7 @@ async fn passes(
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
-        if matches!(scope, Scope::Standing) && config.is_ok() {
+        if maintain && matches!(scope, Scope::Standing) && config.is_ok() {
             if let Some((mut settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
@@ -518,7 +535,7 @@ async fn passes(
         drop(timer);
         drop(pass_lock);
         // Last, so it holds up nothing of the pass.
-        if matches!(scope, Scope::Standing) && !interrupt.stopped() {
+        if maintain && matches!(scope, Scope::Standing) && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt).await;
             if let (Some(closed), Some(rows)) = (closed, fact_rows) {
                 word.facts(epoch, &rows, running, closed, &mut interrupt)
@@ -529,28 +546,22 @@ async fn passes(
             scope.drained();
             break;
         }
-        if let Some(refresh) = refresh
+        if maintain
+            && let Some(refresh) = refresh
             && refresh
                 .between_passes(&mut interrupt, began, minimum, cleanup)
                 .await
         {
             break;
         }
-        // A drain that began during the pass can already be on its last pass.
-        // On any early wake, count the minimum from the start, not the exit.
-        if (draining || !interrupt.draining())
-            && image::idle(&mut interrupt, every.saturating_sub(began.elapsed())).await
-        {
-            break;
+        if draining || !interrupt.draining() {
+            schedule.idle(&mut interrupt, epoch, cursor.as_ref()).await;
         }
         if interrupt.draining() {
             cleanup.stop().await;
-        }
-        if interrupt
-            .wait(minimum.saturating_sub(began.elapsed()))
-            .await
-        {
-            break;
+            if interrupt.wait(schedule.floor()).await {
+                break;
+            }
         }
     }
     Ok(())
@@ -653,6 +664,7 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
+    pub(super) turn: Turn,
     word: &'a mut word::Word,
     running: release::Version,
     rows: &'a [release::Release],
@@ -1240,6 +1252,9 @@ impl<'p> Pass<'p> {
                 && row.waits_on.iter().any(|w| same(&w.card, bug))
         }) {
             return Triage::Agent;
+        }
+        if self.turn == Turn::Dispatch {
+            return Triage::Skip;
         }
         let read = forge.read_pull().await;
         self.notices.hand_merge(bug, &forge, &read, self.standing());

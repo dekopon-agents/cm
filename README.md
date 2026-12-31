@@ -954,8 +954,10 @@ therefore never paused for agents that die before they claim.
 Start the runner with
 `cm --epoch <epoch> run --loop --key <file>`. Passes normally start 60 seconds apart.
 Set the interval with `--every <seconds>`. When an agent the loop started exits, the loop
-starts the next pass early. Passes always start at least ten seconds apart, even with a
-shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
+starts the next pass early. While idle it also holds one read open for events that can
+make work eligible. A wake checks demand again and can start workers without moving
+the next full pass or repeating its maintenance. Dispatches start at least ten seconds
+apart, even with a shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
 uses, or those you give with `--lanes <table>` and `--settings <file>`.
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
