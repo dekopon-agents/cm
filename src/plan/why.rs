@@ -601,7 +601,7 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
 }
 
 impl Place {
-    // Check only facts that both reads supply. The queue decides claimability.
+    // A claimable row rules out unmet waits even when it omits the list.
     fn agrees(&self, card: &CardView) -> bool {
         let standing = &card.detail.standing;
         let leased = matches!(standing, StateView::ClaimView(c)
@@ -611,7 +611,9 @@ impl Place {
         leased == matches!(self, Self::Held(HoldView::LeasedHold(_)))
             && submitted == matches!(self, Self::Held(HoldView::SubmittedHold(_)))
             && match self {
-                Self::Claimable { .. } => waits.is_empty(),
+                Self::Claimable { .. } => {
+                    waits.is_empty() && card.line.outside.iter().all(|wait| wait.met)
+                }
                 Self::Held(HoldView::WaitsHold(h)) => h
                     .cards
                     .iter()
