@@ -10,13 +10,21 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use super::{
-    Interrupt, Notices, release,
+    Interrupt, Notices, named, release,
     word::{self, Word},
 };
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::Id;
-use crate::tokens;
+use crate::{spawn, tokens};
+
+/// Cancelling a facts report signals its blocking tools to stop. Let their
+/// owners reap them before checking for remaining workers or replacing cm.
+pub(super) async fn reap_tools() {
+    if let Err(error) = spawn::tools().wait_for(|tools| tools.is_empty()).await {
+        tracing::warn!("cm run: waiting for tools: {error}");
+    }
+}
 
 #[derive(Default)]
 struct Progress {
@@ -24,23 +32,26 @@ struct Progress {
     settled: release::Settled,
 }
 
+pub(super) type Locks = (Arc<FileLock>, Arc<FileLock>);
+
 pub(super) struct Round {
-    pub locks: (Arc<FileLock>, FileLock),
+    pub locks: Locks,
     pub settings: Vec<release::Release>,
     pub files: release::Files,
     pub table: release::Table,
     pub tick: release::Tick,
     pub elapsed: Duration,
-    pub closed: Option<Vec<String>>,
+    pub closed: Vec<String>,
 }
 
 pub(super) struct Complete {
-    locks: (Arc<FileLock>, FileLock),
-    warnings: BTreeMap<String, String>,
-    inspected: u64,
+    locks: Locks,
+    pins: Option<(BTreeMap<String, String>, u64)>,
     reports: BTreeMap<String, release::Passed>,
+    table: release::Table,
+    elapsed: Duration,
     settings: Vec<release::Release>,
-    closed: Option<Vec<String>>,
+    closed: Vec<String>,
     running: release::Version,
 }
 
@@ -51,10 +62,11 @@ enum Task {
     Running {
         task: JoinHandle<(Progress, Option<Complete>)>,
         control: Arc<release::Control>,
+        exclusive: Arc<FileLock>,
     },
     Reporting {
         task: JoinHandle<word::Report>,
-        _locks: (Arc<FileLock>, FileLock),
+        _locks: Locks,
     },
 }
 
@@ -62,6 +74,9 @@ enum Task {
 pub(super) struct Rounds {
     progress: Progress,
     task: Task,
+    // A turn outlives the round that sent it. Other loops must not retry
+    // Asked::Started while this loop can still record the answer.
+    turn: Option<Arc<FileLock>>,
 }
 
 impl Rounds {
@@ -89,13 +104,31 @@ impl Rounds {
     }
 
     pub(super) fn unheard(&self) -> bool {
-        self.progress
-            .releasers
-            .values()
-            .any(release::Releaser::unheard)
+        self.turn.is_some()
+    }
+
+    pub(super) fn owner(&self, dir: &Path, pass: &Arc<FileLock>) -> Result<Option<Locks>, Error> {
+        let exclusive = match &self.turn {
+            Some(lock) => lock.clone(),
+            None => {
+                let Some(lock) = named::hold_pass(dir, "release.lock")? else {
+                    return Ok(None);
+                };
+                Arc::new(lock)
+            }
+        };
+        Ok(Some((pass.clone(), exclusive)))
+    }
+
+    pub(super) fn report(&mut self, locks: Locks, task: JoinHandle<word::Report>) {
+        self.task = Task::Reporting {
+            task,
+            _locks: locks,
+        };
     }
 
     pub(super) fn start(&mut self, epoch: &Id, round: Round, interrupt: &Interrupt) {
+        let exclusive = round.locks.1.clone();
         let mut progress = std::mem::take(&mut self.progress);
         let epoch = epoch.clone();
         let control = Arc::new(release::Control::new(
@@ -117,7 +150,11 @@ impl Rounds {
             ));
             (progress, complete)
         });
-        self.task = Task::Running { task, control };
+        self.task = Task::Running {
+            task,
+            control,
+            exclusive,
+        };
     }
 
     pub(super) async fn stop(&mut self) {
@@ -126,8 +163,6 @@ impl Rounds {
             Task::Running { control, .. } => {
                 control.stop();
                 self.join().await;
-                // A zero count we never reported cannot stand in for the next read.
-                self.forget_tips();
             }
             Task::Reporting { task, .. } => {
                 task.abort();
@@ -145,17 +180,24 @@ impl Rounds {
 
     // Cancellation safe: a worker exit or timer can win while we wait.
     async fn join(&mut self) -> Option<Complete> {
-        let Task::Running { task, .. } = &mut self.task else {
+        let Task::Running {
+            task, exclusive, ..
+        } = &mut self.task
+        else {
             return None;
         };
         let result = task.await;
+        let exclusive = exclusive.clone();
         self.task = Task::Idle;
         match result {
             Ok((progress, complete)) => {
                 self.progress = progress;
-                if complete.is_none() {
-                    self.forget_tips();
-                }
+                self.turn = self
+                    .progress
+                    .releasers
+                    .values()
+                    .any(release::Releaser::unheard)
+                    .then_some(exclusive);
                 complete
             }
             Err(error) => {
@@ -179,7 +221,7 @@ impl Rounds {
 
     pub(super) async fn publish(
         &mut self,
-        done: Complete,
+        mut done: Complete,
         epoch: &Id,
         notices: &mut Notices,
         word: &mut Word,
@@ -188,8 +230,15 @@ impl Rounds {
     ) -> Result<(), Error> {
         let names: Vec<_> = done.settings.iter().map(|s| s.name.as_str()).collect();
         notices.status.releases.keep(&names);
-        word.keep_with_pins(&done.settings, done.warnings, done.inspected);
+        if let Some((warnings, inspected)) = done.pins {
+            word.keep_with_pins(&done.settings, warnings, inspected);
+        }
         for (name, passed) in done.reports {
+            if let Some(head) = passed.counted_zero {
+                self.progress
+                    .settled
+                    .counted_zero(&name, head, &mut done.table.rows, done.elapsed);
+            }
             if let Some((stands, observed)) = notices.status.releases.observe_at(
                 &name,
                 passed.row,
@@ -201,13 +250,11 @@ impl Rounds {
         }
         notices.publish(status)?;
         word.say(epoch, None, interrupt, true).await;
-        if let Some(closed) = done.closed
-            && !interrupt.stopped()
-        {
-            self.task = Task::Reporting {
-                task: word.start_report(epoch, done.settings, done.running, closed),
-                _locks: done.locks,
-            };
+        if !interrupt.stopped() {
+            self.report(
+                done.locks,
+                word.start_report(epoch, done.settings, done.running, done.closed),
+            );
         }
         Ok(())
     }
@@ -224,7 +271,7 @@ impl Round {
             locks,
             mut settings,
             mut files,
-            mut table,
+            table,
             tick,
             elapsed,
             closed,
@@ -236,12 +283,10 @@ impl Round {
             elapsed,
             &control.cancelled,
         );
-        let warnings = if control.halted() {
-            BTreeMap::new()
-        } else {
-            table.pins.inspect(&mut settings, None, &control.cancelled)
-        };
-        let inspected = tokens::now();
+        let pins = (!control.halted()).then(|| {
+            let warnings = table.pins.inspect(&mut settings, None, &control.cancelled);
+            (warnings, tokens::now())
+        });
         let mut reports = BTreeMap::new();
         let mut reads = release::Reads::new(&settings);
         while let Some(read) = reads.next(&files, settled, control).await {
@@ -256,9 +301,6 @@ impl Round {
                 .pass(control, epoch, read, &mut files)
                 .instrument(tracing::info_span!("release", name = %release.name))
                 .await;
-            if let Some(head) = &passed.counted_zero {
-                settled.counted_zero(&release.name, head.clone(), &mut table.rows, elapsed);
-            }
             reports.insert(release.name.clone(), passed);
         }
         if control.stopped() {
@@ -276,9 +318,10 @@ impl Round {
         .await;
         (!control.stopped()).then_some(Complete {
             locks,
-            warnings,
-            inspected,
+            pins,
             reports,
+            table,
+            elapsed,
             settings,
             closed,
             running: tick.running,

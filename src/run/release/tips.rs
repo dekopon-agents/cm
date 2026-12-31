@@ -36,6 +36,10 @@ impl Settled {
         let tips = match tips(repos, cancelled) {
             Ok(tips) => tips,
             Err(why) => {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.0 = previous;
+                    return;
+                }
                 tracing::warn!("cm run: cannot check main tips, reading all releases: {why}");
                 return;
             }

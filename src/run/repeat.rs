@@ -191,10 +191,12 @@ async fn passes(
     let started = Instant::now();
     let mut word = word::Word::default();
     let mut pass = 0;
+    let mut draining = false;
     while !interrupt.wait(Duration::ZERO).await {
-        if interrupt.draining() {
+        if interrupt.draining() && !draining {
             rounds.stop().await;
             cleanup.stop().await;
+            rounds::reap_tools().await;
         } else if rounds.finished()
             && let Some(done) = rounds.collect(&mut word).await
         {
@@ -242,14 +244,14 @@ async fn passes(
         } else {
             None
         };
-        let draining = interrupt.draining();
+        draining = interrupt.draining();
         // Reap exits during the minimum wait before reading demand. This pass
         // covers them, while exits during the pass still wake the next one.
         let workers_running = working();
         // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
         // deploy check still unanswered is a request of this process, not a child.
         let asking = rounds.asking();
-        let last = draining && !workers_running && !asking;
+        let last = draining && rounds.idle() && !workers_running && !asking;
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
@@ -269,7 +271,7 @@ async fn passes(
         let owner = if rounds.idle()
             && let Some(lock) = &pass_lock
         {
-            named::hold_pass(&dir, "release.lock")?.map(|exclusive| (lock.clone(), exclusive))
+            rounds.owner(&dir, lock)?
         } else {
             None
         };
@@ -374,34 +376,7 @@ async fn passes(
         }
         let mut setup_holds = BTreeSet::new();
         let mut ship_gates = None;
-        let rows = releases
-            .as_ref()
-            .map_or(&[][..], |(rows, _)| rows.as_slice());
-        let fact_rows = if unprepared.is_some() {
-            release_table.valid_rows()
-        } else {
-            no_release.then(Vec::new)
-        };
-        let mut closed = config
-            .as_ref()
-            .ok()
-            .filter(|_| owner.is_some() && (releases.is_some() || fact_rows.is_some()))
-            .map(|config| {
-                config
-                    .table
-                    .body
-                    .lanes
-                    .iter()
-                    .map(|lane| &lane.head().name)
-                    .filter(|name| matches!(config.runner.ceiling(name), Ok(Hourly::Paused(_))))
-                    .cloned()
-                    .collect()
-            });
         let pass = Pass {
-            word: &mut word,
-            running,
-            rows: fact_rows.as_deref().unwrap_or(rows),
-            closed: &mut closed,
             scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
@@ -462,11 +437,21 @@ async fn passes(
             break;
         }
         setups.print_holds(&mut setup_holds);
+        let mut facts = None;
         // A round takes this pass's settings, even if they change while GitHub answers.
         if let Some(locks) = owner
-            && config.is_ok()
+            && let Ok(config) = &config
             && !interrupt.stopped()
         {
+            let closed = config
+                .table
+                .body
+                .lanes
+                .iter()
+                .map(|lane| &lane.head().name)
+                .filter(|name| matches!(config.runner.ceiling(name), Ok(Hourly::Paused(_))))
+                .cloned()
+                .collect();
             if let Some((settings, files)) = releases {
                 rounds.start(
                     epoch,
@@ -477,30 +462,36 @@ async fn passes(
                         table: release_table,
                         tick,
                         elapsed: began.duration_since(started),
-                        closed: closed.take(),
+                        closed,
                     },
                     &interrupt,
                 );
-            } else if no_release {
-                notices.status.releases.keep(&[]);
-                word.keep(&[]);
-            } else if let Some(why) = unprepared {
-                let now = tokens::now();
-                let named = release_table
-                    .rows
-                    .into_iter()
-                    .filter(|(_, row)| row.is_table())
-                    .map(|(name, _)| name)
-                    .collect();
-                let rows = notices.status.releases.unprepared(named, &why, now);
-                word.unprepared(rows, now);
-            }
-            if rounds.idle() {
+            } else {
+                let rows = if no_release {
+                    notices.status.releases.keep(&[]);
+                    word.keep(&[]);
+                    Some(Vec::new())
+                } else if let Some(why) = unprepared {
+                    let rows = release_table.valid_rows();
+                    let now = tokens::now();
+                    let named = release_table
+                        .rows
+                        .into_iter()
+                        .filter(|(_, row)| row.is_table())
+                        .map(|(name, _)| name)
+                        .collect();
+                    let blocked = notices.status.releases.unprepared(named, &why, now);
+                    word.unprepared(blocked, now);
+                    rows
+                } else {
+                    None
+                };
+                rounds.forget_tips();
                 notices.publish(&status)?;
+                if let Some(rows) = rows {
+                    facts = Some((locks, rows, closed));
+                }
             }
-        }
-        if rounds.idle() {
-            rounds.forget_tips();
         }
         drop(timer);
         drop(pass_lock);
@@ -508,9 +499,10 @@ async fn passes(
         if matches!(scope, Scope::Standing) && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt, rounds.idle())
                 .await;
-            if let (Some(closed), Some(rows)) = (closed, fact_rows) {
-                word.facts(epoch, &rows, running, closed, &mut interrupt)
-                    .await;
+            if let Some((locks, rows, closed)) = facts
+                && !interrupt.stopped()
+            {
+                rounds.report(locks, word.start_report(epoch, rows, running, closed));
             }
         }
         if let Some(refresh) = refresh
@@ -524,8 +516,8 @@ async fn passes(
         // On any early wake, count the minimum from the start, not the exit.
         let mut woke = false;
         while !interrupt.stopped() && (draining || !interrupt.draining()) {
-            let joining = draining && !rounds.idle();
-            if last && !joining {
+            let joining = last && !rounds.idle();
+            if last && !joining && !rounds.unheard() {
                 scope.drained();
                 return Ok(());
             }
@@ -536,7 +528,7 @@ async fn passes(
                         rounds.publish(done, epoch, &mut notices, &mut word, &status, &mut interrupt).await?;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(1)), if !rounds.idle() && !joining => {
+                _ = tokio::time::sleep(Duration::from_secs(1)), if !rounds.idle() => {
                     if named::reserved(&dir)? {
                         rounds.stop().await;
                     }
@@ -561,9 +553,11 @@ async fn passes(
         if interrupt.stopped() {
             break;
         }
-        if interrupt.draining() {
+        if !draining && interrupt.draining() {
             rounds.stop().await;
             cleanup.stop().await;
+            rounds::reap_tools().await;
+            draining = true;
         }
         if interrupt
             .wait(minimum.saturating_sub(began.elapsed()))
@@ -679,10 +673,6 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
-    word: &'a mut word::Word,
-    running: release::Version,
-    rows: &'a [release::Release],
-    closed: &'a mut Option<Vec<String>>,
     scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
@@ -887,30 +877,6 @@ enum Triage {
 }
 
 impl<'p> Pass<'p> {
-    /// Only a pull wait moves the facts report ahead of starts. Its reply is
-    /// fresh demand, so a merge or close can start ship on this very pass.
-    pub(super) async fn refresh_pulls(
-        &mut self,
-        epoch: &Id,
-        current: &mut (SystemTime, types::Demand),
-    ) {
-        if current
-            .1
-            .lanes
-            .iter()
-            .filter_map(|lane| lane.outside.as_ref())
-            .flat_map(|cards| cards.values().flatten())
-            .any(|wait| wait.pull.is_some())
-            && let Some(closed) = self.closed.take()
-            && let Some(fresh) = self
-                .word
-                .facts(epoch, self.rows, self.running, closed, self.interrupt)
-                .await
-        {
-            *current = fresh;
-        }
-    }
-
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
     }

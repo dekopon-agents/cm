@@ -4,7 +4,7 @@
 //! loop from a dead one. Nothing here is read back.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio::time::timeout;
 
@@ -50,7 +50,7 @@ pub(super) fn ship_gates(cards: &[CardLine]) -> Vec<String> {
         .collect()
 }
 
-pub(super) type Report = Result<(SystemTime, api::types::Demand), Error>;
+pub(super) type Report = Result<(), Error>;
 
 /// The word as the last pass left it. A pass that could not read a part leaves that part.
 #[derive(Default)]
@@ -220,41 +220,21 @@ impl Word {
         }
     }
 
-    /// Each GET opens a new pass. Even an empty report replaces the previous
-    /// settings, and a lost PUT must never be replayed against a later GET.
-    pub(super) async fn facts(
-        &mut self,
-        epoch: &Id,
-        rows: &[Release],
-        running: Version,
-        closed: Vec<String>,
-        interrupt: &mut Interrupt,
-    ) -> Option<(SystemTime, api::types::Demand)> {
-        let result = tokio::select! {
-            biased;
-            _ = interrupt.wait(Duration::MAX) => return None,
-            result = Self::report(epoch, rows, &self.releases, running, closed) => result,
-        };
-        self.received(result)
-    }
-
-    pub(super) fn received(&mut self, result: Report) -> Option<(SystemTime, api::types::Demand)> {
-        let error = match result {
-            Ok(fresh) => return Some(fresh),
-            Err(error) => error,
-        };
+    pub(super) fn received(&mut self, result: Report) {
+        let Err(error) = result else { return };
         if matches!(&error, Error::Refused(api::types::Problem::Plain(p)) if p.code == api::types::ProblemPlainCode::NoPath)
             && std::mem::replace(&mut self.missing_facts_logged, true)
         {
-            return None;
+            return;
         }
         tracing::info!(
             "cm run: cannot report facts, trying again next pass: {}",
             one_line(error)
         );
-        None
     }
 
+    /// Each GET opens a new pass. Even an empty report replaces the previous
+    /// settings, and a lost PUT must never be replayed against a later GET.
     pub(super) fn start_report(
         &self,
         epoch: &Id,
@@ -278,9 +258,8 @@ impl Word {
             let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
             let pass = call!(client, get_facts, epoch.as_str())?;
             let body = release::facts::report(epoch, rows, releases, running, closed, pass).await;
-            let requested = SystemTime::now();
-            let demand = call!(client, put_facts, epoch.as_str(), &body)?;
-            Ok((requested, demand))
+            call!(client, put_facts, epoch.as_str(), &body)?;
+            Ok(())
         })
         .await
         .map_err(|_| Error::Unreachable("facts pass timed out".into()))?

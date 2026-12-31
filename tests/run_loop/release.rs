@@ -2003,6 +2003,29 @@ fn a_drain_cuts_nothing() {
     assert_eq!(writes(&rig), vec![publish_dispatch(&head)]);
 }
 
+#[test]
+fn a_drain_keeps_renewing_workers_during_a_release_read() {
+    let rig = Rig::new();
+    let (forge, source) = due(&rig);
+    forge.after().runs(&[publish_run(802, &source, None)]);
+    drain::hold_workers(&rig);
+    let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    let runner = start(&rig, &api);
+    drain::held(&rig, &api);
+    calls(&api, FACTS, 2);
+    drain::drain(&runner, &api);
+    let hold = forge.hold(&runs_path(REPO));
+    hold.entered();
+    let token = rig.path("tokens/demo/build.jwt");
+    fs::remove_file(&token).unwrap();
+    drain::more_passes(&api, 3);
+    assert!(token.exists());
+    hold.release();
+    drain::let_go(&rig);
+    runner.finish();
+    assert_eq!(writes(&rig), [publish_dispatch(&source)]);
+}
+
 /// Let the loop see a publish, then change what the forge shows during a drain.
 fn during_drain(rig: &Rig, change: impl FnOnce()) -> (StandIn, String) {
     drain::hold_workers(rig);
@@ -3231,3 +3254,5 @@ mod release_paths;
 mod stuck;
 #[path = "word.rs"]
 mod word;
+
+pub(super) use deploy::deploy_for_handover;

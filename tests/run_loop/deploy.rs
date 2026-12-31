@@ -2064,6 +2064,35 @@ fn cut_off(rig: &Rig) -> (StandIn, Scene, String, Arc<Mutex<Vec<std::net::TcpStr
     (api, scene, settings, kept)
 }
 
+pub(crate) fn deploy_for_handover(rig: &Rig) -> StandIn {
+    let (_, _, merge) = ready(rig);
+    serve_deploy(rig, live(&merge)).0
+}
+
+#[test]
+fn another_loop_cannot_repeat_an_open_turn_between_rounds() {
+    let rig = Rig::new();
+    let api = deploy_for_handover(&rig);
+    let held = api.hold(1, |req| req.path == "/webhooks/check");
+    let first = rig.run(&api, "2");
+    calls(&api, "/webhooks/check", 1);
+    word::more(&api, 1);
+    let other_api = rig.basic(vec![]).serve();
+    let other = start(&rig, &other_api);
+    calls(&other_api, DEMAND, 5);
+    other.stop();
+    assert_eq!(checks(&api), 1);
+    drop(held);
+    until(|| {
+        told(&api)
+            .iter()
+            .any(|line| line.contains("deployed v0.123.0"))
+            .then_some(())
+    });
+    first.stop();
+    assert_eq!(checks(&api), 1);
+}
+
 #[test]
 fn a_turn_cut_off_by_a_restart_is_asked_again_and_deploys() {
     let rig = Rig::new();
