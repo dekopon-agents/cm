@@ -24,20 +24,20 @@ fn page(tag: &str, body: Value) -> Value {
 }
 
 fn same(tag: &str) -> Value {
-    json!({"code":1,"err":"gh: HTTP 304","out":format!("HTTP/2.0 304 Not Modified\nETAG: W/\"{tag}\"\r\n\r\n")})
+    json!({"code":1,"err":"gh: HTTP 304","out":format!("HTTP/2.0 304 Not Modified\nETAG: \"{tag}\"\r\n\r\n")})
 }
 
 fn green() -> Value {
     page(
         "green",
-        json!({"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}),
+        json!({"total_count":1,"check_runs":[{"name":"test","status":"completed","conclusion":"success"}]}),
     )
 }
 
 fn running(tag: &str) -> Value {
     page(
         tag,
-        json!({"total_count":2,"check_runs":[{"status":"in_progress"},{"status":"completed","name":tag}]}),
+        json!({"total_count":2,"check_runs":[{"name":"test","status":"in_progress"},{"status":"completed","name":tag}]}),
     )
 }
 
@@ -87,6 +87,60 @@ fn script(w: &World, n: usize) -> Vec<(String, Vec<Value>)> {
         (FIRST.into(), vec![page("rules", json!([]))]),
         (AGAIN.into(), vec![same("rules")]),
     ]
+}
+
+#[test]
+fn weak_rules_validator_matches_a_strong_304_without_waiting() {
+    let w = world();
+    let s = check_gate(&w, &script(&w, 0));
+    s.accepted("");
+    assert!(clock(&s).is_empty(), "{:?}", s.said());
+    assert_eq!(w.log("log"), [READ, FIRST, CHECKS, READ, AGAIN]);
+}
+
+#[test]
+fn exhausted_final_rules_restart_the_proof_before_judging_or_writing() {
+    for case in ["check", "ship", "rerun", "unchanged"] {
+        let w = world();
+        let mut c = script(&w, 0);
+        c[0].1 = vec![
+            identified(pr(&w.r)),
+            identified(pr(&w.r)),
+            identified(pr(&w.other)),
+        ];
+        if case == "rerun" {
+            c[1].1 = vec![check("FAILURE", "fail", 9)];
+            c.extend([
+                (RUN.into(), vec![run_is("completed")]),
+                (RERUN.into(), vec![ok(json!({}))]),
+            ]);
+        }
+        let mut exhausted = if case == "unchanged" {
+            same("rules")
+        } else {
+            page("new", json!([]))
+        };
+        exhausted["out"] = json!(exhausted["out"].as_str().unwrap().replace(
+            "\r\n\r\n",
+            "\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 120\r\n\r\n",
+        ));
+        c[3].1 = vec![exhausted];
+        let s = if case == "ship" {
+            c.extend([
+                (status(&w.r), vec![ok(json!({}))]),
+                (enqueue(&w.r), vec![entered("E1")]),
+            ]);
+            let s = ship(&w, &[], &calls(&c));
+            s.fixed("the branch changed after review");
+            s
+        } else {
+            let s = check_gate(&w, &c);
+            s.fixed("the branch changed after it was submitted");
+            s
+        };
+        assert_eq!(clock(&s), [60, 120]);
+        assert_eq!(w.log("log"), [READ, FIRST, CHECKS, READ, AGAIN, READ]);
+    }
 }
 
 #[test]
@@ -227,6 +281,54 @@ fn a_merge_at_205_seconds_gets_the_same_tree_proof_at_210() {
 }
 
 #[test]
+fn check_hints_need_the_pending_names_and_ignore_unrelated_runs() {
+    for case in ["status", "missing", "unrelated"] {
+        let w = world();
+        let mut c = script(&w, 7);
+        let hint = if case == "unrelated" {
+            page(
+                "green",
+                json!({"total_count":2,"check_runs":[
+                    {"name":"test","status":"completed"},
+                    {"name":"optional","status":"in_progress"}
+                ]}),
+            )
+        } else {
+            if case == "status" {
+                c[1].1[..7].fill(named_check("audit", "PENDING", "pending", 9));
+            } else {
+                let pull = set(
+                    pr(&w.r),
+                    "baseRef",
+                    json!({
+                        "refUpdateRule":{"requiredStatusCheckContexts":["audit"]}
+                    }),
+                );
+                c[0].1 = vec![identified(pull)];
+                c[1].1[..7].fill(passed());
+            }
+            c[1].1[7] = named_check("audit", "SUCCESS", "pass", 9);
+            green()
+        };
+        c.push((runs(&w), vec![hint]));
+        c.push((
+            format!("{} -H If-None-Match: W/\"green\"", runs(&w)),
+            vec![same("green")],
+        ));
+        let s = check_gate(&w, &c);
+        s.accepted("");
+        let times = clock(&s);
+        if case == "unrelated" {
+            assert_eq!(&times[6..], [375]);
+        } else {
+            assert_eq!(&times[6..], [375, 390, 405, 420]);
+        }
+        assert_eq!(w.count(CHECKS), 8);
+        assert_eq!(counts(&w).1, 17);
+    }
+}
+
+#[test]
 fn a_stale_green_hint_never_judges_a_different_head_or_check_list() {
     for case in ["moved", "protection", "rules", "rerun", "pending"] {
         let w = world();
@@ -299,7 +401,7 @@ fn failed_or_partial_hints_stop_without_spending_another_read() {
         (refused(4, "sign in"), "sign in", 0),
         (refused(1, "gh: disconnected"), "disconnected", 420),
         (
-            json!({"out":"HTTP/2.0 429 Too Many Requests\nRetry-After: 90\r\n\r\n","code":1,"err":"gh: HTTP 429"}),
+            json!({"out":"HTTP/2.0 429 Too Many Requests\nRetry-After: 90\r\n\r\n","code":1,"err":"gh: rest quota (HTTP 429)"}),
             "rate limit",
             465,
         ),
@@ -316,7 +418,7 @@ fn failed_or_partial_hints_stop_without_spending_another_read() {
         (
             page(
                 "partial",
-                json!({"total_count":2,"check_runs":[{"status":"completed"}]}),
+                json!({"total_count":2,"check_runs":[{"name":"test","status":"completed"}]}),
             ),
             "incomplete check runs",
             420,
@@ -340,12 +442,30 @@ fn failed_or_partial_hints_stop_without_spending_another_read() {
             s.accepted("");
             assert!(s.said().1.contains(cause), "{:?}", s.said());
             if next == 465 {
+                assert!(s.said().1.contains("rest quota"));
                 assert_eq!(&clock(&s)[6..], [375, 435, 465, 525]);
             } else {
                 assert_eq!(&clock(&s)[6..], [375, next, next + 60]);
             }
         }
     }
+}
+
+#[test]
+fn throttles_remain_visible_after_validator_fallback() {
+    let w = world();
+    let mut c = script(&w, 1);
+    let plain = json!({"out":"HTTP/2.0 200 OK\n\r\n[]"});
+    c[2].1 = vec![
+        plain.clone(),
+        json!({"code":1,"err":"gh: rest quota (HTTP 429)","out":"HTTP/2.0 429 Rate limit\nRetry-After: 120\r\n\r\n"}),
+        plain,
+    ];
+    let s = check_gate(&w, &c);
+    s.accepted("");
+    assert_eq!(clock(&s), [60, 120, 180]);
+    assert!(s.said().1.contains("rate limit"));
+    assert_eq!(s.said().1.matches("rest quota").count(), 1);
 }
 
 #[test]
@@ -387,7 +507,7 @@ fn a_rules_validator_only_covers_its_own_complete_page() {
                 }
             }
             _ => {
-                first = json!({"code":1,"err":"gh: HTTP 429","out":"HTTP/2.0 429 Rate limit\nRetry-After: 120\r\n\r\n"})
+                first = json!({"code":1,"err":"gh: rest quota (HTTP 429)","out":"HTTP/2.0 429 Rate limit\nRetry-After: 120\r\n\r\n"})
             }
         }
         c[0].1 = vec![identified(pr(&w.r)), identified(later)];
@@ -410,7 +530,7 @@ fn a_rules_validator_only_covers_its_own_complete_page() {
         if case == "retry" {
             assert_eq!(clock(&s), [60, 120]);
         }
-        if case == "two pages" {
+        if matches!(case, "two pages" | "wrong tag") {
             assert_eq!(clock(&s), [60]);
         }
     }

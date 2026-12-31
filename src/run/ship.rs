@@ -1239,7 +1239,7 @@ impl<'a> Pass<'a> {
             .as_ref()
             .map(machine::Request::outstanding)
             .unwrap_or_default();
-        let mut pending = false;
+        let mut pending = Vec::new();
         let mut unassigned = true;
         let mut late = None;
         let mut missed = Vec::new();
@@ -1252,7 +1252,7 @@ impl<'a> Pass<'a> {
             let timed = cancelled || check.state == "TIMED_OUT";
             if !timed && check.bucket != "fail" {
                 if check.bucket == "pending" {
-                    pending = true;
+                    pending.push(check.name);
                 } else {
                     outstanding.remove(check.name.as_str());
                 }
@@ -1280,7 +1280,7 @@ impl<'a> Pass<'a> {
                     let shown = self.patient(Step::Jobs, |f| f.jobs(&run)).await?;
                     // The API still shows another attempt: nothing yet to judge this one by.
                     if !shown.holds(&job) {
-                        pending = true;
+                        pending.push(check.name);
                         continue;
                     }
                     needs_machine = cancelled && shown.unassigned(&job);
@@ -1289,7 +1289,7 @@ impl<'a> Pass<'a> {
                     if summary && (needs_machine || !cancelled) {
                         match shown.summary(&job) {
                             forge::Summary::Pending => {
-                                pending = true;
+                                pending.push(check.name);
                                 continue;
                             }
                             forge::Summary::Unassigned(behind) => {
@@ -1331,7 +1331,9 @@ impl<'a> Pass<'a> {
         if failed {
             return Ok(Checks::Failed(failing));
         }
-        if !missing.is_empty() || pending {
+        if !missing.is_empty() || !pending.is_empty() {
+            pending.extend(missing.iter().cloned());
+            self.poll.borrow_mut().waiting_for(pending);
             let missing = missing.into_iter().collect();
             return Ok(if request.is_some() && outstanding.is_empty() {
                 Checks::OtherPending(missing)
@@ -1367,16 +1369,13 @@ impl<'a> Pass<'a> {
         Ok(Some(attempts))
     }
 
-    async fn rules(&self, pull: &Pull) -> Result<Rules, Halt> {
+    async fn rules(&self, pull: &Pull) -> Result<Option<Rules>, Halt> {
         let rules = self
             .patient(Step::Rules, |f| self.poll.borrow_mut().rules(f, pull))
             .await?;
-        // A successful last request can exhaust the allowance too.
-        let delayed = self.poll.borrow().delayed();
-        if delayed && !self.next_read(self.now()).await? {
-            return Err(Halt::Out("two hours ran out".into()));
-        }
-        Ok(rules)
+        // Even a successful read can exhaust the allowance. Let the schedule
+        // wait for reset and start over at the pull, discarding this proof.
+        Ok((!self.poll.borrow().delayed()).then_some(rules))
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
@@ -1386,7 +1385,9 @@ impl<'a> Pass<'a> {
     /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
     /// and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let rules = self.rules(before).await?;
+        let Some(rules) = self.rules(before).await? else {
+            return Ok(Flow::Wait);
+        };
         let checks = self.classify(&rules).await?;
         // GitHub can resolve UNKNOWN to CONFLICTING while we read the checks.
         let conflict = |pull: &Pull| match checks {
@@ -1409,7 +1410,9 @@ impl<'a> Pass<'a> {
             return Ok(Flow::Decide(Box::new(pull)));
         }
         // A retarget or a change to branch protection or rulesets can invalidate the list.
-        if before.base_ref_name != pull.base_ref_name || rules != self.rules(&pull).await? {
+        if before.base_ref_name != pull.base_ref_name
+            || self.rules(&pull).await?.as_ref() != Some(&rules)
+        {
             return Ok(Flow::Wait);
         }
         if let Some(end) = conflict(&pull) {

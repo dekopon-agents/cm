@@ -18,6 +18,7 @@ pub(in crate::run) struct Poll {
     caller: Option<(u64, String)>,
     page: Option<Page>,
     pending: Option<String>,
+    waiting: Vec<String>,
     saved: usize,
     probes: usize,
     unchanged: usize,
@@ -39,6 +40,7 @@ struct Runs {
 
 #[derive(Deserialize, Serialize)]
 struct Run {
+    name: String,
     status: String,
 }
 
@@ -91,7 +93,7 @@ impl<'a> Response<'a> {
 
     fn tag(&self) -> Option<&'a str> {
         let tag = self.header("etag")?;
-        let quoted = tag.strip_prefix("W/").unwrap_or(tag);
+        let quoted = quoted_tag(tag);
         let opaque = quoted.strip_prefix('"')?.strip_suffix('"')?;
         (opaque.bytes().all(|b| b.is_ascii_graphic() && b != b'"')).then_some(tag)
     }
@@ -99,10 +101,16 @@ impl<'a> Response<'a> {
     fn unchanged(&self, tag: Option<&str>) -> bool {
         self.status == 304
             && tag.is_some()
-            && self.tag() == tag
+            && self.tag().map(quoted_tag) == tag.map(quoted_tag)
             && self.body.trim().is_empty()
             && self.header("link").is_none()
     }
+}
+
+// If-None-Match uses weak comparison. GitHub can omit W/ on the 304.
+// Keep the original validator for the next request.
+fn quoted_tag(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
 }
 
 impl Poll {
@@ -138,7 +146,7 @@ impl Poll {
         self.probes < self.saved && !self.stopped
     }
 
-    fn throttle(&mut self, response: &Response<'_>) {
+    fn throttle(&mut self, response: &Response<'_>, failure: Option<&str>) {
         let exhausted = response.header("x-ratelimit-remaining") == Some("0");
         let retry = response.header("retry-after");
         let limited = response.status == 429
@@ -146,7 +154,16 @@ impl Poll {
         if retry.is_none() && !exhausted && !limited {
             return;
         }
-        self.stop(&format!("forge rate limit (HTTP {})", response.status));
+        let mut why = format!("forge rate limit (HTTP {})", response.status);
+        if let Some(failure) = failure {
+            why.push_str(": ");
+            why.push_str(failure);
+        }
+        if self.stopped {
+            eprintln!("cm run: ship: {why}");
+        } else {
+            self.stop(&why);
+        }
         let mut seconds = 60;
         if let Some(after) = retry {
             match after.parse::<u64>() {
@@ -187,11 +204,7 @@ impl Poll {
         invoke(forge.dir, class, &args)
     }
 
-    fn pages<'a>(
-        &mut self,
-        reply: &'a Reply,
-        tag: Option<&str>,
-    ) -> Result<Vec<Response<'a>>, Failed> {
+    fn pages<'a>(&mut self, reply: &'a Reply) -> Result<Vec<Response<'a>>, Failed> {
         let Some(text) = reply.text.strip_prefix("HTTP/") else {
             return Err(Failed::Other(
                 reply
@@ -203,17 +216,14 @@ impl Poll {
         let mut pages = Vec::new();
         for part in text.split("\nHTTP/") {
             let response = Response::parse(part)?;
-            self.throttle(&response);
+            self.throttle(&response, reply.failure.as_deref());
             if response.status == 401 {
                 return Err(Failed::Auth("gh api: HTTP 401".into()));
             }
             pages.push(response);
         }
-        // gh exits 1 on HTTP 304. Only a single matching 304 can
-        // answer a conditional request, even if a later page failed.
-        if let [page] = pages.as_slice()
-            && page.unchanged(tag)
-        {
+        // gh exits 1 on HTTP 304. The caller must match the validator.
+        if let [Response { status: 304, .. }] = pages.as_slice() {
             return Ok(pages);
         }
         if let Some(why) = &reply.failure {
@@ -269,12 +279,21 @@ impl Poll {
         let cached = self.page.take().filter(|page| page.path == path);
         let tag = cached.as_ref().map(|page| page.tag.as_str());
         let reply = Self::get(forge, &path, tag, true)?;
-        let pages = self.pages(&reply, tag)?;
+        let pages = self.pages(&reply)?;
         let mut required = pull.protection_checks();
         let validator = match pages.as_slice() {
             [response] if response.status == 304 => {
                 let page =
                     cached.ok_or_else(|| Failed::Other(format!("{path}: no cached page")))?;
+                if !response.unchanged(Some(&page.tag)) {
+                    // This 304 saved no room for a hint. Spend the ordinary read
+                    // now, without a validator. No cached page can reach here twice.
+                    self.stop("unusable rules validator on HTTP 304");
+                    if self.delayed() {
+                        return Err(Failed::Other(format!("{path}: throttled HTTP 304")));
+                    }
+                    return self.branch_rules(forge, pull);
+                }
                 required.extend(page.contexts.iter().cloned());
                 if !self.stopped {
                     self.page = Some(page);
@@ -305,6 +324,10 @@ impl Poll {
         Ok(Rules::Required(required))
     }
 
+    pub(in crate::run) fn waiting_for(&mut self, names: Vec<String>) {
+        self.waiting = names;
+    }
+
     /// Reserve before invoking gh. Use the immutable repository ID so a renamed
     /// repository cannot add a redirect. Never paginate an optional read.
     pub(in crate::run) fn hint(
@@ -328,7 +351,7 @@ impl Poll {
             Hint::Merge => (format!("repositories/{id}/pulls/{}", forge.number), None),
         };
         let reply = Self::get(forge, &path, tag.as_deref(), false)?;
-        let pages = self.pages(&reply, tag.as_deref())?;
+        let pages = self.pages(&reply)?;
         let [response] = pages.as_slice() else {
             return Err(Failed::Other(format!("{path}: expected one page")));
         };
@@ -336,6 +359,9 @@ impl Poll {
             return Ok(false);
         }
         if response.status == 304 {
+            if !response.unchanged(tag.as_deref()) {
+                return Err(Failed::Other(format!("{path}: unmatched HTTP 304")));
+            }
             self.unchanged += 1;
             self.pending = tag;
             return Ok(false);
@@ -352,8 +378,17 @@ impl Poll {
                     self.stop("incomplete check runs");
                     return Ok(false);
                 }
-                let done = runs.total_count != 0
-                    && runs.check_runs.iter().all(|run| run.status == "completed");
+                // A required status or a summary job that hasn't started yet
+                // can be absent even when every listed run has finished.
+                let done = !self.waiting.is_empty()
+                    && self.waiting.iter().all(|name| {
+                        let mut matching = runs
+                            .check_runs
+                            .iter()
+                            .filter(|run| run.name == *name)
+                            .peekable();
+                        matching.peek().is_some() && matching.all(|run| run.status == "completed")
+                    });
                 self.pending = Some(tag.to_owned());
                 Ok(done)
             }
