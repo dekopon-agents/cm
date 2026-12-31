@@ -16,7 +16,9 @@ mod named;
 mod register;
 mod rounds;
 mod step_over;
+mod wake;
 mod word;
+pub(super) use wake::Turn;
 
 use interrupt::Interrupt;
 use named::Scope;
@@ -95,13 +97,14 @@ fn interval(every: u64) -> Duration {
 }
 
 /// Whether anything this loop started is still running. Between passes only, as it reaps.
-fn working() -> bool {
-    spawn::reap_detached()
-        .map(|workers| workers.running)
-        .unwrap_or_else(|cause| {
-            tracing::warn!("cm run: reaping agents: {cause}");
-            true
-        })
+fn workers() -> spawn::Workers {
+    spawn::reap_detached().unwrap_or_else(|cause| {
+        tracing::warn!("cm run: reaping agents: {cause}");
+        spawn::Workers {
+            running: true,
+            ended: false,
+        }
+    })
 }
 
 pub(super) async fn run(
@@ -179,6 +182,9 @@ async fn passes(
     };
     let mut history = History::open(epoch)?;
     let mut events = None;
+    let mut cursor = None;
+    let mut checks = ShipChecks::default();
+    let mut schedule = wake::Schedule::new(every, minimum);
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
     let mut idle = Idle::default();
@@ -198,7 +204,7 @@ async fn passes(
             cleanup.stop().await;
             rounds::reap_tools().await;
         } else if rounds.finished()
-            && let Some(done) = rounds.collect(&mut word).await
+            && let Some(done) = rounds.collect().await.receive(&mut word, &mut schedule)
         {
             rounds
                 .publish(
@@ -211,9 +217,16 @@ async fn passes(
                 )
                 .await?;
         }
-        cleanup.next_pass();
-        // A held round interrupts a deploy watch. Worker passes during a round do not.
-        if rounds.idle() {
+        let workers = workers();
+        draining = interrupt.draining();
+        let began = Instant::now();
+        let turn = schedule.begin(began, workers.ended, draining);
+        let maintain = turn != Turn::Dispatch;
+        if maintain {
+            cleanup.next_pass();
+        }
+        // Worker passes during a round do not interrupt a deploy watch.
+        if maintain && rounds.idle() {
             pass += 1;
         }
         let tick = release::Tick {
@@ -227,16 +240,14 @@ async fn passes(
                 // a deploy check's answer: that waits here for a pass of this loop.
                 rounds.stop().await;
                 let unheard = rounds.unheard();
-                if interrupt.draining() && !working() && !unheard {
+                if interrupt.draining() && !workers.running && !unheard {
                     scope.drained();
                     break;
                 }
                 let left = waiting.look(&dir, epoch, || notices.waiting(&status))?;
                 // A long motorcade must not look like a dead loop.
                 word.say(epoch, None, &mut interrupt, true).await;
-                if image::idle(&mut interrupt, every.min(left)).await {
-                    break;
-                }
+                image::idle(&mut interrupt, schedule.until_pass().min(left)).await;
                 continue;
             };
             waiting = named::Waiting::default();
@@ -244,15 +255,10 @@ async fn passes(
         } else {
             None
         };
-        draining = interrupt.draining();
-        // Reap exits during the minimum wait before reading demand. This pass
-        // covers them, while exits during the pass still wake the next one.
-        let workers_running = working();
         // Nothing starts in a drain, so once all of it has ended, one more pass records how. A
         // deploy check still unanswered is a request of this process, not a child.
         let asking = rounds.asking();
-        let last = draining && rounds.idle() && !workers_running && !asking;
-        let began = Instant::now();
+        let last = draining && rounds.idle() && !workers.running && !asking;
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
         // Refuse invalid release settings or old state before any work at boot. A bad
@@ -262,13 +268,14 @@ async fn passes(
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         let mut release_table = release::Table::default();
         let mut configured = false;
-        if let Ok(runner) = &mut runner {
+        if maintain && let Ok(runner) = &mut runner {
             configured = runner.release.is_some() || runner.release_each.is_some();
             release_table = runner.releases(table.as_ref().ok());
         }
-        let no_release = runner.is_ok() && !configured;
+        let no_release = maintain && runner.is_ok() && !configured;
         let mut unprepared = None;
-        let owner = if rounds.idle()
+        let owner = if maintain
+            && rounds.idle()
             && let Some(lock) = &pass_lock
         {
             rounds.owner(&dir, lock)?
@@ -304,7 +311,8 @@ async fn passes(
         if starting && let Scope::Named(family) = &scope {
             family.validate(epoch).await?;
         }
-        if let Ok(settings) = &runner
+        if maintain
+            && let Ok(settings) = &runner
             && let Some(machine) = &settings.machine
         {
             instructions.refresh(machine, Some(lanes));
@@ -375,12 +383,16 @@ async fn passes(
             refusals.logins.check(account);
         }
         let mut setup_holds = BTreeSet::new();
-        let mut ship_gates = None;
         // A failed read leaves selection unknown. A hold still ends the turn.
         if !matches!(scope, Scope::Standing) || draining || notices.spend_held() {
             notices.status.blocked_starts.clear();
         }
-        let pass = Pass {
+        if turn != Turn::Maintenance {
+            checks.deferred.clear();
+        }
+        let mut pass = Pass {
+            turn,
+            checks: &mut checks,
             scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
@@ -399,20 +411,33 @@ async fn passes(
             cleanup,
             pass_lock: pass_lock.as_ref(),
             last_archive_try: &mut last_archive_try,
-            ship_gates: &mut ship_gates,
             began: pass_time,
             every,
             key,
             cm: &cm,
         };
-        telemetry::pass(
-            pass.standing().then_some(epoch),
-            super::pass(ctx, epoch, &mut events, Mode::Loop(pass)),
-        )
+        telemetry::pass(pass.standing().then_some(epoch), async {
+            if turn != Turn::Maintenance && pass.standing() && every > minimum && !draining {
+                cursor = wake::Cursor::before_demand(epoch, &mut events).await;
+                if pass.interrupted().await {
+                    return Ok(());
+                }
+            }
+            super::pass(ctx, epoch, &mut events, Mode::Loop(pass)).await
+        })
         .await?;
+        if turn == Turn::Maintenance {
+            if !checks.ready.is_empty() {
+                schedule.request_dispatch();
+            }
+        } else {
+            // A scheduled answer is good for just the following dispatch.
+            checks.ready.clear();
+        }
         traces.refresh();
         // Warn about expiring idle Claude logins too, after starts.
-        if let Ok(config) = &config
+        if maintain
+            && let Ok(config) = &config
             && config.uses_claude(epoch)
             && !interrupt.halted().await
         {
@@ -460,6 +485,7 @@ async fn passes(
                 rounds.start(
                     epoch,
                     rounds::Round {
+                        turn,
                         locks,
                         settings,
                         files,
@@ -500,25 +526,26 @@ async fn passes(
         drop(timer);
         drop(pass_lock);
         // Last, so it holds up nothing of the pass.
-        if matches!(scope, Scope::Standing) && !interrupt.stopped() {
-            word.say(epoch, ship_gates, &mut interrupt, rounds.idle())
+        if maintain && matches!(scope, Scope::Standing) && !interrupt.stopped() {
+            word.say(epoch, checks.gates.take(), &mut interrupt, rounds.idle())
                 .await;
             if let Some((locks, rows, closed)) = facts
                 && !interrupt.stopped()
             {
-                rounds.report(locks, word.start_report(epoch, rows, running, closed));
+                rounds.report(turn, locks, word.start_report(epoch, rows, running, closed));
             }
         }
-        if let Some(refresh) = refresh
+        if maintain
+            && let Some(refresh) = refresh
             && refresh
                 .between_passes(&mut interrupt, began, minimum, cleanup, rounds)
                 .await
         {
             break;
         }
-        // A drain that began during the pass can already be on its last pass.
-        // On any early wake, count the minimum from the start, not the exit.
-        let mut woke = false;
+        // Keep one event wait alive across round completions and lock checks.
+        let hint = wake::listen(epoch, cursor.as_ref());
+        tokio::pin!(hint);
         while !interrupt.stopped() && (draining || !interrupt.draining()) {
             let joining = last && !rounds.idle();
             if last && !joining && !rounds.unheard() {
@@ -527,8 +554,8 @@ async fn passes(
             }
             tokio::select! {
                 biased;
-                result = rounds.collect(&mut word), if !rounds.idle() => {
-                    if let Some(done) = result {
+                result = rounds.collect(), if !rounds.idle() => {
+                    if let Some(done) = result.receive(&mut word, &mut schedule) {
                         rounds.publish(done, epoch, &mut notices, &mut word, &status, &mut interrupt).await?;
                     }
                 }
@@ -539,19 +566,11 @@ async fn passes(
                 }
                 _ = async {
                     if joining {
-                        interrupt.wait(Duration::MAX).await
-                    } else if woke {
-                        interrupt.rest(minimum.saturating_sub(began.elapsed())).await
+                        interrupt.wait(Duration::MAX).await;
                     } else {
-                        image::idle(&mut interrupt, every.saturating_sub(began.elapsed())).await
+                        schedule.idle(&mut interrupt, hint.as_mut()).await;
                     }
-                } => {
-                    if began.elapsed() >= minimum {
-                        break;
-                    }
-                    // Collect the round even during the floor after a worker exit.
-                    woke = true;
-                }
+                } => break,
             }
         }
         if interrupt.stopped() {
@@ -562,12 +581,9 @@ async fn passes(
             cleanup.stop().await;
             rounds::reap_tools().await;
             draining = true;
-        }
-        if interrupt
-            .wait(minimum.saturating_sub(began.elapsed()))
-            .await
-        {
-            break;
+            if interrupt.wait(schedule.floor()).await {
+                break;
+            }
         }
     }
     Ok(())
@@ -677,6 +693,8 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
+    pub(super) turn: Turn,
+    checks: &'a mut ShipChecks,
     scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
@@ -695,8 +713,6 @@ pub(super) struct Pass<'a> {
     cleanup: &'a mut cleanup::Cleaner,
     pass_lock: Option<&'a Arc<crate::file_lock::FileLock>>,
     pub(super) last_archive_try: &'a mut Option<u64>,
-    /// The ship gates on the board, once a pass read it.
-    ship_gates: &'a mut Option<Vec<String>>,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -874,6 +890,16 @@ struct PlannedLane<'a> {
     budget: Budget,
 }
 
+#[derive(Default)]
+struct ShipChecks {
+    /// Gates on the board for this scheduled report.
+    gates: Option<Vec<String>>,
+    // Early dispatch can select a hand merge, but only scheduled turns
+    // consult the forge. A restored history cannot reuse a previous answer.
+    deferred: BTreeSet<(String, String)>,
+    ready: BTreeMap<(String, String), super::forge::Pull>,
+}
+
 enum Triage {
     Agent,
     Blocked(String),
@@ -940,6 +966,40 @@ impl<'p> Pass<'p> {
         self.setups.starts(self.history, lane, self.began)
     }
 
+    async fn board(&mut self, epoch: &Id) -> Result<types::Board, Error> {
+        let board =
+            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
+        self.read(Read::Board, &board);
+        if self.turn != Turn::Dispatch
+            && let Ok(board) = &board
+        {
+            self.checks.gates = Some(word::ship_gates(&board.cards));
+        }
+        board
+    }
+
+    pub(super) async fn scheduled_checks(&mut self, epoch: &Id, events: &types::Events) {
+        if self.interrupted().await {
+            return;
+        }
+        let Ok(board) = self.board(epoch).await else {
+            return;
+        };
+        for (lineage, bug) in std::mem::take(&mut self.checks.deferred) {
+            if self.halted().await {
+                return;
+            }
+            if lineage == events.lineage
+                && let Ok((forge, _)) =
+                    Self::merge_question(epoch, &bug, events, &board.cards).await
+                && let Some(pull) = self.check_pull(&bug, &forge).await
+                && pull.state != super::forge::State::Open
+            {
+                self.checks.ready.insert((lineage, bug), pull);
+            }
+        }
+    }
+
     pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
@@ -968,9 +1028,7 @@ impl<'p> Pass<'p> {
             self.notices.demand(lanes);
             return Ok(());
         }
-        let board =
-            start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
-        self.read(Read::Board, &board);
+        let board = self.board(epoch).await;
         if self.interrupted().await {
             return Ok(());
         }
@@ -979,7 +1037,6 @@ impl<'p> Pass<'p> {
             // Rebuild from actual selections. Publication rejoins consecutive
             // failures to their first observation under the status lock.
             self.notices.status.blocked_starts.clear();
-            *self.ship_gates = Some(word::ship_gates(&board.cards));
             self.notices.demand(lanes);
             faulted = board
                 .lanes
@@ -1203,6 +1260,49 @@ impl<'p> Pass<'p> {
         }
     }
 
+    async fn merge_question<'a>(
+        epoch: &Id,
+        bug: &str,
+        events: &'a types::Events,
+        board: &[types::CardLine],
+    ) -> Result<(super::forge::Forge<'static>, &'a str), Triage> {
+        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
+            return Err(Triage::Agent);
+        };
+        // The board is newer than demand. A worker can already have taken
+        // the bug, or asked a question of its own.
+        let Some(row) = board.iter().find(|row| {
+            same(&row.card, bug) && same(&row.lane, super::TRIAGE) && row.waits_on.is_empty()
+        }) else {
+            return Err(Triage::Skip);
+        };
+        if row.state != types::StateWord::Planned
+            && !(row.state == types::StateWord::Working
+                && history::claim_lapsed(epoch, &events.lineage, bug).await)
+        {
+            return Err(Triage::Skip);
+        }
+        // A ship gate can have a custom name. Use the actual dependency.
+        if !board.iter().any(|row| {
+            same(&row.card, gate)
+                && same(&row.lane, SHIP)
+                && row.waits_on.iter().any(|w| same(&w.card, bug))
+        }) {
+            return Err(Triage::Agent);
+        }
+        Ok((forge, cause))
+    }
+
+    async fn check_pull(
+        &mut self,
+        bug: &str,
+        forge: &super::forge::Forge<'_>,
+    ) -> Option<super::forge::Pull> {
+        let read = forge.read_pull().await;
+        self.notices.hand_merge(bug, forge, &read, self.standing());
+        read.ok()
+    }
+
     async fn hand_merge(
         &mut self,
         ctx: &Ctx,
@@ -1212,35 +1312,25 @@ impl<'p> Pass<'p> {
         (events, board): (&types::Events, &[types::CardLine]),
         budget: &mut Budget,
     ) -> Triage {
-        let Some((gate, forge, cause)) = super::ship::hand_merge(&events.entries, bug) else {
-            return Triage::Agent;
+        let (forge, cause) = match Self::merge_question(epoch, bug, events, board).await {
+            Ok(question) => question,
+            Err(triage) => return triage,
         };
-        // The board is newer than demand. A worker can already have taken
-        // the bug, or asked a question of its own.
-        let Some(row) = board
-            .iter()
-            .find(|row| same(&row.card, bug) && same(&row.lane, lane) && row.waits_on.is_empty())
-        else {
-            return Triage::Skip;
-        };
-        if row.state != types::StateWord::Planned
-            && !(row.state == types::StateWord::Working
-                && history::claim_lapsed(epoch, &events.lineage, bug).await)
-        {
-            return Triage::Skip;
-        }
-        // A ship gate can have a custom name. Use the actual dependency.
-        if !board.iter().any(|row| {
-            same(&row.card, gate)
-                && same(&row.lane, SHIP)
-                && row.waits_on.iter().any(|w| same(&w.card, bug))
-        }) {
-            return Triage::Agent;
-        }
-        let read = forge.read_pull().await;
-        self.notices.hand_merge(bug, &forge, &read, self.standing());
-        let Ok(pull) = read else {
-            return Triage::Skip;
+        let pull = if self.turn == Turn::Dispatch {
+            let key = (events.lineage.clone(), bug.to_owned());
+            // Admission can still refuse this start. Keep the question for
+            // the next scheduled check until the board shows it resolved.
+            let pull = self.checks.ready.remove(&key);
+            self.checks.deferred.insert(key);
+            let Some(pull) = pull else {
+                return Triage::Skip;
+            };
+            pull
+        } else {
+            let Some(pull) = self.check_pull(bug, &forge).await else {
+                return Triage::Skip;
+            };
+            pull
         };
         match pull.state {
             super::forge::State::Closed => return Triage::Agent,

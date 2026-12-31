@@ -268,9 +268,13 @@ fn parking_and_the_earlier_release_shapes_are_both_readable() {
 fn full_facts_documents_before_and_after_the_queue_report_are_accepted() {
     // The full published contract, including both facts methods.
     let bytes = include_bytes!("fixtures/cm-api-0.12.0.json.gz");
-    let old: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
+    let mut old: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
     let new = document();
     assert_eq!(old["info"]["version"], "0.12.0");
+    // Isolate queue compatibility from the new idle read.
+    let wait = "/v1/epochs/{epoch}/events/wait";
+    assert!(refused(old.clone()).contains(&format!("GET {wait}")));
+    old["paths"][wait] = new["paths"][wait].clone();
     for property in [
         "/components/schemas/LaneQueue/properties/loop_report",
         "/components/schemas/FactPass/properties/report_pending",

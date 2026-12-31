@@ -71,6 +71,8 @@ mod starts;
 mod step_over;
 #[path = "run_loop/trace.rs"]
 mod trace;
+#[path = "run_loop/wake.rs"]
+mod wake;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +92,7 @@ const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
+const EVENTS_WAIT: &str = "/v1/epochs/demo/events/wait";
 const UNREGISTERED: &str = "/v1/epochs/demo/unregistered";
 const FACTS: &str = "/v1/epochs/demo/facts";
 const LOOP: &str = "/v1/epochs/demo/loop";
@@ -666,6 +669,7 @@ impl Api {
             }
             BOARD => board(json!([])),
             EVENTS => json!({"lineage": "l-1", "page": "all", "entries": self.events}),
+            EVENTS_WAIT => json!(false),
             "/health" => {
                 let mut health: Value = serde_json::from_str(HEALTH).unwrap();
                 if let Some(age) = self.copy_age {
@@ -2512,7 +2516,9 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
     runner.interrupt();
     release.send(()).unwrap();
     runner.finish();
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(api.requests().len(), 2);
+    assert_eq!(api.requests()[0].path, EVENTS);
+    assert_eq!(api.requests()[1].path, DEMAND);
 }
 
 #[test]
@@ -2520,14 +2526,14 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     let rig = Rig::new();
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
     let api = StandIn::start(move |req, _| {
-        if events_read(req) {
+        if events_read(req) && req.path.contains('?') {
             return (503, problem("store", "events unavailable"));
         }
         api.answer(req)
     });
-    let release = api.hold(1, events_read);
+    let release = api.hold(2, events_read);
     let runner = rig.run(&api, "60");
-    calls(&api, EVENTS, 1);
+    calls(&api, EVENTS, 2);
     runner.interrupt();
     release.send(()).unwrap();
     let out = runner.finish();
@@ -2539,8 +2545,8 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
         ["cm run: events: the API failed: store: events unavailable. Skipping starts"]
     );
     assert_eq!(stderr.matches("pass ended").count(), 1, "{stderr}");
-    assert_eq!(requests(&api, EVENTS).len(), 2);
-    assert_eq!(api.requests().len(), 3);
+    assert_eq!(requests(&api, EVENTS).len(), 3);
+    assert_eq!(api.requests().len(), 4);
 }
 
 #[derive(Clone, Copy)]
@@ -3373,7 +3379,7 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
     assert_eq!(api.admissions().len(), 2);
     runner.stop();
     if restart {
-        assert_eq!(requests(&api, EVENTS)[1].path, EVENTS);
+        assert_eq!(requests(&api, EVENTS)[2].path, EVENTS);
     }
     assert_eq!(requests(&api, "/starts").len(), 2);
     assert!(

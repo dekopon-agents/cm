@@ -88,6 +88,8 @@ struct Attempt {
 }
 
 enum Outcome {
+    /// Dropping an idle read is the normal end of a quiet interval.
+    Waiting,
     Request,
     Connect,
     Timeout,
@@ -102,7 +104,7 @@ impl Outcome {
             Self::Connect => Some("connect"),
             Self::Timeout => Some("timeout"),
             Self::ReadBody => Some("read response body"),
-            Self::Complete => None,
+            Self::Waiting | Self::Complete => None,
         }
     }
 }
@@ -123,9 +125,14 @@ async fn send(
     route: &'static str,
 ) -> reqwest::Result<http::Response<Vec<u8>>> {
     let method = request.method().clone();
+    let waiting = route == self::route("wait_for_events");
     let mut attempt = Attempt {
         span: telemetry::Span::api(&method, route, request.headers_mut()),
-        outcome: Outcome::Request,
+        outcome: if waiting {
+            Outcome::Waiting
+        } else {
+            Outcome::Request
+        },
     };
     let began = Instant::now();
     let mut answer = client.execute(request).await.inspect_err(|error| {
@@ -133,6 +140,8 @@ async fn send(
             attempt.outcome = Outcome::Timeout;
         } else if error.is_connect() {
             attempt.outcome = Outcome::Connect;
+        } else {
+            attempt.outcome = Outcome::Request;
         }
         tracing::debug!(%method, route, status = "no response", reason = attempt.outcome.reason(),
             duration_ms = began.elapsed().as_millis(), "API call");
@@ -140,11 +149,15 @@ async fn send(
     let status = answer.status();
     attempt.span.api_status(status);
     let headers = std::mem::take(answer.headers_mut());
-    attempt.outcome = Outcome::ReadBody;
-    let body = answer.bytes().await;
-    if body.is_ok() {
-        attempt.outcome = Outcome::Complete;
+    if !waiting {
+        attempt.outcome = Outcome::ReadBody;
     }
+    let body = answer.bytes().await;
+    attempt.outcome = if body.is_ok() {
+        Outcome::Complete
+    } else {
+        Outcome::ReadBody
+    };
     tracing::debug!(%method, route, status = status.as_u16(), reason = attempt.outcome.reason(),
         duration_ms = began.elapsed().as_millis(), "API call");
     let body = body?;

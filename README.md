@@ -970,8 +970,10 @@ therefore never paused for agents that die before they claim.
 Start the runner with
 `cm --epoch <epoch> run --loop --key <file>`. Passes normally start 60 seconds apart.
 Set the interval with `--every <seconds>`. When an agent the loop started exits, the loop
-starts the next pass early. Passes always start at least ten seconds apart, even with a
-shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
+starts the next pass early. While idle it also holds one read open for events that can
+make work eligible. A wake checks demand again and can start workers without moving
+the next full pass or repeating its maintenance. Dispatches start at least ten seconds
+apart, even with a shorter interval. The lane table and the settings file are the ones [manual work](#manual-work)
 uses, or those you give with `--lanes <table>` and `--settings <file>`.
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
@@ -1807,9 +1809,10 @@ Upgrade the loop before adding `release-each`. Older versions refuse the key. Ru
 `cm run --loop --check` with the loop's usual arguments and compare the names with the
 old rows before restarting.
 
-After starting agents, the standing loop starts a release round if the previous one
-has finished. The round keeps that pass's settings, checks releases in order and then
-checks deploys. Later passes can start agents while the round waits for GitHub.
+The standing loop starts agents first. When maintenance is due and the previous
+round has finished, it starts a release round. The round keeps that pass's settings,
+checks releases in order and then checks deploys. Later passes can start agents
+while the round waits for GitHub.
 
 Each round asks `gh` on `PATH` for all the tips of `main` in one GraphQL query.
 It reads runs, tags and history as needed. A row that counted zero merges keeps its

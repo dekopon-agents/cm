@@ -471,7 +471,7 @@ fn cut(source: &str, version: &str, chart: Option<&str>) -> String {
 
 /// A rig whose newest release is tagged on main at `sha(10)`, with `branches` merged above it
 /// (newest first) and two older card merges below it.
-fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
+pub(super) fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
     let rig = Rig::new();
     configure(&rig, every);
     let forge = Forge::new(&rig);

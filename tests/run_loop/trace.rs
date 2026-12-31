@@ -1271,19 +1271,18 @@ fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
     let passes: Vec<_> = all.iter().filter(|s| s["name"] == "cm.pass").collect();
     assert!(!passes.is_empty());
     let mut ids = BTreeSet::new();
-    let mut demands = BTreeSet::new();
-    let mut pass = None;
+    let mut reads = BTreeSet::new();
     for request in api.requests() {
         let attempt = api_span(&request, all);
         assert!(ids.insert(attempt["spanId"].as_str().unwrap()));
         let path = request.path.split('?').next().unwrap();
-        if path == DEMAND {
-            let id = attempt["parentSpanId"].as_str().unwrap();
-            demands.insert(id);
-            pass = passes.iter().find(|p| p["spanId"] == id);
-        }
         if matches!(path, DEMAND | EVENTS | BOARD | "/health") {
-            child_of(attempt, pass.unwrap());
+            let id = attempt["parentSpanId"].as_str().unwrap();
+            let pass = passes.iter().find(|p| p["spanId"] == id).unwrap();
+            child_of(attempt, pass);
+            if matches!(path, DEMAND | EVENTS) {
+                reads.insert(id);
+            }
         }
         assert!(
             !attribute(attempt, "http.route")["stringValue"]
@@ -1292,21 +1291,21 @@ fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
                 .contains('?')
         );
     }
-    // Stop can cancel the last facts call after its span opens but before
+    // Stop can cancel the last facts call or idle wait after its span opens but before
     // the stand-in receives it. Every other API span must have a request.
     let mut unmatched = all
         .iter()
         .filter(|s| s["name"] == "cm.api" && !ids.remove(s["spanId"].as_str().unwrap()));
     if let Some(span) = unmatched.next() {
-        assert_eq!(
-            attribute(span, "http.route")["stringValue"],
-            "/v1/epochs/{epoch}/facts"
-        );
+        assert!(matches!(
+            attribute(span, "http.route")["stringValue"].as_str(),
+            Some("/v1/epochs/{epoch}/facts" | "/v1/epochs/{epoch}/events/wait")
+        ));
         assert!(attribute(span, "http.response.status_code").is_null());
         assert!(unmatched.next().is_none());
     }
     assert!(ids.is_empty());
-    assert_eq!(passes.len(), demands.len());
+    assert_eq!(passes.len(), reads.len());
     for pass in &passes {
         assert_eq!(attribute(pass, "cm.epoch")["stringValue"], "demo");
     }
@@ -1688,7 +1687,11 @@ fn check_idle(api: &StandIn, otlp: &StandIn) -> usize {
     let passes = check_passes(api, &all);
     assert!(launch_spans(&all).is_empty());
     for request in api.requests() {
-        if !matches!(request.path.as_str(), LOOP | FACTS) && !request.path.ends_with("/starts") {
+        if !matches!(
+            request.path.split('?').next(),
+            Some(LOOP | FACTS | EVENTS_WAIT)
+        ) && !request.path.ends_with("/starts")
+        {
             let attempt = api_span(&request, &all);
             assert!(
                 passes
@@ -1880,14 +1883,19 @@ fn cleanup_read(otlp: Option<&StandIn>) -> Request {
 fn an_idle_loop_pass_traces_every_read() {
     let rig = Rig::new();
     let api = rig.basic(Vec::new()).serve();
+    let _held = api.hold(1, |req| req.path.starts_with(EVENTS_WAIT));
     let otlp = collector();
     let mut command = rig.cmd(&api);
     with_collector(&mut command, &otlp);
     let runner = rig.run_with(command, "60");
-    calls(&api, LOOP, 1);
+    let wait = calls(&api, EVENTS_WAIT, 1);
     runner.stop();
     assert_eq!(requests(&api, DEMAND).len(), 1);
     assert_eq!(check_idle(&api, &otlp), 1);
+    let all = spans(&otlp, TRACE_PATH, "private");
+    let attempt = api_span(&wait[0], &all);
+    assert!(attribute(attempt, "error.type").is_null(), "{attempt}");
+    assert!(attribute(attempt, "http.response.status_code").is_null());
 }
 
 #[test]
@@ -1896,21 +1904,22 @@ fn interrupted_reads_export_the_idle_pass() {
         let rig = Rig::new();
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let api = StandIn::start(move |req, _| {
-            if req.path.split('?').next() == Some(path) {
+            if req.path != EVENTS && req.path.split('?').next() == Some(path) {
                 return (503, problem("store", "private read failure"));
             }
             api.answer(req)
         });
-        let release = api.hold(1, move |req| req.path.split('?').next() == Some(path));
+        let nth = if path == EVENTS { 2 } else { 1 };
+        let release = api.hold(nth, move |req| req.path.split('?').next() == Some(path));
         let otlp = collector();
         let mut command = rig.cmd(&api);
         with_collector(&mut command, &otlp);
         let runner = rig.run_with(command, "60");
-        calls(&api, path, 1);
+        calls(&api, path, nth);
         runner.interrupt();
         release.send(()).unwrap();
         let stderr = text(&runner.finish()).1;
-        assert_eq!(requests(&api, path).len(), 2);
+        assert_eq!(requests(&api, path).len(), nth + 1);
         assert_eq!(stderr.matches("Skipping starts").count(), 1, "{stderr}");
         assert!(requests(&api, "/health").is_empty());
         assert_eq!(check_idle(&api, &otlp), 1);

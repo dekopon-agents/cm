@@ -52,7 +52,8 @@ pub(super) fn ship_gates(cards: &[CardLine]) -> Vec<String> {
         .collect()
 }
 
-pub(super) type Report = Result<(), Error>;
+/// Whether the API sees room for another start after accepting these facts.
+pub(super) type Report = Result<bool, Error>;
 
 /// The word as the last pass left it. A pass that could not read a part leaves that part.
 #[derive(Default)]
@@ -264,8 +265,13 @@ impl Word {
             let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
             let pass = call!(client, get_facts, epoch.as_str())?;
             let body = release::facts::report(epoch, rows, releases, running, closed, pass).await;
-            call!(client, put_facts, epoch.as_str(), &body)?;
-            Ok(())
+            let demand = call!(client, put_facts, epoch.as_str(), &body)?;
+            Ok(demand.lanes.iter().any(|row| {
+                !row.claimable.is_empty()
+                    && row
+                        .capacity_left
+                        .is_some_and(|room| room > row.starts_pending)
+            }))
         })
         .await
         .map_err(|_| Error::Unreachable("facts pass timed out".into()))?

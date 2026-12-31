@@ -104,7 +104,7 @@ pub struct RunArgs {
     once: bool,
     /// Repeat passes until interrupted.
     /// Use read to list logins and run to request admission for each job.
-    /// Each pass fetches planning main and uses run to register new card files.
+    /// Each full pass fetches planning main and uses run to register new card files.
     /// The API reads the head and file from GitHub. See cm board for files needing attention.
     /// Once a day, archive eligible cards that finished more than a week ago.
     ///
@@ -144,7 +144,8 @@ pub struct RunArgs {
     #[expect(dead_code, reason = "every value is refused")]
     reload_from: Option<Infallible>,
     /// Seconds between pass starts [default: 60]. An agent exit can start the next pass
-    /// early. Passes start at least 10 seconds apart, even with a smaller value.
+    /// early. An event can bring just the next dispatch forward. Dispatches
+    /// start at least 10 seconds apart, even with a smaller value.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
     /// Signing key file used for token renewal before each pass.
@@ -436,24 +437,32 @@ pub(crate) async fn start_read<T>(read: impl AsyncFn() -> Result<T, Error>) -> R
     api::within(Duration::from_secs(30)..patience, || Ok(read())).await
 }
 
+fn last_seq(events: &types::Events) -> u64 {
+    events.entries.last().map_or(0, |event| event.seq)
+}
+
+async fn events_page(epoch: &Id, saved: Option<&types::Events>) -> Result<types::Events, Error> {
+    let (after, lineage) = saved.map_or((None, None), |log| {
+        (Some(last_seq(log)), Some(log.lineage.as_str()))
+    });
+    call!(
+        with(epoch, "read")?,
+        list_events,
+        epoch.as_str(),
+        after,
+        lineage
+    )
+}
+
 async fn read_events<'a>(
     epoch: &Id,
     saved: &'a mut Option<types::Events>,
 ) -> Result<&'a types::Events, Error> {
-    let (after, lineage) = saved.as_ref().map_or((None, None), |log| {
-        let last = log.entries.last().map_or(0, |event| event.seq);
-        (Some(last), Some(log.lineage.as_str()))
-    });
-    let page = start_read(async || {
-        call!(
-            with(epoch, "read")?,
-            list_events,
-            epoch.as_str(),
-            after,
-            lineage
-        )
-    })
-    .await?;
+    let page = start_read(async || events_page(epoch, saved.as_ref()).await).await?;
+    Ok(append_events(saved, page))
+}
+
+fn append_events(saved: &mut Option<types::Events>, page: types::Events) -> &types::Events {
     match (page.page, saved) {
         (types::PageWord::After, Some(log)) => {
             for entry in page.entries {
@@ -461,9 +470,9 @@ async fn read_events<'a>(
                     log.entries.push(entry);
                 }
             }
-            Ok(log)
+            log
         }
-        (_, saved) => Ok(saved.insert(page)),
+        (_, saved) => saved.insert(page),
     }
 }
 
@@ -478,6 +487,19 @@ async fn pass(
         logging::diagnostic!("cm run: {duty}: {error}");
         failed.push(duty);
     };
+    if let Mode::Loop(pass) = &mut mode
+        && pass.turn == repeat::Turn::Maintenance
+    {
+        // A recent dispatch covered this boundary. Refresh the history for
+        // cleanup and registration, keeping the cursor from before demand.
+        let events = read_events(epoch, saved).await;
+        pass.read(wait::Read::Events, &events);
+        if let Ok(events) = &events {
+            pass.scheduled_checks(epoch, events).await;
+        }
+        maintain(ctx, epoch, pass, events.ok(), fail).await;
+        return Ok(());
+    }
     let result = start_read(async || {
         let requested = SystemTime::now();
         let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
@@ -598,31 +620,18 @@ async fn pass(
         }
         // After every start of the pass, which old clones must not hold up, and here because
         // `work` can return early.
-        if let Ok(events) = &events {
-            if let Err(error) = pass.precept(epoch, events).await {
-                tracing::info!("cm run: preceptor: {error}");
-            }
-            pass.start_cleanup(epoch, events).await;
-            if let Err(error) = pass.register(epoch, events).await {
-                fail("register cards", error);
-            }
+        if let Ok(events) = &events
+            && let Err(error) = pass.precept(epoch, events).await
+        {
+            tracing::info!("cm run: preceptor: {error}");
         }
-        if pass.interrupted().await {
-            return Ok(());
+        if pass.turn == repeat::Turn::Full {
+            maintain(ctx, epoch, pass, events.ok(), fail).await;
         }
+        return Ok(());
     }
     if let Err(error) = copy(ctx, epoch).await {
         fail("copy", error);
-    }
-    if let Mode::Loop(pass) = &mut mode {
-        let mut marked = 0;
-        if let Err(error) = archive(epoch, pass, &mut marked).await {
-            fail("archive", error);
-        }
-        if marked > 0 {
-            tracing::info!("cm run: {marked} confirmed archived");
-        }
-        return Ok(());
     }
     if let Mode::Once {
         checkout,
@@ -657,6 +666,34 @@ async fn pass(
             "the pass ran every duty it could, and these failed: {}",
             failed.join(", ")
         ))),
+    }
+}
+
+async fn maintain(
+    ctx: &Ctx,
+    epoch: &Id,
+    pass: &mut repeat::Pass<'_>,
+    events: Option<&types::Events>,
+    mut fail: impl FnMut(&'static str, Error),
+) {
+    if let Some(events) = events {
+        pass.start_cleanup(epoch, events).await;
+        if let Err(error) = pass.register(epoch, events).await {
+            fail("register cards", error);
+        }
+    }
+    if pass.interrupted().await {
+        return;
+    }
+    if let Err(error) = copy(ctx, epoch).await {
+        fail("copy", error);
+    }
+    let mut marked = 0;
+    if let Err(error) = archive(epoch, pass, &mut marked).await {
+        fail("archive", error);
+    }
+    if marked > 0 {
+        tracing::info!("cm run: {marked} confirmed archived");
     }
 }
 

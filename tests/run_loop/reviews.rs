@@ -63,15 +63,13 @@ fn assert_shared_events_read(api: &StandIn, expected_starts: usize) {
     let mut starts = 0;
     for req in api.requests() {
         if req.path == DEMAND {
+            assert_eq!(reads, 2 * pass + 1, "one wake cursor before demand");
             pass += 1;
-            reads = 0;
         } else if events_read(&req) {
-            assert!(pass > 0, "events read before demand");
             reads += 1;
-            assert_eq!(reads, 1, "events reads on pass {pass}");
         } else if req.path.ends_with("/starts") {
             assert_eq!(pass, 1, "expected all starts on the first pass");
-            assert_eq!(reads, 1, "events reads before start");
+            assert_eq!(reads, 2, "one shared tail after demand");
             starts += 1;
         }
     }

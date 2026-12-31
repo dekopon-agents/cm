@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use super::{
-    Interrupt, Notices, named, release,
+    Interrupt, Notices, Turn, named, release, wake,
     word::{self, Word},
 };
 use crate::error::Error;
@@ -35,6 +35,7 @@ struct Progress {
 pub(super) type Locks = (Arc<FileLock>, Arc<FileLock>);
 
 pub(super) struct Round {
+    pub turn: Turn,
     pub locks: Locks,
     pub settings: Vec<release::Release>,
     pub files: release::Files,
@@ -45,6 +46,7 @@ pub(super) struct Round {
 }
 
 pub(super) struct Complete {
+    turn: Turn,
     locks: Locks,
     pins: Option<(BTreeMap<String, String>, u64)>,
     reports: BTreeMap<String, release::Passed>,
@@ -65,6 +67,7 @@ enum Task {
         exclusive: Arc<FileLock>,
     },
     Reporting {
+        turn: Turn,
         task: JoinHandle<word::Report>,
         _locks: Locks,
     },
@@ -77,6 +80,31 @@ pub(super) struct Rounds {
     // A turn outlives the round that sent it. Other loops must not retry
     // Asked::Started while this loop can still record the answer.
     turn: Option<Arc<FileLock>>,
+}
+
+pub(super) enum Finished {
+    Round(Option<Complete>),
+    Facts(Turn, word::Report),
+}
+
+impl Finished {
+    pub(super) fn receive(
+        self,
+        word: &mut Word,
+        schedule: &mut wake::Schedule,
+    ) -> Option<Complete> {
+        match self {
+            Self::Round(done) => done,
+            Self::Facts(turn, result) => {
+                // A pull can become claimable without generating an event.
+                if turn == Turn::Maintenance && matches!(result, Ok(true)) {
+                    schedule.request_dispatch();
+                }
+                word.received(result);
+                None
+            }
+        }
+    }
 }
 
 impl Rounds {
@@ -120,8 +148,9 @@ impl Rounds {
         Ok(Some((pass.clone(), exclusive)))
     }
 
-    pub(super) fn report(&mut self, locks: Locks, task: JoinHandle<word::Report>) {
+    pub(super) fn report(&mut self, turn: Turn, locks: Locks, task: JoinHandle<word::Report>) {
         self.task = Task::Reporting {
+            turn,
             task,
             _locks: locks,
         };
@@ -207,16 +236,16 @@ impl Rounds {
         }
     }
 
-    pub(super) async fn collect(&mut self, word: &mut Word) -> Option<Complete> {
-        if let Task::Reporting { task, .. } = &mut self.task {
+    pub(super) async fn collect(&mut self) -> Finished {
+        if let Task::Reporting { task, turn, .. } = &mut self.task {
             let result = task.await.unwrap_or_else(|error| {
                 Err(Error::Unreachable(format!("facts report stopped: {error}")))
             });
+            let finished = Finished::Facts(*turn, result);
             self.task = Task::Idle;
-            word.received(result);
-            return None;
+            return finished;
         }
-        self.join().await
+        Finished::Round(self.join().await)
     }
 
     pub(super) async fn publish(
@@ -252,6 +281,7 @@ impl Rounds {
         word.say(epoch, None, interrupt, true).await;
         if !interrupt.stopped() {
             self.report(
+                done.turn,
                 done.locks,
                 word.start_report(epoch, done.settings, done.running, done.closed),
             );
@@ -268,6 +298,7 @@ impl Round {
         control: &release::Control,
     ) -> Option<Complete> {
         let Round {
+            turn,
             locks,
             mut settings,
             mut files,
@@ -317,6 +348,7 @@ impl Round {
         )
         .await;
         (!control.stopped()).then_some(Complete {
+            turn,
             locks,
             pins,
             reports,

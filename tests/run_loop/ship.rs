@@ -2007,3 +2007,44 @@ fn only_a_closed_hand_merge_can_stall_behind_other_work() {
     assert_eq!(stalls[0].json()["card"], BUG, "{log}");
     assert!(requests(&api, "/result").is_empty());
 }
+
+#[test]
+fn a_dispatch_before_the_boundary_keeps_the_hand_merge_and_machine_checks() {
+    let (rig, state, merge) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "open").unwrap();
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| match req.path.split('?').next().unwrap() {
+        EVENTS_WAIT => (200, first.replace(false).to_string()),
+        BOARD => held_gate("planned", BUG),
+        p if p.contains("/cards/") => gate(LAND),
+        p if p.ends_with("/triage/claims") => {
+            let mut reply = claimed(req, req.json()["base"].as_str().unwrap());
+            reply["card_kind"] = json!("bug");
+            (200, reply.to_string())
+        }
+        _ => state.answer(req),
+    });
+    let began = Instant::now();
+    let runner = rig.run(&api, "15");
+    calls(&api, EVENTS_WAIT, 2);
+    let reads = || {
+        fs::read_to_string(rig.path("home/reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(reads(), 1);
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    calls(&api, FACTS, 4);
+    assert_eq!(reads(), 2);
+    assert_eq!(requests(&api, &format!("/cards/{LAND}")).len(), 2);
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    assert!(requests(&api, "/starts").is_empty());
+    let answer = calls(&api, &format!("claim-{BUG}/result"), 1)[0].json();
+    assert!((20..26).contains(&began.elapsed().as_secs()));
+    runner.stop();
+    assert_eq!(answer["result"], "resume");
+    assert_eq!(answer["revision"]["commit"], merge);
+    assert_eq!(reads(), 2);
+    assert_eq!(requests(&api, "/triage/starts").len(), 1);
+}

@@ -29,6 +29,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use super::Interrupt;
 use super::named::{hold_pass, lock_file};
 use super::release::Version;
+use super::wake::Wake;
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::git::{self, Oid};
@@ -770,7 +771,7 @@ impl fmt::Display for Refresh {
 }
 
 /// A worker exit ends the wait. A stray SIGCHLD from a tool does not.
-pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool {
+pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> Wake {
     let wait = interrupt.rest(duration);
     tokio::pin!(wait);
     // Register before draining exits, including those during exec.
@@ -778,22 +779,24 @@ pub(super) async fn idle(interrupt: &mut Interrupt, duration: Duration) -> bool 
     let mut children = signal(SignalKind::child());
     loop {
         match spawn::reap_detached() {
-            Ok(workers) if workers.ended => return false,
+            Ok(workers) if workers.ended => return Wake::Exit,
             Ok(_) => {}
             Err(cause) => {
                 tracing::warn!("cm run: reaping agents: {cause}");
-                return wait.await;
+                wait.await;
+                return Wake::Timer;
             }
         }
         let children = match &mut children {
             Err(cause) => {
                 tracing::warn!("cm run: listening for agent exits: {cause}");
-                return wait.await;
+                wait.await;
+                return Wake::Timer;
             }
             Ok(children) => children,
         };
         tokio::select! {
-            stopped = &mut wait => return stopped,
+            _ = &mut wait => return Wake::Timer,
             _ = children.recv() => {}
             _ = tools.changed() => {}
         }
