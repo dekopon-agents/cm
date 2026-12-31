@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::Step;
 use super::forge::{self, Latest};
 use super::{End, Flow, Halt, Missed, Pass};
 use crate::api::types::{CardView, RoleView, StateView, StateWord};
@@ -171,7 +172,7 @@ impl Pass<'_> {
     /// one, must be judged by its new jobs before we can request another.
     pub(super) async fn resume(&mut self, stale: BTreeMap<String, u64>) -> Result<Flow, Halt> {
         for (run, attempt) in stale {
-            let current = self.patient(|f| f.run(&run)).await?;
+            let current = self.patient(Step::Run, |f| f.run(&run)).await?;
             if current.status == "completed" && current.attempt == attempt {
                 self.send_request(&run)?;
             }
