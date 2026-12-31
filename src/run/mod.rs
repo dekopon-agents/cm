@@ -37,6 +37,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tracing::Instrument;
 
 use crate::api::{self, types};
@@ -957,7 +958,7 @@ fn newest_work(events: &[types::Logged]) -> u64 {
 }
 
 /// Duty 5: file at most one stall on `disputes` per lane, in claimable order. A card's day
-/// starts at the epoch's newest write or the end of its lapsed lease, whichever is later.
+/// starts at the latest of the epoch's newest write, its lease end and its met dates.
 /// A card that was held is read, and a write in its history newer than the events counts
 /// too. A claim and release after the last read cannot be seen: the stall's write carries no
 /// age the service checks. It cannot see one stuck lane in an otherwise busy epoch. A person's
@@ -1007,16 +1008,10 @@ async fn stalls<'a>(
                     since = since.max(claim.lease_until.unwrap_or(0));
                 }
             }
-            if now.saturating_sub(since) <= AGE {
+            let Some(body) =
+                stall_body(lane, card, since, now).map_err(|error| (stall.clone(), error))?
+            else {
                 continue;
-            }
-            let body = types::StallBody {
-                card: card.clone(),
-                reason: format!(
-                    "{card} has sat claimable on {}, taken by nobody, since {}, past the age limit of a day",
-                    lane.lane,
-                    stamp(since)
-                ),
             };
             let sent = async {
                 call!(
@@ -1039,6 +1034,41 @@ async fn stalls<'a>(
         }
     }
     Ok(())
+}
+
+fn stall_body(
+    lane: &types::LaneDemand,
+    card: &str,
+    mut since: u64,
+    now: u64,
+) -> Result<Option<types::StallBody>, Error> {
+    if let Some(outside) = &lane.outside
+        && let Some((_, waits)) = outside.iter().find(|(name, _)| same(name, card))
+    {
+        for (after, met) in crate::adjudicate::dates(waits) {
+            if !met {
+                continue;
+            }
+            let at = OffsetDateTime::parse(after, &Rfc3339).map_err(|error| Error::BadReply {
+                operation: "get_demand",
+                why: format!("invalid date {after:?} for {card}: {error}"),
+            })?;
+            // Claims are checked on whole seconds. A fractional wait ends on the next one.
+            let second = at.unix_timestamp() + i64::from(at.nanosecond() != 0);
+            since = since.max(second.max(0) as u64);
+        }
+    }
+    if now.saturating_sub(since) <= AGE {
+        return Ok(None);
+    }
+    Ok(Some(types::StallBody {
+        card: card.to_owned(),
+        reason: format!(
+            "{card} has sat claimable on {}, taken by nobody, since {}, past the age limit of a day",
+            lane.lane,
+            stamp(since)
+        ),
+    }))
 }
 
 /// Duty 6: the daily copy, when the newest is older than a day or there is none.
@@ -1418,6 +1448,40 @@ mod tests {
                 "{at}: other_pending={other_pending}, claimed={claimed}"
             );
         }
+    }
+
+    #[test]
+    fn a_fractional_date_allows_a_full_day_from_the_next_second() {
+        let lane = serde_json::from_value(serde_json::json!({
+            "lane": "build", "claimable": ["ready"], "capacity_left": 1,
+            "starts_pending": 0, "starts_unclaimed": 0,
+            "outside": {"Ready": [
+                {"after": "2026-12-09T09:59:59.001Z", "met": true},
+                {"after": "2026-12-10T12:00:00Z", "met": false},
+                {"live": "app", "met": true}
+            ]}
+        }))
+        .unwrap();
+        let rounded = 1_796_810_400;
+        let body = |now| stall_body(&lane, "ready", rounded - DAY, now).unwrap();
+        assert!(body(rounded + DAY).is_none());
+        let stall = body(rounded + DAY + 1).unwrap();
+        assert!(stall.reason.contains("since 2026-12-09T10:00:00Z,"));
+    }
+
+    #[test]
+    fn a_bad_met_date_reports_the_card_instead_of_filing_a_stall() {
+        let lane = serde_json::from_value(serde_json::json!({
+            "lane": "build", "claimable": ["ready"], "capacity_left": 1,
+            "starts_pending": 0, "starts_unclaimed": 0,
+            "outside": {"ready": [{"after": "tomorrow", "met": true}]}
+        }))
+        .unwrap();
+        assert!(matches!(
+            stall_body(&lane, "ready", 0, DAY + 1),
+            Err(Error::BadReply { operation: "get_demand", why })
+                if why.contains("tomorrow") && why.contains("ready")
+        ));
     }
 
     #[test]
