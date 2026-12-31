@@ -259,20 +259,41 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
         let runner = rig.run_with(command, "60");
         calls(&api, ARCHIVE, 1);
         let log = text(&runner.stop()).1;
-        has(
-            &log,
-            &[
-                " DEBUG ",
-                r#"epoch="demo""#,
-                "API call",
-                "status=503",
-                "duration_ms=",
-            ],
-        );
-        // The stop can come before or after the loop says where the releases stand.
-        let calls = log.lines().filter(|line| !line.contains("{epoch}/loop"));
-        assert_eq!(log.matches("sending again").count(), 1, "{log}");
-        assert_eq!(calls.count(), 5, "{log}");
+        let lines: Vec<_> = log.lines().collect();
+        let [first, retry, second, health, archive, reports @ ..] = lines.as_slice() else {
+            panic!("incomplete API log:\n{log}");
+        };
+        let call = |line: &str, method: &str, route: &str, status: u16| {
+            has(
+                line,
+                &[
+                    " DEBUG ",
+                    r#"epoch="demo""#,
+                    "API call",
+                    &format!(" method={method} "),
+                    &format!(r#" route="{route}" "#),
+                    &format!(" status={status} "),
+                    "duration_ms=",
+                ],
+            );
+        };
+        for line in [first, second] {
+            call(line, "GET", "/v1/epochs/{epoch}/demand", 503);
+        }
+        has(retry, &[" INFO ", r#"epoch="demo""#, "sending again"]);
+        call(health, "GET", "/health", 200);
+        call(archive, "POST", "/v1/epochs/{epoch}/archive", 200);
+
+        // The interrupt can stop the closing reports after any completed call.
+        let closing = [
+            ("PUT", "/v1/epochs/{epoch}/loop"),
+            ("GET", "/v1/epochs/{epoch}/facts"),
+            ("PUT", "/v1/epochs/{epoch}/facts"),
+        ];
+        assert!(reports.len() <= closing.len(), "{log}");
+        for (line, (method, route)) in reports.iter().zip(closing) {
+            call(line, method, route, 200);
+        }
     }
 }
 
