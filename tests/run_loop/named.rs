@@ -1005,58 +1005,47 @@ fn bad_signing_key_releases_the_epoch() {
     }
 }
 
-/// A named run asks as the loop does, and ends naming the person the card now waits for.
 #[test]
-fn a_named_ship_with_no_queue_asks_for_a_merge_by_hand() {
+fn a_named_ship_with_no_queue_names_the_pull_and_releases_the_loop() {
     let rig = Rig::new();
     ship::configure(&rig, 6);
-    let state = rig.basic(Vec::new());
+    let state = rig.basic(vec![lane("ship", &["gate"], 1, 0)]);
     ship::no_queue(&rig, &state.base);
-    let asked = Cell::new(false);
+    let parked = Cell::new(false);
     let api = serve(move |req| {
-        let bug = "gate~bug~1";
         match req.path.as_str() {
             "/health" => return health("0.2.11"),
             BOARD => {
                 let mut gate = card("gate", "ship");
                 gate["subject"] = json!("A");
-                if !asked.get() {
-                    return live(json!([gate]));
+                if parked.get() {
+                    gate["outside"] = json!([{"pull":ship::PULL,"met":false}]);
                 }
-                gate["waits_on"] = json!([{"card":bug,"lane":"decide"}]);
-                let mut question = card(bug, "decide");
-                question["subject"] = json!("gate");
-                return live(json!([gate, question]));
-            }
-            DEMAND => {
-                let (gates, questions): (&[&str], &[&str]) = if asked.get() {
-                    (&[], &[bug])
-                } else {
-                    (&["gate"], &[])
-                };
-                let ship = lane("ship", gates, 1, 0);
-                let decide = json!({"lane":"decide","claimable":questions,"starts_pending":0,
-                    "starts_unclaimed":0});
-                return (200, json!({"lanes":[ship, decide]}).to_string());
+                return live(json!([gate]));
             }
             "/v1/epochs/demo/cards/gate" => return ship::gate("gate"),
             p if p.ends_with("/claims") => {
                 return ship::ship_claim("gate", "gate", "o/r", &state.base);
             }
             p if p.ends_with("/notes") => return ship::noted("gate"),
-            p if p.ends_with("/asks") => asked.set(true),
+            p if p.ends_with("/release") => parked.set(true),
             _ => {}
         }
         state.answer(req)
     });
     let log = text(&named(&rig, &api).finish()).1;
-    let asks = requests(&api, "/asks");
-    assert_eq!(asks.len(), 1, "{log}");
-    let reason = asks[0].json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("to be merged by hand"), "{reason}");
-    assert!(log.contains("gate~bug~1 needs a person on decide"), "{log}");
+    let releases = requests(&api, "/release");
+    assert_eq!(releases.len(), 1, "{log}");
+    assert_eq!(releases[0].json()["until"], "pull");
+    assert!(
+        log.contains(&format!(
+            "gate needs the maintainer to merge {}",
+            ship::PULL
+        )),
+        "{log}"
+    );
     assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
-    assert!(requests(&api, "/release").is_empty(), "{log}");
+    assert!(requests(&api, "/asks").is_empty(), "{log}");
     assert!(requests(&api, "/faults").is_empty(), "{log}");
 }
 

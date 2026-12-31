@@ -854,6 +854,14 @@ impl Shipped {
         assert!(self.out.status.success(), "{:?}", self.said());
     }
 
+    fn waited_for_pull(&self, says: &str) {
+        assert_eq!(self.report.0, "release", "{:?}", self.said());
+        assert_eq!(self.report.1["until"], "pull");
+        let note = self.report.1["note"].as_str().unwrap();
+        assert!(note.contains(says), "{note:?}");
+        assert!(self.out.status.success(), "{:?}", self.said());
+    }
+
     fn released(&self, says: &str) {
         assert_eq!(self.report.0, "release", "{:?}", self.said());
         let reason = self.report.1["reason"].as_str().unwrap();
@@ -2360,15 +2368,15 @@ fn no_queue(pull: Value) -> Value {
     set(pull, "isMergeQueueEnabled", json!(false))
 }
 
-/// The ask for a merge by hand. Nothing is armed, enqueued or filed against the lane.
-fn asked_for_a_merge_by_hand(w: &World, s: &Shipped) {
-    let ask = format!(
+/// The wait for a merge by hand. Nothing is armed, enqueued or filed against the lane.
+fn waited_for_a_merge_by_hand(w: &World, s: &Shipped) {
+    let note = format!(
         "o/r#7 at {} is reviewed, green and to be merged by hand, as a squash or a merge commit: the base branch main has no merge queue, and main has no .cm-direct.toml to land without one",
         w.r
     );
-    s.asked(&ask);
-    assert_eq!(s.report.1["reason"], ask);
-    assert_eq!(s.notes.last(), Some(&format!("closed: {ask}")));
+    s.waited_for_pull(&note);
+    assert_eq!(s.report.1, json!({"until":"pull", "note":note}));
+    assert_eq!(s.notes.last(), Some(&format!("closed: {note}")));
     assert!(!s.notes.iter().any(|n| n.starts_with("arming")));
     assert_eq!(w.count(&status(&w.r)), 0);
     assert_eq!(w.count(&enqueue(&w.r)), 0);
@@ -2376,7 +2384,7 @@ fn asked_for_a_merge_by_hand(w: &World, s: &Shipped) {
 }
 
 #[test]
-fn a_green_head_on_a_base_with_no_merge_queue_asks_for_a_merge_by_hand() {
+fn a_green_head_on_a_base_with_no_merge_queue_waits_for_a_merge_by_hand() {
     let w = world();
     let c = [
         (READ, vec![ok(no_queue(pr(&w.r)))]),
@@ -2388,7 +2396,7 @@ fn a_green_head_on_a_base_with_no_merge_queue_asks_for_a_merge_by_hand() {
         (RERUN, vec![ok(json!({}))]),
     ];
     let s = ship(&w, &[], &c);
-    asked_for_a_merge_by_hand(&w, &s);
+    waited_for_a_merge_by_hand(&w, &s);
     assert_eq!(w.count(RERUN), 1, "the checks had their one re-run");
 }
 
@@ -3869,7 +3877,7 @@ fn the_read_after_green_checks_decides_on_every_field() {
         let s = ship(&w, &[arming(&w.r, "none")], &calls(&c));
         match case {
             "conflict" => s.finding("conflict", "conflicts with the base"),
-            "no queue" => s.asked("to be merged by hand"),
+            "no queue" => s.waited_for_pull("to be merged by hand"),
             "removal" => s.asked("by someone"),
             "moved" => s.fixed("the branch changed after review"),
             _ => s.asked("which this script did not make"),
@@ -5204,13 +5212,13 @@ fn one_at_a_time_bounds_the_wait_before_a_retry_pushes() {
 }
 
 #[test]
-fn a_by_hand_file_on_a_fresh_tip_asks_before_any_push() {
+fn a_by_hand_file_on_a_fresh_tip_waits_before_any_push() {
     let (w, origin, _) = direct_world();
     let grant = format!("{GRANT}by_hand = ['a.txt']\none_at_a_time = true\n");
     let read = after(regrant(&origin, Some(&grant)), ok(pr(&w.r)));
-    let s = direct(&w, &[], &[(READ, vec![read])], |_| {});
-    s.asked("to be merged by hand");
-    s.asked("a.txt");
+    let s = direct(&w, &[], &[(READ, vec![read, ok(pr(&w.r))])], |_| {});
+    s.waited_for_pull("to be merged by hand");
+    s.waited_for_pull("a.txt");
     s.marks(&[]);
     assert!(s.notes.is_empty());
     assert_eq!(sh(&origin, &["show", "main:a.txt"]), "a");
@@ -5241,9 +5249,9 @@ fn by_hand_counts_both_names_of_a_rename_out_of_a_folder() {
     w.r = sh(c, &["rev-parse", "HEAD"]);
     sh(c, &["push", "-q", "origin", "+HEAD:refs/pull/7/head"]);
     let s = direct(&w, &[], &[(READ, vec![ok(pr(&w.r))])], |_| {});
-    s.asked("to be merged by hand");
-    s.asked("private/sub/old name");
-    s.asked("new name");
+    s.waited_for_pull("to be merged by hand");
+    s.waited_for_pull("private/sub/old name");
+    s.waited_for_pull("new name");
     assert_eq!(main_of(&origin), before);
     s.marks(&[]);
 }

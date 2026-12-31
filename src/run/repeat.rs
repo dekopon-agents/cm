@@ -217,7 +217,6 @@ pub(super) async fn run(
         }
         let no_release = runner.is_ok() && !configured;
         let mut unprepared = None;
-        let mut fact_rows = no_release.then(Vec::new);
         let releases = if matches!(scope, Scope::Standing) && (starting || configured) {
             match release::prepare(&dir, &release_table) {
                 Ok((settings, mut files)) => {
@@ -317,7 +316,36 @@ pub(super) async fn run(
         }
         let mut setup_holds = BTreeSet::new();
         let mut ship_gates = None;
+        let rows = releases
+            .as_ref()
+            .map_or(&[][..], |(rows, _)| rows.as_slice());
+        let mut fact_rows = if unprepared.is_some() {
+            release_table.valid_rows()
+        } else {
+            no_release.then(Vec::new)
+        };
+        let mut closed = config
+            .as_ref()
+            .ok()
+            .filter(|_| {
+                matches!(scope, Scope::Standing) && (releases.is_some() || fact_rows.is_some())
+            })
+            .map(|config| {
+                config
+                    .table
+                    .body
+                    .lanes
+                    .iter()
+                    .map(|lane| &lane.head().name)
+                    .filter(|name| matches!(config.runner.ceiling(name), Ok(Hourly::Paused(_))))
+                    .cloned()
+                    .collect()
+            });
         let pass = Pass {
+            word: &mut word,
+            running,
+            rows: fact_rows.as_deref().unwrap_or(rows),
+            closed: &mut closed,
             scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
@@ -342,11 +370,8 @@ pub(super) async fn run(
             cm: &cm,
         };
         // Start the single tip query alongside demand. Join it even on a failed
-        // pass, before any release reads or reaping detached workers.
+        // pass, before running releases or reaping detached workers.
         let elapsed = began.duration_since(started);
-        let rows = releases
-            .as_ref()
-            .map_or(&[][..], |(rows, _)| rows.as_slice());
         let table = (config.is_ok() && !draining).then_some(&release_table.rows);
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
@@ -452,7 +477,6 @@ pub(super) async fn run(
                 notices.status.releases.keep(&[]);
                 word.keep(&[]);
             } else if let Some(why) = unprepared {
-                fact_rows = release_table.valid_rows();
                 let now = tokens::now();
                 let named = release_table
                     .rows
@@ -470,16 +494,7 @@ pub(super) async fn run(
         // Last, so it holds up nothing of the pass.
         if matches!(scope, Scope::Standing) && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt).await;
-            if let (Ok(config), Some(rows)) = (&config, fact_rows) {
-                let closed = config
-                    .table
-                    .body
-                    .lanes
-                    .iter()
-                    .map(|lane| &lane.head().name)
-                    .filter(|name| matches!(config.runner.ceiling(name), Ok(Hourly::Paused(_))))
-                    .cloned()
-                    .collect();
+            if let (Some(closed), Some(rows)) = (closed, fact_rows) {
                 word.facts(epoch, &rows, running, closed, &mut interrupt)
                     .await;
             }
@@ -607,6 +622,10 @@ fn renew(
 }
 
 pub(super) struct Pass<'a> {
+    word: &'a mut word::Word,
+    running: release::Version,
+    rows: &'a [release::Release],
+    closed: &'a mut Option<Vec<String>>,
     scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
@@ -809,6 +828,30 @@ enum Triage {
 }
 
 impl<'p> Pass<'p> {
+    /// Only a pull wait moves the facts report ahead of starts. Its reply is
+    /// fresh demand, so a merge or close can start ship on this very pass.
+    pub(super) async fn refresh_pulls(
+        &mut self,
+        epoch: &Id,
+        current: &mut (SystemTime, types::Demand),
+    ) {
+        if current
+            .1
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.outside.as_ref())
+            .flat_map(|cards| cards.values().flatten())
+            .any(|wait| wait.pull.is_some())
+            && let Some(closed) = self.closed.take()
+            && let Some(fresh) = self
+                .word
+                .facts(epoch, self.rows, self.running, closed, self.interrupt)
+                .await
+        {
+            *current = fresh;
+        }
+    }
+
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
     }
@@ -1119,8 +1162,7 @@ impl<'p> Pass<'p> {
         }) {
             return Triage::Agent;
         }
-        // Only the first page matters here. Ship reads the tree after resume.
-        let read = forge.read_pull(None);
+        let read = forge.read_pull().await;
         self.notices.hand_merge(bug, &forge, &read, self.standing());
         let Ok(pull) = read else {
             return Triage::Skip;

@@ -618,9 +618,15 @@ fn invoke(dir: &Path, class: Class, args: &[&str]) -> Result<Reply, Failed> {
     reply(gh_output(dir, class, args))
 }
 
+pub(super) async fn query<T: DeserializeOwned + Serialize>(args: &[&str]) -> Result<T, Failed> {
+    let owned = args.iter().map(|s| s.to_string()).collect();
+    let text = query_reply(owned).await?.success()?;
+    read(&text, &args.join(" "))
+}
+
 /// A read on the blocking pool. Dropping the future on Stop or timeout
 /// tells the process runner to terminate and reap the command group.
-pub(super) async fn query<T: DeserializeOwned + Serialize>(args: &[&str]) -> Result<T, Failed> {
+async fn query_reply(owned: Vec<String>) -> Result<Reply, Failed> {
     struct Cancel(Arc<AtomicBool>);
     impl Drop for Cancel {
         fn drop(&mut self) {
@@ -630,8 +636,7 @@ pub(super) async fn query<T: DeserializeOwned + Serialize>(args: &[&str]) -> Res
 
     let cancel = Cancel(Arc::default());
     let flag = cancel.0.clone();
-    let owned: Vec<_> = args.iter().map(|s| s.to_string()).collect();
-    let text = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let args: Vec<_> = owned.iter().map(String::as_str).collect();
         reply(crate::worktree::gh_fed(
             Path::new("."),
@@ -639,12 +644,10 @@ pub(super) async fn query<T: DeserializeOwned + Serialize>(args: &[&str]) -> Res
             &args,
             None,
             &flag,
-        ))?
-        .success()
+        ))
     })
     .await
-    .map_err(|e| Failed::Other(format!("reading the forge: {e}")))??;
-    read(&text, &args.join(" "))
+    .map_err(|e| Failed::Other(format!("reading the forge: {e}")))?
 }
 
 fn reply(output: Result<(String, std::process::Output), crate::Error>) -> Result<Reply, Failed> {
@@ -768,18 +771,30 @@ impl Forge<'_> {
         call(self.dir, class, args)
     }
 
-    fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<Reply, Failed> {
-        let query = format!("query={query}");
-        let mut args = vec!["api", "graphql", "-f", &query];
-        let vars: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        for var in &vars {
-            let typed = var.starts_with("number=");
-            args.extend([if typed { "-F" } else { "-f" }, var.as_str()]);
+    fn graphql_args(query: &str, vars: &[(&str, &str)]) -> Vec<String> {
+        let mut args = vec![
+            "api".into(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+        ];
+        for (key, value) in vars {
+            let flag = if *key == "number" { "-F" } else { "-f" };
+            args.extend([flag.into(), format!("{key}={value}")]);
         }
-        invoke(self.dir, class, &args)
+        args
     }
 
-    pub(super) fn read_pull(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
+    fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<Reply, Failed> {
+        let args = Self::graphql_args(query, vars);
+        invoke(
+            self.dir,
+            class,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    fn pull_args(&self, cursor: Option<&str>) -> Vec<String> {
         let (owner, name) = self.owner_name();
         let number = self.number.to_string();
         let mut vars = vec![
@@ -790,12 +805,27 @@ impl Forge<'_> {
         if let Some(cursor) = cursor {
             vars.push(("cursor", cursor));
         }
-        self.graphql(Class::Local, PULL, &vars)?.pull()
+        Self::graphql_args(PULL, &vars)
+    }
+
+    /// The loop only needs the first page. Ship reads the tree after resume.
+    pub(super) async fn read_pull(&self) -> Result<Pull, Failed> {
+        query_reply(self.pull_args(None)).await?.pull()
+    }
+
+    fn pull_page(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
+        let args = self.pull_args(cursor);
+        invoke(
+            self.dir,
+            Class::Local,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?
+        .pull()
     }
 
     /// Keep the latest pull state, but never combine checks from different removals.
     pub fn pull(&self) -> Result<Pull, Failed> {
-        let mut pull = self.read_pull(None)?;
+        let mut pull = self.pull_page(None)?;
         let mut unpassed = Vec::new();
         let mut cursors = std::collections::HashSet::new();
         while let Some(removal) = pull.timeline_items.nodes.last_mut()
@@ -814,7 +844,7 @@ impl Forge<'_> {
                     "the queue's checks repeated a page cursor".to_owned(),
                 ));
             }
-            let next = self.read_pull(Some(cursor))?;
+            let next = self.pull_page(Some(cursor))?;
             if next
                 .removal()
                 .is_none_or(|r| r.id != removal.id || r.queue_checks().is_none())

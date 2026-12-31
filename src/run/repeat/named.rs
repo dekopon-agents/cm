@@ -334,6 +334,13 @@ impl Family {
             } else if let Some(reason) = unavailable(config, &line.lane) {
                 reasons.push(format!("{} settings: {reason}", line.lane));
             }
+            for wait in &line.outside {
+                if !wait.met
+                    && let Some(pull) = &wait.pull
+                {
+                    reasons.push(format!("needs the maintainer to merge {pull}"));
+                }
+            }
             for wait in &line.waits_on {
                 if !self.includes(&wait.card) {
                     reasons.push(format!("waits on {} outside the set", wait.card));

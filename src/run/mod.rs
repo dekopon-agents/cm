@@ -476,13 +476,16 @@ async fn pass(
         logging::diagnostic!("cm run: {duty}: {error}");
         failed.push(duty);
     };
-    let result = start_read(async || {
+    let mut result = start_read(async || {
         let requested = SystemTime::now();
         let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
         Ok((requested, demand))
     })
     .await;
     if let Mode::Loop(pass) = &mut mode {
+        if let Ok(current) = &mut result {
+            pass.refresh_pulls(epoch, current).await;
+        }
         pass.read(wait::Read::Demand, &result);
         if let Ok((_, demand)) = &result {
             tracing::debug!(lanes = demand.lanes.len(), "demand read");
@@ -1298,6 +1301,7 @@ async fn claim_ship(
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
+        End::WaitForPull(note) => (Report::wait(types::PullWord::Pull.into(), note, None), None),
         End::Waiting(why) => (Report::setup_release(why, None), None),
         End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some(why)),
         End::Release(why) => (Report::release(closing(why.clone())), Some(why)),
