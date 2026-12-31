@@ -1450,3 +1450,43 @@ fn reload_from_is_refused_by_name() {
     }
     assert!(api.requests().is_empty());
 }
+
+#[test]
+fn handover_waits_for_the_sweeps_git_process() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let mut service = rig.basic(vec![]);
+    let done = cleanup::claim_clone(rig, &mut service, "build", "done");
+    fs::write(done.join(".git/info/exclude"), "cache/\n.cm/\n").unwrap();
+    let api = cleanup::serve(service);
+    fs::rename(rig.path("bin/git"), rig.path("bin/real-git")).unwrap();
+    tool(
+        &rig.path("bin"),
+        "git",
+        &format!("{}\nexec real-git \"$@\"", cleanup::HOLD_ORIGIN),
+    );
+    brew.flag(
+        "on-update",
+        r#"while [ ! -s "$HOME/checks" ] && [ -d "$HOME" ]; do sleep .05; done"#,
+    );
+    brew.release(
+        NEW,
+        r#"
+case " $* " in
+    *" --check "*) touch "$HOME/checked" ;;
+    *" run --loop "*)
+        if kill -0 "$(head -1 "$HOME/checks")" 2>/dev/null; then touch "$HOME/orphan"; fi ;;
+esac
+"#,
+    );
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    thread::sleep(Duration::from_secs(1));
+    assert!(brew.lines("loops").is_empty());
+    assert_eq!(brew.lines("checks").len(), 1);
+    fs::write(rig.path("home/continue"), "").unwrap();
+    until(|| (brew.lines("loops").len() == 1 && !done.join(".git").exists()).then_some(()));
+    let log = text(&runner.stop()).1;
+    assert!(!rig.path("home/orphan").exists(), "{log}");
+    assert_eq!(brew.lines("checks").len(), 2, "{log}");
+}

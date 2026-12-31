@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::refusal::folder;
-use super::setup::lock_log;
+use super::setup::LogLock;
 use crate::error::Error;
 use crate::telemetry::{self, Exported};
 
@@ -120,7 +120,7 @@ impl File {
         let mut text = read()?;
         let log: PathBuf =
             serde_json::from_str(text.lines().next().unwrap_or_default()).map_err(invalid)?;
-        let ended = match lock_log(&log) {
+        let ended = match LogLock::Shared.take(&log) {
             Ok(lock) => Ok(lock.is_some()),
             Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(true),
             Err(error) => Err(error),

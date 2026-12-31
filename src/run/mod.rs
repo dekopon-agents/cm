@@ -599,7 +599,7 @@ async fn pass(
             if let Err(error) = pass.precept(epoch, events).await {
                 tracing::info!("cm run: preceptor: {error}");
             }
-            pass.clear_clones(epoch, events).await;
+            pass.start_cleanup(epoch, events).await;
             if let Err(error) = pass.register(epoch, events).await {
                 fail("register cards", error);
             }

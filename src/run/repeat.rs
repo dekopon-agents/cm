@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::{Either, join_all};
@@ -108,6 +109,22 @@ pub(super) async fn run(
     inputs: super::LoopInputs,
     work: super::Work,
 ) -> Result<(), Error> {
+    let mut cleanup = cleanup::Cleaner::default();
+    // Keep ownership of the refresh folder through shutdown, even on a failed pass.
+    let mut refresh = None;
+    let result = passes(ctx, epoch, inputs, work, &mut cleanup, &mut refresh).await;
+    cleanup.stop().await;
+    result
+}
+
+async fn passes(
+    ctx: &Ctx,
+    epoch: &Id,
+    inputs: super::LoopInputs,
+    work: super::Work,
+    cleanup: &mut cleanup::Cleaner,
+    refresh: &mut Option<image::Refresh>,
+) -> Result<(), Error> {
     let super::LoopInputs {
         every,
         key,
@@ -128,12 +145,13 @@ pub(super) async fn run(
     let mut waiting = named::Waiting::default();
     let mut interrupt = Interrupt::listen()?;
     let started = image::start(&dir, epoch, &inputs, refreshes, &mut interrupt).await?;
-    let Some((cm, mut refresh)) = started else {
+    let Some((cm, refreshing)) = started else {
         if interrupt.draining() {
             scope.drained();
         }
         return Ok(());
     };
+    *refresh = refreshing;
     let running = image::running()?;
     let every = interval(every);
     let minimum = every.min(MINIMUM);
@@ -154,7 +172,6 @@ pub(super) async fn run(
     let mut stepped_over = step_over::SteppedOver::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
-    let mut cleanup = cleanup::Progress::default();
     let mut last_archive_try = None;
     let mut instructions = super::instructions::Notices::default();
     let mut outbox_unreadable = false;
@@ -164,6 +181,10 @@ pub(super) async fn run(
     let mut word = word::Word::default();
     let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
+        if interrupt.draining() {
+            cleanup.stop().await;
+        }
+        cleanup.next_pass();
         // Counts a held pass too: a release watches only from one pass to the next.
         pass += 1;
         let tick = release::Tick {
@@ -189,7 +210,7 @@ pub(super) async fn run(
                 continue;
             };
             waiting = named::Waiting::default();
-            Some(lock)
+            Some(Arc::new(lock))
         } else {
             None
         };
@@ -333,7 +354,8 @@ pub(super) async fn run(
             history: &mut history,
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
-            cleanup: &mut cleanup,
+            cleanup,
+            pass_lock: pass_lock.as_ref(),
             last_archive_try: &mut last_archive_try,
             ship_gates: &mut ship_gates,
             began: pass_time,
@@ -488,8 +510,10 @@ pub(super) async fn run(
             scope.drained();
             break;
         }
-        if let Some(refresh) = &mut refresh
-            && refresh.between_passes(&mut interrupt, began, minimum).await
+        if let Some(refresh) = refresh
+            && refresh
+                .between_passes(&mut interrupt, began, minimum, cleanup)
+                .await
         {
             break;
         }
@@ -499,6 +523,9 @@ pub(super) async fn run(
             && image::idle(&mut interrupt, every.saturating_sub(began.elapsed())).await
         {
             break;
+        }
+        if interrupt.draining() {
+            cleanup.stop().await;
         }
         if interrupt
             .wait(minimum.saturating_sub(began.elapsed()))
@@ -622,7 +649,8 @@ pub(super) struct Pass<'a> {
     history: &'a mut History,
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
-    cleanup: &'a mut cleanup::Progress,
+    cleanup: &'a mut cleanup::Cleaner,
+    pass_lock: Option<&'a Arc<crate::file_lock::FileLock>>,
     pub(super) last_archive_try: &'a mut Option<u64>,
     /// The ship gates on the board, once a pass read it.
     ship_gates: &'a mut Option<Vec<String>>,
@@ -648,6 +676,7 @@ struct Config {
 }
 
 /// The loop's folders, beside its settings file.
+#[derive(Clone)]
 struct Folders(PathBuf);
 
 impl Folders {

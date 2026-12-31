@@ -21,6 +21,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::super::setup::LogLock;
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{
@@ -289,7 +290,7 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
 /// Whether a worker holds the log: its worker locks it before it starts and holds it until it
 /// exits. A start with no log never ran.
 fn locked(log: &Path) -> Result<bool, Error> {
-    match super::super::setup::lock_log(log) {
+    match LogLock::Shared.take(log) {
         Ok(lock) => Ok(lock.is_none()),
         Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -303,7 +304,7 @@ pub(super) fn ended(folders: &Folders, launch: &str) -> Result<Option<(String, F
     for kind in SessionKind::ALL {
         let logs = folders.reader_logs(kind.stage());
         let ended = Record::read(&logs.join(format!("{launch}{RECORD}"))).and_then(|record| {
-            let lock = super::super::setup::lock_log(&super::log_path(&logs, &launch))?;
+            let lock = LogLock::Exclusive.take(&super::log_path(&logs, &launch))?;
             Ok(lock.map(|lock| (record.card, lock)))
         });
         match ended {

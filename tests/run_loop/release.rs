@@ -175,7 +175,7 @@ fn merges(from: u32, branches: &[&'static str]) -> Vec<(String, &'static str)> {
         .collect()
 }
 
-struct Forge(PathBuf);
+pub(super) struct Forge(PathBuf);
 
 impl Forge {
     fn new(rig: &Rig) -> Self {
@@ -1057,7 +1057,7 @@ fn tips(heads: &[u32]) -> Value {
     tips
 }
 
-fn idle_rows(rig: &Rig, count: usize) -> (Forge, Vec<String>) {
+pub(super) fn idle_rows(rig: &Rig, count: usize) -> (Forge, Vec<String>) {
     let forge = Forge::new(rig);
     let mut settings = default_harnesses() + &rig.lane_settings("build", "");
     let mut repos = Vec::new();

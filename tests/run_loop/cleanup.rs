@@ -56,7 +56,7 @@ pub(super) fn open_claim(rig: &Rig, service: &mut Api, lane: &str, name: &str) -
 }
 
 /// An [`open_claim`] that then reported, as each card that finishes does.
-fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+pub(super) fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
     let tree = open_claim(rig, service, lane, name);
     service
         .events
@@ -66,9 +66,19 @@ fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf 
     tree
 }
 
-fn serve(service: Api) -> StandIn {
+pub(super) fn serve(service: Api) -> StandIn {
+    serve_with(service, |_| None)
+}
+
+fn serve_with(
+    service: Api,
+    answer: impl Fn(&Request) -> Option<(u16, String)> + Send + 'static,
+) -> StandIn {
     let reads = RefCell::new(BTreeMap::new());
     StandIn::start(move |req, _| {
+        if let Some(reply) = answer(req) {
+            return reply;
+        }
         if let Some(name) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
             let mut view = expired_view(&json!(name), 1);
             view["line"]["card"] = json!(name);
@@ -78,6 +88,7 @@ fn serve(service: Api) -> StandIn {
             *count += 1;
             let state = match name {
                 "later" if *count == 1 => "submitted",
+                "reopened" if *count > 1 => "submitted",
                 _ => name,
             };
             view["line"]["state"] = json!(match state {
@@ -94,7 +105,7 @@ fn serve(service: Api) -> StandIn {
                 "done" => json!({"kind": "done", "submission": {"adopts": []}}),
                 _ => json!({"kind": "forced", "submission": {"adopts": []}}),
             };
-            if name == "restored" {
+            if name == "restored" || (name == "changed-lineage" && *count > 1) {
                 view["lineage"] = json!("other");
             }
             return (200, view.to_string());
@@ -108,9 +119,20 @@ fn serve(service: Api) -> StandIn {
     })
 }
 
-fn pass(rig: &Rig, api: &StandIn, n: usize) -> String {
+// The shared pass lock now covers both the pass and any unfinished sweep.
+pub(super) fn swept(rig: &Rig) {
+    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    until(|| match lock.try_lock() {
+        Ok(()) => Some(()),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+    });
+}
+
+pub(super) fn pass(rig: &Rig, api: &StandIn, n: usize) -> String {
     let runner = rig.run(api, "60");
     calls(api, "/health", n);
+    swept(rig);
     text(&runner.stop()).1
 }
 
@@ -143,6 +165,7 @@ fn exit_clears_ignored_files_before_retry_and_preserves_the_source() {
     calls(&api, "/asks", 1);
     // The retry starts before the pass clears the source.
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     for gone in [
         "cache",
@@ -226,10 +249,11 @@ fn only_finished_clean_clones_disappear_and_kept_work_is_logged_once() {
     commit(&rig.path("work"), &[("new", "advanced")], "Advance origin");
     let api = serve(service);
     let runner = rig.run(&api, "1");
-    calls(&api, "/health", 1);
+    calls(&api, "/cards/later", 1);
     assert!(tree("later/.git").exists());
     assert!(!tree("later/cache").exists());
-    calls(&api, "/health", 3);
+    calls(&api, "/cards/unreadable", 2);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     for name in gone {
         assert_eq!(
@@ -383,6 +407,7 @@ esac
     );
     let runner = rig.run_with(command, "1");
     calls(&api, "/health", 2);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     for name in names {
         let tree = rig.path("trees.noindex/build").join(name);
@@ -540,6 +565,7 @@ esac
     fs::rename(replacement, &tree).unwrap();
     fs::write(rig.path("home/continue"), "").unwrap();
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     assert!(matches!(locked, Err(fs::TryLockError::WouldBlock)));
     assert!(tree.join("cache/output").is_file(), "{stderr}");
@@ -680,16 +706,17 @@ esac
     );
     // The timeout takes the first sweep. The second must reach the session first.
     command.env("CM_TEST_SWEEP_SECONDS", "1");
-    let resume = api.hold(2, |req| req.path == "/health");
+    let resume = api.hold(1, |req| req.path.ends_with("/cards/done"));
     let runner = rig.run_with(command, "1");
-    calls(&api, "/health", 2);
+    calls(&api, "/cards/done", 1);
     assert!(!worker.join("cache/output").exists());
     assert!(!neighbour.join("cache/output").exists());
     assert!(remainder.is_file());
     let lock = fs::File::open(rig.path("logs/build/done.log")).unwrap();
     lock.try_lock().unwrap();
     resume.send(()).unwrap();
-    calls(&api, "/health", 3);
+    until(|| (!neighbour.join(".git").exists()).then_some(()));
+    drain::more_passes(&api, 1);
     assert!(remainder.is_file());
 
     // The retry must rediscover both the claim and records made since the timeout.
@@ -697,12 +724,12 @@ esac
     let saved = worker.join(".cm/saved");
     fs::rename(&claim, &saved).unwrap();
     drop(lock);
-    calls(&api, "/health", 5);
+    drain::more_passes(&api, 1);
     assert!(remainder.is_file());
     leave_result(&worker.join("cache/nested"));
     fs::write(worker.join("source"), "edit").unwrap();
     fs::rename(saved, claim).unwrap();
-    calls(&api, "/health", 7);
+    until(|| (!remainder.exists()).then_some(()));
     let stderr = text(&runner.stop()).1;
     assert!(!remainder.exists(), "{stderr}");
     assert_eq!(fs::read_to_string(worker.join("source")).unwrap(), "edit");
@@ -752,7 +779,7 @@ esac
 "#,
     );
     let runner = rig.run_with(command, "1");
-    calls(&api, "/health", 4);
+    until(|| (!session.join(".git").exists()).then_some(()));
     let stderr = text(&runner.stop()).1;
     let cleans = fs::read_to_string(rig.path("home/cleans")).unwrap();
     let attempts = |name| cleans.lines().filter(|line| *line == name).count();
@@ -898,6 +925,7 @@ esac
     );
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     for tree in trees {
         let demo = tree.join(".cm/scratch/demo");
@@ -1163,6 +1191,7 @@ fn a_pull_request_head_proves_publication_after_squash_and_branch_deletion() {
     let command = rig.git_wrapper(&api, r#"case " $* " in *" fetch "*) exit 1 ;; esac"#);
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     assert!(!tree.join(".git").exists(), "{stderr}");
     assert!(tree.join(".cm/claim.json").is_file());
@@ -1197,6 +1226,7 @@ fn a_fetch_to_prove_publication_starts_no_maintenance_in_the_clone() {
     command.env("GIT_TRACE", &trace);
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     let trace = fs::read_to_string(trace).unwrap();
     assert!(trace.contains("--no-write-fetch-head"), "no fetch: {trace}");
@@ -1234,6 +1264,7 @@ esac
     );
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     assert!(rig.path("home/fetched").is_dir(), "no fetch: {stderr}");
     assert!(!tree.join(".git").exists(), "{stderr}");
@@ -1281,6 +1312,7 @@ esac
     );
     let runner = rig.run_with(command, "60");
     calls(&api, "/health", 1);
+    swept(&rig);
     let stderr = text(&runner.stop()).1;
     // A tip Git downloaded to answer would not be missing.
     let probed = fs::read_to_string(rig.path("home/probed")).unwrap();
@@ -1475,6 +1507,85 @@ fn gitignore_files_inside_ignored_folders_outlive_the_scratch_beside_them() {
 }
 
 #[test]
+fn a_worker_exit_starts_the_next_card_while_origin_is_still_busy() {
+    let rig = scene();
+    drain::hold_workers(&rig);
+    release::idle_rows(&rig, 1);
+    let mut service = rig.basic(vec![lane("build", &["first"], 1, 0)]);
+    let done = claim_clone(&rig, &mut service, "build", "done");
+    let later = claim_clone(&rig, &mut service, "build", "judged");
+    let private = claim_clone(&rig, &mut service, "build", "private");
+    sh(&private, &["commit", "--allow-empty", "-qm", "mine"]);
+    let ready = rig.path("home/let-worker-finish");
+    let next = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    let api = serve_with(service, move |req| {
+        if req.path.ends_with("/planned/register") {
+            return Some(register::created("planned"));
+        }
+        (ready.exists() && (req.path == DEMAND || req.path.ends_with("/starts")))
+            .then(|| next.answer(req))
+    });
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" ls-remote --refs "*)
+        echo "$2" >> "$HOME/checks"
+        case "$2" in
+            */done) sleep 20; touch "$HOME/returned" ;;
+        esac ;;
+esac
+"#,
+    );
+    // The timer is later than the ten-second floor plus the observation window.
+    let runner = rig.run_with(command, "16");
+    calls(&api, DEMAND, 1);
+    let first = Instant::now();
+    drain::held(&rig, &api);
+    let checks = rig.path("home/checks");
+    until(|| checks.exists().then_some(()));
+    register::push(
+        &rig,
+        &[(
+            "planned",
+            &register::card("planned", "o/r", "lane = 'build'"),
+        )],
+    );
+    thread::sleep(Duration::from_secs(10).saturating_sub(first.elapsed()));
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    let wake = Instant::now();
+    drain::let_go(&rig);
+    let claim = calls(&api, "/claims", 2)[1].json();
+    let registered = calls(&api, "/planned/register", 1)[0].json();
+    let elapsed = wake.elapsed();
+    let counts =
+        [DEMAND, UNREGISTERED, "/starts", "/claims", LOOP].map(|path| requests(&api, path).len());
+    let releases = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    let during = fs::read_to_string(&checks).unwrap();
+    let blocked = !rig.path("home/returned").exists();
+    calls(&api, "/asks", 2);
+    until(|| (!done.join(".git").exists() && !later.join(".git").exists()).then_some(()));
+    swept(&rig);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        elapsed < Duration::from_secs(2) && blocked,
+        "{elapsed:?} {counts:?} {during} {stderr}"
+    );
+    eprintln!("claim and registration after {elapsed:?}, requests {counts:?}");
+    assert!(releases.contains("/git/matching-refs/tags/v"), "{releases}");
+    assert_eq!(counts[0], 2);
+    assert!(counts[1] >= 1);
+    assert_eq!(counts[2..4], [2, 2]);
+    assert!(counts[4] >= 1);
+    assert_eq!(claim["card"], "next");
+    assert_eq!(registered, json!({"lane":"build"}));
+    assert_eq!(during, "trees.noindex/build/done\n");
+    assert_eq!(fs::read_to_string(checks).unwrap().lines().count(), 3);
+    assert_eq!(sh(&private, &["log", "-1", "--format=%s"]), "mine");
+    assert!(stderr.contains("not on origin"), "{stderr}");
+}
+
+#[test]
 fn a_pass_starts_work_before_clearing_and_a_slow_origin_leaves_clones_to_later_passes() {
     let rig = scene();
     let mut service = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
@@ -1484,15 +1595,7 @@ fn a_pass_starts_work_before_clearing_and_a_slow_origin_leaves_clones_to_later_p
         trees.push(claim_clone(&rig, &mut service, "build", name));
     }
     let api = serve(service);
-    // Keep the next pass from starting while we inspect the first one's work.
-    let (report, reported) = mpsc::channel();
-    let resume = api.hold(1, move |req| {
-        if req.path != "/health" {
-            return false;
-        }
-        report.send(()).unwrap();
-        true
-    });
+    drain::hold_workers(&rig);
     // The first clean records which launches have started. Only the first origin check
     // takes a whole sweep, so ignoring the cutoff would clear the other clones too.
     let mut command = rig.git_wrapper(
@@ -1513,12 +1616,12 @@ esac
     let sweep = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 30 });
     command.env("CM_TEST_SWEEP_SECONDS", sweep.as_secs().to_string());
     let left = || trees.iter().filter(|t| t.join(".git").exists()).count();
-    let runner = rig.run_with(command, "1");
-    reported
-        .recv_timeout(sweep + WAIT)
-        .expect("waiting for the first health report after the slow origin check");
-    let checks = fs::read_to_string(rig.path("home/checks"))
-        .expect("the first pass ended before the slow origin check finished");
+    let every = (sweep.as_secs() + 5).to_string();
+    let runner = rig.run_with(command, &every);
+    calls(&api, LOOP, 1);
+    thread::sleep(sweep);
+    swept(&rig);
+    let checks = fs::read_to_string(rig.path("home/checks")).unwrap();
     assert_eq!(checks, "check\n", "the pass checked another clone");
     assert!(left() >= trees.len() - 1, "the pass did not stop clearing");
     // Scratch waits for no origin, so the first pass already cleared all of it.
@@ -1527,35 +1630,142 @@ esac
     let logs = fs::read_to_string(rig.path("home/logs-then")).unwrap();
     let started = format!("{}.log", launch.as_str().unwrap());
     assert!(logs.lines().any(|log| log == started), "{started}: {logs}");
-    resume.send(()).unwrap();
+    drain::let_go(&rig);
     until(|| (left() == 0).then_some(()));
     let stderr = text(&runner.stop()).1;
     assert!(!stderr.contains("keeping"), "{stderr}");
 }
 
+pub(super) const HOLD_ORIGIN: &str = r#"
+case " $* " in
+    *" ls-remote --refs "*)
+        echo $$ >> "$HOME/checks"
+        while [ ! -f "$HOME/continue" ] && [ -d "$HOME" ]; do sleep .05; done ;;
+esac
+"#;
+
+#[test]
+fn a_new_pass_during_publication_rechecks_terminal_state_and_lineage() {
+    for (name, check) in [
+        ("reopened", "ls-remote --refs"),
+        ("changed-lineage", "ls-remote --refs"),
+        ("reopened", "reflog show"),
+    ] {
+        let rig = scene();
+        let mut service = rig.basic(vec![]);
+        let tree = claim_clone(&rig, &mut service, "build", name);
+        let api = serve(service);
+        let script = HOLD_ORIGIN.replace("ls-remote --refs", check);
+        let runner = rig.run_with(rig.git_wrapper(&api, &script), "1");
+        until(|| rig.path("home/checks").exists().then_some(()));
+        calls(&api, DEMAND, requests(&api, DEMAND).len() + 1);
+        fs::write(rig.path("home/continue"), "").unwrap();
+        calls(&api, &format!("/cards/{name}"), 2);
+        swept(&rig);
+        let stderr = text(&runner.stop()).1;
+        assert!(tree.join(".git").exists(), "{name}: {stderr}");
+        assert_eq!(
+            fs::read_to_string(rig.path("home/checks"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_named_run_waits_for_the_sweep_and_does_not_clean() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let done = claim_clone(&rig, &mut service, "build", "done");
+    let api = serve(service);
+    let mut state = rig.basic(vec![lane("build", &["A"], 0, 0)]);
+    let spare = claim_clone(&rig, &mut state, "build", "spare");
+    let named = named::serve(move |req| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => named::live(json!([named::card("A", "build")])),
+        _ => state.answer(req),
+    });
+    let command = rig.git_wrapper(&api, HOLD_ORIGIN);
+    let mut other = rig.cmd(&named);
+    let mut concurrent = rig.cmd(&named);
+    for (key, value) in command.get_envs() {
+        if key == "CM_TEST_REAL_GIT" {
+            other.env(key, value.unwrap());
+            concurrent.env(key, value.unwrap());
+        }
+    }
+    let runner = rig.run_with(command, "60");
+    until(|| rig.path("home/checks").exists().then_some(()));
+    calls(&api, LOOP, 1);
+    // A second standing loop can pass, but cannot start a second sweep.
+    let second = rig.run_with(concurrent, "60");
+    calls(&named, LOOP, 1);
+    second.stop();
+    assert!(spare.join("cache/output").exists());
+    let before = named.requests().len();
+    let boards = requests(&named, BOARD).len();
+    let active = rig.run_with_args(other, "1", &["--card", "A"]);
+    until(|| rig.path("state/cm/demo/named.lock").exists().then_some(()));
+    assert_eq!(named.requests().len(), before);
+    assert!(matches!(
+        fs::File::open(rig.path("state/cm/demo/passes.lock"))
+            .unwrap()
+            .try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    fs::write(rig.path("home/continue"), "").unwrap();
+    calls(&named, BOARD, boards + 2);
+    active.stop();
+    let stderr = text(&runner.stop()).1;
+    assert!(!done.join(".git").exists(), "{stderr}");
+    assert!(spare.join("cache/output").exists());
+    assert_eq!(
+        fs::read_to_string(rig.path("home/checks"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn a_pass_with_nothing_to_start_clears_clones_and_a_stop_ends_the_clearing() {
+    stop_during_publication("INT", 1);
+}
+
+#[test]
+fn drain_joins_the_sweep_before_the_last_pass() {
+    stop_during_publication("TERM", 2);
+}
+
+fn stop_during_publication(signal: &str, passes: usize) {
     let rig = scene();
     let mut service = rig.basic(vec![lane("build", &[], 1, 0)]);
     let trees = ["done", "judged"].map(|name| claim_clone(&rig, &mut service, "build", name));
     let api = serve(service);
-    let command = rig.git_wrapper(
-        &api,
-        r#"
-case " $* " in
-    *" ls-remote --refs "*)
-        echo check >> "$HOME/checks"
-        while [ ! -f "$HOME/continue" ] && [ -d "$HOME" ]; do sleep .05; done ;;
-esac
-"#,
-    );
-    let runner = rig.run_with(command, "60");
+    let command = rig.git_wrapper(&api, HOLD_ORIGIN);
+    let mut runner = rig.run_with(command, "1");
     until(|| rig.path("home/checks").is_file().then_some(()));
-    runner.interrupt();
+    calls(&api, LOOP, 1);
+    runner.signal(signal);
+    thread::sleep(Duration::from_millis(200));
+    assert!(runner.running());
     fs::write(rig.path("home/continue"), "").unwrap();
     let stderr = text(&runner.finish()).1;
     let checks = fs::read_to_string(rig.path("home/checks")).unwrap();
     assert_eq!(checks.lines().count(), 1, "{stderr}");
     assert!(trees.iter().all(|t| t.join(".git").is_dir()), "{stderr}");
-    assert!(requests(&api, "/health").is_empty(), "{stderr}");
+    assert!(!alive(checks.trim()), "{stderr}");
+    assert_eq!(requests(&api, DEMAND).len(), passes, "{stderr}");
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .unwrap()
+        .status
+        .success()
 }

@@ -1,5 +1,6 @@
 //! Starts cm's tools, supervised harnesses and detached workers.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -8,8 +9,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::error::Error;
 
@@ -186,11 +190,11 @@ impl Spec {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let began = Instant::now();
-        let mut child = command.spawn().map_err(|cause| Failure::CouldNotStart {
+        let mut child = Tool::start(command).map_err(|cause| Failure::CouldNotStart {
             command: shown.to_owned(),
             cause,
         })?;
-        run(&mut child, shown, limit, stdin, began, cancelled)
+        run(&mut child.0, shown, limit, stdin, began, cancelled)
     }
 
     pub(crate) fn exec(&self) -> io::Error {
@@ -1181,32 +1185,80 @@ pub(crate) struct Workers {
     pub(crate) ended: bool,
 }
 
-/// Only call between operations, when no tool or harness owns a child status.
-/// This includes workers inherited from an earlier version through exec.
+// A sweep can run tools while the loop reaps workers, including workers it
+// inherited over exec. Publish each PID under the same lock as the spawn,
+// so even a tool that exits immediately keeps its status for its owner.
+static TOOLS: LazyLock<watch::Sender<BTreeSet<u32>>> =
+    LazyLock::new(|| watch::Sender::new(BTreeSet::new()));
+
+struct Tool(Child);
+
+impl Tool {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "start a tool under the reaper lock"
+    )]
+    fn start(mut command: Command) -> io::Result<Self> {
+        let mut started = Err(io::ErrorKind::Interrupted.into());
+        TOOLS.send_modify(|tools| {
+            started = command.spawn().map(|child| {
+                tools.insert(child.id());
+                Self(child)
+            });
+        });
+        started
+    }
+}
+
+impl Drop for Tool {
+    fn drop(&mut self) {
+        TOOLS.send_modify(|tools| {
+            tools.remove(&self.0.id());
+        });
+    }
+}
+
+/// A tool exit can hide a simultaneous worker exit from waitid. Look again
+/// when the tool's owner has reaped it, even if SIGCHLD was coalesced.
+pub(crate) fn tools() -> watch::Receiver<BTreeSet<u32>> {
+    TOOLS.subscribe()
+}
+
 #[allow(unsafe_code, reason = "reap detached workers")]
 pub(crate) fn reap_detached() -> io::Result<Workers> {
     let mut ended = false;
     loop {
-        // SAFETY: waitpid accepts a null status pointer. WNOHANG leaves live workers alone.
-        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
-            0 => {
+        let tools = TOOLS.borrow();
+        let pid = match peek_exit(None) {
+            Ok(Some((pid, _))) if !tools.contains(&(pid as u32)) => pid,
+            Ok(_) => {
                 return Ok(Workers {
                     running: true,
                     ended,
                 });
             }
+            Err(cause) if cause.raw_os_error() == Some(libc::ECHILD) => {
+                return Ok(Workers {
+                    running: false,
+                    ended,
+                });
+            }
+            Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
+            Err(cause) => return Err(cause),
+        };
+        // SAFETY: Only this loop reaps workers. No other PID is eligible.
+        match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
             -1 => {
                 let cause = io::Error::last_os_error();
-                match cause.raw_os_error() {
-                    Some(libc::ECHILD) => {
-                        return Ok(Workers {
-                            running: false,
-                            ended,
-                        });
-                    }
-                    Some(libc::EINTR) => continue,
-                    _ => return Err(cause),
+                if cause.kind() != io::ErrorKind::Interrupted {
+                    return Err(cause);
                 }
+            }
+            0 => {
+                return Ok(Workers {
+                    running: true,
+                    ended,
+                });
             }
             _ => ended = true,
         }
@@ -1228,19 +1280,28 @@ fn nonblocking(pipe: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
+fn peek(child: &Child) -> io::Result<Option<ExitStatus>> {
+    Ok(peek_exit(Some(child))?.map(|(_, status)| status))
+}
+
+/// None selects any child, including detached workers inherited over exec.
 #[allow(
     unsafe_code,
     reason = "observe an exit while keeping the leader unreaped"
 )]
-fn peek(child: &Child) -> io::Result<Option<ExitStatus>> {
+fn peek_exit(child: Option<&Child>) -> io::Result<Option<(libc::pid_t, ExitStatus)>> {
+    let (which, id) = match child {
+        Some(child) => (libc::P_PID, child.id() as libc::id_t),
+        None => (libc::P_ALL, 0),
+    };
     // SAFETY: siginfo_t is plain C data, zeroed so si_pid is zero if no status is
     // written. waitid has writable storage for the whole record. With WEXITED and
     // a nonzero si_pid the record contains an exit or termination status.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         if libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
+            which,
+            id,
             &mut info,
             libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
         ) == -1
@@ -1256,7 +1317,7 @@ fn peek(child: &Child) -> io::Result<Option<ExitStatus>> {
             libc::CLD_DUMPED => status | 0x80,
             _ => status,
         };
-        Ok(Some(ExitStatus::from_raw(raw)))
+        Ok(Some((info.si_pid(), ExitStatus::from_raw(raw))))
     }
 }
 

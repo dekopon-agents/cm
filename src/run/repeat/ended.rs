@@ -10,7 +10,7 @@ use crate::api::types::StateView;
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
-use crate::run::setup::log_path;
+use crate::run::setup::{LogLock, log_path};
 use crate::setup;
 use crate::spawn::leftovers;
 use crate::work::Held;
@@ -50,7 +50,7 @@ impl Pass<'_> {
     /// loops off it. A launch with no log here may still run on another machine.
     fn ended(&self, launch: &str) -> Result<Option<(String, Vec<FileLock>)>, Error> {
         if let Some((lane, id)) = self.history.started(launch) {
-            let locks = self.history.lock_logs(lane, id)?;
+            let locks = self.history.lock_logs(lane, id, LogLock::Exclusive)?;
             let card = self.history.target(&launch.to_ascii_lowercase());
             return Ok((!locks.is_empty())
                 .then(|| (card.unwrap_or_else(|| "not recorded".to_owned()), locks)));
@@ -120,7 +120,7 @@ async fn close(
     generation: u64,
 ) -> Result<Option<Closed>, Error> {
     // Held until the API answers, so no other loop here closes the same claim.
-    let locks = history.lock_logs(lane, launch)?;
+    let locks = history.lock_logs(lane, launch, LogLock::Exclusive)?;
     if locks.is_empty() {
         return Ok(None);
     }
