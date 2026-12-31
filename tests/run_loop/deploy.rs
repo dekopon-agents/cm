@@ -1591,6 +1591,21 @@ fn a_turn_that_answered_passes_step_5() {
     assert!(line.contains("deployed v0.123.0"), "{line}");
 }
 
+// Each retry can span several rounds. Wait for the attempts and the outcome.
+fn retried_turn(rig: &Rig, api: &StandIn, attempts: usize) -> String {
+    let runner = start(rig, api);
+    for attempt in 1..=attempts {
+        calls(api, "/webhooks/check", attempt);
+    }
+    until(|| {
+        told(api)
+            .iter()
+            .any(|line| line.contains("deployed v0.123.0"))
+            .then_some(())
+    });
+    text(&runner.stop()).1
+}
+
 #[test]
 fn a_gateway_reloading_then_busy_then_disconnected_can_answer() {
     let rig = Rig::new();
@@ -1601,7 +1616,7 @@ fn a_gateway_reloading_then_busy_then_disconnected_can_answer() {
         .lock()
         .unwrap()
         .extend([Turn::Failed, Turn::Busy, Turn::Never]);
-    let log = passes(&rig, &api, 6);
+    let log = retried_turn(&rig, &api, 4);
     for reason in [
         "HTTP 502, outcome failed, errorType model",
         "busy (HTTP 503)",
@@ -1707,7 +1722,7 @@ fn a_redirect_and_an_extra_key_are_retried_without_following_the_redirect() {
         Turn::Moved(format!("{}/webhooks/check", elsewhere.url)),
         Turn::AnsweredWithError,
     ]);
-    let log = passes(&rig, &api, 5);
+    let log = retried_turn(&rig, &api, 3);
     has(&log, "waiting at step 5 (one real turn): HTTP 307");
     has(&log, "HTTP 200, outcome answered, errorType model");
     has(&log, "deployed v0.123.0");

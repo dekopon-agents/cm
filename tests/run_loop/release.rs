@@ -1327,6 +1327,33 @@ fn twelve_settled_rows_share_one_tip_query_per_pass() {
     assert_eq!(log.matches("0 of 1 card merges").count(), repos.len());
 }
 
+#[test]
+fn yielding_a_busy_round_to_a_named_run_keeps_quiet_rows_settled() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 2);
+    let api = serve(&rig, vec![]);
+    let first = api.hold(1, |req| req.path == FACTS && req.method == "PUT");
+    let runner = start(&rig, &api);
+    calls(&api, FACTS, 2);
+    let held = forge.hold(&runs_path(&repos[1]));
+    forge.answer("tips", tips(&[10, 11]));
+    drop(first);
+    held.entered();
+    // Reserve the epoch, then wait for the round to yield its shared lock.
+    let owner = fs::File::create(rig.path("state/cm/demo/named.lock")).unwrap();
+    owner.lock().unwrap();
+    let passes = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    until(|| passes.try_lock().ok());
+    held.release();
+    drop(passes);
+    drop(owner);
+    calls(&api, FACTS, 4);
+    runner.stop();
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(calls.matches(&runs_path(&repos[0])).count(), 1, "{calls}");
+    assert!(calls.matches(&runs_path(&repos[1])).count() >= 3, "{calls}");
+}
+
 fn land_merge(forge: &Forge, repo: &str) {
     forge.history_for(
         repo,
