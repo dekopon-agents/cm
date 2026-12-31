@@ -54,6 +54,9 @@ pub(crate) struct Status {
     /// When the loop last said that it waits for a motorcade to end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_at: Option<u64>,
+    /// A repository motorcade continues the standing loop's daily sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_archive_try: Option<u64>,
     pub running: Vec<Running>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_starts: Vec<super::blocked::Start>,
@@ -124,6 +127,7 @@ pub(super) fn one_line(detail: impl Display) -> String {
 impl Notices {
     pub(super) fn new(epoch: &Id, dir: &Path, path: &Path) -> Result<Self, Error> {
         let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
+        let last_archive_try = previous.as_ref().and_then(|(_, s)| s.last_archive_try);
         let (since, demand_at, releases, ship_workers, blocked_starts) = match previous {
             Some((_, s)) => (
                 s.since,
@@ -147,6 +151,7 @@ impl Notices {
                 since,
                 demand_at,
                 waiting_at: None,
+                last_archive_try,
                 running: Vec::new(),
                 blocked_starts,
                 ship_workers,
@@ -167,6 +172,13 @@ impl Notices {
         })
     }
 
+    pub(super) fn resume_archive(&mut self, path: &Path) -> Result<(), Error> {
+        if let Some(written) = self.written(path)? {
+            self.status.last_archive_try = written.last_archive_try;
+        }
+        Ok(())
+    }
+
     pub(super) fn publish(&mut self, path: &Path) -> Result<(), Error> {
         self.status.unread = self.unread.keys().cloned().collect();
         // A loop that waits for this one can write the same file, and only it sets the time.
@@ -185,13 +197,15 @@ impl Notices {
     }
 
     /// Says that this loop waits for a motorcade. One started with the same settings writes the
-    /// same file. Keep its workers, but the standing loop has no turn to start.
-    pub(super) fn waiting(&mut self, path: &Path) -> Result<(), Error> {
+    /// same file. A repository motorcade still observes failed starts.
+    pub(super) fn waiting(&mut self, path: &Path, scoped: bool) -> Result<(), Error> {
         self.status.blocked_starts.clear();
         let now = Some(tokens::now());
         let _alone = self.alone()?;
         if let Some(mut written) = self.written(path)? {
-            written.blocked_starts.clear();
+            if !scoped {
+                written.blocked_starts.clear();
+            }
             written.waiting_at = now;
             return setup::write(path, &written);
         }
@@ -483,7 +497,7 @@ mod tests {
             passing.status.demand_at = Some(8);
             std::thread::scope(|scope| {
                 scope.spawn(|| passing.publish(&path).unwrap());
-                scope.spawn(|| waiting.waiting(&path).unwrap());
+                scope.spawn(|| waiting.waiting(&path, round % 2 == 0).unwrap());
             });
             let (_, written) = setup::read::<super::Status>(&path).unwrap().unwrap();
             assert!(written.waiting_at.is_some(), "round {round}");

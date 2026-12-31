@@ -1,23 +1,27 @@
 //! A named loop owns the epoch between passes as well as during them.
 //! Workers keep their own log locks and can outlive either kind of loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::release::Version;
 use super::{Config, Hourly, LaneFault, Model, SHIP};
 use crate::api::{
     self,
-    types::{CardLine, LaneDemand, StateView, StateWord},
+    types::{CardLine, Events, LaneDemand, RoleView, StateView, StateWord},
 };
+use crate::card_files::CardFiles;
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::plan::call;
-use crate::run::motorcade::{self, Ancestry, Lookup, Membership, names};
+use crate::run::motorcade::{
+    self, Ancestry, Decision, Lookup, Membership, Publication, Start, names,
+};
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
@@ -33,7 +37,7 @@ pub(in crate::run) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
         .map_err(|e| Error::io(&path, e))
 }
 
-pub(super) fn hold_pass(dir: &Path, name: &str) -> Result<Option<FileLock>, Error> {
+pub(in crate::run) fn hold_pass(dir: &Path, name: &str) -> Result<Option<FileLock>, Error> {
     let file = lock_file(dir, name)?;
     match FileLock::try_lock(file) {
         Ok(lock) => Ok(Some(lock)),
@@ -67,6 +71,10 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
+    pub(super) fn waited(&self) -> bool {
+        self.logged.is_some()
+    }
+
     /// Logs each holder once and calls `say` each minute, waiting on if that fails. Returns how
     /// long until the next call.
     pub(super) fn look(
@@ -105,7 +113,8 @@ async fn hold(
     epoch: &Id,
     cards: &[Id],
     word: &str,
-) -> Result<(Option<FileLock>, FileLock, FileLock), Error> {
+    location: &str,
+) -> Result<(FileLock, FileLock), Error> {
     let path = dir.join(OWNER);
     let Some(owner) = hold_pass(dir, OWNER)? else {
         let by = holder(dir)?.unwrap_or_else(|| "another process".to_owned());
@@ -114,7 +123,7 @@ async fn hold(
         )));
     };
     let by = format!(
-        "the motorcade pid {} for {}, called with \"{word}\"",
+        "the motorcade pid {} for {}{location}, called with \"{word}\"",
         std::process::id(),
         names(cards)
     );
@@ -125,13 +134,6 @@ async fn hold(
         .map_err(|e| Error::io(&path, e))?;
     let passes = lock_file(dir, PASSES)?;
     let passes = FileLock::lock(passes).map_err(|e| Error::io(&dir.join(PASSES), e))?;
-    let record = match motorcade::publish(dir, cards) {
-        Ok(lock) => Some(lock),
-        Err(error) => {
-            tracing::warn!("cm motorcade: cannot show the local hold: {error}");
-            None
-        }
-    };
     let health = call!(api::client(None)?, get_health)?;
     if Version::parse(&health.version) < Some(NAMED_CLAIMS) {
         return Err(Error::Input(format!(
@@ -139,7 +141,7 @@ async fn hold(
             health.version
         )));
     }
-    Ok((record, passes, owner))
+    Ok((passes, owner))
 }
 
 pub(super) fn standing_pass(dir: &Path) -> Result<Option<FileLock>, Error> {
@@ -153,13 +155,20 @@ pub(super) fn standing_pass(dir: &Path) -> Result<Option<FileLock>, Error> {
 
 pub(super) enum Scope {
     Standing,
-    Named(Family),
+    Named(Box<Family>),
+}
+
+pub(super) enum Progress {
+    Live,
+    Uncertain,
     Finished,
 }
 
 pub(super) struct Family {
-    _hold: (Option<FileLock>, FileLock, FileLock),
-    roots: Vec<Id>,
+    publication: Publication,
+    passes: Arc<FileLock>,
+    _owner: FileLock,
+    pub(super) progress: Progress,
     /// Every card under the roots that the last whole read found live, as the board names it.
     /// None before one.
     left: Option<Vec<String>>,
@@ -178,29 +187,35 @@ impl Scope {
         epoch: &Id,
         roots: Vec<Id>,
         word: &str,
+        repo: Option<String>,
     ) -> Result<Self, Error> {
-        let hold = hold(dir, epoch, &roots, word).await?;
+        let location = repo
+            .as_ref()
+            .map_or_else(String::new, |repo| format!(" in {repo}"));
+        let (passes, owner) = hold(dir, epoch, &roots, word, &location).await?;
         tracing::info!(
-            "cm run: motorcade for {}, called with \"{word}\"",
+            "cm run: motorcade for {}{location}, called with \"{word}\"",
             names(&roots)
         );
-        Ok(Self::Named(Family {
-            _hold: hold,
-            roots,
+        Ok(Self::Named(Box::new(Family {
+            publication: Publication::new(dir, roots, repo),
+            passes: Arc::new(passes),
+            _owner: owner,
+            progress: Progress::Uncertain,
             left: None,
             live: BTreeMap::new(),
             previous_limit: BTreeMap::new(),
             limited: false,
             lineage: String::new(),
             above: Ancestry::default(),
-        }))
+        })))
     }
 
     /// The last lines of a loop whose drain is over.
     pub(super) fn drained(&self) {
         tracing::info!("cm run: drained: nothing this loop started is still running");
         let Self::Named(family) = self else { return };
-        let roots = names(&family.roots);
+        let roots = names(family.publication.roots());
         match family.left.as_deref() {
             Some([]) => tracing::info!("cm run: nothing live under {roots}"),
             Some(left) => tracing::info!("cm run: left unfinished: {}", left.join(", ")),
@@ -208,12 +223,28 @@ impl Scope {
         }
     }
 
-    pub(super) fn includes(&self, card: &str) -> bool {
+    pub(super) fn duties(&self) -> bool {
         match self {
             Self::Standing => true,
-            Self::Named(family) => family.includes(card),
-            Self::Finished => false,
+            Self::Named(family) => family.publication.repo().is_some(),
         }
+    }
+
+    pub(super) fn eligible(&self, card: &str, lane: &str) -> bool {
+        match self {
+            Self::Standing => true,
+            Self::Named(family) => match family.publication.repo() {
+                None => family.includes(card),
+                Some(_) => matches!(
+                    family.publication.start(card, lane),
+                    Start::Family | Start::Free
+                ),
+            },
+        }
+    }
+
+    pub(super) fn priority(&self, card: &str) -> bool {
+        matches!(self, Self::Named(family) if family.includes(card))
     }
 }
 
@@ -237,13 +268,38 @@ impl Family {
             .is_some_and(|current| same(current, lane))
     }
 
-    pub(super) async fn validate(&self, epoch: &Id) -> Result<(), Error> {
-        for card in &self.roots {
-            super::history::standing(epoch, card.as_str())
-                .await
-                .map_err(|error| Error::Input(format!("--card {card}: {error}")))?;
+    pub(super) fn pass_lock(&self) -> Arc<FileLock> {
+        self.passes.clone()
+    }
+
+    pub(super) async fn validate(&self, epoch: &Id, files: &CardFiles) -> Result<(), Error> {
+        let mut problems = Vec::new();
+        let mut pins = Pins::new(epoch, files, None);
+        for card in self.publication.roots() {
+            if let Some(repo) = self.publication.repo() {
+                match pins.repository(card.as_str()).await {
+                    Ok(actual) if same(&actual, repo) => {}
+                    Ok(actual) => problems.push(format!(
+                        "--card {card} is registered in {actual}, outside --repo {repo}"
+                    )),
+                    Err(error) => problems.push(format!(
+                        "cannot verify --card {card} for --repo {repo}: {error}"
+                    )),
+                }
+            } else {
+                super::history::standing(epoch, card.as_str())
+                    .await
+                    .map_err(|error| Error::Input(format!("--card {card}: {error}")))?;
+            }
         }
-        Ok(())
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Input(format!(
+                "{}. Check the registered pins and name only cards in the requested repository",
+                problems.join("; ")
+            )))
+        }
     }
 
     /// A replacement can outlive both the bug it was created under and
@@ -251,9 +307,12 @@ impl Family {
     pub(super) async fn select(
         &mut self,
         epoch: &Id,
-        lineage: &str,
+        events: &Events,
         cards: &[CardLine],
+        lanes: &[LaneDemand],
+        files: &CardFiles,
     ) -> Result<(), Error> {
+        let lineage = events.lineage.as_str();
         if self.lineage != lineage {
             self.lineage = lineage.to_owned();
             self.above = Ancestry::default();
@@ -262,20 +321,69 @@ impl Family {
         for line in cards {
             self.above.record(line);
         }
-        let roots = motorcade::root_set(&self.roots);
+        let roots = motorcade::root_set(self.publication.roots());
         self.live.clear();
+        self.progress = Progress::Live;
         let mut lookup = Lookup::Run { epoch, lineage };
+        let mut decisions = BTreeMap::new();
+        let repo = self.publication.repo();
+        let mut pins = Pins::new(epoch, files, Some(lineage));
+        let mut outside = BTreeMap::new();
         for line in cards {
-            if let Membership::Inside = self
-                .above
-                .membership(&roots, &line.card, &mut lookup)
-                .await?
-            {
-                self.live.insert(
-                    line.card.to_ascii_lowercase(),
-                    line.lane.to_ascii_lowercase(),
+            let key = line.card.to_ascii_lowercase();
+            let start = match self.above.membership(&roots, &line.card, &mut lookup).await {
+                Ok(Membership::Inside) => {
+                    self.live
+                        .insert(key.clone(), line.lane.to_ascii_lowercase());
+                    Start::Family
+                }
+                Ok(Membership::Outside) => {
+                    if repo.is_some() {
+                        outside.insert(key, line);
+                    }
+                    continue;
+                }
+                Err(error) if repo.is_none() => return Err(error),
+                result => {
+                    if let Err(error) = result {
+                        tracing::info!(
+                            "cm motorcade: cannot verify the ancestry of {}: {error}. Checking again next pass",
+                            line.card
+                        );
+                    }
+                    self.progress = Progress::Uncertain;
+                    Start::Unknown
+                }
+            };
+            if repo.is_some() {
+                decisions.insert(
+                    key,
+                    Decision {
+                        lane: line.lane.clone(),
+                        start,
+                    },
                 );
             }
+        }
+        if let Some(repo) = repo {
+            for lane in lanes.iter().filter(|row| row.capacity_left.is_some()) {
+                for card in &lane.claimable {
+                    let key = card.to_ascii_lowercase();
+                    if let Some(line) = outside.get(&key) {
+                        let start = pins.classify(&line.card, repo).await;
+                        decisions.insert(
+                            key,
+                            Decision {
+                                lane: line.lane.clone(),
+                                start,
+                            },
+                        );
+                    }
+                }
+                self.above
+                    .check_claims(lane, &events.entries, &mut decisions);
+            }
+            self.publication.update(lineage, decisions);
         }
         let left = cards.iter().filter(|line| self.includes(&line.card));
         self.left = Some(left.map(|line| line.card.clone()).collect());
@@ -335,8 +443,14 @@ impl Family {
         blocked: &mut BTreeMap<String, String>,
         for_limit: bool,
     ) -> bool {
+        if matches!(self.progress, Progress::Uncertain) {
+            return false;
+        }
         if self.live.is_empty() {
-            tracing::info!("cm run: nothing live under {}", names(&self.roots));
+            tracing::info!(
+                "cm run: nothing live under {}",
+                names(self.publication.roots())
+            );
             return true;
         }
         let selected: Vec<_> = cards
@@ -416,4 +530,88 @@ fn unavailable(config: &Config, lane: &str) -> Option<String> {
         false => Model::lane(config, lane).err(),
     };
     unready.map(|error| error.to_string())
+}
+
+// Cache only for this pass. A work card can move to another pin between passes.
+// A generated card follows its subject, never a work card’s parent.
+struct Pins<'a> {
+    epoch: &'a Id,
+    files: &'a CardFiles,
+    lineage: Option<String>,
+    known: BTreeMap<String, String>,
+}
+
+impl<'a> Pins<'a> {
+    fn new(epoch: &'a Id, files: &'a CardFiles, lineage: Option<&str>) -> Self {
+        Self {
+            epoch,
+            files,
+            lineage: lineage.map(str::to_owned),
+            known: BTreeMap::new(),
+        }
+    }
+
+    async fn classify(&mut self, card: &str, repo: &str) -> Start {
+        match self.repository(card).await {
+            Ok(actual) if same(&actual, repo) => Start::Held,
+            Ok(_) => Start::Free,
+            Err(error) => {
+                tracing::info!(
+                    "cm motorcade: cannot verify the repository of {card}: {error}. Holding its start until the next pass"
+                );
+                Start::Unknown
+            }
+        }
+    }
+
+    async fn repository(&mut self, card: &str) -> Result<String, Error> {
+        let mut current = card.to_owned();
+        let mut seen = BTreeSet::new();
+        let repo = loop {
+            let key = current.to_ascii_lowercase();
+            if let Some(repo) = self.known.get(&key) {
+                break repo.clone();
+            }
+            if !seen.insert(key) {
+                return Err(Error::Input(format!("subject cycle at {current}")));
+            }
+            let view = super::history::standing(self.epoch, &current).await?;
+            if !same(&current, &view.line.card) {
+                return Err(Error::Input(format!(
+                    "expected {current}, got {}",
+                    view.line.card
+                )));
+            }
+            if self.lineage.get_or_insert(view.lineage.clone()) != &view.lineage {
+                return Err(Error::Input(
+                    "the epoch lineage changed while reading registered pins".into(),
+                ));
+            }
+            if let RoleView::WorkView(work) = view.detail.role {
+                let id = view.line.card.parse().map_err(Error::Input)?;
+                let (repo, _) =
+                    self.files
+                        .registered(self.epoch, &id, &work.file)
+                        .map_err(|error| Error::CardFile {
+                            reference: work.file.reference,
+                            checkout: self.files.root.clone(),
+                            why: Box::new(error),
+                        })?;
+                if !crate::adjudicate::why::repository_name(&repo) {
+                    return Err(Error::Input(format!(
+                        "{current} has an invalid repository {repo:?}"
+                    )));
+                }
+                break repo;
+            }
+            current = view
+                .line
+                .subject
+                .ok_or_else(|| Error::Input(format!("{current} has no work pin or subject")))?;
+        };
+        for key in seen {
+            self.known.insert(key, repo.clone());
+        }
+        Ok(repo)
+    }
 }

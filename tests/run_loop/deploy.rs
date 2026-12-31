@@ -2022,6 +2022,68 @@ fn answer_the_turn(kept: &Mutex<Vec<std::net::TcpStream>>) {
     std::io::Write::write_all(&mut kept.lock().unwrap()[0], answer.as_bytes()).unwrap();
 }
 
+// The two loops have distinct demand counters and share the deployment and transport.
+fn motorcade_api(rig: &Rig) -> StandIn {
+    let root = repositories::filed(rig, "root", "o/r");
+    let done = rig.path("home/done");
+    let state = rig.basic(vec![lane("build", &["root"], 0, 0)]);
+    StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        "/v1/epochs/demo/cards/root" => (200, root.clone()),
+        BOARD if !done.exists() => named::live(json!([named::card("root", "build")])),
+        _ => state.answer(req),
+    })
+}
+
+#[test]
+fn repository_takeover_keeps_the_standing_loops_open_turn() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let kept = hold_the_turn(&rig, &api);
+    let scoped = motorcade_api(&rig);
+    let runner = start(&rig, &api);
+    until(|| (!kept.lock().unwrap().is_empty()).then_some(()));
+    let holder = named::scoped(&rig, &scoped, "root");
+    calls(&scoped, DEMAND, 3);
+    assert_eq!(kept.lock().unwrap().len(), 1);
+    answer_the_turn(&kept);
+    drain::more_passes(&scoped, 3);
+    assert!(!turn_open(&rig));
+    assert_eq!(requests(&api, ARCHIVE).len(), 1);
+    assert!(requests(&scoped, ARCHIVE).is_empty());
+    fs::write(rig.path("home/done"), "").unwrap();
+    has(
+        &text(&holder.finish()).1,
+        &format!("{REPO}: deployed v0.123.0"),
+    );
+    drain::more_passes(&api, 2);
+    runner.stop();
+    assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn repository_completion_keeps_the_motorcades_open_turn() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let kept = hold_the_turn(&rig, &api);
+    let scoped = motorcade_api(&rig);
+    let holder = named::scoped(&rig, &scoped, "root");
+    until(|| (!kept.lock().unwrap().is_empty()).then_some(()));
+    let runner = start(&rig, &api);
+    until(|| rig.status()["waiting_at"].as_u64());
+    fs::write(rig.path("home/done"), "").unwrap();
+    calls(&api, DEMAND, 3);
+    assert_eq!(kept.lock().unwrap().len(), 1);
+    answer_the_turn(&kept);
+    holder.finish();
+    drain::more_passes(&api, 3);
+    let log = text(&runner.stop()).1;
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+    assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
 /// A deploy whose turn was cut off: the loop stopped while the transport held it open. Returns
 /// the settings that reach the real transport, and the requests held.
 fn cut_off(rig: &Rig) -> (StandIn, Scene, String, Arc<Mutex<Vec<std::net::TcpStream>>>) {
