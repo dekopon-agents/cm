@@ -16,13 +16,14 @@ use std::fs;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use super::forge::{self, Failed};
-use super::repeat::Interrupt;
 use super::stuck::{self, Report, Row, Stood};
 use crate::error::Error;
 use crate::git;
@@ -44,7 +45,7 @@ mod turn;
 use above::{Above, Seen};
 pub(super) use each::Table;
 use paths::{Paths, Touched};
-pub(super) use state::{PrepareError, prepare};
+pub(super) use state::{Files, PrepareError, prepare};
 pub(super) use tips::Settled;
 
 const MAIN: &str = "main";
@@ -1309,7 +1310,7 @@ struct Oid {
 
 /// Every call names the repository.
 struct Gh<'a> {
-    dir: &'a Path,
+    cancelled: &'a AtomicBool,
     repo: &'a str,
 }
 
@@ -1343,6 +1344,10 @@ impl From<Unread> for Problem {
 }
 
 impl Gh<'_> {
+    fn read(&self, class: Class, args: &[&str]) -> Result<String, Failed> {
+        forge::read_until(class, args, self.cancelled)
+    }
+
     fn api<T: for<'de> Deserialize<'de> + Serialize>(&self, path: &str) -> Result<T, Unread> {
         self.api_with(path, Class::Local)
     }
@@ -1352,15 +1357,18 @@ impl Gh<'_> {
         path: &str,
         class: Class,
     ) -> Result<T, Unread> {
-        let text = forge::call(self.dir, class, &["api", path]).map_err(|failed| match failed {
-            Failed::Other(why)
-                if status(&why)
-                    .is_none_or(|code| (500..600).contains(&code) || rate_limited(code, &why)) =>
-            {
-                Unread::Silent(why)
-            }
-            failed => Unread::Failed(failed),
-        })?;
+        let text = self
+            .read(class, &["api", path])
+            .map_err(|failed| match failed {
+                Failed::Other(why)
+                    if status(&why).is_none_or(|code| {
+                        (500..600).contains(&code) || rate_limited(code, &why)
+                    }) =>
+                {
+                    Unread::Silent(why)
+                }
+                failed => Unread::Failed(failed),
+            })?;
         Ok(forge::read(&text, path)?)
     }
 
@@ -1369,11 +1377,7 @@ impl Gh<'_> {
         &self,
         path: &str,
     ) -> Result<Vec<T>, Failed> {
-        let text = forge::call(
-            self.dir,
-            Class::Local,
-            &["api", path, "--paginate", "--slurp"],
-        )?;
+        let text = self.read(Class::Local, &["api", path, "--paginate", "--slurp"])?;
         forge::read(&text, path)
     }
 
@@ -1566,7 +1570,7 @@ impl Gh<'_> {
         let args = [
             "run", "download", &id, "-R", self.repo, "-n", name, "-D", to,
         ];
-        if let Err(failed) = forge::call(self.dir, Class::Local, &args) {
+        if let Err(failed) = self.read(Class::Local, &args) {
             let said = failed.to_string();
             // `gh` says so when the run has no artifact of that name, or it expired.
             let gone = said.contains("no valid artifacts") || said.contains("no artifact matches");
@@ -1626,7 +1630,7 @@ impl Gh<'_> {
     fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
         let args = self.history_args(tag, cursor)?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let text = forge::call(self.dir, Class::Local, &args)?;
+        let text = self.read(Class::Local, &args)?;
         let data: Data<MergesData> = forge::read(&text, "the merges into main")?;
         data.data.history()
     }
@@ -1673,13 +1677,13 @@ impl Gh<'_> {
         for field in &fields {
             args.extend(["-f", field.as_str()]);
         }
-        forge::call(self.dir, Class::Network, &args).map(drop)
+        forge::call(Path::new("."), Class::Network, &args).map(drop)
     }
 
     fn rerun(&self, run: u64) -> Result<(), Failed> {
         let id = run.to_string();
         forge::call(
-            self.dir,
+            Path::new("."),
             Class::Network,
             &["run", "rerun", &id, "-R", self.repo, "--failed"],
         )
@@ -1817,7 +1821,7 @@ struct Store<'a> {
     name: &'a str,
     kept: Kept,
     /// Asked just before a new release begins, since the reads that lead there are slow.
-    interrupt: &'a mut Interrupt,
+    interrupt: &'a Control,
 }
 
 impl Kept {
@@ -2064,8 +2068,60 @@ pub(super) fn ran(rows: &[Release], files: &mut state::Files, running: Version) 
     }
 }
 
-/// One pass of the loop: which it is, counted from its start, how long it waits between them, and
-/// the cm that makes it.
+/// A signal stops new work even before the foreground can join this round.
+/// A round begun while draining may only follow work already in flight.
+pub(super) struct Control {
+    pub(super) cancelled: Arc<AtomicBool>,
+    signal: Arc<AtomicBool>,
+    stop: tokio::sync::Notify,
+    pub(super) draining: bool,
+}
+
+impl Control {
+    pub(super) fn new(signal: Arc<AtomicBool>, draining: bool) -> Self {
+        Self {
+            cancelled: Arc::default(),
+            signal,
+            draining,
+            stop: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.stop.notify_one();
+    }
+
+    // Only the round itself awaits HTTP reads, one at a time. Never drop a write.
+    async fn reading<T>(&self, read: impl Future<Output = T>) -> Option<T> {
+        if self.stopped() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.notified() => None,
+            result = read => Some(result),
+        }
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+            || (!self.draining && self.signal.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn halted(&self) -> bool {
+        self.draining || self.stopped()
+    }
+
+    fn forge<'a>(&'a self, repo: &'a str) -> Gh<'a> {
+        Gh {
+            repo,
+            cancelled: &self.cancelled,
+        }
+    }
+}
+
+/// A release round. Intervening worker passes do not interrupt a deploy's clock.
 #[derive(Clone, Copy)]
 pub(super) struct Tick {
     pub(super) pass: u64,
@@ -2152,10 +2208,9 @@ impl<'a> Reads<'a> {
         &mut self,
         files: &state::Files,
         settled: &mut Settled,
-        dir: &Path,
-        interrupt: &mut Interrupt,
+        interrupt: &Control,
     ) -> Option<Read<'a>> {
-        let halted = interrupt.halted().await;
+        let halted = interrupt.halted();
         if !halted {
             while self.queued.len() < 4
                 && let Some(row) = self.remaining.next()
@@ -2174,7 +2229,7 @@ impl<'a> Reads<'a> {
                 let kept = files.releases.get(&row.name);
                 let task =
                     (!self.queued.is_empty() && !dependent && !kept.is_some_and(Kept::in_flight))
-                        .then(|| row.read_ahead(dir, kept));
+                        .then(|| row.read_ahead(interrupt.cancelled.clone(), kept));
                 self.queued.push_back((row, task));
             }
         }
@@ -2190,10 +2245,7 @@ impl<'a> Reads<'a> {
             })),
             None if halted => Evidence::Deferred,
             None => {
-                let gh = Gh {
-                    dir,
-                    repo: &release.repository,
-                };
+                let gh = interrupt.forge(&release.repository);
                 Evidence::AtTurn(gh.initial(
                     &release.workflow,
                     &release.tag_prefix,
@@ -2222,16 +2274,15 @@ impl Release {
                 .is_some_and(|e| e.ending == Ending::Failed)
     }
 
-    fn read_ahead(&self, dir: &Path, kept: Option<&Kept>) -> ReadTask {
+    fn read_ahead(&self, cancelled: Arc<AtomicBool>, kept: Option<&Kept>) -> ReadTask {
         let plain = self.plain(kept);
-        let dir = dir.to_owned();
         let repo = self.repository.clone();
         let workflow = self.workflow.clone();
         let prefix = self.tag_prefix.clone();
         let generated = self.generated;
         tokio::task::spawn_blocking(move || {
             let gh = Gh {
-                dir: &dir,
+                cancelled: &cancelled,
                 repo: &repo,
             };
             let mut initial = gh.initial(&workflow, &prefix, generated)?;
@@ -2259,6 +2310,8 @@ pub(super) struct Releaser {
 /// Where a pass left a row, and its versions as `X.Y.Z`.
 #[derive(Clone)]
 pub(super) struct Passed {
+    pub(super) observed: u64,
+    pub(super) deployed: Option<u64>,
     /// Main as the full history read saw it, even if it moved after the batch query.
     pub(super) counted_zero: Option<String>,
     pub(super) row: Row,
@@ -2274,15 +2327,14 @@ impl Releaser {
     /// Once `interrupt` says to stop, it goes on with what is in flight and begins nothing.
     pub(super) async fn pass(
         &mut self,
-        interrupt: &mut Interrupt,
+        interrupt: &Control,
         epoch: &Id,
         read: Read<'_>,
-        dir: &Path,
         files: &mut state::Files,
     ) -> Passed {
         let settings = read.release;
         let repo = &settings.repository;
-        let gh = Gh { dir, repo };
+        let gh = interrupt.forge(repo);
         let name = &settings.name;
         let kept = files.releases.get(name).cloned().unwrap_or_else(|| Kept {
             repository: repo.clone(),
@@ -2292,12 +2344,12 @@ impl Releaser {
             file: &mut files.releases,
             name,
             kept,
-            interrupt: &mut *interrupt,
+            interrupt,
         };
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let step = self.step(read, &gh, &mut store, &mut version).await;
+        let step = self.step(read, &gh, &mut store, &mut version);
         let counted_zero = match &step {
             Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
                 Some(head.clone())
@@ -2308,6 +2360,7 @@ impl Releaser {
             Ok(mut step) => {
                 if let Step::Held(held) = &step
                     && held.card.is_none()
+                    && !interrupt.stopped()
                 {
                     step = Step::Held(owner(epoch, settings, &mut store, held.clone()).await);
                 }
@@ -2319,7 +2372,10 @@ impl Releaser {
                 problem.stood()
             }
         };
-        tell(settings, &mut store).await;
+        let observed = now();
+        if !interrupt.stopped() {
+            tell(settings, &mut store).await;
+        }
         let release = Report {
             failed: Vec::from_iter(store.failed().map(|e| stuck::Failed {
                 version: e.version.to_string(),
@@ -2335,6 +2391,8 @@ impl Releaser {
         let ready = || Some(settings.bare(kept.ready()?.core()).to_owned());
         let tagged = self.newest.map(|v| v.to_string()).or_else(ready);
         let passed = Passed {
+            observed,
+            deployed: None,
             counted_zero,
             row: Row {
                 release,
@@ -2359,7 +2417,7 @@ impl Releaser {
     }
 
     /// `version` is set to the one the step is about, once there is one.
-    async fn step(
+    fn step(
         &mut self,
         read: Read<'_>,
         gh: &Gh<'_>,
@@ -2369,7 +2427,7 @@ impl Releaser {
         let s = read.release;
         let mut evidence = read.evidence;
         let (newest, charted, source, from, highest) = loop {
-            if !store.kept.in_flight() && store.interrupt.halted().await {
+            if !store.kept.in_flight() && store.interrupt.halted() {
                 return Ok(Step::Stopping);
             }
             let ahead = matches!(evidence, Evidence::Ahead(_));
@@ -2510,7 +2568,7 @@ impl Releaser {
             if store.kept.flight.take().is_some() {
                 store.save()?;
             }
-            if store.interrupt.halted().await {
+            if store.interrupt.halted() {
                 return Ok(Step::Stopping);
             }
             if let Some(failed) = store.kept.ended.iter().rev().find(|e| {
@@ -2586,7 +2644,7 @@ impl Releaser {
                 return Ok(Step::Held(held));
             }
         };
-        if store.interrupt.halted().await {
+        if store.interrupt.halted() {
             return Ok(Step::Stopping);
         }
         let mut description = basis.describe(floor);
@@ -2819,6 +2877,9 @@ fn ready(
         let jobs = in_run(run.id);
         if run.ended().is_none() {
             return Ok(Progress::Step(Step::Busy { run: run.id, jobs }));
+        }
+        if store.interrupt.stopped() {
+            return Ok(Progress::Step(Step::Stopping));
         }
         let pending = Pending {
             write: Write::Rerun {

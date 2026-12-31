@@ -237,6 +237,30 @@ fn a_written_exception_wins_by_repository_and_a_completely_uncovered_pin_is_name
 }
 
 #[test]
+fn a_drain_keeps_pin_warnings_until_the_next_inspection() {
+    let rig = Rig::new();
+    let forge = plugins(&rig, &["wind"]);
+    forge.pins_at(&sha(40), &pin("hail"));
+    let api = serve(&rig, vec![]);
+    let mut command = rig.cmd(&api);
+    command.env("CM_TEST_AGAIN_SECONDS", "0");
+    let runner = start_by(&rig, command);
+    calls(&api, FACTS, 2);
+    runner.signal("TERM");
+    runner.finish();
+    let reports = word::said(&api);
+    assert!(reports.len() >= 2);
+    for report in reports {
+        assert!(
+            report
+                .to_string()
+                .contains("pins hail but no cm deploy row covers it"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn an_absent_pin_leaves_the_newest_release_for_the_pass_that_finds_it() {
     let rig = Rig::new();
     let forge = plugins(&rig, &["wind"]);

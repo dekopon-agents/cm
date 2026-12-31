@@ -4,6 +4,10 @@
 
 use std::time::{Duration, Instant};
 
+use opentelemetry::trace::FutureExt;
+use tokio::task::JoinSet;
+use tracing::Instrument;
+
 use super::{Interrupt, image};
 use crate::api::{self, types};
 use crate::error::Error;
@@ -91,8 +95,7 @@ impl Schedule {
     pub(super) async fn idle(
         &mut self,
         interrupt: &mut Interrupt,
-        epoch: &Id,
-        cursor: Option<&Cursor>,
+        mut hint: impl Future<Output = ()> + Unpin,
     ) {
         loop {
             let mut left = self.until_pass();
@@ -111,7 +114,7 @@ impl Schedule {
             let wake = tokio::select! {
                 biased;
                 wake = image::idle(interrupt, left) => wake,
-                () = listen(epoch, cursor), if !self.dispatch_pending && !interrupt.draining() => Wake::Hint,
+                () = &mut hint, if !self.dispatch_pending && !interrupt.draining() => Wake::Hint,
             };
             match wake {
                 Wake::Timer => return,
@@ -123,6 +126,7 @@ impl Schedule {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Cursor {
     lineage: String,
     after: u64,
@@ -176,13 +180,26 @@ impl Cursor {
     }
 }
 
-// The idle select owns this read. Dropping it cancels the request and all
-// retries. On failure leave the timer and child listener alone.
-async fn listen(epoch: &Id, cursor: Option<&Cursor>) {
+// Keep polling the connection while the loop publishes a completed round.
+// Join cancellation before the command flushes the last API spans.
+pub(super) async fn listen(
+    epoch: &Id,
+    cursor: Option<&Cursor>,
+    read: &mut JoinSet<Result<(), Error>>,
+) {
     if let Some(cursor) = cursor {
-        match cursor.wait(epoch).await {
-            Ok(()) => return,
-            Err(error) => tracing::warn!("cm run: waiting for events: {error}"),
+        let epoch = epoch.clone();
+        let cursor = cursor.clone();
+        read.spawn(
+            async move { cursor.wait(&epoch).await }
+                .with_current_context()
+                .in_current_span(),
+        );
+        match read.join_next().await {
+            Some(Ok(Ok(()))) => return,
+            Some(Ok(Err(error))) => tracing::warn!("cm run: waiting for events: {error}"),
+            Some(Err(error)) => tracing::warn!("cm run: event wait stopped: {error}"),
+            None => {}
         }
     }
     std::future::pending().await

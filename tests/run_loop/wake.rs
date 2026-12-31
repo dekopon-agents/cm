@@ -110,6 +110,8 @@ fn openings(local: bool) {
     let next = calls(&api, EVENTS_WAIT, 2);
     assert_eq!(next[1].path, format!("{EVENTS_WAIT}?after=4&lineage=l-1"));
     assert_eq!(requests(&api, DEMAND).len(), 2);
+    // The event wait can open before the background tip query runs.
+    calls(&api, FACTS, count * 2);
     assert_eq!(tips(&rig), count);
     if !local {
         drain::held(&rig, &api);

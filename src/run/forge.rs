@@ -615,6 +615,22 @@ pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Fa
     invoke(dir, class, args)?.success()
 }
 
+/// A read may be abandoned. Writes use `call` and always wait for an answer.
+pub(super) fn read_until(
+    class: Class,
+    args: &[&str],
+    cancelled: &AtomicBool,
+) -> Result<String, Failed> {
+    reply(crate::worktree::gh_fed(
+        Path::new("."),
+        class,
+        args,
+        None,
+        cancelled,
+    ))?
+    .success()
+}
+
 /// On exit 1, `gh api graphql` can still give us a partial answer.
 struct Reply {
     text: String,

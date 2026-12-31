@@ -1881,7 +1881,7 @@ fn stop_during_publication(signal: &str, passes: usize) {
     assert_eq!(requests(&api, DEMAND).len(), passes, "{stderr}");
 }
 
-fn alive(pid: &str) -> bool {
+pub(super) fn alive(pid: &str) -> bool {
     Command::new("kill")
         .args(["-0", pid])
         .output()

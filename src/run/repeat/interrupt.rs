@@ -21,13 +21,13 @@ pub(in crate::run) struct Interrupt {
     interrupt: Signal,
     terminate: Signal,
     told: Told,
-    pub(super) halt_cleanup: Arc<AtomicBool>,
+    pub(super) halt_background: Arc<AtomicBool>,
     _hooks: [Hook; 2],
 }
 
 // The foreground can be waiting on a reply or blocking the single-thread
 // runtime in Git. Neither signal should have to wait for it to poll again
-// before the sweep knows to stop. Tokio still handles the loop's drain.
+// before background work knows to stop. Tokio still handles the loop's drain.
 struct Hook(signal_hook_registry::SigId);
 
 impl Hook {
@@ -53,16 +53,16 @@ impl Interrupt {
         let listen = |kind, name| {
             signal(kind).map_err(|e| Error::Input(format!("cannot listen for {name}: {e}")))
         };
-        let halt_cleanup = Arc::new(AtomicBool::new(false));
+        let halt_background = Arc::new(AtomicBool::new(false));
         Ok(Self {
             interrupt: listen(SignalKind::interrupt(), "SIGINT")?,
             terminate: listen(SignalKind::terminate(), "SIGTERM")?,
             told: Told::Nothing,
             _hooks: [
-                Hook::install(libc::SIGINT, halt_cleanup.clone())?,
-                Hook::install(libc::SIGTERM, halt_cleanup.clone())?,
+                Hook::install(libc::SIGINT, halt_background.clone())?,
+                Hook::install(libc::SIGTERM, halt_background.clone())?,
             ],
-            halt_cleanup,
+            halt_background,
         })
     }
 

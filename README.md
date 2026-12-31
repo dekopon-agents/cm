@@ -1225,10 +1225,10 @@ Ship lands a card only through a merge queue on the target branch, or in a repos
 takes direct commits (below). Anywhere else it judges the checks the same way, and once they
 pass it gives the claim back with `until = "pull"`. Its note names the pull request, the
 reviewed head and why a person must merge it. Other cards go on shipping. The standing
-loop checks the pull request each pass without opening a bug or starting a review.
+loop checks the pull request with the other facts each round, without opening a bug or starting a review.
 An unreadable pull request keeps the gate waiting.
 
-Once the pull request merges or closes, the same pass can start ship again. Ship reads
+Once the loop reports the merge or close, the next demand read can start ship again. Ship reads
 the pull request again. If it reopened, ship can wait again. If it closed without a merge,
 ship reports `fix`. For a squash or merge commit, ship checks that the merge's tree is
 the reviewed head put on its first parent. If it differs, ship asks a question naming
@@ -1831,16 +1831,21 @@ Upgrade the loop before adding `release-each`. Older versions refuse the key. Ru
 `cm run --loop --check` with the loop's usual arguments and compare the names with the
 old rows before restarting.
 
-Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
-GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
-that counted zero merges keeps its last report while its tip stays the same. A missing
+The standing loop starts agents first. When maintenance is due and the previous
+round has finished, it starts a release round. The round keeps that pass's settings,
+checks releases in order and then checks deploys. Later passes can start agents
+while the round waits for GitHub.
+
+Each round asks `gh` on `PATH` for all the tips of `main` in one GraphQL query.
+It reads runs, tags and history as needed. A row that counted zero merges keeps its
+last report while its tip stays the same. A missing
 tip, an edit to the row or a restart prompts a full read. Releases in progress, holds, failures and
-webhook retries still get a turn every pass. The loop compares ready releases with the
+webhook retries still get a turn every round. The loop compares ready releases with the
 app's pins even when every release tip is quiet.
 
 A manual publish or tag made without moving `main` shows up at the
 next full read. The loop staggers those reads over a half hour, checking each row
-on the first pass at or after its turn.
+on the first round at or after its turn.
 
 ```toml
 [release.dekopon]
@@ -1876,7 +1881,7 @@ After startup, a bad release table or an unreadable journal needed for a cut pau
 release work. The loop logs the error, keeps renewing tokens and retries on the next
 pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
-On every standing pass the loop reports all configured releases and all
+After each round the loop reports all configured releases and all
 lanes whose own ceiling is zero. It checks requested `released` waits against
 non-draft GitHub releases by default. For a row that publishes to a public
 OCI registry, set `registry = "https://registry.example/v2/org/app"` in
@@ -1884,7 +1889,7 @@ that release table. The loop reads the repository's `tags/list` endpoint
 without credentials and matches `tag_prefix` followed by the version.
 A Git tag alone never establishes publication.
 
-For `live` the loop reads the app and pods in Argo CD each pass, even when
+For `live` the loop reads the app and pods in Argo CD each round, even when
 deploys are paused. All matching images must agree by digest or tag and the
 workload must be healthy. The `cm-` tags in cm's repository use the version
 of the reporting process. Other rows without a pod deploy offer only `released`.
@@ -1919,7 +1924,7 @@ When configured, the chart takes the next patch of the newest chart tag.
 released on the next check. Left out, only cards count.
 
 `bump = "minor"`, or `"patch"`, sets the minimum bump, from 1.0 on too. The row then reads
-no floor and waits for no CI run: it cuts on the first pass that finds enough merges and no release
+no floor and waits for no CI run: it cuts on the first round that finds enough merges and no release
 under way, with `paths` or without. Use it where a merge queue has tested `main` already, and `main`
 moves faster than its CI reports. Merges that land during a release are all in the next one. `bump`
 and `floor` in one row are refused at startup, and so is any other word, `"major"` included. A row
@@ -1949,13 +1954,13 @@ Without `bump` or `paths`, the loop reads the runs on `main`'s head and takes th
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
 Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
-still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
+still going, the round waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
 checkout of the card files' repository on its `main`. It publishes the file under
 `store/factory/cards/<epoch>/` with an explicit `disputes` destination and registers it from main with the loop grant. The release holds
 until a newer core tag appears, including when `owner_cards` is missing or filing fails.
 A file already at the card's path is used only when it holds the same text. A
-floor whose download the forge refuses is read again next pass, not taken as missing. The cut's
+floor whose download the forge refuses is read again next round, not taken as missing. The cut's
 log line and `release.json` say where the version came from: the floor and its run, the
 fallback and why, or the settings' `bump`. They also name the publish run if it raised
 the version above that bump.
@@ -1996,15 +2001,15 @@ release that version. A run whose version was tagged from another source neither
 the row nor draws a failure notice. The next cut takes at least the highest version
 named by a listed publish, even if the bump would give a lower one.
 
-Each release makes at most one write per pass and logs a `cm run: release:` line saying
+Each release makes at most one write per round and logs a `cm run: release:` line saying
 where it stopped. The loop records a write in `release.json` before making it and waits
 for the forge to show it, across restarts too. A write still unconfirmed after 30 minutes
 or refused outright (an HTTP 4xx other than credentials or rate) fails the attempt.
-If the tag runs list an older attempt of a re-run, the pass waits. A missing chart
+If the tag runs list an older attempt of a re-run, the round waits. A missing chart
 after the wait or a listed job still failing ends the release as failed.
 
 A finished or failed release is logged once and posted as one line to the webhook.
-`release.json` keeps the line until the webhook takes it, trying again each pass.
+`release.json` keeps the line until the webhook takes it, trying again each round.
 With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is
 out while a job not in `jobs` failed did not fail.
@@ -2117,10 +2122,10 @@ argo_token_file = "argo-token"
 argo_apps = ["parent", "plugins"]
 ```
 
-The installation and coverage checks share one read of each file per pass. A generated
+The installation and coverage checks share one read of each file per round. A generated
 row whose pin lines are absent still releases. Its deploy says `not installed`, shows
 no live version and opens nothing. Add the lines on the deploy repository's `main` and
-the next pass deploys the newest ready release if its pins differ.
+the next round deploys the newest ready release if its pins differ.
 A failed read holds new deploys from the pattern until the file can be read again.
 
 `--check` and the progress page name pins that match the pattern's lines but have no
@@ -2153,28 +2158,28 @@ reverts somebody else's commit. If a person puts a release back after the loop s
 live, the row waits for its next release.
 
 With a `client` table, a deploy opens nothing until a released client can read what it would serve.
-Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
+Each round the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
 at the tag it would deploy, and compares them as `cm api check` does: every route the client calls
-is served, it can read every answer and the grant formats match. Until then it logs why and looks again next pass, and a
+is served, it can read every answer and the grant formats match. Until then it logs why and looks again next round, and a
 newer release of either row is judged in its turn. While there is no such release, or a document
 is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
 rollback waits for no client. With `line` too, the loop also
 [raises the oldest client the app accepts](#raising-the-oldest-accepted-client).
 
 If the comparison finds a mismatch and `client.workflow` is set, the loop dispatches that
-workflow on `main` in the client's repository, with no inputs. It starts on the first pass
+workflow on `main` in the client's repository, with no inputs. It starts on the first round
 with no runs, or when all runs have finished and the newest started more than ten minutes
-ago. Each pass checks GitHub again, counting every trigger even after a restart. A failed
+ago. Each round checks GitHub again, counting every trigger even after a restart. A failed
 lookup or dispatch leaves the deploy on hold and the hold line says why.
 
 The live check has 30 minutes of looking from the merge to pass the checks before the turns.
-The loop reads the steps again each pass. If time runs out, even during the last
+The loop reads the steps again each round. If time runs out, even during the last
 read, it names what still waits and why, the turn it did not send or the steps that held last.
 
 Only the time the loop spent looking counts. Time when it was stopped or the machine slept is
 left out. A dropped connection, an incomplete answer, a 5xx or a spent rate limit from Argo CD
 or the forge stops the clock too. An ordinary 403 or an answer that cannot be read still counts.
-The wait between two passes counts when both looked and were answered, up to `--every`.
+The wait between two rounds counts when both looked and were answered, up to `--every`.
 An `http` check asks the app being deployed, so its silence counts.
 
 1. With two names in `argo_apps`, the first is the parent. It must be Synced at the merge or
@@ -2198,7 +2203,7 @@ An `http` check asks the app being deployed, so its silence counts.
    written. With `no_pod = true` the loop skips this step for that row, including on rollback.
 
 Then the checks in `after`, numbered on from 4. The loop fills each row’s values,
-combines identical checks and leaves turns until last. Every `http` and `probe` check is read each pass,
+combines identical checks and leaves turns until last. Every `http` and `probe` check is read each round,
 whether or not the others hold. A rollback runs the same list, filled with the restored release's
 values. Each kind, what makes it `true`, and what else it can be:
 
@@ -2213,19 +2218,20 @@ values. Each kind, what makes it `true`, and what else it can be:
 - `turn` sends a request to `url`, the gateway's check transport, signed with `x-hub-signature-256`
   by the secret in `secret_file` over `{"text": text, "timestamp": <Unix seconds>}`. Only
   `200 {"outcome":"answered"}` passes. A 400, 401, 408 or 413 fails at once. Anything else,
-  including a 502, `busy`, a redirect or a lost connection, is tried again on a later pass
+  including a 502, `busy`, a redirect or a lost connection, is tried again on a later round
   when the earlier checks hold. Redirects are never followed.
   Each distinct turn gets ten minutes starting with its first request. An open request counts.
   Between attempts the clock pauses while the loop is stopped or draining, or when Argo CD
   or the forge gives no answer. The next loop resumes with the time left. Only one request
-  is open at a time for the deploy. A stopped loop can lose an answer and ask again.
+  is open at a time for the deploy. A Homebrew upgrade waits until the loop has recorded
+  the answer before taking over. A stopped loop can lose an answer and ask again.
   **Each retry can spend another turn.** Each row may list at most one turn and it must come last.
 
 `deploy.json` keeps where each condition stands: its `status` (`true`, `false` or `unknown`), a
 one-line `reason` and `since`, when the status last changed. The live check's are the `checks` of the
 deploy in flight, and the wait for a client is `client`. A read that fails is `unknown`, never `true`.
 
-Each deploy makes at most one write per pass (a dispatch, refresh or check) and
+Each deploy makes at most one write per round (a dispatch, refresh or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made. Each row's outcome goes to its webhook unless
 `tell` leaves it out.
@@ -2241,7 +2247,7 @@ puts the settings back too. The loop checks the rollback live. It skips rollback
   release repository at each core tag (a tag without the file, or with a blank one, declares
   none). A release refuses a newer store at start, so a rollback would stop both. The failed
   release stays up, and an owner card in `owner_cards` names it, the failed step and the schema
-  move. The line goes out at once; the card is filed after it, tried again each pass until it is.
+  move. The line goes out at once; the card is filed after it, tried again each round until it is.
   The next release waits for `past`, below, and not for the card.
 
 A rollback that fails needs the owner's attention. After a live failure the whole app
@@ -2253,7 +2259,7 @@ version without the tag prefix.
 past = "0.123.0"
 ```
 
-The version named in `past` stays out. The other rows can ship again on the next pass.
+The version named in `past` stays out. The other rows can ship again on the next round.
 Releases continue to be cut while the app waits. A failed raise does not hold the app.
 
 ##### Raising the oldest accepted client
@@ -2604,9 +2610,10 @@ The API serves a page of its own at `/progress`, such as `https://cm.example.tes
 far each epoch is, what waits for a person, and where the releases stand. It opens with the secret
 that `cm connector add progress --for 90d` writes, from any device.
 
-Where the releases stand only the loop knows, so `cm run --loop` tells the API at the end of a pass,
-with its `run` token (`PUT /v1/epochs/{epoch}/loop`). For each release row, including those from
-`release-each`, it sends:
+The status file and the API show the last complete release round. Each row keeps the
+time the loop saw it in that state, even when a later row took a long time to read.
+`cm run --loop` tells the API with its `run` token (`PUT /v1/epochs/{epoch}/loop`).
+For each release row, including those from `release-each`, it sends:
 
 - the newest version tagged, and the live one if the row deploys;
 - what it stands at and since when: what the status file's `releases` says of it, else the step of

@@ -1455,15 +1455,17 @@ fn pull_api(rig: &Rig, head: &str, parked: bool) -> StandIn {
     let mut held = lane("ship", &[], 1, 0);
     held["outside"] = json!({(LAND):[{"met":false,"pull":PULL}]});
     let reviewed = head.to_owned();
+    let opened = Cell::new(!parked);
     StandIn::start(move |req, _| match req.path.as_str() {
-        DEMAND if parked => (200, json!({"lanes":[held]}).to_string()),
-        FACTS if parked && req.method == "GET" => (
+        DEMAND if !opened.get() => (200, json!({"lanes":[held]}).to_string()),
+        FACTS if !opened.get() && req.method == "GET" => (
             200,
             json!({"lineage":"l-1","at":100,"pass":1,"wanted":wanted}).to_string(),
         ),
-        FACTS if parked => {
+        FACTS if !opened.get() => {
             let read = &req.json()["readings"][0];
             if read["key"] == wanted[0]["key"] && read["answer"] == "yes" {
+                opened.set(true);
                 (200, state.demand.to_string())
             } else {
                 (200, json!({"lanes":[held]}).to_string())
@@ -1476,12 +1478,13 @@ fn pull_api(rig: &Rig, head: &str, parked: bool) -> StandIn {
     })
 }
 
-/// Restart the loop for one pass. Only a yes on the current question makes
-/// the gate claimable in the reply to PUT facts.
+/// Only a yes on the current question makes the gate claimable on the
+/// next demand read after PUT facts.
 #[track_caller]
 fn pull_pass(rig: &Rig, head: &str, answer: Option<&str>, end: &str) -> Value {
     let api = pull_api(rig, head, answer.is_some());
-    let runner = rig.run(&api, "60");
+    let resumes = answer == Some("yes");
+    let runner = rig.run(&api, if resumes { "1" } else { "60" });
     calls(&api, FACTS, 2);
     if let Some(answer) = answer {
         let read = &requests(&api, FACTS)[1].json()["readings"][0];
@@ -1509,8 +1512,12 @@ fn pull_pass(rig: &Rig, head: &str, answer: Option<&str>, end: &str) -> Value {
     }
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
-    assert_eq!(requests(&api, DEMAND).len(), 1, "{log}");
-    assert_eq!(requests(&api, FACTS).len(), 2, "{log}");
+    if resumes {
+        assert!(requests(&api, DEMAND).len() >= 2, "{log}");
+    } else {
+        assert_eq!(requests(&api, DEMAND).len(), 1, "{log}");
+        assert_eq!(requests(&api, FACTS).len(), 2, "{log}");
+    }
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
     let starts = usize::from(!end.is_empty());
     assert_eq!(requests(&api, "/starts").len(), starts, "{log}");

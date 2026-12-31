@@ -257,18 +257,30 @@ impl Releases {
         self.clocks.retain(|name, _| rows.contains(&name.as_str()));
     }
 
-    /// Returns where the row stands: what the status file tells of it, else its deploy, else its
-    /// release. None when a loop told to stop did not come to know.
+    #[cfg(test)]
     pub(super) fn observe(&mut self, name: &str, row: Row, now: u64) -> Option<Stands> {
+        self.observe_at(name, row, now, None)
+            .map(|(stands, _)| stands)
+    }
+
+    /// Return the status file's account, else the deploy's, else the release's,
+    /// with the time of that observation for steps without a saved clock.
+    pub(super) fn observe_at(
+        &mut self,
+        name: &str,
+        row: Row,
+        now: u64,
+        deployed: Option<u64>,
+    ) -> Option<(Stands, u64)> {
         let mut stands = None;
         let (was, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stuck)
             .into_iter()
             .partition(|s| s.release == name);
         self.stuck = others;
         let [release, deploy] = self.clocks.entry(name.to_owned()).or_default();
-        for (part, clock, report) in [
-            (Part::Release, release, Some(row.release)),
-            (Part::Deploy, deploy, row.deploy),
+        for (part, clock, report, now) in [
+            (Part::Release, release, Some(row.release), now),
+            (Part::Deploy, deploy, row.deploy, deployed.unwrap_or(now)),
         ] {
             let Some(report) = report else {
                 *clock = Clock::default();
@@ -316,9 +328,11 @@ impl Releases {
                     .push(stuck(State::Stalled, &ripe.version, &ripe.what, ripe.since));
             }
             // The deploy comes second, and goes before the release.
-            stands = idle.or_else(|| clock.stands()).or(stands);
+            if let Some(state) = idle.or_else(|| clock.stands()) {
+                stands = Some((state, now));
+            }
         }
-        self.told(name).or(stands)
+        self.told(name).map(|state| (state, now)).or(stands)
     }
 
     /// What the status file tells of a row, all of it, since the oldest.

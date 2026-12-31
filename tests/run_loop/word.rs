@@ -20,10 +20,10 @@ fn since(release: &mut Value) -> u64 {
     since.as_u64().unwrap()
 }
 
-/// `n` more whole passes of a loop that runs.
-fn more(api: &StandIn, n: usize) {
-    let seen = requests(api, DEMAND).len();
-    calls(api, DEMAND, seen + n + 1);
+/// Wait for complete rounds even if the worker passes are faster.
+pub(super) fn more(api: &StandIn, n: usize) {
+    let enough = reports(api).len() + n;
+    until(|| (reports(api).len() >= enough).then_some(()));
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn the_same_word_is_said_again_when_due_through_a_motorcade_and_broken_settings(
     more(&api, 1);
     let good = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings("not toml");
-    more(&api, 2);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
     let heard = said(&api).len();
     calls(&api, LOOP, heard + 2);
     rig.settings(&good);
@@ -494,7 +494,9 @@ fn full_reports_follow_each_pass_through_reopening_loss_and_missing_routes() {
         }
         answer(req, pass.get(), &json!([]), None)
     });
-    let log = passes(&rig, &api, 7);
+    let runner = start(&rig, &api);
+    until(|| (reports(&api).len() >= 4).then_some(()));
+    let log = text(&runner.stop()).1;
     assert!(log.contains("unrelated"), "{log}");
     let reports = reports(&api);
     assert!(reports.len() >= 4, "{reports:?} {log}");
@@ -1007,6 +1009,100 @@ fn a_registry_publication_needs_no_github_release() {
 }
 
 #[test]
+fn worker_exits_add_no_github_reads_during_a_held_facts_report() {
+    let (rig, forge) = loop_release();
+    drain::hold_workers(&rig);
+    let state = rig.basic(vec![lane("build", &["first", "second"], 2, 0)]);
+    let wanted = ["one", "two"].map(|key| {
+        let mut fact = loop_fact(key, "released");
+        fact["version"] = json!("0.122.0");
+        fact
+    });
+    let wanted = json!(wanted);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path == FACTS {
+            return answer(req, 1, &wanted, None);
+        }
+        state.answer(req).into()
+    });
+    publications(&forge, cm_repo(), json!([]));
+    let held = forge.hold(&publication_path(cm_repo()));
+    let runner = rig.run(&api, "60");
+    held.entered();
+    let began = Instant::now();
+    calls(&api, "/claims", 2);
+    let reads = || fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    let before = reads();
+    assert_eq!(before.matches("query ReleaseTips").count(), 1);
+    assert_eq!(before.matches("query ReleaseFacts").count(), 1);
+    assert_eq!(before.lines().count(), 5, "{before}");
+
+    // Cross the ten-second floor, well before the scheduled minute.
+    drain::let_go(&rig);
+    calls(&api, "/asks", 2);
+    thread::sleep(Duration::from_secs(15).saturating_sub(began.elapsed()));
+    assert_eq!(reads(), before);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    let passes = requests(&api, DEMAND).len();
+    held.release();
+    calls(&api, FACTS, 2);
+    runner.stop();
+    assert_eq!(reads(), before);
+    assert_eq!(reports(&api)[0]["readings"].as_array().unwrap().len(), 2);
+    assert_eq!(passes, 2);
+}
+
+#[test]
+fn a_parked_pull_does_not_make_workers_wait_for_publications() {
+    let (rig, forge) = loop_release();
+    let mut parked = lane("ship", &[], 1, 0);
+    parked["outside"] = json!({"waiting":[{"met":false,"pull":"https://github.com/o/r/pull/7"}]});
+    let state = rig.basic(vec![lane("build", &["card-1"], 1, 0), parked.clone()]);
+    let mut published = loop_fact("publication", "released");
+    published["version"] = json!("0.122.0");
+    let gate = rig.path("open");
+    let api = StandIn::start_with(move |req, _| match req.path.as_str() {
+        DEMAND if !gate.exists() => Reply::Answer(200, json!({"lanes":[parked]}).to_string()),
+        FACTS => answer(req, 1, &json!([published]), None),
+        _ => state.answer(req).into(),
+    });
+    publications(&forge, cm_repo(), json!([]));
+    let held = forge.hold(&publication_path(cm_repo()));
+    let runner = rig.run(&api, "10");
+    held.entered();
+    let began = Instant::now();
+    thread::sleep(Duration::from_secs(5));
+    fs::write(rig.path("open"), "").unwrap();
+    calls(&api, "/claims", 1);
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    thread::sleep(Duration::from_secs(40).saturating_sub(began.elapsed()));
+    assert!(requests(&api, DEMAND).len() >= 4);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    held.release();
+    calls(&api, FACTS, 2);
+    runner.stop();
+}
+
+#[test]
+fn a_broken_journal_still_reports_facts_in_the_background() {
+    let (rig, forge) = loop_release();
+    create(&rig.path("state/cm/demo/release.json"));
+    let mut published = loop_fact("publication", "released");
+    published["version"] = json!("0.122.0");
+    let api = fact_api(&rig, json!([published]));
+    publications(&forge, cm_repo(), json!([]));
+    let held = forge.hold(&publication_path(cm_repo()));
+    let runner = start(&rig, &api);
+    held.entered();
+    calls(&api, DEMAND, 4);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    held.release();
+    calls(&api, FACTS, 2);
+    runner.stop();
+    assert_eq!(reports(&api)[0]["rows"][0]["repo"], cm_repo());
+}
+
+#[test]
 fn a_slow_forge_can_be_stopped_or_time_out_without_losing_other_readings() {
     let (rig, forge) = loop_release();
     let mut live = loop_fact("running", "live");
@@ -1023,8 +1119,13 @@ fn a_slow_forge_can_be_stopped_or_time_out_without_losing_other_readings() {
         json!([{"tagName":"cm-0.122.0","isDraft":false}]),
     );
     let held = forge.hold(&publication_path(cm_repo()));
-    let runner = rig.run(&api, "60");
+    let runner = start(&rig, &api);
     held.entered();
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    let reads = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(reads.matches("query ReleaseFacts").count(), 1);
+    assert_eq!(reads.matches("query ReleaseTips").count(), 1);
     runner.stop();
     assert!(reports(&api).is_empty());
 

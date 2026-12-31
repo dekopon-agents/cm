@@ -396,6 +396,7 @@ pub(in crate::run) async fn report(
     pass: FactPass,
 ) -> FactReport {
     let received = Instant::now();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
     let publications: BTreeMap<_, _> = rows
         .iter()
         .map(|r| (r.repository.to_ascii_lowercase(), Publications::new()))
@@ -409,7 +410,7 @@ pub(in crate::run) async fn report(
                     row,
                     gh: Gh {
                         repo: &row.repository,
-                        dir: Path::new("."),
+                        cancelled: &cancelled,
                     },
                     github: &publications[&row.repository.to_ascii_lowercase()],
                     versions: OnceCell::new(),

@@ -1543,3 +1543,74 @@ esac
         "{log}"
     );
 }
+
+#[test]
+fn handover_reaps_release_reads_and_joins_dispatches() {
+    for path in ["tips", "write"] {
+        let brew = Brew::new();
+        let rig = &brew.rig;
+        let (forge, head) = release::due(rig);
+        let hold = forge.hold(path);
+        let api = brew.serve(&[]);
+        brew.flag(
+            "on-update",
+            &format!(
+                r#"while [ ! -s "$HOME/gh/{path}.held" ] && [ -d "$HOME" ]; do sleep .05; done"#
+            ),
+        );
+        brew.release(
+            NEW,
+            &format!(
+                r#"
+case " $* " in
+    *" --check "*) touch "$HOME/checked" ;;
+    *" run --loop "*)
+        if kill -0 "$(cat "$HOME/gh/{path}.held")" 2>/dev/null; then touch "$HOME/orphan"; fi
+        rm -f "$HOME/gh/{path}.hold" ;;
+esac
+"#
+            ),
+        );
+        let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+        until(|| rig.path("home/checked").is_file().then_some(()));
+        if path == "write" {
+            thread::sleep(Duration::from_secs(1));
+            assert!(brew.lines("loops").is_empty());
+            hold.release();
+        }
+        until(|| (brew.lines("loops").len() == 1).then_some(()));
+        calls(&api, FACTS, 2);
+        let log = text(&runner.stop()).1;
+        assert!(!rig.path("home/orphan").exists(), "{log}");
+        assert_eq!(
+            release::writes(rig),
+            [release::publish_dispatch(&head)],
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn handover_waits_until_the_paid_turn_is_recorded() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let api = release::deploy_for_handover(rig);
+    let held = api.hold(1, |req| req.path == "/webhooks/check");
+    let runner = brew.start(&api, QUICK, &["--refresh-from-brew"]);
+    calls(&api, "/webhooks/check", 1);
+    brew.release(NEW, &on_check(r#"touch "$HOME/checked""#));
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    assert!(brew.lines("loops").is_empty());
+    let part = rig.path("state/cm/demo/deploy.part");
+    until(|| fs::create_dir(&part).ok());
+    drop(held);
+    calls(&api, FACTS, requests(&api, FACTS).len() + 6);
+    assert!(brew.lines("loops").is_empty());
+    fs::remove_dir(part).unwrap();
+    until(|| (brew.lines("loops").len() == 1).then_some(()));
+    calls(&api, FACTS, requests(&api, FACTS).len() + 6);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/webhooks/check").len(), 1, "{log}");
+    assert!(log.contains("deployed v0.123.0"), "{log}");
+}

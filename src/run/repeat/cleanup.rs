@@ -180,7 +180,7 @@ impl Pass<'_> {
         let origins = config.origins.clone();
         let lock = self.pass_lock.clone();
         let (control, receiver) = watch::channel(Control::Pass);
-        let halt = self.interrupt.halt_cleanup.clone();
+        let halt = self.interrupt.halt_background.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
         let context = opentelemetry::Context::current();

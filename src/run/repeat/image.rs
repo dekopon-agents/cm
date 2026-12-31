@@ -568,6 +568,8 @@ pub(super) struct Refresh {
     recorded: bool,
     /// When the last refresh ended. The clock never goes back.
     refreshed: Option<Instant>,
+    /// Already checked. A deploy turn still needs this process to record its answer.
+    waiting: Option<Candidate>,
     held: Option<String>,
     locked: bool,
 }
@@ -589,6 +591,7 @@ impl Refresh {
             source,
             recorded: false,
             refreshed: refreshed.then(Instant::now),
+            waiting: None,
             held: kept.as_ref().map(|kept| kept.key.clone()),
             locked: false,
         };
@@ -668,6 +671,7 @@ impl Refresh {
         began: Instant,
         minimum: Duration,
         cleanup: &mut super::cleanup::Cleaner,
+        rounds: &mut super::rounds::Rounds,
     ) -> bool {
         if interrupt.wait(Duration::ZERO).await {
             return true;
@@ -675,23 +679,40 @@ impl Refresh {
         if let Err(held) = self.record() {
             // The other slot can hold the version recorded, so nothing is copied over it.
             self.keep(&held);
-        } else if self.due() && !interrupt.draining() {
-            let (version, next, args) = (self.version, self.next(), self.args.clone());
-            let found = cancellable(interrupt, move |flag| {
-                candidate(version, &next, &args, flag)
-            })
-            .await
-            .unwrap_or_else(|why| {
-                Err(Held::Homebrew {
-                    command: "task",
-                    why,
+        } else if !interrupt.draining() && (self.waiting.is_some() || self.due()) {
+            let found = if let Some(candidate) = self.waiting.take() {
+                Ok(candidate)
+            } else {
+                let (version, next, args) = (self.version, self.next(), self.args.clone());
+                let found = cancellable(interrupt, move |flag| {
+                    candidate(version, &next, &args, flag)
                 })
-            });
-            self.refreshed = Some(Instant::now());
+                .await
+                .unwrap_or_else(|why| {
+                    Err(Held::Homebrew {
+                        command: "task",
+                        why,
+                    })
+                });
+                self.refreshed = Some(Instant::now());
+                found
+            };
             // The replacement starts a pass immediately. Observe the same floor
             // before exec and let a signal win over the handoff.
+            // Leave the round that can record a previous turn running.
+            // A round we stop may itself just have sent the request.
+            if found.is_ok() && !rounds.unheard() {
+                rounds.stop().await;
+            }
+            if rounds.unheard()
+                && let Ok(candidate) = found
+            {
+                self.waiting = Some(candidate);
+                return false;
+            }
             let wait = if found.is_ok() {
                 cleanup.stop().await;
+                super::rounds::reap_tools().await;
                 minimum.saturating_sub(began.elapsed())
             } else {
                 Duration::ZERO

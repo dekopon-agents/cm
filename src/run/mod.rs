@@ -526,16 +526,13 @@ async fn pass(
         maintain(ctx, epoch, pass, events.ok(), fail).await;
         return Ok(());
     }
-    let mut result = start_read(async || {
+    let result = start_read(async || {
         let requested = SystemTime::now();
         let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
         Ok((requested, demand))
     })
     .await;
     if let Mode::Loop(pass) = &mut mode {
-        if let Ok(current) = &mut result {
-            pass.refresh_pulls(epoch, current).await;
-        }
         pass.read(wait::Read::Demand, &result);
         if let Ok((_, demand)) = &result {
             pass.still_claimable(&demand.lanes);

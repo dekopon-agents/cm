@@ -1,7 +1,7 @@
 //! A tip can rule out a new merge. Only a full read can establish a zero count.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::{Class, Data, Failed, Release, Settings, forge, git, state};
@@ -18,11 +18,12 @@ pub(in crate::run) struct Settled(BTreeMap<String, Zero>);
 impl Settled {
     /// Forget a row before trying its full read. A failed read must get another turn
     /// even if main goes back to the last commit we counted.
-    pub(in crate::run) async fn begin(
+    pub(in crate::run) fn begin(
         &mut self,
         rows: &[Release],
         table: Option<&Settings>,
         elapsed: Duration,
+        cancelled: &AtomicBool,
     ) {
         let mut previous = std::mem::take(&mut self.0);
         let Some(table) = table.filter(|_| !rows.is_empty()) else {
@@ -32,12 +33,13 @@ impl Settled {
             .iter()
             .map(|r| r.repository.to_ascii_lowercase())
             .collect();
-        let tips = tokio::task::spawn_blocking(move || tips(repos))
-            .await
-            .unwrap_or_else(|e| Err(Failed::Other(format!("reading release tips: {e}"))));
-        let tips = match tips {
+        let tips = match tips(repos, cancelled) {
             Ok(tips) => tips,
             Err(why) => {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.0 = previous;
+                    return;
+                }
                 tracing::warn!("cm run: cannot check main tips, reading all releases: {why}");
                 return;
             }
@@ -98,7 +100,10 @@ fn due(checked: Duration, elapsed: Duration, index: usize, count: usize) -> bool
 
 /// GitHub repository names are case insensitive. Number the aliases, since a
 /// repository name need not be a GraphQL identifier.
-fn tips(repos: BTreeSet<String>) -> Result<BTreeMap<String, git::Oid>, Failed> {
+fn tips(
+    repos: BTreeSet<String>,
+    cancelled: &AtomicBool,
+) -> Result<BTreeMap<String, git::Oid>, Failed> {
     let mut query = String::from("query=query ReleaseTips {");
     for (i, repo) in repos.iter().enumerate() {
         let Some((owner, name)) = repo.split_once('/') else {
@@ -111,11 +116,7 @@ fn tips(repos: BTreeSet<String>) -> Result<BTreeMap<String, git::Oid>, Failed> {
         ));
     }
     query.push_str(" }");
-    let text = forge::call(
-        Path::new("."),
-        Class::Local,
-        &["api", "graphql", "-f", &query],
-    )?;
+    let text = forge::read_until(Class::Local, &["api", "graphql", "-f", &query], cancelled)?;
     let data: Data<BTreeMap<String, serde_json::Value>> = forge::read(&text, "release tips")?;
     let mut tips = BTreeMap::new();
     for (i, repo) in repos.into_iter().enumerate() {

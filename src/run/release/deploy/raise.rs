@@ -212,7 +212,7 @@ impl Deployer {
         was: Version,
     ) -> Result<Result<Version, String>, Problem> {
         let theirs = Gh {
-            dir: source.dir,
+            cancelled: source.cancelled,
             repo: &row.repository,
         };
         let mut oldest = Err(format!("{} has no release", settings.row));

@@ -93,6 +93,41 @@ fn listed(rig: &Rig) -> Value {
 }
 
 #[test]
+fn a_named_run_cancels_the_deploy_card_fetch_and_leaves_no_private_ref() {
+    let rig = Rig::new();
+    let (_, _, _, api, _) = carrying(&rig, &[(POLICY, None)]);
+    // Hold the fetch after Git has written the ref the loop must remove.
+    let command = rig.git_wrapper(
+        &api,
+        r#"case " $* " in
+    *"/ledger/work "*" fetch "*)
+        "$CM_TEST_REAL_GIT" "$@" || exit 1
+        echo $$ > "$HOME/fetching"
+        sleep 10
+        touch "$HOME/fetch-finished"
+        exit 0 ;;
+esac"#,
+    );
+    let runner = start_by(&rig, command);
+    let pid = until(|| {
+        fs::read_to_string(rig.path("home/fetching"))
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let refs = || sh(&rig.path("ledger/work"), &["for-each-ref", "refs/cm/tip/"]);
+    assert!(!refs().is_empty());
+    let owner = fs::File::create(rig.path("state/cm/demo/named.lock")).unwrap();
+    owner.lock().unwrap();
+    let passes = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    until(|| passes.try_lock().ok());
+    assert!(!rig.path("home/fetch-finished").exists());
+    assert!(!cleanup::alive(pid.trim()));
+    assert_eq!(refs(), "");
+    assert!(deploy_writes(&rig).is_empty());
+    runner.stop();
+}
+
+#[test]
 fn a_release_with_annotated_tags_ships_its_config() {
     let rig = Rig::new();
     let (forge, _, merge, api, _) = carrying(&rig, &[(POLICY, None)]);
