@@ -130,7 +130,8 @@ esac
     let work = rig.path("work");
     let step = Cell::new(0);
     let revision = RefCell::new(Value::Null);
-    let pins = ["A", "B", "change"].map(|id| (id, repositories::filed(rig, id, "o/r")));
+    let pins = ["A", "B", "change", "pending", "earlier"]
+        .map(|id| (id, repositories::filed(rig, id, "o/r")));
     let head = (!standing).then_some("head");
     let api = StandIn::start(move |req, _| {
         let path = req.path.as_str();
@@ -194,6 +195,11 @@ esac
                 _ => {}
             }
             if scoped {
+                // Both earlier triage names need known ancestry. Either could
+                // otherwise be taken by a claim naming the family agent.
+                if worker == "triage" {
+                    cards.extend([card("pending", worker), card("earlier", worker)]);
+                }
                 let mut competitor = card("head", worker);
                 competitor["subject"] = json!("change");
                 cards.push(competitor);
@@ -1808,7 +1814,7 @@ fn missing_provider_registration_or_folder_ends_named_work_after_a_transient_fai
     }
 }
 
-fn scoped(rig: &Rig, api: &StandIn, root: &str) -> Runner {
+pub(super) fn scoped(rig: &Rig, api: &StandIn, root: &str) -> Runner {
     let mut command = rig.cmd(api);
     command.env("CM_TEST_EVERY_MS", "150");
     rig.run_with_args(command, "1", &["--card", root, "--repo", "o/r"])
@@ -1910,16 +1916,43 @@ fn repository_priority_and_handoff_after_completion_or_blocking() {
         )
         .unwrap();
         let state = rig.basic(vec![]);
+        let now = rig.now;
+        let events = RefCell::new(state.events.clone());
         let done = rig.path("home/done");
         let api = StandIn::start(move |req, _| {
-            let cards = ["front", "next", "child"];
             let mut rows = vec![card("front", "build"), card("next", "build")];
             match req.path.as_str() {
                 "/health" => return health("0.2.11"),
                 DEMAND => {
                     let started = state.starts.borrow().get("build").map_or(0, BTreeSet::len);
-                    let row = lane("build", &cards, slots, started as u32);
+                    // The family's slot comes back. The other launch is still
+                    // pending behind front and must keep its own reservation.
+                    let (cards, pending) = if done.exists() {
+                        (&["front", "next"][..], started - 1)
+                    } else {
+                        (&["front", "next", "child"][..], started)
+                    };
+                    let row = lane("build", cards, slots, pending as u32);
                     return (200, json!({"lanes":[row]}).to_string());
+                }
+                _ if events_read(req) => {
+                    let mut events = events.borrow_mut();
+                    if done.exists() && events.len() == slots as usize + 1 {
+                        let seq = events.len() as u64 + 1;
+                        let claim =
+                            claim_event(seq, "build", now, &events[1]["launch"], "child", 1);
+                        events.extend([claim, release_event(seq + 1, now, "child", 1)]);
+                    }
+                    return (
+                        200,
+                        json!({"lineage":"l-1","page":"all","entries":*events}).to_string(),
+                    );
+                }
+                p if p.ends_with("/starts") => {
+                    let mut events = events.borrow_mut();
+                    let mut start = start_event(events.len() as u64 + 1, "build", now);
+                    start["launch"] = req.json()["launch"].clone();
+                    events.push(start);
                 }
                 BOARD => {
                     if !done.exists() {
@@ -1946,13 +1979,15 @@ fn repository_priority_and_handoff_after_completion_or_blocking() {
             }
             state.answer(req)
         });
+        let pending = api.hold(1, |r| {
+            r.path.ends_with("/claims") && r.json()["card"] == "next"
+        });
         let holder = scoped(&rig, &api, "child");
         calls(&api, "/claims", slots as usize);
-        let standing = rig.basic(vec![lane("build", &["front"], 1, 0)]).serve();
-        let runner = rig.run(&standing, "1");
+        let runner = rig.run(&api, "1");
         until(|| rig.status()["waiting_at"].as_u64());
         calls(&api, BOARD, 3);
-        assert!(standing.requests().is_empty());
+        assert_eq!(requests(&api, "/starts").len(), slots as usize);
         let refused = named(&rig, &api).output();
         assert!(!refused.status.success());
         let quoted = format!("for child in o/r, called with \"{WORDS}\"");
@@ -2001,15 +2036,23 @@ fn repository_priority_and_handoff_after_completion_or_blocking() {
                 .get("local_motorcade")
                 .is_none()
         );
-        calls(&standing, "/claims", 1);
+        let total = slots as usize + 1;
+        calls(&api, "/starts", total);
+        drain::more_passes(&api, 2);
+        assert_eq!(requests(&api, "/starts").len(), total);
+        if slots == 2 {
+            pending.send(()).unwrap();
+        }
         fs::write(rig.path("home/let-worker-finish"), "").unwrap();
-        calls(&api, "/asks", slots as usize);
-        calls(&standing, "/asks", 1);
+        calls(&api, "/asks", total);
         let log = text(&runner.stop()).1;
         assert!(log.contains(&quoted), "{log}");
-        assert_eq!(requests(&standing, "/starts").len(), 1);
-        assert_eq!(requests(&standing, "/claims")[0].json()["card"], "front");
-        assert_targets(&rig, &api, &["child", "next"][..slots as usize]);
+        let mut expected = vec!["child"];
+        if slots == 2 {
+            expected.push("next");
+        }
+        expected.push("front");
+        assert_targets(&rig, &api, &expected);
     }
 }
 
@@ -2061,7 +2104,8 @@ fn repository_retries_missing_links_and_pins_without_claiming_through_a_parent()
                 // launch already owns a slot well behind them in the belt.
                 let mut cards = vec!["held", "parent", "unknown", "other", "pending", "kid"];
                 if pass.get() == 1 {
-                    cards.push("free");
+                    // Ahead of the ancestry gap, this claim cannot take kid.
+                    cards.insert(5, "free");
                 }
                 let row = lane("build", &cards, if pass.get() <= 2 { 3 } else { 1 }, 1);
                 return (200, json!({"lanes":[row]}).to_string());
@@ -2206,7 +2250,8 @@ cm moves --card a~bug~1 >> "$HOME/adjudications""#,
     // The standing loop must see the dispatch even before the forge lists it.
     calls(&ordinary, DEMAND, 2);
     runner.stop();
-    for suffix in ["/faults", "/stalls", adjudicate::MOVES, "/starts"] {
+    assert_eq!(requests(&api, ARCHIVE).len(), 1);
+    for suffix in ["/faults", "/stalls", adjudicate::MOVES, "/starts", ARCHIVE] {
         assert!(requests(&ordinary, suffix).is_empty(), "{suffix}");
     }
     assert_eq!(requests(&api, "/dead/faults").len(), 1, "{log}");
@@ -2221,4 +2266,91 @@ cm moves --card a~bug~1 >> "$HOME/adjudications""#,
     let moves = fs::read_to_string(rig.path("home/adjudications")).unwrap();
     assert!(moves.contains("move escalate"), "{moves}");
     assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn repository_claim_cannot_cross_an_unreadable_bug_to_a_free_parent() {
+    let rig = Rig::new();
+    let pins = [
+        ("root", "o/r"),
+        ("kid", "o/r"),
+        ("parent", "o/free"),
+        ("other", "o/free"),
+    ]
+    .map(|(id, repo)| (id, repositories::filed(&rig, id, repo)));
+    for receipt in [false, true] {
+        let mut state = rig.basic(vec![lane("build", &["kid", "parent", "other"], 2, 0)]);
+        if receipt {
+            state
+                .events
+                .push(json!({"seq":2,"at":rig.now,"actor":"build","verb":"ask",
+            "event":{"verb":"ask","card":"parent","generation":1,"reason":"blocked"},
+            "receipt":{"kind":"asked","card":"parent","bug":"finished"},"opened":["finished"]}));
+        }
+        let pins = pins.clone();
+        let api = StandIn::start(move |req, _| {
+            match req.path.as_str() {
+                "/health" => return health("0.2.11"),
+                BOARD => {
+                    let mut kid = card("kid", "build");
+                    kid["parent"] = json!("finished");
+                    return live(json!([
+                        card("root", "build"),
+                        kid,
+                        card("parent", "build"),
+                        card("other", "build")
+                    ]));
+                }
+                "/v1/epochs/demo/cards/finished" => {
+                    return (503, problem("store", "missing link"));
+                }
+                p if p.ends_with("/claims") => return (409, problem("nothing_claimable", "taken")),
+                path => {
+                    for (id, view) in &pins {
+                        if path.ends_with(&format!("/cards/{id}")) {
+                            return (200, view.clone());
+                        }
+                    }
+                }
+            }
+            state.answer(req)
+        });
+        let runner = rig.run_with_args(rig.cmd(&api), "60", &["--card", "root", "--repo", "o/r"]);
+        calls(&api, LOOP, 1);
+        let log = text(&runner.stop()).1;
+        assert!(log.contains("missing link"), "{log}");
+        if receipt {
+            assert_eq!(calls(&api, "/claims", 1)[0].json()["card"], "other");
+        }
+        assert_eq!(
+            requests(&api, "/starts").len(),
+            usize::from(receipt),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn repository_refusals_keep_their_age_while_the_standing_loop_waits() {
+    let rig = Rig::new();
+    let pin = repositories::filed(&rig, "root", "o/r");
+    let state = rig.basic(vec![lane("build", &["root"], 1, 0)]);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        "/v1/epochs/demo/cards/root" => (200, pin.clone()),
+        BOARD => live(json!([card("root", "build")])),
+        p if p.ends_with("/starts") => (409, problem("nothing_claimable", "try again")),
+        _ => state.answer(req),
+    });
+    let holder = rig.run_with_args(
+        blocked::at(&rig, &api, rig.now),
+        "60",
+        &["--card", "root", "--repo", "o/r"],
+    );
+    calls(&api, LOOP, 1);
+    let runner = rig.run(&api, "1");
+    until(|| rig.status()["waiting_at"].as_u64());
+    blocked::wake(&rig, rig.now, "root", "build", "start");
+    runner.stop();
+    holder.stop();
 }

@@ -979,7 +979,8 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 
 After the daily copy check, the standing loop uses its run token to archive eligible cards
 that finished more than a week ago in its epoch. It tries on the first pass after startup
-and on the first pass 24 hours after each try, even if that try failed. It sets the cutoff
+and on the first pass 24 hours after each try, even if that try failed. A repository
+motorcade shares that schedule through the settings status file. The loop sets the cutoff
 two minutes further back to allow for clock differences. If it archives any cards, it logs
 the total. See them with `cm board --archived --all`. Cards brought back with
 `cm card unarchive` stay visible.
@@ -1019,9 +1020,10 @@ It checks each named card against the repository in its registered file before s
 It reads the pinned commit in the lane table's checkout, fetching it if needed. Gates and
 bugs follow their subject. A child has its own file and stays in the family even if its
 repository differs. A start whose repository or ancestry cannot be established waits for
-another look next pass. The log says why.
+another look next pass. A claim can take an earlier descendant, so it also waits if it
+could take a held or unverified card. The log says why.
 
-Both forms follow the named family through shipment. The run exits when none
+Both forms follow the named family through shipment. The hold ends when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
 the spend limit or missing logins. A provider needs at least one registered account with a
@@ -1037,9 +1039,11 @@ drains a named run as it does a loop, and it logs the cards it left unfinished.
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
-finishes its current pass and yields its passes to the motorcade. Existing workers continue. It resumes
-on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
+finishes its current pass and yields its passes to the motorcade. Existing workers continue.
+The standing loop resumes on its next pass after the hold ends, even if the motorcade
+was killed. A repository motorcade that sent a deploy check can stay up after releasing
+the hold to record the answer or timeout. The next pass uses the result.
+A second named run reports the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
 
 On the runner's machine and login, `cm board` and `cm why A` read the same state directory.
@@ -1609,8 +1613,8 @@ after a loop restart. The harness gets the same five-second grace period as at l
 cutoff. The agent leaves the clone intact and skips reporting. A cancelled ship
 script stops polling without sending a verdict or removing an existing queue entry.
 
-After an agent exits, the standing loop removes Git-ignored scratch files from its
-clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
+After an agent exits, the standing loop or repository motorcade removes Git-ignored
+scratch files from its clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
 Files tracked by an enclosing checkout stay even if the inner checkout ignores them.
 Cleanup includes logs under an ignored `target/`. Ignored `.gitignore` files stay, also
 inside ignored folders, because they can be all that makes untracked work visible. Keep
@@ -1641,8 +1645,8 @@ the checkout remote-free. The reader’s records, logs and any pending answer st
 The same cleanup applies to individual clones in an adjudication session. When the
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
 checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.
-After starting its agents, the standing loop runs one cleanup sweep alongside registration,
-releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
+After starting its agents, the standing loop or repository motorcade runs one cleanup
+sweep alongside registration, releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
 the current visit and leaves the rest for a later pass. A named run, shutdown or handover waits
 for cleanup to finish.
 

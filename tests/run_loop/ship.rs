@@ -1720,6 +1720,41 @@ fn resumes_and_ships((rig, state, merge): (Rig, Api, String), cause: &str) {
 }
 
 #[test]
+fn repository_triage_gives_the_last_hourly_start_to_the_family_agent() {
+    let (rig, mut state, _) = hand_merge_ask();
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("triage", "ceiling = 1")));
+    let root = repositories::filed(&rig, "root", "o/first");
+    let change = repositories::filed(&rig, "change", "o/r");
+    state.demand = json!({"lanes":[lane("triage", &[BUG, "first"], 2, 0)]});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => named::health("0.2.11"),
+        BOARD => {
+            let mut board: Value = serde_json::from_str(&held_gate("planned", BUG).1).unwrap();
+            let mut bug = named::card("first", "triage");
+            bug["subject"] = json!("root");
+            board["cards"][1] = bug;
+            (200, board.to_string())
+        }
+        "/v1/epochs/demo/cards/root" => (200, root.clone()),
+        "/v1/epochs/demo/cards/change" => (200, change.clone()),
+        p if p.ends_with(LAND) => gate(LAND),
+        p if p.ends_with(BUG) => working_bug(1, true),
+        p if p.ends_with("/triage/claims") => (409, problem("nothing_claimable", "taken")),
+        _ => state.answer(req),
+    });
+    let runner = rig.run_with_args(
+        rig.cmd(&api),
+        "60",
+        &["--card", "root", "--repo", "o/first"],
+    );
+    let claim = calls(&api, "/triage/claims", 1)[0].json();
+    let log = text(&runner.stop()).1;
+    assert_eq!(claim["card"], "first", "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+}
+
+#[test]
 fn a_motorcade_names_the_open_hand_merge_and_releases_the_loop() {
     let (rig, state, _) = hand_merge_ask();
     let file = rig.path("home/state");
@@ -1743,7 +1778,8 @@ fn a_motorcade_names_the_open_hand_merge_and_releases_the_loop() {
             .unwrap();
             held_gate("planned", BUG)
         }
-        p if p.contains("/cards/") => gate(LAND),
+        "/v1/epochs/demo/cards/unrelated" => (200, adjudicate::yield_view("unrelated").to_string()),
+        p if p.ends_with(LAND) => gate(LAND),
         _ => state.answer(req),
     });
     let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", LAND]);

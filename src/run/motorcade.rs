@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{OffsetDateTime, Rfc3339, history, stamp};
-use crate::api::types::{CardLine, LaneDemand};
+use crate::api::types::{CardLine, LaneDemand, Logged, Receipt};
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
@@ -364,17 +364,25 @@ impl Ancestry {
     pub(super) fn check_claims(
         &self,
         lane: &LaneDemand,
+        events: &[Logged],
         decisions: &mut BTreeMap<String, Decision>,
     ) {
         let mut deferred = BTreeMap::new();
+        let mut unresolved = None;
         for card in &lane.claimable {
             let key = card.to_ascii_lowercase();
             let start = match decisions.get_mut(&key) {
                 Some(decision) if same(&lane.lane, &decision.lane) => {
-                    if decision.start == Start::Free
-                        && let Some(&reason) = deferred.get(&key)
-                    {
-                        decision.start = reason;
+                    if matches!(decision.start, Start::Family | Start::Free) {
+                        if let Some(&reason) = deferred.get(&key) {
+                            decision.start = reason;
+                        } else if let Some(earlier) = unresolved {
+                            tracing::info!(
+                                "cm motorcade: cannot rule out claiming {earlier} through {card} on {}. Checking again next pass",
+                                lane.lane
+                            );
+                            decision.start = Start::Unknown;
+                        }
                     }
                     decision.start
                 }
@@ -386,13 +394,29 @@ impl Ancestry {
                     Start::Unknown
                 }
             };
-            if matches!(start, Start::Held | Start::Unknown) {
+            if unresolved.is_none() && matches!(start, Start::Held | Start::Unknown) {
                 let mut pending = vec![key];
                 while let Some(id) = pending.pop() {
-                    for parent in self.0.get(&id).into_iter().flatten() {
+                    // A finished bug can be absent even on the first pass. Its
+                    // ask receipt proves the subject without another card read.
+                    let parents = match self.0.get(&id) {
+                        Some(links) => links.clone(),
+                        None => match events.iter().rev().find_map(|row| match &row.receipt {
+                            Some(Receipt::Asked(ask)) if same(&ask.bug, &id) => Some(&ask.card),
+                            _ => None,
+                        }) {
+                            Some(subject) => vec![subject.to_ascii_lowercase()],
+                            None => {
+                                // Any later name on this lane could be above the gap.
+                                unresolved.get_or_insert(card.as_str());
+                                break;
+                            }
+                        },
+                    };
+                    for parent in parents {
                         if let Entry::Vacant(entry) = deferred.entry(parent.clone()) {
                             entry.insert(start);
-                            pending.push(parent.clone());
+                            pending.push(parent);
                         }
                     }
                 }

@@ -12,7 +12,7 @@ use super::release::Version;
 use super::{Config, Hourly, LaneFault, Model, SHIP};
 use crate::api::{
     self,
-    types::{CardLine, LaneDemand, RoleView, StateView, StateWord},
+    types::{CardLine, Events, LaneDemand, RoleView, StateView, StateWord},
 };
 use crate::card_files::CardFiles;
 use crate::error::Error;
@@ -37,7 +37,7 @@ pub(in crate::run) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
         .map_err(|e| Error::io(&path, e))
 }
 
-pub(super) fn hold_pass(dir: &Path, name: &str) -> Result<Option<FileLock>, Error> {
+pub(in crate::run) fn hold_pass(dir: &Path, name: &str) -> Result<Option<FileLock>, Error> {
     let file = lock_file(dir, name)?;
     match FileLock::try_lock(file) {
         Ok(lock) => Ok(Some(lock)),
@@ -71,6 +71,10 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
+    pub(super) fn waited(&self) -> bool {
+        self.logged.is_some()
+    }
+
     /// Logs each holder once and calls `say` each minute, waiting on if that fails. Returns how
     /// long until the next call.
     pub(super) fn look(
@@ -303,11 +307,12 @@ impl Family {
     pub(super) async fn select(
         &mut self,
         epoch: &Id,
-        lineage: &str,
+        events: &Events,
         cards: &[CardLine],
         lanes: &[LaneDemand],
         files: &CardFiles,
     ) -> Result<(), Error> {
+        let lineage = events.lineage.as_str();
         if self.lineage != lineage {
             self.lineage = lineage.to_owned();
             self.above = Ancestry::default();
@@ -375,7 +380,8 @@ impl Family {
                         );
                     }
                 }
-                self.above.check_claims(lane, &mut decisions);
+                self.above
+                    .check_claims(lane, &events.entries, &mut decisions);
             }
             self.publication.update(lineage, decisions);
         }

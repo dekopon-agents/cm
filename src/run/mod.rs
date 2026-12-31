@@ -1122,7 +1122,7 @@ fn archive_cutoff(last_try: &mut Option<u64>, now: u64) -> Option<u64> {
 
 /// Duty 7: one cutoff for all batches. Count only replies the loop received.
 async fn archive(epoch: &Id, pass: &mut repeat::Pass<'_>, marked: &mut usize) -> Result<(), Error> {
-    let Some(cutoff) = archive_cutoff(pass.last_archive_try, crate::tokens::now()) else {
+    let Some(cutoff) = pass.archive_cutoff() else {
         return Ok(());
     };
     let run = with(epoch, RUN)?;
