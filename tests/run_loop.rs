@@ -3855,7 +3855,11 @@ fn a_confirmed_start_whose_worker_never_launches_preserves_the_previous_hold() {
 #[test]
 fn a_board_outage_still_files_stalls_after_pending_starts() {
     let rig = Rig::new();
-    let mut api = rig.basic(vec![lane("build", &["pending", "left"], 2, 0)]);
+    let mut preflight = lane("preflight", &["item~pre~1"], 1, 0);
+    preflight["outside"] = json!({
+        "item~pre~1": [{"after": gauges::stamp(rig.now - 60), "met": true}]
+    });
+    let mut api = rig.basic(vec![preflight, lane("build", &["pending", "left"], 2, 0)]);
     api.events[0]["at"] = json!(rig.now - 2 * 86400);
     api.events.push(start_event(2, "build", rig.now - 30));
     let api = StandIn::start(move |req, _| {

@@ -4372,6 +4372,61 @@ fn demand_stays_under_the_hourly_ceiling() {
 const OLD: u64 = 2 * 24 * 60 * 60;
 
 #[test]
+fn a_recent_date_delays_only_its_own_stall() {
+    let w = world();
+    let now = time::OffsetDateTime::now_utc();
+    for cards in [&["ready"][..], &["ready", "old"]] {
+        let mut row = lane("build", cards, Some(1), 0, 0);
+        row["outside"] = json!({"ready": [
+            {"after": stamp(now - time::Duration::minutes(1)), "met": true},
+            {"after": stamp(now - time::Duration::hours(36)), "met": true}
+        ]});
+        let mut api = Api::plain(json!({"lanes": [row]}));
+        api.events = vec![write(1, OLD, "create")];
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        let (stdout, err) = text(&out);
+        assert!(out.status.success(), "{err}");
+        assert!(stdout.contains("build: start 1 for ready"), "{stdout}");
+        let stalled: Vec<_> = posted(&standin, "/stalls")
+            .into_iter()
+            .map(|body| body["card"].clone())
+            .collect();
+        assert_eq!(stalled, &cards[1..]);
+    }
+}
+
+#[test]
+fn a_stall_names_the_latest_date_lease_end_or_write() {
+    let w = world();
+    let at = now() - OLD;
+    let date =
+        |second: u64| stamp(time::OffsetDateTime::from_unix_timestamp(second as i64).unwrap());
+    for (after, lease, write_at) in [(3, 2, 1), (2, 3, 1), (1, 2, 3)] {
+        let mut row = lane("build", &["held"], Some(1), 0, 0);
+        row["outside"] = json!({"held": [{"after": date(at + after), "met": true}]});
+        let mut api = Api::plain(json!({"lanes": [row]}));
+        api.events = vec![claim(1, OLD + 60, "l1", "held"), write(2, OLD, "edit")];
+        api.events[1]["at"] = json!(at + write_at);
+        let mut held = lapsed("held", OLD);
+        held["detail"]["standing"]["lease_until"] = json!(at + lease);
+        api.histories.push(("held".to_owned(), held));
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let stalls = posted(&standin, "/stalls");
+        assert_eq!(stalls.len(), 1);
+        assert!(
+            stalls[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&date(at + 3)),
+            "{stalls:?}"
+        );
+    }
+}
+
+#[test]
 fn a_quiet_pass_files_only_the_first_stall_on_each_lane() {
     let w = world();
     let mut api = Api::plain(json!({"lanes": [
