@@ -174,6 +174,58 @@ fn dates_stay_visible_after_the_api_lifts_the_hold() {
 }
 
 #[test]
+fn release_and_live_holds_without_dates_give_no_date_advice() {
+    for wait in release_waits("unknown").as_array().unwrap() {
+        let mut q = queue("review", &[("a", json!({"kind":"outside"}))]);
+        q["cards"][0]["outside"] = json!([wait]);
+        let data = explain(
+            vec![work("a", "review", &[])],
+            vec![q],
+            Some(TABLE),
+            &["a on review: planned, held\nlocal plan: no later stages"],
+        );
+        let step = &data["steps"][0];
+        assert_eq!(step["outside"], json!([wait]));
+        assert!(step.get("date_advice").is_none());
+        assert!(data["next"].is_null());
+    }
+}
+
+#[test]
+fn only_dates_contribute_to_a_mixed_wait_along_a_dependency() {
+    let waits = release_waits("no");
+    let mixed = json!([
+        {"after":"2032-05-10T00:00:00Z","met":false},
+        waits[0],
+        {"after":"2032-05-11T00:00:00Z","met":false}
+    ]);
+    let mut a = work("a", "build", &[("seed", "build")]);
+    a["line"]["outside"] = json!([waits[1]]);
+    let mut q = queue(
+        "build",
+        &[
+            ("a", json!({"kind":"waits","cards":["seed"]})),
+            ("seed", json!({"kind":"outside"})),
+        ],
+    );
+    q["cards"][1]["outside"] = mixed.clone();
+    let data = explain(
+        vec![a, work("seed", "build", &[])],
+        vec![q],
+        None,
+        &[
+            "a on build: planned, waits on seed\n  seed on build: planned, held: waiting for a date",
+            "after 2032-05-10T00:00:00Z: unmet\n    after 2032-05-11T00:00:00Z: unmet",
+            "re-pinning seed with cm card repin",
+            "next: wait until 2032-05-11T00:00:00Z for seed",
+        ],
+    );
+    assert_eq!(data["steps"][0]["outside"], json!([waits[1]]));
+    assert!(data["steps"][0].get("date_advice").is_none());
+    assert_eq!(data["steps"][1]["outside"], mixed);
+}
+
+#[test]
 fn dates_along_a_dependency_chain_keep_the_person_as_the_next_action() {
     let first = json!([{"after":"2032-05-10T00:00:00Z","met":false}]);
     let second = json!([{"after":"2032-05-11T00:00:00Z","met":false}]);
