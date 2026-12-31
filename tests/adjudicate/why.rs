@@ -449,6 +449,86 @@ fn a_date_passing_between_reads_retries_before_giving_advice() {
     assert_eq!(api.requests().len(), 4);
 }
 
+fn retry_claimable(first: Value, second: Value, q: Value) -> (String, Value) {
+    let run = |args: &[&str]| {
+        let api = changing_api(
+            vec![first.clone(), second.clone()],
+            vec![q.clone(), q.clone()],
+        );
+        let out = run_why(&api, cm_command(), args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let requests = api.requests();
+        for path in [
+            "/v1/epochs/demo/cards/a",
+            "/v1/epochs/demo/lanes/build/queue",
+        ] {
+            assert_eq!(
+                requests.iter().filter(|r| r.path == path).count(),
+                2,
+                "{path}: {}",
+                text(&out).0
+            );
+        }
+        out
+    };
+    (text(&run(&[])).0, json_of(&run(&["--json"])))
+}
+
+#[test]
+fn a_lifted_date_retries_before_reporting_claimable() {
+    let clear = work("a", "build", &[]);
+    let mut waiting = clear.clone();
+    waiting["line"]["outside"] = json!([{"after":"2032-05-10T00:00:00Z","met":false}]);
+    let mut q = queue("build", &[("a", Value::Null)]);
+    for empty in [false, true] {
+        if empty {
+            q["cards"][0]["outside"] = json!([]);
+        }
+        let (plain, data) = retry_claimable(waiting.clone(), clear.clone(), q.clone());
+        assert!(plain.contains("planned, claimable\nlocal plan:"), "{plain}");
+        assert!(plain.ends_with("next: wait for the builder on a (build)\n"));
+        let step = &data["steps"][0];
+        assert_eq!(step["queue"]["claimable"]["count"], 0);
+        assert!(step.get("outside").is_none());
+        assert!(step.get("date_advice").is_none());
+        assert_eq!(data["next"], "wait for the builder on a (build)");
+    }
+}
+
+#[test]
+fn a_claimable_card_with_a_persistent_unmet_wait_is_changing() {
+    let waits = release_waits("no");
+    for wait in [
+        json!({"after":"2032-05-10T00:00:00Z","met":false}),
+        waits[0].clone(),
+        waits[1].clone(),
+    ] {
+        let mut a = work("a", "build", &[]);
+        a["line"]["outside"] = json!([wait]);
+        let (plain, data) = retry_claimable(a.clone(), a, queue("build", &[("a", Value::Null)]));
+        assert_eq!(plain, "a is changing. No next action.\n");
+        assert_eq!(data, json!({"changing":"a","next":null}));
+    }
+}
+
+#[test]
+fn a_met_date_on_only_the_claimable_card_needs_no_retry() {
+    let mut a = work("a", "build", &[]);
+    let dates = json!([{"after":"2032-05-10T00:00:00Z","met":true}]);
+    a["line"]["outside"] = dates.clone();
+    let data = explain(
+        vec![a],
+        vec![queue("build", &[("a", Value::Null)])],
+        None,
+        &[
+            "planned, claimable\n  after 2032-05-10T00:00:00Z: met\nlocal plan:",
+            "next: wait for the builder on a (build)",
+        ],
+    );
+    assert_eq!(data["steps"][0]["outside"], dates);
+    assert!(data["steps"][0].get("date_advice").is_none());
+}
+
 #[test]
 fn behind_only_claimable_cards() {
     let data = explain(
@@ -1177,18 +1257,21 @@ fn read_once(api: &StandIn) -> Value {
     read_with(api, cm_command())
 }
 
-fn read_with(api: &StandIn, mut command: std::process::Command) -> Value {
+fn read_with(api: &StandIn, command: std::process::Command) -> Value {
+    json_of(&run_why(api, command, &["--json"]))
+}
+
+fn run_why(api: &StandIn, mut command: std::process::Command, args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "read", None);
-    json_of(
-        &command
-            .env("CM_API", &api.url)
-            .env("CM_TOKEN_DIR", dir.path())
-            .env("XDG_CONFIG_HOME", dir.path())
-            .args(["why", "a", "--epoch", "demo", "--json"])
-            .output()
-            .unwrap(),
-    )
+    command
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["why", "a", "--epoch", "demo"])
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]
