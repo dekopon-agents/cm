@@ -102,35 +102,67 @@ enum Role {
     },
 }
 
+fn builder_claims(outside: &[Outside]) -> BTreeSet<String> {
+    outside
+        .iter()
+        .filter(|w| !w.met && (w.after.is_some() || w.live.is_some() || w.released.is_some()))
+        .filter_map(|w| w.claim.clone())
+        .collect()
+}
+
 impl Role {
-    fn work<'a>(&self, line: &'a CardLine) -> &'a str {
-        match self {
+    fn advice<'a>(
+        &self,
+        line: &CardLine,
+        work_claims: &BTreeSet<String>,
+        waits: impl Iterator<Item = &'a Outside> + Clone,
+        intro: &str,
+        what: &str,
+    ) -> String {
+        let work = match self {
             Self::Work => Some(line.card.as_str()),
             Self::Preflight { .. } | Self::Gate { .. } => line.subject.as_deref(),
             Self::Bug { .. } => None,
-        }
-        .unwrap_or("the work card")
-    }
-
-    fn date_advice(&self, line: &CardLine) -> String {
-        let target = self.work(line);
+        };
+        let target = work.unwrap_or("the work card");
+        let mut advice = intro.to_owned();
         let mut actions = Vec::new();
-        let mut dates = line.outside.iter().filter(|w| !w.met && w.after.is_some());
-        if dates.clone().any(|w| w.claim.is_none()) {
+        if waits.clone().any(|w| w.claim.is_none()) {
             actions.push(format!(
-                "change dates in the card file by re-pinning {target} with cm card repin"
+                "change {what} in the card file by re-pinning {target} with cm card repin"
             ));
         }
-        if dates.any(|w| w.claim.is_some()) {
-            actions.push(format!(
-                "lift the builder's wait with cm unpark {}",
-                line.card
+        let lift = |card: &str| format!("lift the builder's wait with cm unpark {card}");
+        let claims: BTreeSet<_> = waits.filter_map(|w| w.claim.clone()).collect();
+        if matches!(self, Self::Preflight { .. }) && !claims.is_empty() {
+            // A re-pin can carry the work card's wait onto preflight. Only a
+            // different claim identifies a wait the preflight owns.
+            if work_claims.is_empty() {
+                let inspect = work.map_or_else(
+                    || "inspect the work card".into(),
+                    |subject| format!("run cm card show --card {subject}"),
+                );
+                advice.push_str(&format!(
+                    " To see which card owns the builder's wait, {inspect}."
+                ));
+            } else {
+                if !claims.is_disjoint(work_claims) {
+                    actions.push(lift(target));
+                }
+                if !claims.is_subset(work_claims) {
+                    actions.push(lift(&line.card));
+                }
+            }
+        } else if !claims.is_empty() {
+            actions.push(lift(&line.card));
+        }
+        if !actions.is_empty() {
+            advice.push_str(&format!(
+                " An operator with read and plan access can {}.",
+                actions.join(" and ")
             ));
         }
-        format!(
-            "The API checks dates at claim time. An operator with read and plan access can {}.",
-            actions.join(" and ")
-        )
+        advice
     }
 }
 
@@ -188,7 +220,12 @@ fn agrees(a: &[Outside], b: &[Outside]) -> bool {
         })
 }
 
-fn release_waits(line: &CardLine, role: &Role, held: bool) -> Vec<ReleaseWait> {
+fn release_waits(
+    line: &CardLine,
+    role: &Role,
+    held: bool,
+    work_claims: &BTreeSet<String>,
+) -> Vec<ReleaseWait> {
     let now = crate::tokens::now();
     let mut waits = Vec::new();
     for wait in releases(&line.outside) {
@@ -239,18 +276,12 @@ fn release_waits(line: &CardLine, role: &Role, held: bool) -> Vec<ReleaseWait> {
                 description.push_str(", no reading yet");
             }
             let advice = (held && !wait.met).then(|| {
-                let work = role.work(line);
-                let action = if wait.claim.is_some() {
-                    let owner = match role {
-                        Role::Preflight { .. } => work,
-                        _ => &line.card,
-                    };
-                    format!("lift the builder's wait with cm unpark {owner}")
-                } else {
-                    format!("change the wait in the card file by re-pinning {work} with cm card repin")
-                };
-                format!(
-                    "The loop checks again next pass. An operator with read and plan access can {action}."
+                role.advice(
+                    line,
+                    work_claims,
+                    std::iter::once(wait),
+                    "The loop checks again next pass.",
+                    "the wait",
                 )
             });
             waits.push(ReleaseWait {
@@ -271,6 +302,31 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
+    // A direct preflight query has no work step. Read its subject for evidence
+    // without adding it to the wait chain or following its dependencies.
+    async fn work_claims(&self, subject: &str, steps: &[Step]) -> BTreeSet<String> {
+        if self.seen.contains(&subject.to_ascii_lowercase()) {
+            return steps
+                .iter()
+                .find(|s| matches!(s.role, Role::Work) && same(&s.card, subject))
+                .map_or_else(BTreeSet::new, |s| builder_claims(&s.outside));
+        }
+        let read = async { view(self.epoch, &card_id(subject)?).await };
+        match read.await {
+            Ok(card)
+                if matches!(card.detail.role, RoleView::WorkView(_))
+                    && same(&card.line.card, subject) =>
+            {
+                builder_claims(&card.line.outside)
+            }
+            Ok(_) => BTreeSet::new(),
+            Err(error) => {
+                tracing::debug!(%error, "checking builder waits on {subject}");
+                BTreeSet::new()
+            }
+        }
+    }
+
     async fn place(&mut self, card: &mut CardView) -> Result<Option<Place>, Error> {
         let line = &mut card.line;
         let queue = match self.queues.entry(line.lane.to_ascii_lowercase()) {
@@ -527,6 +583,7 @@ async fn snapshot(
         let mut loop_report = None;
         let mut waits_on = Vec::new();
         let mut date_advice = None;
+        let mut work_claims = BTreeSet::new();
         if !matches!(card.line.state, StateWord::Shipped | StateWord::Cancelled) {
             let Some(place) = reads.place(&mut card).await?.filter(|p| p.agrees(&card)) else {
                 return Ok(None);
@@ -550,8 +607,27 @@ async fn snapshot(
                     .rev()
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
-            if matches!(place, Place::Held(_)) && unmet_dates(&card.line.outside).next().is_some() {
-                date_advice = Some(role.date_advice(&card.line));
+            if matches!(place, Place::Held(_)) {
+                if matches!(role, Role::Preflight { .. })
+                    && let Some(subject) = &card.line.subject
+                    && !builder_claims(&card.line.outside).is_empty()
+                {
+                    work_claims = reads.work_claims(subject, &steps).await;
+                }
+                let dates = card
+                    .line
+                    .outside
+                    .iter()
+                    .filter(|w| !w.met && w.after.is_some());
+                if dates.clone().next().is_some() {
+                    date_advice = Some(role.advice(
+                        &card.line,
+                        &work_claims,
+                        dates,
+                        "The API checks dates at claim time.",
+                        "dates",
+                    ));
+                }
             }
             loop_report = reads
                 .queues
@@ -562,7 +638,12 @@ async fn snapshot(
         }
         steps.push(Step {
             loop_report,
-            release_waits: release_waits(&card.line, &role, matches!(queue, Some(Place::Held(_)))),
+            release_waits: release_waits(
+                &card.line,
+                &role,
+                matches!(queue, Some(Place::Held(_))),
+                &work_claims,
+            ),
             machine_wait,
             waits_on,
             outside: card.line.outside,

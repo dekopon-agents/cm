@@ -255,6 +255,7 @@ fn quota_help_explains_idle_and_paid_use_and_the_set_example_runs() {
         "requires the owner's word for that login",
         "place or reserves given with --past-full expire with it, by default at the weekly reset",
         "never lifts the five-hour limit",
+        "See paid usage in cm quota account list",
     ] {
         assert!(set.contains(line), "missing {line:?} in {set}");
     }
@@ -284,6 +285,122 @@ fn quota_help_explains_idle_and_paid_use_and_the_set_example_runs() {
         text(&out)
             .0
             .contains("temporary until 2030-01-02T03:04:00Z; first")
+    );
+}
+
+#[test]
+fn list_and_set_show_paid_credit_after_the_windows_and_keep_it_in_json() {
+    let reading = quota::paid_reading(now() - 390);
+    let answer = account(
+        "claude:demo",
+        1,
+        json!({"state": "live"}),
+        Some(reading.clone()),
+    );
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/quota/set" => (200, answer.to_string()),
+        "/v1/quota/accounts" => (200, json!({"accounts": [answer]}).to_string()),
+        _ => (404, String::new()),
+    });
+    for (scope, args) in [
+        ("read", vec!["account", "list"]),
+        ("admin", [SET, &["--past-full"]].concat()),
+    ] {
+        let out = quota(&api, scope, &args);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.ends_with(
+                "  weekly 100% used, no reset given\n  credit $12.40 of $1,000.00 used\n"
+            ),
+            "{stdout}"
+        );
+        let out = quota(&api, scope, &[args.as_slice(), &["--json"]].concat());
+        assert!(out.status.success(), "{:?}", text(&out));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = if scope == "read" {
+            &result["accounts"][0]
+        } else {
+            &result
+        };
+        assert_eq!(row["reading"], reading);
+    }
+    assert_eq!(api.requests().len(), 4);
+}
+
+#[test]
+fn list_distinguishes_credit_states_units_and_reading_times_per_login() {
+    let mut rows = Vec::new();
+    for (name, fields) in [
+        ("small", json!({"usd_cents":true, "used_credits":7.0})),
+        (
+            "zero",
+            json!({"usd_cents":true, "used_credits":0.0, "monthly_limit":123456789.0}),
+        ),
+        ("off", json!({"enabled":false})),
+        ("unknown", json!({"usd_cents":true, "monthly_limit":500.0})),
+        ("no-amounts", json!({})),
+        (
+            "raw",
+            json!({"usd_cents":false, "used_credits":12.345, "monthly_limit":400.0}),
+        ),
+        ("unspecified", json!({"used_credits":37.5})),
+        (
+            "earlier",
+            json!({"read_at":RESET - 600, "age_minutes":16, "used_credits":9.0}),
+        ),
+        (
+            "stale",
+            json!({"read_at":RESET - 7200, "age_minutes":126, "freshness":"unread",
+            "usd_cents":true, "used_credits":115.0}),
+        ),
+    ] {
+        let mut credit =
+            json!({"read_at":RESET, "age_minutes":6, "freshness":"fresh", "enabled":true});
+        for (key, value) in fields.as_object().unwrap() {
+            credit[key] = value.clone();
+        }
+        rows.push(account(
+            &format!("claude:{name}"),
+            rows.len() as u64 + 1,
+            json!({"state":"live"}),
+            Some(json!({"read_at":RESET, "age_minutes":6, "windows":[], "credit":credit})),
+        ));
+    }
+    let mut codex = account(
+        "codex",
+        1,
+        json!({"state":"live"}),
+        Some(json!({
+            "read_at":RESET, "age_minutes":6, "windows":[{"window":"weekly","used_percent":5.0}]
+        })),
+    );
+    codex["provider"] = json!("openai-chatgpt-subscription");
+    rows.push(codex);
+    let api = StandIn::start(move |_, _| (200, json!({"accounts":rows}).to_string()));
+    let out = quota(&api, "read", &["account", "list"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("  credit"))
+            .collect::<Vec<_>>(),
+        [
+            "  credit $0.07 used, no monthly limit",
+            "  credit $0.00 of $1,234,567.89 used",
+            "  credit off",
+            "  credit usage unknown, monthly limit $5.00",
+            "  credit usage unknown, no monthly limit",
+            "  credit 12.345 of 400 used",
+            "  credit 37.5 used, no monthly limit",
+            "  credit 9 used, no monthly limit, last read 16m ago, at 2026-01-02 02:54 UTC",
+            "  credit $1.15 used, no monthly limit, unread, last read 2h06m ago, at 2026-01-02 01:04 UTC",
+        ]
+    );
+    assert!(
+        stdout.ends_with("  weekly 5% used, no reset given\n"),
+        "{stdout}"
     );
 }
 

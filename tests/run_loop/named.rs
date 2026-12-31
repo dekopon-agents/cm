@@ -1029,13 +1029,15 @@ fn a_named_ship_with_no_queue_asks_for_a_merge_by_hand() {
                 return live(json!([gate, question]));
             }
             DEMAND => {
-                let row = if asked.get() {
-                    json!({"lane":"decide","claimable":[bug],"starts_pending":0,
-                        "starts_unclaimed":0})
+                let (gates, questions): (&[&str], &[&str]) = if asked.get() {
+                    (&[], &[bug])
                 } else {
-                    lane("ship", &["gate"], 1, 0)
+                    (&["gate"], &[])
                 };
-                return (200, json!({"lanes":[row]}).to_string());
+                let ship = lane("ship", gates, 1, 0);
+                let decide = json!({"lane":"decide","claimable":questions,"starts_pending":0,
+                    "starts_unclaimed":0});
+                return (200, json!({"lanes":[ship, decide]}).to_string());
             }
             "/v1/epochs/demo/cards/gate" => return ship::gate("gate"),
             p if p.ends_with("/claims") => {

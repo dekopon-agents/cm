@@ -182,7 +182,9 @@ with `cm quota account list`, since temporary settings can override standing res
 
 With the read token, `cm quota account list` shows accounts in API order, including each one's
 place within its provider, effective reserves, temporary setting, signed-out machines and latest
-reading. It asks no vendor for a new one.
+reading. For Claude logins, it shows paid credit when reported. Only amounts reported in US
+cents appear as dollars. Credit can be older than the percentages, in which case it shows
+its own read time. The command asks no vendor for a new reading.
 
 ```
 claude:example (anthropic-subscription): login live; place 1; reserve five-hour 5%, weekly 20%
@@ -190,6 +192,7 @@ claude:example (anthropic-subscription): login live; place 1; reserve five-hour 
   read 3m ago, at 2026-01-02 03:04 UTC
   five-hour 12.5% used, resets 2026-01-02 06:00 UTC
   weekly 40% used, resets 2026-01-07 09:00 UTC
+  credit $12.40 of $1,000.00 used
 codex (openai-chatgpt-subscription): login vault_unreachable (pending); place 1; reserve five-hour 0%, weekly 5%
   no temporary setting
   no usage reading
