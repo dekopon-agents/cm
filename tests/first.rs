@@ -412,6 +412,40 @@ fn the_final_waits_include_only_unmet_dates_and_name_each_dependency_once() {
 }
 
 #[test]
+fn release_and_live_waits_show_the_api_readings_without_date_wording() {
+    let mut patch = card("patch", "lane-a", 1, "planned");
+    let waits = vec![
+        json!({"released":"lib","version":"1.2.3","met":false,"facts":[
+            {"key":"lib-1","kind":"released","row":"lib","repo":"o/lib","since":10,
+             "answer":"no","last":{"answer":"no","seen":"1.2.2","start":20,"pass":3,"since":10}}
+        ]}),
+        json!({"live":"app","met":false,"facts":[
+            {"key":"app-1","kind":"live","row":"app","repo":"o/app","since":10,
+             "answer":"unknown","reason":"unavailable"}
+        ]}),
+    ];
+    patch.outside = waits.clone();
+    patch.outside.push(json!({"live":"done","met":true}));
+    let (api, _) = api(vec![patch], None);
+    let (out, _dir) = first(&api, &["--card", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).0,
+        "patch is already first on lane-a\n\
+         nothing is being worked on lane-a now\n\
+         it relies on no card that has not shipped\n\
+         it still waits for lib 1.2.3 to be released\n  o/lib: no, last saw 1.2.2\n\
+         it still waits for app to go live\n  o/app: unknown (unavailable)\n"
+    );
+    let (out, _dir) = first(&api, &["--card", "patch", "--dry-run", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["outside"], json!(waits));
+    assert_eq!(api.requests().len(), 4);
+    assert!(api.writes().is_empty());
+}
+
+#[test]
 fn blocked_work_keeps_its_seat_and_lapsed_work_keeps_its_board_order() {
     let mut cards = four();
     cards[1].relies.push("elsewhere");

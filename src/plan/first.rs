@@ -288,7 +288,32 @@ fn plain(out: &First) -> String {
         }
     }
     for wait in &out.outside {
-        rows.push(format!("it still waits until {}", wait.after));
+        rows.push(match (&wait.after, &wait.released, &wait.live) {
+            (Some(after), _, _) => format!("it still waits until {after}"),
+            (_, Some(row), _) => {
+                let version = wait
+                    .version
+                    .as_ref()
+                    .map_or(String::new(), |v| format!(" {v}"));
+                format!("it still waits for {row}{version} to be released")
+            }
+            (_, _, Some(row)) => format!("it still waits for {row} to go live"),
+            _ => "it still waits for an outside condition".to_owned(),
+        });
+        for fact in &wait.facts {
+            let mut reading = format!("  {}: {}", fact.repo, fact.answer);
+            if let Some(reason) = &fact.reason {
+                reading.push_str(&format!(" ({reason})"));
+            }
+            if let Some(last) = &fact.last {
+                if let Some(seen) = &last.seen {
+                    reading.push_str(&format!(", last saw {seen}"));
+                } else if let Some(reason) = &last.reason {
+                    reading.push_str(&format!(", last check: {reason}"));
+                }
+            }
+            rows.push(reading);
+        }
     }
     rows.join("\n")
 }
