@@ -1534,20 +1534,29 @@ fn a_worker_exit_starts_the_next_card_while_origin_is_still_busy() {
         r#"
 case " $* " in
     *" ls-remote --refs "*)
+        echo $$ > "$HOME/checking"
         echo "$2" >> "$HOME/checks"
-        case "$2" in
-            */done) sleep 20; touch "$HOME/returned" ;;
-        esac ;;
+        i=0
+        while [ ! -f "$HOME/continue" ]; do
+            [ -d "$HOME" ] && [ "$i" -lt 600 ] || exit 1
+            sleep .05
+            i=$((i + 1))
+        done ;;
 esac
 "#,
     );
-    // The timer is later than the ten-second floor plus the observation window.
-    let runner = rig.run_with(command, "16");
+    // Leave room for the ten-second floor and both request waits. The timer starts before demand.
+    let every = WAIT * 3;
+    let launched = Instant::now();
+    let runner = rig.run_with(command, &every.as_secs().to_string());
     calls(&api, DEMAND, 1);
     let first = Instant::now();
     drain::held(&rig, &api);
     let checks = rig.path("home/checks");
     until(|| checks.exists().then_some(()));
+    let pid = fs::read_to_string(rig.path("home/checking")).unwrap();
+    // Add the card only after the first pass has finished registration.
+    calls(&api, LOOP, 1);
     register::push(
         &rig,
         &[(
@@ -1562,18 +1571,20 @@ esac
     let claim = calls(&api, "/claims", 2)[1].json();
     let registered = calls(&api, "/planned/register", 1)[0].json();
     let elapsed = wake.elapsed();
+    let since_launch = launched.elapsed();
     let counts =
         [DEMAND, UNREGISTERED, "/starts", "/claims", LOOP].map(|path| requests(&api, path).len());
     let releases = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     let during = fs::read_to_string(&checks).unwrap();
-    let blocked = !rig.path("home/returned").exists();
+    assert!(alive(pid.trim()), "origin check {pid} ended before release");
+    fs::write(rig.path("home/continue"), "").unwrap();
     calls(&api, "/asks", 2);
     until(|| (!done.join(".git").exists() && !later.join(".git").exists()).then_some(()));
     swept(&rig);
     let stderr = text(&runner.stop()).1;
     assert!(
-        elapsed < Duration::from_secs(2) && blocked,
-        "{elapsed:?} {counts:?} {during} {stderr}"
+        since_launch < every,
+        "periodic pass possible after {since_launch:?}: {elapsed:?} {counts:?} {during} {stderr}"
     );
     eprintln!("claim and registration after {elapsed:?}, requests {counts:?}");
     assert!(releases.contains("/git/matching-refs/tags/v"), "{releases}");
