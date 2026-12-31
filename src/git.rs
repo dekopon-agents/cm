@@ -1203,14 +1203,70 @@ pub(crate) fn files(root: &Path, commit: &Oid, prefix: &str) -> Result<BTreeSet<
         args.extend(["--", prefix]);
     }
     let listed = literal(root, &args)?;
-    // A path that is not UTF-8 holds no id cm could ask for.
-    let entries = listed
-        .split(|b| *b == 0)
-        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'));
-    Ok(entries
-        .filter(|(meta, _)| meta.starts_with("100644 ") || meta.starts_with("100755 "))
-        .map(|(_, path)| path.to_owned())
+    Ok(regular_entries(&listed)
+        .map(|(path, _)| path.to_owned())
         .collect())
+}
+
+/// Paths and blob ids from ls-tree -z.
+pub(crate) fn regular_entries(listed: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    // A path that is not UTF-8 holds no id cm could ask for.
+    listed.split(|b| *b == 0).filter_map(|entry| {
+        let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        let (mode, id) = meta.split_once(" blob ")?;
+        matches!(mode, "100644" | "100755").then_some((path, id))
+    })
+}
+
+/// A partial clone must not contact a remote or fill the object store during a
+/// local inspection. For Git without GIT_NO_LAZY_FETCH, deny every transport.
+pub(crate) fn offline(root: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+    let out = base_command(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(args)
+        .start(
+            &shown(root, args),
+            Mode::Run {
+                class: Class::Local,
+                shorter: None,
+                stdin,
+            },
+        )?;
+    checked_bytes(root, args, out)
+}
+
+/// Read a batch of local text blobs without filters, including their final newlines.
+pub(crate) fn texts(root: &Path, ids: &[&str]) -> Result<Vec<String>, Error> {
+    let input = ids.join("\n") + "\n";
+    let args = ["cat-file", "--batch=%(objectsize)"];
+    let output = offline(root, &args, Some(input.as_bytes()))?;
+    let mut rest = output.as_slice();
+    let mut texts = Vec::with_capacity(ids.len());
+    for id in ids {
+        let invalid = || Error::Input(format!("could not read local blob {id} from git cat-file"));
+        let mut fields = rest.splitn(2, |&b| b == b'\n');
+        let size = fields.next().ok_or_else(invalid)?;
+        let size = std::str::from_utf8(size)
+            .map_err(|e| Error::Input(format!("git cat-file for {id}: {e}")))?;
+        if size.ends_with(" missing") {
+            return Err(Error::Input(format!(
+                "local blob {id} is missing. Run from a complete checkout."
+            )));
+        }
+        let len = size
+            .parse::<usize>()
+            .map_err(|e| Error::Input(format!("git cat-file for {id}: {size}: {e}")))?;
+        let (text, tail) = fields
+            .next()
+            .and_then(|body| body.split_at_checked(len))
+            .ok_or_else(invalid)?;
+        let text =
+            std::str::from_utf8(text).map_err(|e| Error::Input(format!("blob {id}: {e}")))?;
+        texts.push(text.to_owned());
+        rest = tail.strip_prefix(b"\n").ok_or_else(invalid)?;
+    }
+    Ok(texts)
 }
 
 pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {

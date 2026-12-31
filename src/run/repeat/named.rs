@@ -1,7 +1,7 @@
 //! A named loop owns the epoch between passes as well as during them.
 //! Workers keep their own log locks and can outlive either kind of loop.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
 use crate::plan::call;
+use crate::run::motorcade::{self, Ancestry, Lookup, Membership, names};
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
@@ -104,7 +105,7 @@ async fn hold(
     epoch: &Id,
     cards: &[Id],
     word: &str,
-) -> Result<(FileLock, FileLock), Error> {
+) -> Result<(Option<FileLock>, FileLock, FileLock), Error> {
     let path = dir.join(OWNER);
     let Some(owner) = hold_pass(dir, OWNER)? else {
         let by = holder(dir)?.unwrap_or_else(|| "another process".to_owned());
@@ -124,6 +125,13 @@ async fn hold(
         .map_err(|e| Error::io(&path, e))?;
     let passes = lock_file(dir, PASSES)?;
     let passes = FileLock::lock(passes).map_err(|e| Error::io(&dir.join(PASSES), e))?;
+    let record = match motorcade::publish(dir, cards) {
+        Ok(lock) => Some(lock),
+        Err(error) => {
+            tracing::warn!("cm motorcade: cannot show the local hold: {error}");
+            None
+        }
+    };
     let health = call!(api::client(None)?, get_health)?;
     if Version::parse(&health.version) < Some(NAMED_CLAIMS) {
         return Err(Error::Input(format!(
@@ -131,7 +139,7 @@ async fn hold(
             health.version
         )));
     }
-    Ok((passes, owner))
+    Ok((record, passes, owner))
 }
 
 /// A motorcade may already be waiting for our round's shared pass lock.
@@ -169,7 +177,7 @@ pub(super) enum Scope {
 }
 
 pub(super) struct Family {
-    _hold: (FileLock, FileLock),
+    _hold: (Option<FileLock>, FileLock, FileLock),
     roots: Vec<Id>,
     /// Every card under the roots that the last whole read found live, as the board names it.
     /// None before one.
@@ -180,7 +188,7 @@ pub(super) struct Family {
     // A card's links are fixed at creation. Keep them across passes,
     // until a restore changes the epoch lineage.
     lineage: String,
-    above: BTreeMap<String, Vec<String>>,
+    above: Ancestry,
 }
 
 impl Scope {
@@ -203,7 +211,7 @@ impl Scope {
             previous_limit: BTreeMap::new(),
             limited: false,
             lineage: String::new(),
-            above: BTreeMap::new(),
+            above: Ancestry::default(),
         }))
     }
 
@@ -226,18 +234,6 @@ impl Scope {
             Self::Finished => false,
         }
     }
-}
-
-fn names(cards: &[Id]) -> String {
-    cards.iter().map(Id::as_str).collect::<Vec<_>>().join(", ")
-}
-
-fn links(line: &CardLine) -> Vec<String> {
-    line.subject
-        .iter()
-        .chain(&line.parent)
-        .map(|id| id.to_ascii_lowercase())
-        .collect()
 }
 
 impl Family {
@@ -279,46 +275,25 @@ impl Family {
     ) -> Result<(), Error> {
         if self.lineage != lineage {
             self.lineage = lineage.to_owned();
-            self.above.clear();
+            self.above = Ancestry::default();
             self.previous_limit.clear();
         }
         for line in cards {
-            self.above
-                .insert(line.card.to_ascii_lowercase(), links(line));
+            self.above.record(line);
         }
-        let roots: BTreeSet<_> = self
-            .roots
-            .iter()
-            .map(|id| id.as_str().to_ascii_lowercase())
-            .collect();
+        let roots = motorcade::root_set(&self.roots);
         self.live.clear();
+        let mut lookup = Lookup::Run { epoch, lineage };
         for line in cards {
-            let mut pending = vec![line.card.to_ascii_lowercase()];
-            let mut seen = BTreeSet::new();
-            while let Some(id) = pending.pop() {
-                if roots.contains(&id) {
-                    self.live.insert(
-                        line.card.to_ascii_lowercase(),
-                        line.lane.to_ascii_lowercase(),
-                    );
-                    break;
-                }
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let parents = match self.above.entry(id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let view = super::history::standing(epoch, entry.key()).await?;
-                        if view.lineage != lineage {
-                            return Err(Error::Input(
-                                "the epoch lineage changed while reading card ancestry".into(),
-                            ));
-                        }
-                        entry.insert(links(&view.line))
-                    }
-                };
-                pending.extend(parents.iter().cloned());
+            if let Membership::Inside = self
+                .above
+                .membership(&roots, &line.card, &mut lookup)
+                .await?
+            {
+                self.live.insert(
+                    line.card.to_ascii_lowercase(),
+                    line.lane.to_ascii_lowercase(),
+                );
             }
         }
         let left = cards.iter().filter(|line| self.includes(&line.card));

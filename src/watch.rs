@@ -295,7 +295,7 @@ impl Local {
 }
 
 /// Test binaries can exercise several polls without waiting minutes.
-fn interval() -> Duration {
+pub(crate) fn interval() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("CM_WATCH_POLL_MS")
         .ok()

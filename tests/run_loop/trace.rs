@@ -1884,7 +1884,7 @@ fn an_idle_loop_pass_traces_every_read() {
     let mut command = rig.cmd(&api);
     with_collector(&mut command, &otlp);
     let runner = rig.run_with(command, "60");
-    calls(&api, "/health", 1);
+    calls(&api, LOOP, 1);
     runner.stop();
     assert_eq!(requests(&api, DEMAND).len(), 1);
     assert_eq!(check_idle(&api, &otlp), 1);
