@@ -445,7 +445,11 @@ fn separate_groups_do_not_retry_each_other_or_lose_a_rerun() {
         let rig = Rig::new();
         let (forge, merged, merge, api, _) = carrying(&rig, &[(POLICY, None)]);
         beside(&rig, &forge, BOTH);
-        let title = |write: String| {
+        let dispatches = [
+            with_config(),
+            expected(&sha(40), weather(BOTH, false), &[], None),
+        ];
+        let [settings, plugins] = dispatches.each_ref().map(|write| {
             let branch = write
                 .split_once("branch=")
                 .unwrap()
@@ -454,9 +458,7 @@ fn separate_groups_do_not_retry_each_other_or_lose_a_rerun() {
                 .next()
                 .unwrap();
             format!("deploy {branch} ship {}", sha(40))
-        };
-        let settings = title(with_config());
-        let plugins = title(expected(&sha(40), weather(BOTH, false), &[], None));
+        });
         let first = run(502, &settings, Some(conclusion), 1);
         merged.main_at(&sha(40));
         merged.deploy_runs(std::slice::from_ref(&first));
@@ -465,7 +467,7 @@ fn separate_groups_do_not_retry_each_other_or_lose_a_rerun() {
             .deploy_runs(&[run(503, &plugins, Some("failure"), 1), first]);
         passes(&rig, &api, 7);
         passes(&rig, &api, 2);
-        assert_eq!(deploy_writes(&rig).len(), 2);
+        assert_eq!(deploy_writes(&rig), dispatches, "{conclusion}");
         forge.main_at(&merge);
         forge.probe(&merge, "failure");
         // The settings run has fallen off the first page by the time it is rerun.
@@ -475,7 +477,11 @@ fn separate_groups_do_not_retry_each_other_or_lose_a_rerun() {
             run(502, &settings, Some("success"), 2),
         );
         passes(&rig, &api, 2);
-        assert_eq!(deploy_writes(&rig)[2], dispatch_back(&merge));
+        assert_eq!(
+            deploy_writes(&rig)[2..],
+            [dispatch_back(&merge)],
+            "{conclusion}"
+        );
     }
 }
 

@@ -385,16 +385,18 @@ fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     let answers = settings.contains(&format!("{}/webhooks/check", api.url));
     let mut seen = word::reports(api).len();
-    let mut enough = seen + n;
     let runner = start_by(rig, command);
-    until(|| {
-        let now = word::reports(api).len();
-        if answers && turn_open(rig) {
-            enough += now - seen;
-        }
-        seen = now;
-        (seen >= enough).then_some(())
-    });
+    // Demand may advance during a round. Each facts PUT closes one.
+    let mut qualified = 0;
+    while qualified < n {
+        let next = format!("qualifying facts report {} of {n}", qualified + 1);
+        qualified += wait_for(&next, || {
+            let now = word::reports(api).len();
+            let new = now - seen;
+            seen = now;
+            (new > 0 && (!answers || !turn_open(rig))).then_some(new)
+        });
+    }
     text(&runner.stop()).1
 }
 
