@@ -53,6 +53,13 @@ fn check_api(reply: Value) -> StandIn {
     })
 }
 
+fn failed_delivery() -> StandIn {
+    StandIn::start(|_, n| match n {
+        0 => (200, made().to_string()),
+        _ => (503, problem("store", "try later")),
+    })
+}
+
 struct Draft {
     root: tempfile::TempDir,
     at: String,
@@ -83,7 +90,7 @@ impl Draft {
 [repositories]
 'o/cards' = '{0}/origin.git'
 [harnesses]
-codex-exec = ['{0}/codex', 'exec', '--json', '--model={{model}}', 'effort={{effort}}', '-']
+codex-exec = ['{0}/codex', 'exec', '--model={{model}}', 'effort={{effort}}', '-']
 claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']
 [lanes.destination]
 [lanes.preflight]
@@ -125,7 +132,7 @@ if test "${INTERRUPT:-}" = yes; then
     sleep 10
 fi
 git rev-parse HEAD > "$OUT/head"
-git symbolic-ref -q HEAD && exit 11
+if git symbolic-ref -q HEAD; then exit 11; else test "$?" = 1; fi
 test ! -e .cm/claim.json
 test ! -e .cm/result.json
 test -z "$(git status --porcelain)"
@@ -136,8 +143,17 @@ cp .cm/result.schema.json "$OUT/schema"
 echo "$@" > "$OUT/args"
 if test -d .codex; then cat .codex/rules/cm.rules > "$OUT/rules"; fi
 if test -n "$RESULT"; then echo "$RESULT" > .cm/result.json; fi
-echo "$SESSION"
-echo "$COUNTS"
+if test "$1" = -p; then
+    session='{"type":"system","session_id":"session-2"}'
+    events='{"type":"assistant","message":{"content":[{"type":"tool_use","id":"git","name":"Bash","input":{"command":"git rev-parse HEAD"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"git","is_error":false}]}}'
+    counts='{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4}}'
+else
+    session='{"type":"thread.started","thread_id":"thread-1"}'
+    events='{"type":"item.completed","item":{"type":"command_execution","command":"git rev-parse HEAD","exit_code":0}}'
+    counts="$CODEX_COUNTS"
+fi
+printf '%s\n' "${SESSION-$session}" "${EVENTS-$events}" "${COUNTS-$counts}"
 if test "${INTERRUPT:-}" = after; then
     kill -TERM "$PPID"
     sleep 10
@@ -177,12 +193,11 @@ exit "${STATUS:-0}"
             .env("TMPDIR", dir.join("scratch"))
             .env("OUT", dir)
             .env("RESULT", result)
+            .env_remove("SESSION")
+            .env_remove("EVENTS")
+            .env_remove("COUNTS")
             .env(
-                "SESSION",
-                r#"{"type":"thread.started","thread_id":"thread-1"}"#,
-            )
-            .env(
-                "COUNTS",
+                "CODEX_COUNTS",
                 format!(r#"{{"type":"turn.completed","usage":{USAGE}}}"#),
             )
             .args([
@@ -340,7 +355,7 @@ fn accepts_disk_bytes_at_the_requested_base() {
     assert_eq!(draft.read("marker"), "old");
     assert_eq!(
         draft.read("args").trim(),
-        "exec --output-last-message .cm/result.json --output-schema .cm/result.schema.json --json --model=test-model effort=high -"
+        "exec --json --output-last-message .cm/result.json --output-schema .cm/result.schema.json --model=test-model effort=high -"
     );
     let schema: Value = serde_json::from_str(&draft.read("schema")).unwrap();
     assert_eq!(
@@ -514,17 +529,102 @@ fn fix_at_main_prints_every_finding_and_the_returned_count() {
 }
 
 #[test]
+fn codex_draft_verdicts_need_a_command_exit() {
+    let request = r#"{"type":"item.started","item":{"type":"command_execution","command":"check private-marker"}}"#;
+    let failed = r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":-1,"aggregated_output":"spawn failed: check private-marker"}}"#;
+    check_command_evidence(
+        "codex-exec",
+        "thread-1",
+        &[request, ""],
+        &format!("{request}\n{failed}"),
+        r#"{"type":"item.completed","item":{"type":"command_execution","command":"git symbolic-ref -q HEAD","status":"failed","exit_code":1}}"#,
+    );
+}
+
+#[test]
+fn claude_draft_verdicts_need_a_matching_bash_result() {
+    let request = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"check private-marker"}}]}}"#;
+    let other = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":false}]}}"#;
+    let failed = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"spawn failed: check private-marker"}]}}"#;
+    check_command_evidence(
+        "claude-print",
+        "session-2",
+        &[request, "", &format!("{request}\n{other}")],
+        &format!("{request}\n{failed}"),
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"git","name":"Bash","input":{"command":"git symbolic-ref -q HEAD"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"git","is_error":true,"content":"Exit code 1"}]}}"#,
+    );
+}
+
+fn check_command_evidence(
+    harness: &str,
+    session: &str,
+    incomplete: &[&str],
+    failed: &str,
+    exited: &str,
+) {
+    let draft = Draft::new();
+    let missing = "no command result in the event stream";
+    for (events, why) in incomplete
+        .iter()
+        .map(|&events| (events, missing))
+        .chain([(failed, "command failed to start")])
+    {
+        let reason = format!("{harness}: no command ran: {why}");
+        for result in [ACCEPT, FIX] {
+            for json in [false, true] {
+                let api = engine_api(harness);
+                let mut cmd = draft.command(&api, result);
+                if json {
+                    cmd.arg("--json");
+                }
+                let out = cmd.env("EVENTS", events).output().unwrap();
+                assert_eq!(out.status.code(), Some(2), "{events}: {:?}", text(&out));
+                assert_eq!(
+                    draft.sent(&api, &draft.tip),
+                    json!({"blocked":reason,"findings":[],"session":session,
+                        "usage":serde_json::from_str::<Value>(USAGE).unwrap()})
+                );
+                if json {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                        json!({"blocked":reason,"verdict":null,"findings":[],"line":"topic","refusals":2,"limit":5})
+                    );
+                } else {
+                    assert_eq!(
+                        text(&out).0,
+                        format!("blocked: {reason}\ntopic: 2/5 refusals\n")
+                    );
+                }
+            }
+        }
+    }
+
+    // The checkout is detached, so git symbolic-ref ran and exited 1.
+    let api = engine_api(harness);
+    let out = draft
+        .command(&api, FIX)
+        .env("EVENTS", exited)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{:?}", text(&out));
+    let body = draft.sent(&api, &draft.tip);
+    assert_eq!(body["verdict"], "fix");
+    assert_eq!(
+        body["findings"],
+        json!([{"row":"one","text":"revise this"}])
+    );
+}
+
+#[test]
 fn blocked_sends_only_the_reason_with_claude_session_and_usage() {
     let (draft, api) = (Draft::new(), engine_api("claude-print"));
     let result =
         json!({"verdict":"fix","findings":[{"row":"new","text":"ignored"}],"blocked":"no tools"});
-    let counts = json!({"usage":{"input_tokens":3,"cache_creation_input_tokens":10,
-        "cache_read_input_tokens":8,"output_tokens":4}});
     let out = draft
         .command(&api, &result.to_string())
         .arg("--json")
-        .env("SESSION", r#"{"session_id":"session-2"}"#)
-        .env("COUNTS", counts.to_string())
+        .env("EVENTS", "")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
@@ -539,7 +639,7 @@ fn blocked_sends_only_the_reason_with_claude_session_and_usage() {
     );
     assert_eq!(
         draft.read("args").trim(),
-        "-p --model=test-model --effort=high"
+        "-p --model=test-model --effort=high --output-format stream-json --verbose"
     );
     assert_eq!(
         draft.sent(&api, &draft.tip),
@@ -564,6 +664,7 @@ fn no_verdict_after_a_failed_or_incomplete_run() {
         let api = api();
         let out = draft
             .command(&api, result)
+            .env("EVENTS", "")
             .env("STATUS", status)
             .env("SESSION", session)
             .output()
@@ -666,10 +767,7 @@ fn refuses_a_changed_packet_and_does_not_repeat_a_failed_write() {
     assert_eq!(bad.requests().len(), 1);
     draft.cleaned();
 
-    let failed = StandIn::start(|_, n| match n {
-        0 => (200, made().to_string()),
-        _ => (503, problem("store", "try later")),
-    });
+    let failed = failed_delivery();
     let out = draft.command(&failed, FIX).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).1.contains("try later"), "{:?}", text(&out));
@@ -682,6 +780,22 @@ fn refuses_a_changed_packet_and_does_not_repeat_a_failed_write() {
             .1
             .contains("/v1/epochs/demo/checks/check1/verdict")
     );
+}
+
+#[test]
+fn retry_keeps_the_block_when_a_fix_had_no_command_result() {
+    let draft = Draft::new();
+    let api = failed_delivery();
+    let out = draft.command(&api, FIX).env("EVENTS", "").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    let report = draft.saved(&out);
+    assert_eq!(report["body"], draft.sent(&api, &draft.tip));
+    assert_eq!(
+        report["body"]["blocked"],
+        "codex-exec: no command ran: no command result in the event stream"
+    );
+    assert!(report["body"].get("verdict").is_none());
+    assert_eq!(report["body"]["findings"], json!([]));
 }
 
 #[test]
@@ -717,6 +831,8 @@ fn help_explains_the_required_destination_and_reuse() {
         "bytes and lane",
         "recipe revision",
         "skips preflight",
+        "command result",
+        "without spending a refusal",
         "check_limit",
         "read token lists accounts",
         "admit token",
@@ -777,7 +893,12 @@ fn keeps_completed_findings_on_interrupt_exit_missing_session_or_token() {
         ("LOSE_PLAN", "yes", "plan.jwt"),
     ] {
         let (draft, api) = (Draft::new(), api());
-        let out = draft.command(&api, FIX).env(key, value).output().unwrap();
+        let out = draft
+            .command(&api, FIX)
+            .env("EVENTS", "")
+            .env(key, value)
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
         assert!(out.stdout.is_empty());
         assert!(text(&out).1.contains(why), "{:?}", text(&out));
@@ -837,7 +958,6 @@ fn claude_thinking_totals_are_independent_of_model_contributions() {
         let (draft, api) = (Draft::new(), engine_api("claude-print"));
         let out = draft
             .command(&api, ACCEPT)
-            .env("SESSION", r#"{"session_id":"session-2"}"#)
             .env("COUNTS", stream.lines().last().unwrap())
             .output()
             .unwrap();
@@ -1046,7 +1166,6 @@ printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
         let out = draft
             .command(&api, ACCEPT)
             .env("USED", used)
-            .env("SESSION", r#"{"session_id":"session-2"}"#)
             .output()
             .unwrap();
         (api, out)

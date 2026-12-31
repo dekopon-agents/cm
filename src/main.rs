@@ -726,6 +726,10 @@ enum CardCommand {
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
+    /// An accept or fix needs a command result in the judge's events. A nonzero exit
+    /// counts. If no command ran, cm reports blocked. Fix the tools or event stream
+    /// and check again without spending a refusal.
+    ///
     /// Planning and delivery use plan. The read token lists accounts. The admit token
     /// asks the API for the judge's login in provider-wide order before spawn.
     ///
