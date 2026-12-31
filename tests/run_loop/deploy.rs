@@ -825,7 +825,17 @@ fn a_drain_goes_on_with_the_deploy_in_flight() {
     let (_, _, merge) = ready(&rig);
     let mut argo = live(&merge);
     argo.tree = tree(&old(), &old());
-    drain::hold_workers(&rig);
+    // The test releases the worker after the last pass. On panic the rig removes HOME.
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat >/dev/null
+touch worker-ready
+while [ -d "$HOME" ] && [ ! -f "$HOME/let-worker-finish" ]; do sleep .05; done
+printf '{"ask":"test worker finished"}' > .cm/result.json
+"#,
+    );
     let build = lane("build", &["card-1"], 1, 0);
     let (api, scene) = serve_deploy_beside(&rig, argo, vec![build]);
     let runner = start(&rig, &api);
@@ -844,8 +854,10 @@ fn a_drain_goes_on_with_the_deploy_in_flight() {
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
     drain::more_passes(&api, 20);
     let lasted = since.elapsed();
+    assert!(requests(&api, "/asks").is_empty());
     drain::let_go(&rig);
     let log = text(&runner.finish()).1;
+    assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
     has(&log, "this loop is stopping, so the next one asks the turn");
     assert_eq!(checks(&api), 0, "{log}");
     let counted = spent(&rig) - before;
