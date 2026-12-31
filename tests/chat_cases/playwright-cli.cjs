@@ -140,6 +140,7 @@ global.fetch = async (url, options) => {
             if (scenario === "lost_file") throw new Error(marker);
             return ok({});
         case "files.info":
+            if (scenario === "no_share" && count(method)) await hang();
             if (scenario === "public") return ok({ file: { shares: { public: { C0: [{ ts: root.ts }] } } } });
             return ok({ file: { shares: {
                 public: { C1: [{ ts: "99.000001" }] },
