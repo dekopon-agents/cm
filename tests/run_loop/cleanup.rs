@@ -1812,7 +1812,7 @@ fn stop_during_publication(signal: &str, passes: usize) {
     let trees = ["done", "judged"].map(|name| claim_clone(&rig, &mut service, "build", name));
     let api = serve(service);
     let command = rig.git_wrapper(&api, HOLD_ORIGIN);
-    let mut runner = rig.run_with(command, "1");
+    let mut runner = rig.run_with(command, "60");
     until(|| rig.path("home/checks").is_file().then_some(()));
     calls(&api, LOOP, 1);
     runner.signal(signal);
