@@ -220,6 +220,7 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
 pub fn ready(dir: &Path) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
+    check_operations(dir, OperationCheck::Claim)?;
     pending_checkout(dir)
 }
 
@@ -577,8 +578,7 @@ pub(crate) fn disposable(
     crate::git::publication(dir, source)
 }
 
-/// A clean status alone can miss hidden edits or an unreadable directory.
-pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
+fn read_status(dir: &Path) -> Result<Vec<u8>, Error> {
     check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
     let args = [
         "--no-optional-locks",
@@ -596,12 +596,19 @@ pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
             why: format!("{}: {}", status.status, crate::git::stderr(&status)),
         });
     }
+    Ok(status.stdout)
+}
+
+fn visible_changes(status: &[u8]) -> impl Iterator<Item = &[u8]> {
     // Only the untracked records we leave in place are exempt.
-    if let Some(change) = status
-        .stdout
+    status
         .split(|b| *b == 0)
-        .find(|line| !line.is_empty() && !line.starts_with(b"?? .cm/"))
-    {
+        .filter(|line| !line.is_empty() && !line.starts_with(b"?? .cm/"))
+}
+
+/// A clean status alone can miss hidden edits or an unreadable directory.
+pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
+    if let Some(change) = visible_changes(&read_status(dir)?).next() {
         let why = if change.starts_with(b"??") {
             "untracked files"
         } else {
@@ -642,54 +649,29 @@ pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// What a Git operation in progress leaves: a path in the Git folder, or a ref (`true`),
-/// which a reftable repository keeps in no file. Then how its worker ends it, and the one
-/// ordinary ending setup tries once on one an ended claim left. `git am` and `git rebase
-/// --apply` share `rebase-apply`, and only `git am` marks it `applying`: that row comes first.
-const IN_PROGRESS: &[(&str, bool, &str, &str)] = &[
-    (
-        "rebase-merge",
-        false,
-        "git rebase --continue or --abort",
-        "rebase --abort",
-    ),
+/// A path in the Git folder or a ref (true), and how to end the operation.
+/// Only git am marks rebase-apply with applying, so that row comes first.
+const IN_PROGRESS: &[(&str, bool, &str)] = &[
+    ("rebase-merge", false, "git rebase --continue or --abort"),
     (
         "rebase-apply/applying",
         false,
         "git am --continue or --abort",
-        "am --abort",
     ),
-    (
-        "rebase-apply",
-        false,
-        "git rebase --continue or --abort",
-        "rebase --abort",
-    ),
-    (
-        "MERGE_HEAD",
-        false,
-        "git merge --continue or --abort",
-        "merge --abort",
-    ),
+    ("rebase-apply", false, "git rebase --continue or --abort"),
+    ("MERGE_HEAD", false, "git merge --continue or --abort"),
     (
         "CHERRY_PICK_HEAD",
         true,
         "git cherry-pick --continue or --abort",
-        "cherry-pick --abort",
     ),
-    (
-        "REVERT_HEAD",
-        true,
-        "git revert --continue or --abort",
-        "revert --abort",
-    ),
+    ("REVERT_HEAD", true, "git revert --continue or --abort"),
     (
         "sequencer",
         false,
         "git cherry-pick --quit or git revert --quit",
-        "cherry-pick --quit",
     ),
-    ("BISECT_LOG", false, "git bisect reset", "bisect reset"),
+    ("BISECT_LOG", false, "git bisect reset"),
 ];
 
 /// Where Git keeps an operation's mark, when it is there. Each mark is asked the way Git
@@ -713,6 +695,7 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
 }
 
 enum OperationCheck {
+    Claim,
     Submit,
     Retry,
 }
@@ -726,8 +709,14 @@ enum MergeState {
 /// even when MERGE_HEAD is present, for example during a bisect.
 fn check_operations(dir: &Path, check: OperationCheck) -> Result<MergeState, Error> {
     let mut merge = MergeState::Absent;
-    for &(mark, is_ref, ends, _) in IN_PROGRESS {
+    for &(mark, is_ref, ends) in IN_PROGRESS {
         if let Some(what) = marked(dir, mark, is_ref)? {
+            if matches!(check, OperationCheck::Claim) {
+                return Err(Error::Input(format!(
+                    "{} has a Git operation in progress ({mark}). Run {ends} before claiming again",
+                    dir.display()
+                )));
+            }
             if mark == "MERGE_HEAD" && matches!(check, OperationCheck::Retry) {
                 merge = MergeState::InProgress;
                 continue;
@@ -760,11 +749,8 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 
 /// Step 3: puts the worktree where the claim's card kind says, and checks it. It runs only
 /// for a claim the folder's file does not name, so what the folder holds is an ended claim's.
-/// A scratch worktree is reset, whatever is there. Otherwise each Git operation left in
-/// progress gets its ordinary ending if safe, and changes not on the card's branch are
-/// stashed under a name holding the ended claim's card, so none is carried into this card's
-/// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
-/// the claim back, and the folder waits for a person to clean it.
+/// Reset scratch worktrees and keep changes on the card's own branch.
+/// Other checkouts must be clean before switching branches or detaching.
 /// A merge gets a fresh clone and returns the origin tip to guard its push.
 pub fn check_out(
     dir: &Path,
@@ -818,14 +804,17 @@ pub fn check_out(
             } else if pending {
                 fetched(dir, &commit)?;
             } else {
-                finish_previous(dir, file, None)?;
+                require_clean(dir)?;
             }
             detach(dir, &commit, scratch && !pending)?;
             return Ok(None);
         }
     };
-    let here = finish_previous(dir, file, Some(&target.branch))?;
     let name = target.branch.as_str();
+    let here = git(dir, &["branch", "--show-current"])? == name;
+    if !here {
+        require_clean(dir)?;
+    }
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
         return Err(Error::Input(format!(
@@ -874,84 +863,33 @@ pub fn check_out(
     Ok(None)
 }
 
-/// A successful `git merge --abort` can erase even an unstaged resolution.
-/// Check both the working files and the index against Git's conflict snapshot.
-fn check_merge(dir: &Path) -> Result<(), Error> {
-    let refuse = |why: &str| {
+fn require_clean(dir: &Path) -> Result<(), Error> {
+    let refuse = |why: String| {
         Error::Input(format!(
-            "{why}. Finish or put aside the merge in {} before retrying",
+            "{}: {why}. Save the changes or choose another folder",
             dir.display()
         ))
     };
-    let failed = |error: Error| refuse(&format!("cannot compare with AUTO_MERGE: {error}"));
-    // A branch or tag named AUTO_MERGE cannot stand in for a missing snapshot.
-    git(dir, &["show-ref", "--exists", "AUTO_MERGE"]).map_err(failed)?;
-
-    // Unmerged paths have no stage zero to compare, so exclude them only
-    // from the index comparison. The first diff checks their working files.
-    for extra in [&[][..], &["--cached", "--diff-filter=u"]] {
-        let mut args = vec![
-            "--no-optional-locks",
-            "diff",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-        ];
-        args.extend_from_slice(extra);
-        args.extend(["AUTO_MERGE", "--"]);
-        if !holds(dir, &args).map_err(failed)? {
-            return Err(refuse("changes since AUTO_MERGE"));
-        }
-    }
-    // Staging the survivor of a modify/delete conflict changes neither diff.
-    // Git records the conflict stages it replaced in the index's resolve-undo data.
-    if !crate::git::bytes(dir, &["ls-files", "--resolve-undo", "-z"])
-        .map_err(failed)?
-        .is_empty()
-    {
-        return Err(refuse("the index records a conflict resolution"));
+    let status = read_status(dir).map_err(|error| match error {
+        Error::Input(why) => refuse(why),
+        other => other,
+    })?;
+    let changes = visible_changes(&status)
+        .take(5)
+        .map(|line| {
+            String::from_utf8_lossy(line)
+                .trim_start()
+                .escape_debug()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    if !changes.is_empty() {
+        return Err(refuse(format!(
+            "uncommitted changes including {}",
+            changes.join(", ")
+        )));
     }
     Ok(())
-}
-
-/// End previous operations. Stash changes only when switching branches or detaching.
-/// A scratch checkout and a fresh merge clone never need this step.
-fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
-    for &(mark, is_ref, _, end) in IN_PROGRESS {
-        if marked(dir, mark, is_ref)?.is_some() {
-            if mark == "MERGE_HEAD" {
-                check_merge(dir)?;
-            }
-            git(dir, &end.split(' ').collect::<Vec<_>>())?;
-        }
-    }
-    let here = match branch {
-        Some(name) => git(dir, &["branch", "--show-current"])? == name,
-        None => false,
-    };
-    if !here && dirty(dir)? {
-        let ended = match ClaimFile::read(dir) {
-            Ok(previous) => format!("card {}", previous.card),
-            Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
-                "no claim cm recorded".to_owned()
-            }
-            Err(error) => {
-                eprintln!("cm: reading the earlier claim for the stash: {error}");
-                "no claim cm recorded".to_owned()
-            }
-        };
-        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
-        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
-        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
-        if !left.is_empty() {
-            return Err(Error::Input(format!(
-                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
-                left.replace('\n', ", ")
-            )));
-        }
-    }
-    Ok(here)
 }
 
 /// The first step beyond the accepted head must merge main into it. Follow first

@@ -688,6 +688,40 @@ fn keep(root: &Path, under: &Path, entries: &mut Vec<(PathBuf, u32, Option<Vec<u
     }
 }
 
+/// Compare a refused checkout byte for byte, allowing Git to fetch from origin.
+pub fn unchanged_checkout(work: &Path) -> impl FnOnce() + '_ {
+    let snapshot = move || {
+        let mut files = Vec::new();
+        keep(work, Path::new(""), &mut files);
+        files.retain(|(path, _, _)| {
+            ![
+                ".git/objects",
+                ".git/FETCH_HEAD",
+                ".git/refs/cm",
+                ".git/refs/remotes",
+                ".git/logs/refs/remotes",
+            ]
+            .iter()
+            .any(|skip| path.starts_with(skip))
+        });
+        files.sort();
+        files
+    };
+    let before = snapshot();
+    let head = sh(work, &["rev-parse", "HEAD"]);
+    let stashes = sh(work, &["stash", "list"]);
+    move || {
+        assert_eq!(sh(work, &["rev-parse", "HEAD"]), head);
+        assert_eq!(sh(work, &["stash", "list"]), stashes);
+        let after = snapshot();
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0);
+            assert!(old == new, "changed {:?}", old.0);
+        }
+        assert_eq!(before.len(), after.len());
+    }
+}
+
 /// Sends every GitHub address Git meets under `home` to the folder `github`, so no test asks
 /// the real one, and puts the bare repository `origin` there as `name`.
 pub fn github(home: &Path, github: &Path, name: &str, origin: &Path) {

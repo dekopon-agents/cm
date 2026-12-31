@@ -1398,36 +1398,38 @@ fn a_worktree_left_dirty_by_a_killed_worker_is_carried_on_its_branch() {
 
 #[test]
 fn reusing_a_checkout_preserves_an_interrupted_conflict_resolution() {
-    interrupted_merge(Resolution::Unstaged);
+    for operation in ["rebase", "merge", "cherry-pick"] {
+        interrupted_conflict(Resolution::Unstaged(operation));
+    }
 }
 
 #[test]
 fn a_hand_claim_keeps_a_staged_conflict_resolution() {
-    interrupted_merge(Resolution::Staged);
+    interrupted_conflict(Resolution::Staged);
 }
 
 #[test]
 fn a_hand_claim_keeps_a_resolution_only_in_the_index() {
-    interrupted_merge(Resolution::IndexOnly);
+    interrupted_conflict(Resolution::IndexOnly);
 }
 
 #[test]
 fn a_hand_claim_keeps_the_file_staged_in_a_modify_delete_conflict() {
-    interrupted_merge(Resolution::KeepModified);
+    interrupted_conflict(Resolution::KeepModified);
 }
 
 #[test]
 fn a_retry_keeps_a_submodule_staged_during_a_merge_even_when_git_ignores_it() {
-    interrupted_merge(Resolution::Submodule);
+    interrupted_conflict(Resolution::Submodule);
 }
 
 #[test]
 fn a_missing_merge_snapshot_leaves_the_resolution_in_place() {
-    interrupted_merge(Resolution::NoSnapshot);
+    interrupted_conflict(Resolution::NoSnapshot);
 }
 
 enum Resolution {
-    Unstaged,
+    Unstaged(&'static str),
     Staged,
     IndexOnly,
     KeepModified,
@@ -1435,9 +1437,13 @@ enum Resolution {
     NoSnapshot,
 }
 
-fn interrupted_merge(resolution: Resolution) {
+fn interrupted_conflict(resolution: Resolution) {
+    let operation = match resolution {
+        Resolution::Unstaged(operation) => operation,
+        _ => "merge",
+    };
     let (command, before_kill) = match resolution {
-        Resolution::Unstaged => ("work", ""),
+        Resolution::Unstaged(_) => ("work", ""),
         Resolution::Staged | Resolution::KeepModified => ("claim", "git add src.txt"),
         Resolution::IndexOnly => (
             "claim",
@@ -1475,7 +1481,7 @@ git commit -qam theirs
 git checkout -q card/demo/card-1
 {ours}
 git commit -qam ours
-git merge side || test "$?" = 1
+git {operation} side || test "$?" = 1
 test -n "$(git ls-files -u -- src.txt)"
 {resolve}
 {before_kill}
@@ -1506,10 +1512,13 @@ kill -KILL "$$""#
         _ => "resolved\n".to_owned(),
     };
     assert_eq!(source(), contents);
-    let claim = || std::fs::read(work.join(".cm/claim.json")).unwrap();
-    let previous = claim();
-    let index = || sh(&work, &["ls-files", "--stage"]);
-    let staged = index();
+    let marker = match operation {
+        "rebase" => "REBASE_HEAD",
+        "cherry-pick" => "CHERRY_PICK_HEAD",
+        _ => "MERGE_HEAD",
+    };
+    assert!(!sh(&work, &["rev-parse", "--verify", marker]).is_empty());
+    assert!(work.join(".cm/claim.json").is_file());
     if matches!(resolution, Resolution::KeepModified) {
         assert_eq!(sh(&work, &["show", ":src.txt"]), "theirs");
         assert_eq!(sh(&work, &["show", "AUTO_MERGE:src.txt"]), "theirs");
@@ -1536,34 +1545,95 @@ kill -KILL "$$""#
     if command == "work" {
         args.extend(["--", "sh", "-c", "touch .cm/started"]);
     }
+    let unchanged = unchanged_checkout(&work);
     let out = cm_with_path(&next.url, &tokens, &bin, &args);
-    assert_eq!(source(), contents);
-    assert_eq!(index(), staged);
-    assert_eq!(
-        sh(&work, &["rev-parse", "MERGE_HEAD"]),
-        sh(&work, &["rev-parse", "side"])
+    assert!(!out.status.success(), "{operation}: {:?}", text(&out));
+    let said = text(&out).1;
+    assert!(said.contains(work.to_str().unwrap()), "{said}");
+    assert!(
+        said.contains(&format!("git {operation} --continue or --abort")),
+        "{said}"
     );
-    assert_eq!(claim(), previous);
+    assert!(next.requests().is_empty(), "{operation}: {said}");
     assert!(!work.join(".cm/started").exists());
-    assert!(!out.status.success(), "{:?}", text(&out));
-    let sent = results(&next);
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].path.ends_with("/claims/claim-2/release"));
-    let release = sent[0].json();
-    assert_eq!(release["setup"], true);
-    let why = match resolution {
-        Resolution::NoSnapshot => "cannot compare with AUTO_MERGE",
-        Resolution::KeepModified => "the index records a conflict resolution",
-        _ => "changes since AUTO_MERGE",
-    };
-    for message in [text(&out).1.as_str(), release["reason"].as_str().unwrap()] {
-        assert!(message.contains(why), "{message}");
-        assert!(message.contains(work.to_str().unwrap()), "{message}");
-        assert!(
-            message.contains("Finish or put aside the merge"),
-            "{message}"
+    unchanged();
+}
+
+#[test]
+fn work_returns_the_claim_before_starting_in_a_dirty_folder_on_another_branch() {
+    for change in ["staged", "unstaged", "untracked"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let path = if change == "untracked" {
+            "notes"
+        } else {
+            "src.txt"
+        };
+        std::fs::write(work.join(path), change).unwrap();
+        if change == "staged" {
+            sh(&work, &["add", path]);
+        }
+        // A normal git status would refresh this clean entry in the index.
+        std::fs::write(work.join(".gitignore"), "/target/\n").unwrap();
+        let unchanged = unchanged_checkout(&work);
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+            "touch started",
+            &[],
+            None,
         );
+        assert!(!out.status.success(), "{change}: {:?}", text(&out));
+        let said = text(&out).1;
+        assert!(
+            said.contains(work.to_str().unwrap()) && said.contains(path),
+            "{said}"
+        );
+        assert!(!work.join("started").exists());
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2, "{said}");
+        assert!(sent[0].path.ends_with("/claims"));
+        assert!(sent[1].path.ends_with("/claims/claim-1/release"));
+        assert_eq!(sent[1].json()["setup"], true);
+        unchanged();
     }
+}
+
+#[test]
+fn an_unanswered_dirty_checkout_release_can_be_resent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    std::fs::write(work.join("src.txt"), "unfinished").unwrap();
+    let down = api(reply("work", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/release")
+            .then(|| (503, problem("store", "down")))
+    });
+    let out = run(
+        (&down.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        "touch started",
+        &[("CM_PATIENCE_SECONDS", "1")],
+        None,
+    );
+    assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
+    assert!(!work.join("started").exists());
+    assert!(work.join(".cm/unsent.json").exists());
+    let up = StandIn::start(|_, _| (200, receipt("released")));
+    let out = resend(&up.url, &tokens, &work);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = up.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/claims/claim-1/release"));
+    assert_eq!(sent[0].json()["setup"], true);
+    assert_eq!(sent[0].json(), results(&down)[0].json());
+    assert!(!work.join(".cm/unsent.json").exists());
+    assert_eq!(std::fs::read(work.join("src.txt")).unwrap(), b"unfinished");
 }
 
 /// A claim that names card-1 when only another card is claimable is answered nothing
