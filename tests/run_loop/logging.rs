@@ -260,7 +260,7 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
         calls(&api, ARCHIVE, 1);
         let log = text(&runner.stop()).1;
         let lines: Vec<_> = log.lines().collect();
-        let [first, retry, second, health, archive, reports @ ..] = lines.as_slice() else {
+        let [cursor, first, retry, second, health, archive, reports @ ..] = lines.as_slice() else {
             panic!("incomplete API log:\n{log}");
         };
         let call = |line: &str, method: &str, route: &str, status: u16| {
@@ -277,6 +277,7 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
                 ],
             );
         };
+        call(cursor, "GET", "/v1/epochs/{epoch}/events", 200);
         for line in [first, second] {
             call(line, "GET", "/v1/epochs/{epoch}/demand", 503);
         }
@@ -289,6 +290,7 @@ fn module_filters_keep_the_resolved_epoch_and_failed_status() {
             ("PUT", "/v1/epochs/{epoch}/loop"),
             ("GET", "/v1/epochs/{epoch}/facts"),
             ("PUT", "/v1/epochs/{epoch}/facts"),
+            ("GET", "/v1/epochs/{epoch}/events/wait"),
         ];
         assert!(reports.len() <= closing.len(), "{log}");
         for (line, (method, route)) in reports.iter().zip(closing) {
