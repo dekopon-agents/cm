@@ -590,6 +590,13 @@ a dependency comes first. JSON keeps the `after` and `met` pairs in `outside`.
 The API checks dates at claim time. An operator with read and plan access can
 change them by re-pinning the work card with `cm card repin`.
 
+For a release or live wait, each step shows the target, the API's effective
+answer and the loop's last reading, including its age and any blocker. In JSON,
+`outside` keeps the evidence and `release_waits` adds age and advice by key.
+When the queue includes `loop_report`, the step also shows whether the loop
+reported the lane closed at that pass time. A lane can have claimable cards
+while its ceiling is zero. The report can be stale and never changes claimability.
+
 The current submission includes accepted gates that have left the board, even
 after an owner continues a submission or gives a verdict. Later stages come from
 the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
@@ -1771,6 +1778,18 @@ and stops without changing either file.
 After startup, a bad release table or an unreadable journal needed for a cut pauses
 release work. The loop logs the error, keeps renewing tokens and retries on the next
 pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
+
+On every standing pass the loop reports all configured releases and all
+lanes whose own ceiling is zero. It checks requested `released` waits against
+non-draft GitHub releases. For `live` it reads the app and pods in Argo CD
+each pass, including between deploys. All matching images must agree by
+digest or tag and the workload must be healthy. The `cm` row uses the version
+of the reporting process. Other rows without a pod deploy offer only `released`.
+
+A version matches itself or a build containing its source. For a merge the
+loop checks ancestry through the tagged commit, counting marked reverts
+and reverts of reverts. An ordinary edit that undoes a change without a
+`This reverts commit <SHA>` marker goes undetected.
 
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000

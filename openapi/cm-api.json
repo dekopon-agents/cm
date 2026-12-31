@@ -738,7 +738,7 @@
       },
       "CheckLine": {
         "additionalProperties": false,
-        "description": "A line of drafts, which is a card id less one trailing `-` and digits: its checks,\noldest first, how many judged `fix` count since its last reset, and how many may\nbefore it is refused another check.",
+        "description": "Checks on a line, oldest first, with the number judged `fix` since the last\nreset and the limit. A new check inherits the line of the registered work\ncard named by `follows` in the draft, or uses the full draft id when omitted.\nEarlier checks keep their recorded line.",
         "properties": {
           "checks": {
             "items": {
@@ -3483,6 +3483,10 @@
             "format": "uint64",
             "type": "integer"
           },
+          "report_pending": {
+            "description": "When true, include pending_cards on each row the loop can check.",
+            "type": "boolean"
+          },
           "wanted": {
             "items": {
               "$ref": "#/components/schemas/ReleaseFact"
@@ -4453,6 +4457,14 @@
         "title": "FormView_ShipForm",
         "type": "object"
       },
+      "FreshnessWord": {
+        "description": "fresh: read in the last two hours. unread: not since, or never.",
+        "enum": [
+          "fresh",
+          "unread"
+        ],
+        "type": "string"
+      },
       "GateCause": {
         "additionalProperties": false,
         "description": "A gate card's verdict: the gate it judged for, `preflight` for a preflight card,\nand its findings, or the reason of the force that gave the verdict.",
@@ -5248,7 +5260,7 @@
       },
       "LaneQueue": {
         "additionalProperties": false,
-        "description": "A lane's live cards in belt order. An unnamed claim takes the first claimable\ncard in this order. A named claim follows the same order among the card it\nnames and those under it.",
+        "description": "A lane's live cards in belt order. An unnamed claim takes the first claimable\ncard in this order. A named claim follows the same order among the card it\nnames and those under it. The queue omits `loop_report` until the first facts report.",
         "properties": {
           "cards": {
             "items": {
@@ -5258,6 +5270,9 @@
           },
           "lane": {
             "type": "string"
+          },
+          "loop_report": {
+            "$ref": "#/components/schemas/LaneReport"
           }
         },
         "required": [
@@ -5265,6 +5280,27 @@
           "cards"
         ],
         "title": "LaneQueue",
+        "type": "object"
+      },
+      "LaneReport": {
+        "additionalProperties": false,
+        "description": "What the loop last reported for this lane. The report can be stale and never blocks claims.",
+        "properties": {
+          "at": {
+            "description": "API time in Unix seconds when the pass began.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "closed": {
+            "description": "Whether the loop listed this lane as closed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "closed",
+          "at"
+        ],
+        "title": "LaneReport",
         "type": "object"
       },
       "LaneRow": {
@@ -7702,6 +7738,49 @@
         "title": "QuotaCredential",
         "type": "object"
       },
+      "QuotaCredit": {
+        "additionalProperties": false,
+        "description": "Paid usage from the last successful API read for this login. Disabled credit has no amounts.",
+        "properties": {
+          "age_minutes": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/FreshnessWord"
+          },
+          "monthly_limit": {
+            "description": "Omitted when enabled without a monthly limit.",
+            "format": "double",
+            "type": "number"
+          },
+          "read_at": {
+            "description": "Unix seconds. A machine report can update the windows without updating credit.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "usd_cents": {
+            "description": "When enabled, true for US cents and false for unconverted vendor units.",
+            "type": "boolean"
+          },
+          "used_credits": {
+            "description": "Omitted when unknown. Zero means nothing has been used.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "read_at",
+          "age_minutes",
+          "freshness",
+          "enabled"
+        ],
+        "title": "QuotaCredit",
+        "type": "object"
+      },
       "QuotaLogin": {
         "additionalProperties": false,
         "properties": {
@@ -7737,11 +7816,14 @@
       },
       "QuotaReading": {
         "additionalProperties": false,
-        "description": "Only the windows reported together at read_at (Unix seconds).",
+        "description": "The latest windows. Their read_at (Unix seconds) and age_minutes apply only to the windows.\nOptional credit has its own read_at and age.",
         "properties": {
           "age_minutes": {
             "format": "uint64",
             "type": "integer"
+          },
+          "credit": {
+            "$ref": "#/components/schemas/QuotaCredit"
           },
           "read_at": {
             "format": "uint64",
@@ -8916,6 +8998,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "pending_cards": {
+            "description": "Local card IDs merged in this epoch and awaiting rollout. Send [] if clear.\nOmit when unreported or when GET did not request the list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "repo": {
             "type": "string"
@@ -14515,7 +14604,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back."
+        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back.\nWhen present, `loop_report` says whether the loop last listed the lane as\nclosed and when that pass began. Other claimants can still work the lane."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/stalls": {

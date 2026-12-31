@@ -1547,6 +1547,10 @@ impl Gh<'_> {
         self.api(&format!("repos/{}/commits/refs/tags/{tag}", self.repo))
     }
 
+    pub(super) fn tag_commit(&self, tag: &str) -> Result<String, Unread> {
+        Ok(self.tagged(tag)?.sha)
+    }
+
     /// The first parent of `sha`: `main` before the merge.
     fn parent(&self, sha: &str) -> Result<String, Unread> {
         let path = format!("repos/{}/commits/{sha}", self.repo);
@@ -1887,6 +1891,14 @@ impl Node {
 }
 
 impl Tree {
+    fn images<'a>(&'a self, repo: &'a str) -> impl Iterator<Item = (&'a Node, &'a str)> {
+        self.nodes
+            .iter()
+            .filter(|node| node.kind == "Pod")
+            .flat_map(|pod| pod.images.iter().map(move |image| (pod, image.as_str())))
+            .filter(move |(_, image)| repository(image) == repo)
+    }
+
     /// An old pod can delay success, but must not hide a new pod that cannot start.
     fn pods(&self, app: &str, flight: &Flight, rows: &[Release]) -> Result<Read, Problem> {
         let mut waiting = None;
@@ -1898,13 +1910,7 @@ impl Tree {
             let image = pin.pins(row).fill(&settings.image);
             let repo = repository(&image);
             let pinned = format!("@{}", pin.digest);
-            let mut own = self
-                .nodes
-                .iter()
-                .filter(|node| node.kind == "Pod")
-                .flat_map(|pod| pod.images.iter().map(move |image| (pod, image)))
-                .filter(|(_, image)| repository(image) == repo)
-                .peekable();
+            let mut own = self.images(repo).peekable();
             if own.peek().is_none() {
                 waiting.get_or_insert_with(|| {
                     format!("no pod in {app}'s resource tree runs an image from {repo}")
@@ -1934,6 +1940,78 @@ impl Tree {
             Some(why) => Read::Unmet(why),
             None => Read::Met("it holds".into()),
         })
+    }
+}
+
+/// A fresh view of the workload, independent of any deployment in progress.
+#[derive(Clone)]
+pub(super) struct Workload {
+    pub(super) version: Version,
+    pub(super) unhealthy: Option<String>,
+}
+
+impl Settings {
+    pub(super) fn has_pods(&self) -> bool {
+        self.enabled && !self.no_pod
+    }
+
+    pub(super) async fn running<'a>(
+        &self,
+        publications: impl Fn() -> Result<&'a BTreeMap<Version, String>, Read>,
+    ) -> Result<Workload, Read> {
+        let unread = |e: Problem| Read::Unread(e.to_string());
+        let argo = Argo::new(self).map_err(unread)?;
+        let name = self.argo_apps.app();
+        let app = argo.app(name).await.map_err(unread)?;
+        let tree = argo.tree(name).await.map_err(unread)?;
+        let repo = repository(&self.image);
+        let mut unhealthy = (!app.healthy()).then(|| format!("{name} is not healthy"));
+        let mut images = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        for (pod, image) in tree.images(repo) {
+            if let Some(health) = &pod.health
+                && !health.status.is_empty()
+                && health.status != "Healthy"
+            {
+                unhealthy = Some(format!("pod {} is {}", pod.name, health.status));
+            }
+            if let Some((_, hash)) = image.split_once('@') {
+                digests.insert(hash);
+            }
+            images.insert(image);
+        }
+        if digests.len() > 1 {
+            return Err(Read::Unmet(format!("{name} runs mixed digests of {repo}")));
+        }
+        let mut version = None;
+        for image in images {
+            // A digest takes precedence over a mutable tag on the same reference.
+            let found = if let Some((_, hash)) = image.split_once('@') {
+                publications()?.iter().rev().find_map(|(&v, body)| {
+                    let tag = self.image.replace("{core}", &v.to_string());
+                    (digest(body, &tag).as_deref() == Some(hash)).then_some(v)
+                })
+            } else {
+                unfill(&self.image, image).and_then(|holes| {
+                    holes
+                        .into_iter()
+                        .find(|(i, _)| *i == 0)
+                        .and_then(|(_, core)| Version::parse(&core))
+                })
+            }
+            .ok_or_else(|| Read::Unread(format!("cannot identify {image} in {name}")))?;
+            if let Some(previous) = version
+                && previous != found
+            {
+                return Err(Read::Unmet(format!(
+                    "{name} runs both {previous} and {found}"
+                )));
+            }
+            version = Some(found);
+        }
+        let version =
+            version.ok_or_else(|| Read::Unmet(format!("no pod in {name} runs {repo}")))?;
+        Ok(Workload { version, unhealthy })
     }
 }
 

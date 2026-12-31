@@ -77,7 +77,7 @@ fn pin(name: &str) -> String {
     )
 }
 
-fn plugins(rig: &Rig, names: &[&str]) -> Forge {
+pub(in super::super) fn plugins(rig: &Rig, names: &[&str]) -> Forge {
     let (forge, _) = published(rig, 1, &[("verify", Some("success"))]);
     list(rig, names);
     settings(rig, EACH);

@@ -1322,7 +1322,7 @@ fn closing(reason: String) -> types::Closing {
 }
 
 /// A time in seconds since 1970, as the forge writes one, `2026-12-09T10:00:00Z`.
-fn stamp(at: u64) -> String {
+pub(crate) fn stamp(at: u64) -> String {
     let (day, rest) = (i64::try_from(at / 86_400).unwrap_or(0), at % 86_400);
     let z = day + 719_468;
     let era = z.div_euclid(146_097);

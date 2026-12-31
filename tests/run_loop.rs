@@ -665,6 +665,10 @@ impl Api {
                 }
                 health
             }
+            "/v1/epochs/demo/facts" if req.method == "GET" => {
+                json!({"lineage":"l-1","at":1,"pass":1,"wanted":[]})
+            }
+            "/v1/epochs/demo/facts" => json!({"lanes":[]}),
             LOOP | UNREGISTERED => json!({"epoch": "demo", "at": 1}),
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
             ARCHIVE => json!({"cards": [], "left": 0}),

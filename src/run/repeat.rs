@@ -217,6 +217,7 @@ pub(super) async fn run(
         }
         let no_release = runner.is_ok() && !configured;
         let mut unprepared = None;
+        let mut fact_rows = no_release.then(Vec::new);
         let releases = if matches!(scope, Scope::Standing) && (starting || configured) {
             match release::prepare(&dir, &release_table) {
                 Ok((settings, mut files)) => {
@@ -446,10 +447,12 @@ pub(super) async fn run(
                         word.passed(&name, stands, passed.newest, passed.live, now);
                     }
                 }
+                fact_rows = Some(settings);
             } else if no_release {
                 notices.status.releases.keep(&[]);
                 word.keep(&[]);
             } else if let Some(why) = unprepared {
+                fact_rows = release_table.valid_rows();
                 let now = tokens::now();
                 let named = release_table
                     .rows
@@ -467,6 +470,19 @@ pub(super) async fn run(
         // Last, so it holds up nothing of the pass.
         if matches!(scope, Scope::Standing) && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt).await;
+            if let (Ok(config), Some(rows)) = (&config, fact_rows) {
+                let closed = config
+                    .table
+                    .body
+                    .lanes
+                    .iter()
+                    .map(|lane| &lane.head().name)
+                    .filter(|name| matches!(config.runner.ceiling(name), Ok(Hourly::Paused(_))))
+                    .cloned()
+                    .collect();
+                word.facts(epoch, &rows, running, closed, &mut interrupt)
+                    .await;
+            }
         }
         if last && !interrupt.stopped() {
             scope.drained();

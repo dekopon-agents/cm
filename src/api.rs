@@ -500,15 +500,13 @@ mod tests {
     use super::{Duration, Private, jittered, private};
 
     #[test]
-    fn the_reader_omits_only_the_facts_route() {
-        let mut published: serde_json::Value =
+    fn the_full_document_and_every_route_are_embedded() {
+        let published: serde_json::Value =
             serde_json::from_str(include_str!("../openapi/cm-api.json")).unwrap();
-        let paths = published["paths"].as_object_mut().unwrap();
-        let facts = paths.remove("/v1/epochs/{epoch}/facts").unwrap();
-        for method in ["get", "put"] {
-            let id = facts[method]["operationId"].as_str().unwrap();
-            assert_eq!(super::route(id), "unknown");
-        }
+        let paths = published["paths"].as_object().unwrap();
+        let facts = &paths["/v1/epochs/{epoch}/facts"];
+        assert_eq!(facts["get"]["operationId"], "get_facts");
+        assert_eq!(facts["put"]["operationId"], "put_facts");
         for (path, item) in paths {
             for operation in item.as_object().unwrap().values() {
                 assert_eq!(

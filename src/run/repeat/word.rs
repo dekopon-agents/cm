@@ -4,7 +4,7 @@
 //! loop from a dead one. Nothing here is read back.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
 
@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::git::unsigned;
 use crate::id::{Id, same};
 use crate::plan::call;
+use crate::run::release::{self, Release, Version};
 use crate::run::stuck::{Stands, UNKNOWN};
 use crate::run::{SHIP, machine_wait, wait::one_line};
 use crate::tokens::{self, Token};
@@ -61,6 +62,7 @@ pub(super) struct Word {
     /// The word the API last took, and when. None once a send began that it did not answer:
     /// it may hold that word instead.
     sent: Option<(LoopBody, u64)>,
+    missing_facts_logged: bool,
 }
 
 impl Word {
@@ -202,6 +204,60 @@ impl Word {
                 one_line(error)
             ),
         }
+    }
+
+    /// Each GET opens a new pass. Even an empty report replaces the previous
+    /// settings, and a lost PUT must never be replayed against a later GET.
+    pub(super) async fn facts(
+        &mut self,
+        epoch: &Id,
+        rows: &[Release],
+        running: Version,
+        closed: Vec<String>,
+        interrupt: &mut Interrupt,
+    ) {
+        let result = tokio::select! {
+            biased;
+            stop = interrupt.wait(Duration::from_secs(120)) => {
+                if stop { return; }
+                Err(Error::Unreachable("facts pass timed out".into()))
+            }
+            result = self.report(epoch, rows, running, closed) => result,
+        };
+        if let Err(error) = result {
+            if matches!(&error, Error::Refused(api::types::Problem::Plain(p)) if p.code == api::types::ProblemPlainCode::NoPath)
+                && std::mem::replace(&mut self.missing_facts_logged, true)
+            {
+                return;
+            }
+            tracing::info!(
+                "cm run: cannot report facts, trying again next pass: {}",
+                one_line(error)
+            );
+        }
+    }
+
+    async fn report(
+        &self,
+        epoch: &Id,
+        rows: &[Release],
+        running: Version,
+        closed: Vec<String>,
+    ) -> Result<(), Error> {
+        let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
+        let pass = call!(client, get_facts, epoch.as_str())?;
+        let received = Instant::now();
+        let readings =
+            release::facts::readings(rows, &self.releases, running, pass.wanted, received).await;
+        let body = api::types::FactReport {
+            lineage: pass.lineage,
+            at: pass.at,
+            pass: pass.pass,
+            closed,
+            readings,
+            rows: rows.iter().map(Release::fact_row).collect(),
+        };
+        call!(client, put_facts, epoch.as_str(), &body).map(|_| ())
     }
 
     async fn machine_waits(&self, epoch: &Id, gates: &[String]) -> Result<Vec<MachineWait>, Error> {

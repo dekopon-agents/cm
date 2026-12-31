@@ -201,7 +201,14 @@ fn release_and_live_holds_without_dates_give_no_date_advice() {
             vec![work("a", "review", &[])],
             vec![q],
             Some(TABLE),
-            &["a on review: planned, held\nlocal plan: no later stages"],
+            &[
+                "a on review: planned, held",
+                "unmet, answer unknown",
+                "last read unknown",
+                "unavailable",
+                "next pass",
+                "local plan: no later stages",
+            ],
         );
         let step = &data["steps"][0];
         assert_eq!(step["outside"], json!([wait]));
@@ -233,7 +240,10 @@ fn only_dates_contribute_to_a_mixed_wait_along_a_dependency() {
         vec![q],
         None,
         &[
-            "a on build: planned, waits on seed\n  seed on build: planned, held: waiting for a date",
+            "a on build: planned, waits on seed",
+            "live app for seed at abc123",
+            "saw 1.2.3",
+            "  seed on build: planned, held: waiting for a date",
             "after 2032-05-10T00:00:00Z: unmet\n    after 2032-05-11T00:00:00Z: unmet",
             "re-pinning seed with cm card repin",
             "next: wait until 2032-05-11T00:00:00Z for seed",
@@ -1332,4 +1342,122 @@ fn the_ship_step_shows_only_a_live_machine_wait_in_text_and_json() {
         &["a on ship: shipped, submission 1 stage 1 accepted"],
     );
     assert!(data["steps"][0].get("machine_wait").is_none());
+}
+
+#[test]
+fn the_last_loop_report_never_changes_a_claimable_place() {
+    for (report, text) in [
+        (None, "planned, claimable\nlocal plan:"),
+        (
+            Some(json!({"at": 60, "closed": true})),
+            "planned, claimable\n  loop reported build closed at pass time 1970-01-01T00:01:00Z\nlocal plan:",
+        ),
+        (
+            Some(json!({"at": 120, "closed": false})),
+            "planned, claimable\n  loop reported build open at pass time 1970-01-01T00:02:00Z\nlocal plan:",
+        ),
+    ] {
+        let mut q = queue("build", &[("a", Value::Null)]);
+        if let Some(report) = &report {
+            q["loop_report"] = report.clone();
+        }
+        let data = explain(
+            vec![work("a", "build", &[])],
+            vec![q],
+            None,
+            &[text, "next: wait for the builder on a (build)"],
+        );
+        let step = &data["steps"][0];
+        assert_eq!(step.get("loop_report"), report.as_ref());
+        assert_eq!(step["queue"]["claimable"]["count"], 0);
+    }
+}
+
+#[test]
+fn the_effective_answer_and_the_last_reading_can_differ() {
+    for (answer, date_met) in [("no", false), ("yes", false), ("unknown", true)] {
+        let mut wait = release_waits(answer)[0].clone();
+        wait["claim"] = json!("c");
+        let fact = &mut wait["facts"][0];
+        let (last, seen, reason) = if answer == "yes" {
+            ("yes", "1.2.3", "published")
+        } else {
+            ("no", "1.2.2", "waiting for checks")
+        };
+        fact["last"]["answer"] = json!(last);
+        fact["last"]["reason"] = json!(reason);
+        fact["last"]["seen"] = json!(seen);
+        if answer == "unknown" {
+            fact["reason"] = json!("reading expired");
+        }
+        let mut q = queue("build", &[("a", json!({"kind":"outside"}))]);
+        let outside = json!([{"after":"2030-01-01T00:00:00Z","met":date_met},wait]);
+        q["cards"][0]["outside"] = outside.clone();
+        let data = explain(
+            vec![work("a", "build", &[])],
+            vec![q],
+            Some(TABLE),
+            &[
+                "after 2030",
+                "released lib 1.2.3",
+                &format!("answer {answer}"),
+                if answer == "unknown" {
+                    "reading expired"
+                } else {
+                    ", last"
+                },
+                &format!("read {last} at 1970-01-01T00:00:20Z"),
+                "s ago, pass 3",
+                &format!("saw {seen}"),
+                reason,
+                "next pass",
+                "operator with read and plan access",
+                "cm unpark a",
+                if date_met {
+                    "land on ship"
+                } else {
+                    "next: wait until 2030-01-01T00:00:00Z for a"
+                },
+            ],
+        );
+        let step = &data["steps"][0];
+        assert_eq!(step["outside"], outside);
+        let info = &step["release_waits"][0];
+        assert_eq!(info["key"], "lib-1");
+        assert!(info["age_seconds"].as_u64().unwrap() > 1_000_000_000);
+        assert!(info["advice"].as_str().unwrap().contains("cm unpark a"));
+        assert_eq!(step.get("date_advice").is_none(), date_met);
+    }
+    let mut q = queue("review", &[("a", json!({"kind":"outside"}))]);
+    q["cards"][0]["outside"] = json!([{"live":"app","met":false}]);
+    let data = explain(
+        vec![work("a", "review", &[])],
+        vec![q],
+        Some(TABLE),
+        &["planned, held\nlocal plan: no later stages"],
+    );
+    assert!(data["steps"][0].get("release_waits").is_none());
+}
+
+#[test]
+fn a_changed_release_target_or_reading_retries_the_snapshot() {
+    for field in ["version", "live", "met", "commit", "answer"] {
+        let mut before = work("a", "build", &[]);
+        let mut after = before.clone();
+        let mut wait = release_waits("no")[usize::from(field != "version")].clone();
+        before["line"]["outside"] = json!([wait]);
+        match field {
+            "commit" => wait["facts"][0][field] = json!("def456"),
+            "answer" => wait["facts"][0][field] = json!("unknown"),
+            "met" => wait[field] = json!(true),
+            _ => wait[field] = json!("other"),
+        }
+        after["line"]["outside"] = json!([wait]);
+        let mut q = queue("build", &[("a", json!({"kind":"outside"}))]);
+        q["cards"][0]["outside"] = json!([wait]);
+        let api = changing_api(vec![before, after], vec![q.clone(), q]);
+        let data = read_once(&api);
+        assert_eq!(data["steps"][0]["outside"], json!([wait]));
+        assert_eq!(api.requests().len(), 4, "{field}");
+    }
 }

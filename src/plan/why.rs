@@ -11,8 +11,9 @@ use super::{call, view, with};
 use crate::adjudicate::{card_id, dates, held_text, lane_queue, unmet_dates};
 use crate::api;
 use crate::api::types::{
-    BandWord, CardLine, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Outside,
-    PromiseWord, Receipt, RoleView, StateView, StateWord, VerdictWord, WhyWord,
+    BandWord, CardLine, CardView, EventView, FactKind, FormView, GateRow, HoldView, LaneQueue,
+    LaneReport, Outside, PromiseWord, Receipt, ReleaseFact, RoleView, StateView, StateWord,
+    VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
 use crate::lanes::{DISPUTES, Lanes, work_agent};
@@ -73,6 +74,10 @@ struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     date_advice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    loop_report: Option<LaneReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    release_waits: Vec<ReleaseWait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     machine_wait: Option<String>,
     #[serde(flatten)]
     role: Role,
@@ -98,13 +103,17 @@ enum Role {
 }
 
 impl Role {
-    fn date_advice(&self, line: &CardLine) -> String {
-        let work = match self {
+    fn work<'a>(&self, line: &'a CardLine) -> &'a str {
+        match self {
             Self::Work => Some(line.card.as_str()),
             Self::Preflight { .. } | Self::Gate { .. } => line.subject.as_deref(),
             Self::Bug { .. } => None,
-        };
-        let target = work.unwrap_or("the work card");
+        }
+        .unwrap_or("the work card")
+    }
+
+    fn date_advice(&self, line: &CardLine) -> String {
+        let target = self.work(line);
         let mut actions = Vec::new();
         let mut dates = line.outside.iter().filter(|w| !w.met && w.after.is_some());
         if dates.clone().any(|w| w.claim.is_none()) {
@@ -139,6 +148,115 @@ enum Plan {
     Unknown(String),
 }
 
+/// The API's effective answer and last observation stay in outside. Attach
+/// the age and the operator's options to each question by its key.
+#[derive(Serialize)]
+struct ReleaseWait {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age_seconds: Option<u64>,
+    advice: String,
+    #[serde(skip)]
+    description: String,
+}
+
+fn releases(waits: &[Outside]) -> impl Iterator<Item = &Outside> {
+    waits
+        .iter()
+        .filter(|w| w.live.is_some() || w.released.is_some())
+}
+
+fn agrees(a: &[Outside], b: &[Outside]) -> bool {
+    fn target(w: &Outside) -> impl PartialEq + '_ {
+        (&w.live, &w.released, &w.version, w.met)
+    }
+    fn question(f: &ReleaseFact) -> impl PartialEq + '_ {
+        (
+            &f.key, f.kind, &f.row, &f.repo, &f.version, &f.card, &f.commit, f.answer,
+        )
+    }
+    dates(a).eq(dates(b))
+        && releases(a).map(target).eq(releases(b).map(target))
+        && releases(a).zip(releases(b)).all(|(x, y)| {
+            x.facts.is_empty()
+                || y.facts.is_empty()
+                || x.facts
+                    .iter()
+                    .map(question)
+                    .eq(y.facts.iter().map(question))
+        })
+}
+
+fn release_waits(line: &CardLine, role: &Role) -> Vec<ReleaseWait> {
+    let now = crate::tokens::now();
+    let mut waits = Vec::new();
+    for wait in releases(&line.outside) {
+        for fact in &wait.facts {
+            let name = match fact.kind {
+                FactKind::Live => wait.live.as_ref(),
+                FactKind::Released => wait.released.as_ref(),
+                FactKind::Pull => continue,
+            };
+            let name = fact.row.as_ref().or(name).unwrap_or(&fact.repo);
+            let mut description = format!("{} {name}", fact.kind);
+            if let Some(version) = fact.version.as_ref().or(wait.version.as_ref()) {
+                description.push_str(&format!(" {version}"));
+            }
+            if let Some(card) = &fact.card {
+                description.push_str(&format!(" for {card}"));
+            }
+            if let Some(commit) = &fact.commit {
+                description.push_str(&format!(" at {commit}"));
+            }
+            let status = if wait.met { "met" } else { "unmet" };
+            description.push_str(&format!(
+                " ({}): {status}, answer {}",
+                fact.repo, fact.answer
+            ));
+            if let Some(reason) = &fact.reason {
+                description.push_str(&format!(" ({reason})"));
+            }
+            let age_seconds = fact.last.as_ref().map(|last| {
+                let age = now.saturating_sub(last.start);
+                description.push_str(&format!(
+                    ", last read {} at {} ({age}s ago, pass {})",
+                    last.answer,
+                    crate::run::stamp(last.start),
+                    last.pass
+                ));
+                if let Some(seen) = &last.seen {
+                    description.push_str(&format!(", saw {seen}"));
+                }
+                if let Some(reason) = &last.reason
+                    && Some(reason) != fact.reason.as_ref()
+                {
+                    description.push_str(&format!(", {reason}"));
+                }
+                age
+            });
+            if age_seconds.is_none() {
+                description.push_str(", no reading yet");
+            }
+            let work = role.work(line);
+            let action = if wait.claim.is_some() {
+                format!("lift the builder's wait with cm unpark {work}")
+            } else {
+                format!("change the wait in the card file by re-pinning {work} with cm card repin")
+            };
+            let advice = format!(
+                "The loop checks again next pass. An operator with read and plan access can {action}."
+            );
+            waits.push(ReleaseWait {
+                key: fact.key.clone(),
+                age_seconds,
+                advice,
+                description,
+            });
+        }
+    }
+    waits
+}
+
 struct Reads<'a> {
     epoch: &'a Id,
     seen: BTreeSet<String>,
@@ -155,12 +273,14 @@ impl Reads<'_> {
         let mut ahead = Vec::new();
         for row in &queue.cards {
             if same(&row.card, &line.card) {
-                // Either read can omit dates. When both supply them, a date
-                // may have passed or the card may have been re-pinned.
-                if line.outside.is_empty() {
-                    line.outside.clone_from(&row.outside);
-                } else if !row.outside.is_empty() && !dates(&line.outside).eq(dates(&row.outside)) {
-                    return Ok(None);
+                // A repin or a reading can change the hold between requests.
+                if !row.outside.is_empty() {
+                    if !line.outside.is_empty() && !agrees(&line.outside, &row.outside) {
+                        return Ok(None);
+                    }
+                    if line.outside.is_empty() || row.outside.iter().any(|w| !w.facts.is_empty()) {
+                        line.outside.clone_from(&row.outside);
+                    }
                 }
                 return Ok(if row.claimable {
                     Some(Place::Claimable {
@@ -397,6 +517,7 @@ async fn snapshot(
         };
         // A closed gate's line can still list its subject's waits.
         let mut queue = None;
+        let mut loop_report = None;
         let mut waits_on = Vec::new();
         let mut date_advice = None;
         if !matches!(card.line.state, StateWord::Shipped | StateWord::Cancelled) {
@@ -425,10 +546,16 @@ async fn snapshot(
             if matches!(place, Place::Held(_)) && unmet_dates(&card.line.outside).next().is_some() {
                 date_advice = Some(role.date_advice(&card.line));
             }
+            loop_report = reads
+                .queues
+                .get(&card.line.lane.to_ascii_lowercase())
+                .and_then(|q| q.loop_report.clone());
             queue = Some(place);
-            waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
+            waits_on = card.line.waits_on.drain(..).map(|w| w.card).collect();
         }
         steps.push(Step {
+            loop_report,
+            release_waits: release_waits(&card.line, &role),
             machine_wait,
             waits_on,
             outside: card.line.outside,
@@ -667,12 +794,25 @@ impl Step {
             }
         }
         row.push_str(&crate::adjudicate::parking(&self.outside));
+        if let Some(report) = &self.loop_report {
+            let state = if report.closed { "closed" } else { "open" };
+            row.push_str(&format!(
+                "\n{indent}  loop reported {lane} {state} at pass time {}",
+                crate::run::stamp(report.at)
+            ));
+        }
         for (after, met) in dates(&self.outside) {
             let status = if met { "met" } else { "unmet" };
             row.push_str(&format!("\n{indent}  after {after}: {status}"));
         }
         if let Some(advice) = &self.date_advice {
             row.push_str(&format!("\n{indent}  {advice}"));
+        }
+        for wait in &self.release_waits {
+            row.push_str(&format!(
+                "\n{indent}  {}\n{indent}  {}",
+                wait.description, wait.advice
+            ));
         }
         row
     }

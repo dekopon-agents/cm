@@ -14,7 +14,7 @@ use super::*;
 #[path = "deploy_config.rs"]
 mod config;
 #[path = "release_each.rs"]
-mod each;
+pub(super) mod each;
 #[path = "deploy_raise.rs"]
 mod raise;
 
@@ -251,6 +251,11 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
 }
 
 fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Scene) {
+    serve_with_facts(rig, argo, lanes, json!([]))
+}
+
+fn serve_with_facts(rig: &Rig, argo: Argo, lanes: Vec<Value>, wanted: Value) -> (StandIn, Scene) {
+    let pass = Cell::new(0);
     let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
@@ -262,6 +267,12 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
     let questions = questions(rig);
     let api = StandIn::start_with(move |req, _| {
         let path = req.path.as_str();
+        if path == word::FACTS {
+            if req.method == "GET" {
+                pass.set(pass.get() + 1);
+            }
+            return word::answer(req, pass.get(), &wanted);
+        }
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
         }
@@ -723,6 +734,62 @@ fn the_loop_says_which_version_is_live_and_where_the_deploy_stands_until_then() 
     assert!(stands.contains("card merges since v0.123.0"), "{stands}");
     let ended = &journal(&rig, "release")["dekopon"]["ended"][0]["at"];
     assert_eq!(done["since"], *ended);
+}
+
+#[test]
+fn live_follows_the_workload_after_deploy_even_when_the_journal_stays_put() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut running = word::fact("running", "live", "dekopon");
+    running["version"] = json!("0.123.0");
+    let mut published = word::fact("published", "released", "dekopon");
+    published["version"] = json!("0.123.0");
+    forge.answer(&format!("repos/{REPO}/releases?per_page=100"),json!([[
+        {"tag_name":"v0.123.0","draft":false,"body":format!("## Container images\n- {IMAGE}@{}",new())},
+        {"tag_name":"v0.122.0","draft":false,"body":format!("## Container images\n- {}@{}",IMAGE.replace("123","122"),old())}
+    ]]));
+    forge.history(
+        &format!("-at-{}", sha(30)),
+        &sha(20),
+        line(&[(sha(20), "card/demo/source")], &sha(10)),
+        None,
+    );
+    word::compare(&forge, 20, 10, &[]);
+    let (api, scene) = serve_with_facts(&rig, live(&merge), vec![], json!([running, published]));
+    let runner = start(&rig, &api);
+    until(|| word::said(&api).last()?["releases"][0].get("live").cloned());
+    let saved = journal(&rig, "deploy");
+    let check = |argo: Argo, expected: &str, release: &str, seen: Option<&str>| {
+        *scene.argo.lock().unwrap() = argo;
+        // A read already in flight might have seen the previous tree.
+        let n = word::reports(&api).len();
+        let report = until(|| word::reports(&api).get(n + 1).cloned());
+        assert_eq!(report["rows"][0]["kinds"], json!(["released", "live"]));
+        let readings = &report["readings"];
+        assert_eq!(readings[0]["answer"], expected, "{readings}");
+        assert_eq!(readings[0]["seen"], json!(seen), "{readings}");
+        assert_eq!(readings[1]["answer"], release, "{readings}");
+        assert_eq!(saved, journal(&rig, "deploy"));
+    };
+    check(live(&merge), "yes", "yes", Some("0.123.0"));
+    check(put_back(&merge), "no", "yes", Some("0.122.0"));
+    let mut mixed = live(&merge);
+    mixed.tree["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(tree(&old(), &new())["nodes"][1].clone());
+    check(mixed, "no", "yes", None);
+    let mut sick = live(&merge);
+    sick.tree["nodes"][1]["health"] = json!({"status":"Degraded"});
+    check(sick, "no", "yes", Some("0.123.0"));
+    let mut silent = live(&merge);
+    silent.fault = Some(Fault::Silent);
+    check(silent, "unknown", "yes", None);
+    let mut tagged = live(&merge);
+    tagged.tree["nodes"][1]["images"] = json!([IMAGE, "other/sidecar:latest"]);
+    fs::write(forge.0.join("silent"), "").unwrap();
+    check(tagged, "yes", "unknown", Some("0.123.0"));
+    runner.stop();
 }
 
 #[test]

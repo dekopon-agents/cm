@@ -82,10 +82,25 @@ fn only_claimable_cards_start_when_demand_includes_outside_waits() {
         "ready": [{"after": "2099-01-01T00:00:00Z", "met": true},
                   {"live": "app", "met": true}]
     });
-    let api = rig.basic(vec![row]).serve();
+    let wanted = row["outside"]["offline"][0]["facts"].clone();
+    let state = rig.basic(vec![row]);
+    let api = StandIn::start(move |req, _| {
+        if req.path != "/v1/epochs/demo/facts" {
+            return state.answer(req);
+        }
+        let body = if req.method == "GET" {
+            json!({"lineage":"l-1", "pass":1, "at":10, "wanted":wanted})
+        } else {
+            // A reply to a report cannot start work.
+            json!({"lanes":[lane("build", &["offline"], 3, 0)]})
+        };
+        (200, body.to_string())
+    });
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     calls(&api, "/asks", 2);
+    let facts = calls(&api, "/facts", 2);
+    assert_eq!(facts[1].json()["readings"][0]["answer"], "unknown");
     runner.stop();
     check_launches(&api, "build", &["ready", "plain"]);
 }
