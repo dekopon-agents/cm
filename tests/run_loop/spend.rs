@@ -285,12 +285,16 @@ fn spend_crossing_allows_only_the_three_sent_starts_and_their_retries() {
         );
     }
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
-    logging::has(&log, &["cm run: owner note:", "$1.51", "$1.50"]);
+    let notice = ["cm run: owner note:", "$1.51", "$1.50"];
+    logging::has(&log, &notice);
+
+    let health = requests(&api, "/health").len();
     let runner = rig.run(&api, "60");
-    calls(&api, "/health", 2);
+    calls(&api, "/health", health + 1);
     let log = text(&runner.stop()).1;
     assert_eq!(requests(&api, "/starts").len(), 4, "{log}");
     assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    logging::has(&log, &notice);
     assert_eq!(log.matches("cm run: owner note:").count(), 1);
 }
 

@@ -9,7 +9,7 @@ pub mod telemetry;
 use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -138,6 +138,57 @@ pub struct StandIn {
     pub seen: Arc<Mutex<Vec<Request>>>,
     quota: Arc<Mutex<Option<quota::Handler>>>,
     held: Arc<Mutex<Vec<Held>>>,
+    server: Server,
+}
+
+struct Server {
+    state: Arc<Mutex<ServerState>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+enum ServerState {
+    Running,
+    Accept(Arc<TcpListener>),
+    Transfer(Arc<TcpStream>),
+    Stopped,
+}
+
+impl ServerState {
+    // Publish the socket before blocking, or exit if drop won the race.
+    fn enter(self, state: &Mutex<Self>) -> bool {
+        let mut current = state.lock().unwrap();
+        if matches!(*current, Self::Stopped) {
+            return false;
+        }
+        *current = self;
+        true
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut *self.state.lock().unwrap(), ServerState::Stopped);
+        match state {
+            ServerState::Accept(listener) => {
+                // Keep the port ours through the wakeup, even if a real client arrived first.
+                TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(5))
+                    .unwrap();
+            }
+            ServerState::Transfer(stream) => {
+                if let Err(error) = stream.shutdown(Shutdown::Both)
+                    && error.kind() != std::io::ErrorKind::NotConnected
+                {
+                    panic!("stopping request: {error}");
+                }
+            }
+            ServerState::Running | ServerState::Stopped => {}
+        }
+        if let Err(panic) = self.thread.take().unwrap().join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 /// An answer `StandIn::hold` keeps back.
@@ -183,7 +234,7 @@ impl StandIn {
         address: &str,
         answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind(address).unwrap();
+        let listener = Arc::new(TcpListener::bind(address).unwrap());
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
@@ -194,10 +245,17 @@ impl StandIn {
         let mut operations = 0;
         let mut admissions = 0;
         let mut holders = BTreeMap::new();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let state = Arc::new(Mutex::new(ServerState::Running));
+        let shared = state.clone();
+        let thread = std::thread::spawn(move || {
+            use ServerState::*;
+            while Accept(listener.clone()).enter(&shared) {
+                let (stream, _) = listener.accept().unwrap();
+                let stream = Arc::new(stream);
+                if !Transfer(stream.clone()).enter(&shared) {
+                    return;
+                }
+                let mut reader = BufReader::new(&*stream);
                 let mut first = String::new();
                 if reader.read_line(&mut first).is_err() || first.is_empty() {
                     continue;
@@ -225,7 +283,11 @@ impl StandIn {
                     .and_then(|(_, v)| v.parse::<usize>().ok())
                     .unwrap_or(0);
                 let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                let read = reader.read_exact(&mut body);
+                if !Running.enter(&shared) {
+                    return;
+                }
+                read.unwrap();
                 let request = Request {
                     method,
                     path,
@@ -257,7 +319,7 @@ impl StandIn {
                         (status, Vec::new(), format!("location: {to}\r\n"))
                     }
                     Reply::Truncated => {
-                        stream
+                        (&*stream)
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")
                             .unwrap();
                         continue;
@@ -272,7 +334,8 @@ impl StandIn {
                     "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
-                let send = move |mut stream: std::net::TcpStream, head: String| {
+                let send = move |stream: Arc<TcpStream>, head: String| {
+                    let mut stream = &*stream;
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.write_all(&body);
                 };
@@ -282,7 +345,7 @@ impl StandIn {
                         // Keep accepting requests while the test holds this reply.
                         let held = holding.remove(i);
                         if held.body_only {
-                            stream.write_all(head.as_bytes()).unwrap();
+                            (&*stream).write_all(head.as_bytes()).unwrap();
                             head.clear();
                         }
                         std::thread::spawn(move || {
@@ -293,7 +356,9 @@ impl StandIn {
                     }
                     holding[i].before -= 1;
                 }
-                send(stream, head);
+                if Transfer(stream.clone()).enter(&shared) {
+                    send(stream, head);
+                }
             }
         });
         Self {
@@ -301,6 +366,10 @@ impl StandIn {
             seen,
             held,
             quota,
+            server: Server {
+                state,
+                thread: Some(thread),
+            },
         }
     }
 
