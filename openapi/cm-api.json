@@ -5171,7 +5171,7 @@
       },
       "LaneHead": {
         "additionalProperties": false,
-        "description": "What every lane gives: its name, its cap on asks, where new preflight cards\nopen (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\nFor a merge, the original lane supplies the stages. Its script gates always run.\nOnly reviews named in `merge.after` run, in the original lane's order.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch. `repos`, left out for any, lists the repositories, each `owner/name`\nonce without ASCII case, whose work cards the lane takes: a create, a move onto it\nor a re-pin of a card whose header names another is refused `repo_unlisted`.",
+        "description": "What every lane gives: its name, its cap on asks, where new preflight cards\nopen (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script runs alone in its stage. In the first stage with another stage after it,\nit checks every submission before review. In the last stage, it ships. Preview\nand apply refuse `[[review, ship]]` with `bad_lanes`. Use `[[review], [ship]]`\nso all reviews finish first. A ship gate requires a lane named `merge`.\nFor a merge, the original lane supplies the stages. Its script gates always run.\nOnly reviews named in `merge.after` run, in the original lane's order.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch. `repos`, left out for any, lists the repositories, each `owner/name`\nonce without ASCII case, whose work cards the lane takes: a create, a move onto it\nor a re-pin of a card whose header names another is refused `repo_unlisted`.",
         "properties": {
           "adopts": {
             "type": "boolean"
@@ -5260,7 +5260,7 @@
       },
       "LaneQueue": {
         "additionalProperties": false,
-        "description": "A lane's live cards in belt order. An unnamed claim takes the first claimable\ncard in this order. A named claim follows the same order among the card it\nnames and those under it.",
+        "description": "A lane's live cards in belt order. An unnamed claim takes the first claimable\ncard in this order. A named claim follows the same order among the card it\nnames and those under it. The queue omits `loop_report` until the first facts report.",
         "properties": {
           "cards": {
             "items": {
@@ -5270,6 +5270,9 @@
           },
           "lane": {
             "type": "string"
+          },
+          "loop_report": {
+            "$ref": "#/components/schemas/LaneReport"
           }
         },
         "required": [
@@ -5277,6 +5280,27 @@
           "cards"
         ],
         "title": "LaneQueue",
+        "type": "object"
+      },
+      "LaneReport": {
+        "additionalProperties": false,
+        "description": "What the loop last reported for this lane. The report can be stale and never blocks claims.",
+        "properties": {
+          "at": {
+            "description": "API time in Unix seconds when the pass began.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "closed": {
+            "description": "Whether the loop listed this lane as closed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "closed",
+          "at"
+        ],
+        "title": "LaneReport",
         "type": "object"
       },
       "LaneRow": {
@@ -14580,7 +14604,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back."
+        "summary": "A lane's live cards in belt order, the order an unnamed claim follows. Each\nshows its place, whether a claim may take it now and what holds it back.\nWhen present, `loop_report` says whether the loop last listed the lane as\nclosed and when that pass began. Other claimants can still work the lane."
       }
     },
     "/v1/epochs/{epoch}/lanes/{lane}/stalls": {

@@ -1292,10 +1292,20 @@ fn check_passes<'a>(api: &StandIn, all: &'a [Value]) -> Vec<&'a Value> {
                 .contains('?')
         );
     }
-    assert_eq!(
-        ids.len(),
-        all.iter().filter(|s| s["name"] == "cm.api").count()
-    );
+    // Stop can cancel the last facts call after its span opens but before
+    // the stand-in receives it. Every other API span must have a request.
+    let mut unmatched = all
+        .iter()
+        .filter(|s| s["name"] == "cm.api" && !ids.remove(s["spanId"].as_str().unwrap()));
+    if let Some(span) = unmatched.next() {
+        assert_eq!(
+            attribute(span, "http.route")["stringValue"],
+            "/v1/epochs/{epoch}/facts"
+        );
+        assert!(attribute(span, "http.response.status_code").is_null());
+        assert!(unmatched.next().is_none());
+    }
+    assert!(ids.is_empty());
     assert_eq!(passes.len(), demands.len());
     for pass in &passes {
         assert_eq!(attribute(pass, "cm.epoch")["stringValue"], "demo");
@@ -1678,7 +1688,7 @@ fn check_idle(api: &StandIn, otlp: &StandIn) -> usize {
     let passes = check_passes(api, &all);
     assert!(launch_spans(&all).is_empty());
     for request in api.requests() {
-        if request.path != LOOP && !request.path.ends_with("/starts") {
+        if !matches!(request.path.as_str(), LOOP | FACTS) && !request.path.ends_with("/starts") {
             let attempt = api_span(&request, &all);
             assert!(
                 passes

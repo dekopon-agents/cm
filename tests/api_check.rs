@@ -263,3 +263,27 @@ fn parking_and_the_earlier_release_shapes_are_both_readable() {
     accepted(before);
     accepted(document());
 }
+
+#[test]
+fn full_facts_documents_before_and_after_the_queue_report_are_accepted() {
+    // The full published contract, including both facts methods.
+    let bytes = include_bytes!("fixtures/cm-api-0.12.0.json.gz");
+    let old: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
+    let new = document();
+    assert_eq!(old["info"]["version"], "0.12.0");
+    let report = "/components/schemas/LaneQueue/properties/loop_report";
+    assert!(old.pointer(report).is_none());
+    assert!(new.pointer(report).is_some());
+    for live in [old, new] {
+        accepted(live.clone());
+        for method in ["get", "put"] {
+            let mut missing = live.clone();
+            let route = "/v1/epochs/{epoch}/facts";
+            missing["paths"][route]
+                .as_object_mut()
+                .unwrap()
+                .remove(method);
+            assert!(refused(missing).contains(&format!("{} {route}", method.to_uppercase())));
+        }
+    }
+}

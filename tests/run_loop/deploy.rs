@@ -14,7 +14,7 @@ use super::*;
 #[path = "deploy_config.rs"]
 mod config;
 #[path = "release_each.rs"]
-mod each;
+pub(super) mod each;
 #[path = "deploy_raise.rs"]
 mod raise;
 
@@ -134,7 +134,7 @@ fn deployed(merge: &str) -> Value {
 fn tree(digest: &str, init: &str) -> Value {
     json!({"nodes": [
         {"kind": "Deployment", "name": "example-app", "group": "apps"},
-        {"kind": "Pod", "name": "example-app-7c9d", "images": [
+        {"kind": "Pod", "name": "example-app-7c9d", "health":{"status":"Healthy"}, "images": [
             format!("ghcr.io/example-org/example-app@{init}"),
             format!("ghcr.io/example-org/example-app@{digest}")]}
     ]})
@@ -251,6 +251,11 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
 }
 
 fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Scene) {
+    serve_with_facts(rig, argo, lanes, json!([]))
+}
+
+fn serve_with_facts(rig: &Rig, argo: Argo, lanes: Vec<Value>, wanted: Value) -> (StandIn, Scene) {
+    let pass = Cell::new(0);
     let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
@@ -262,6 +267,12 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
     let questions = questions(rig);
     let api = StandIn::start_with(move |req, _| {
         let path = req.path.as_str();
+        if path == FACTS {
+            if req.method == "GET" {
+                pass.set(pass.get() + 1);
+            }
+            return word::answer(req, pass.get(), &wanted);
+        }
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
         }
@@ -723,6 +734,67 @@ fn the_loop_says_which_version_is_live_and_where_the_deploy_stands_until_then() 
     assert!(stands.contains("card merges since v0.123.0"), "{stands}");
     let ended = &journal(&rig, "release")["dekopon"]["ended"][0]["at"];
     assert_eq!(done["since"], *ended);
+}
+
+#[test]
+fn live_follows_the_workload_after_deploy_even_when_the_journal_stays_put() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut running = word::fact("running", "live", "dekopon");
+    running["version"] = json!("0.123.0");
+    let mut published = word::fact("published", "released", "dekopon");
+    published["version"] = json!("0.123.0");
+    word::publications(
+        &forge,
+        REPO,
+        json!([
+            {"tagName":"v0.123.0","isDraft":false,"description":format!("## Container images\n- {IMAGE}@{}",new())},
+            {"tagName":"v0.122.0","isDraft":false,"description":format!("## Container images\n- {}@{}",IMAGE.replace("123","122"),old())}
+        ]),
+    );
+    let (api, scene) = serve_with_facts(&rig, live(&merge), vec![], json!([running, published]));
+    let runner = start(&rig, &api);
+    until(|| word::said(&api).last()?["releases"][0].get("live").cloned());
+    let saved = journal(&rig, "deploy");
+    let check = |argo: Argo, expected: &str, release: &str, seen: Option<&str>| {
+        *scene.argo.lock().unwrap() = argo;
+        // A read already in flight might have seen the previous tree.
+        let n = word::reports(&api).len();
+        let report = until(|| word::reports(&api).get(n + 1).cloned());
+        assert_eq!(report["rows"][0]["kinds"], json!(["released", "live"]));
+        let readings = &report["readings"];
+        assert_eq!(readings[0]["answer"], expected, "{readings}");
+        assert_eq!(readings[0]["seen"], json!(seen), "{readings}");
+        assert_eq!(readings[1]["answer"], release, "{readings}");
+        assert_eq!(saved, journal(&rig, "deploy"));
+    };
+    check(live(&merge), "yes", "yes", Some("0.123.0"));
+    check(put_back(&merge), "no", "yes", Some("0.122.0"));
+    let mut mixed = live(&merge);
+    mixed.tree["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(tree(&old(), &new())["nodes"][1].clone());
+    check(mixed, "no", "yes", None);
+    let mut sick = live(&merge);
+    sick.tree["nodes"][1]["health"] = json!({"status":"Degraded"});
+    check(sick, "no", "yes", Some("0.123.0"));
+    let mut unknown = live(&merge);
+    unknown.app.as_object_mut().unwrap().remove("status");
+    check(unknown, "unknown", "yes", Some("0.123.0"));
+    for status in [Value::Null, json!({"status":""})] {
+        let mut unknown = live(&merge);
+        unknown.tree["nodes"][1]["health"] = status;
+        check(unknown, "unknown", "yes", Some("0.123.0"));
+    }
+    let mut silent = live(&merge);
+    silent.fault = Some(Fault::Silent);
+    check(silent, "unknown", "yes", None);
+    let mut tagged = live(&merge);
+    tagged.tree["nodes"][1]["images"] = json!([IMAGE, "other/sidecar:latest"]);
+    fs::write(forge.0.join("silent"), "").unwrap();
+    check(tagged, "yes", "unknown", Some("0.123.0"));
+    runner.stop();
 }
 
 #[test]
@@ -4126,4 +4198,51 @@ fn a_deploy_waits_on_grant_format_alone() {
     let log = passes(&rig, &api, 3);
     has(&log, "x-cm-grants.format");
     assert!(deploy_writes(&rig).is_empty());
+}
+
+#[test]
+fn a_newer_workload_includes_the_source_of_a_release_that_stamps_the_api() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    word::wanted_release(&forge);
+    let mut wait = word::fact("running", "live", "dekopon");
+    wait["version"] = json!("0.122.0");
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (api, _) = serve_with_facts(&rig, app, vec![], json!([wait]));
+    passes(&rig, &api, 1);
+    let reading = &word::reports(&api)[0]["readings"][0];
+    assert_eq!(reading["seen"], "0.123.0", "{reading}");
+    assert_eq!(reading["answer"], "yes", "{reading}");
+    assert_eq!(reading["reason"], format!("includes {}", sha(10)));
+}
+
+#[test]
+fn a_paused_deploy_still_reads_chart_images_and_wanted_hotfixes() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut live_now = word::fact("running", "live", "dekopon");
+    live_now["version"] = json!("0.123.0");
+    let mut hotfix = word::fact("hotfix", "live", "dekopon");
+    hotfix["version"] = json!("0.122.0");
+    word::wanted_hotfix(&forge);
+    word::publications(
+        &forge,
+        REPO,
+        json!([
+            {"tagName":"v0.123.0","isDraft":false,"description":format!("## Container images\n- {IMAGE}-1.4.1@{}",new())}
+        ]),
+    );
+    let (api, _) = serve_with_facts(&rig, live(&merge), vec![], json!([live_now, hotfix]));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &settings
+            .replace("enabled = true", "enabled = false")
+            .replace("example-app:v{core}", "example-app:v{core}-{chart}"),
+    );
+    passes(&rig, &api, 1);
+    let report = &word::reports(&api)[0];
+    assert_eq!(report["rows"][0]["kinds"], json!(["released", "live"]));
+    assert_eq!(report["readings"][0]["answer"], "yes", "{report}");
+    assert_eq!(report["readings"][1]["answer"], "no", "{report}");
 }

@@ -132,11 +132,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     println!("cargo:rustc-env=CM_BUILD_REVISION={revision}");
     let mut document: Value = serde_json::from_str(&std::fs::read_to_string(DOCUMENT)?)?;
-    // The reader must refresh against APIs without facts until the loop reports them.
-    document["paths"]
-        .as_object_mut()
-        .ok_or("no paths")?
-        .remove("/v1/epochs/{epoch}/facts");
     std::fs::write(out.join("cm-api.json"), serde_json::to_vec(&document)?)?;
 
     // Progenitor omits empty inline maps on serialization. Name them so

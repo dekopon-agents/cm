@@ -90,7 +90,7 @@ impl fmt::Display for Kind {
 }
 
 /// What a look at a condition found, each with its reason.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Read {
     Met(String),
     /// It was read, and does not hold yet.

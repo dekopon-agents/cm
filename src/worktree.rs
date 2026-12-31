@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -1245,14 +1246,15 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, 
 /// `gh` run in `dir` as [`gh`] runs it, with the name a failure gives it and its whole output,
 /// for a caller that reads the exit code.
 pub fn gh_output(dir: &Path, class: Class, args: &[&str]) -> Result<(String, Output), Error> {
-    gh_fed(dir, class, args, None)
+    gh_fed(dir, class, args, None, &AtomicBool::new(false))
 }
 
-fn gh_fed(
+pub(crate) fn gh_fed(
     dir: &Path,
     class: Class,
     args: &[&str],
     stdin: Option<&[u8]>,
+    cancelled: &AtomicBool,
 ) -> Result<(String, Output), Error> {
     let mut command = format!(
         "gh {}",
@@ -1275,13 +1277,14 @@ fn gh_fed(
         // a download's signed address among them.
         .env("GH_DEBUG", "")
         .args(args)
-        .start(
+        .start_until(
             &command,
             Mode::Run {
                 class,
                 shorter: None,
                 stdin,
             },
+            cancelled,
         )?;
     Ok((command, out))
 }
@@ -1330,7 +1333,13 @@ fn rest<T: serde::de::DeserializeOwned + Serialize>(
     if body.is_some() {
         args.extend(["--input", "-"]);
     }
-    let (command, out) = gh_fed(dir, class, &args, body.as_deref().map(str::as_bytes))?;
+    let (command, out) = gh_fed(
+        dir,
+        class,
+        &args,
+        body.as_deref().map(str::as_bytes),
+        &AtomicBool::new(false),
+    )?;
     if !out.status.success() {
         let mut why = complaint(&out);
         if let Ok(Refusal { errors }) = serde_json::from_slice(&out.stdout) {

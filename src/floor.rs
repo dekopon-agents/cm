@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::git;
 use crate::run::Version;
 
-const TAG: &str = "cm-";
+pub(crate) const TAG: &str = "cm-";
 const DOCUMENT: &str = "openapi/cm-api.json";
 const MANIFEST: &str = "Cargo.toml";
 

@@ -22,6 +22,15 @@ hold() {
     fi
 }
 case "$*" in
+"api graphql -f query=query ReleaseFacts("*)
+    for a in "$@"; do
+        case "$a" in
+        owner=*) owner="${a#owner=}" ;;
+        name=*) name="${a#name=}" ;;
+        cursor=*) page="-${a#cursor=}" ;;
+        esac
+    done
+    set -- api "publications-$owner-$name$page" ;;
 "api graphql -f query=query ReleaseTips "*)
     hold "$d/tips"
     if [ -f "$d/tips.error" ]; then cat "$d/tips.error" >&2; exit 1; fi

@@ -35,6 +35,7 @@ mod condition;
 mod deploy;
 pub(super) use deploy::deploy;
 mod each;
+pub(super) mod facts;
 mod paths;
 mod state;
 mod tips;
@@ -94,6 +95,8 @@ pub(super) struct Release {
     bump: Option<Fixed>,
     /// `owner/name` on the forge.
     repository: String,
+    /// Public OCI repository API for rows published to a registry.
+    registry: Option<facts::Registry>,
     /// The card merges that cut a release.
     every: NonZeroU32,
     /// The dispatch workflow's file name or id.
@@ -166,6 +169,15 @@ enum Tell {
 
 fn default_floor() -> String {
     FLOOR.to_owned()
+}
+
+impl Table {
+    /// A broken journal still leaves the settings available for observations.
+    pub(super) fn valid_rows(&self) -> Option<Vec<Release>> {
+        let mut problems = self.problems.clone();
+        let rows = settings(self, &mut problems);
+        problems.is_empty().then_some(rows)
+    }
 }
 
 fn settings(table: &Table, problems: &mut Vec<String>) -> Vec<Release> {
@@ -1173,18 +1185,23 @@ impl Node {
 
 /// The commits reverted by those seen so far, on a line walked newest first.
 #[derive(Default)]
-struct Reverted(BTreeSet<String>);
+struct Reverted(BTreeMap<String, String>);
 
 impl Reverted {
     /// Whether `node` still stands. One that does reverts what its message says; one that was
     /// itself reverted is known by now, and reverts nothing.
     fn stands(&mut self, node: &Node) -> bool {
-        let stands = !self.0.contains(&node.oid);
-        if stands {
-            self.0
-                .extend(paths::reverts(&node.message).map(str::to_owned));
+        self.record(&node.oid, &node.message)
+    }
+
+    fn record(&mut self, oid: &str, message: &str) -> bool {
+        if self.0.contains_key(oid) {
+            return false;
         }
-        stands
+        for reverted in paths::reverts(message) {
+            self.0.insert(reverted.to_owned(), oid.to_owned());
+        }
+        true
     }
 }
 
