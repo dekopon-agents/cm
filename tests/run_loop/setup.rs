@@ -787,13 +787,13 @@ fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
             repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
         }
         let events = RefCell::new(history);
-        let board_read = Cell::new(false);
+        let recovered = rig.path("home/recovered");
         let unblock = rig.path("home/fail-clone");
         let logs = rig.path("logs/build");
         let api = StandIn::start(move |req, _| {
             if req.path.split('?').next() == Some(outage)
                 && events.borrow().len() > 10
-                && !board_read.get()
+                && !recovered.exists()
             {
                 if outage == DEMAND {
                     let events = events.borrow();
@@ -818,7 +818,6 @@ fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
                 );
             }
             if req.path == "/v1/epochs/demo/board?setup=true" {
-                board_read.set(true);
                 return empty_board();
             }
             state.answer(req)
@@ -841,13 +840,24 @@ esac
             ),
             "1",
         );
-        calls(&api, "/health", 3);
+        // While the retry clones, the loop can still publish the ninth failure.
+        until(|| {
+            rig.status()["setup_holds"]["build"]
+                .as_str()?
+                .contains(cause)
+                .then_some(())
+        });
+        let outage_passes = requests(&api, "/health").len() + 2;
+        calls(&api, "/health", outage_passes);
         let out = rig.cmd(&api).arg("board").output().unwrap();
         assert!(out.status.success(), "{outage}: {:?}", text(&out));
         let board = String::from_utf8(out.stdout).unwrap();
-        // The following pass recovers API history, now including the local launch.
-        let next_pass = requests(&api, "/health").len() + 1;
-        calls(&api, "/health", next_pass);
+        fs::write(rig.path("home/recovered"), "").unwrap();
+        // A pass already in flight may have missed history. Wait for a fresh read
+        // and the health request that follows its setup refresh.
+        calls(&api, EVENTS, requests(&api, EVENTS).len() + 1);
+        let recovered_pass = requests(&api, "/health").len() + 1;
+        calls(&api, "/health", recovered_pass);
         let out = runner.stop();
         let stderr = text(&out).1;
         assert!(
@@ -858,13 +868,22 @@ esac
             "{outage}: {board}\n{stderr}"
         );
         let holds: Vec<_> = run_lines(&stderr)
-            .filter(|line| line.starts_with("cm run: hold: build: setup failing"))
+            .filter_map(|line| line.strip_prefix("cm run: hold: build: setup failing "))
             .collect();
-        assert!(holds.len() >= 4, "{outage}: {stderr}");
+        let nines = holds
+            .iter()
+            .take_while(|line| line.starts_with("(9 in a row): fixture failure 9"))
+            .count();
+        // One hold per pass, with ten failures twice during the outage and again after recovery.
         assert!(
-            holds[1..]
+            nines > 0 && nines + 2 <= outage_passes,
+            "{outage}: {stderr}"
+        );
+        assert!(holds.len() >= recovered_pass, "{outage}: {stderr}");
+        assert!(
+            holds[nines..]
                 .iter()
-                .all(|line| line.contains("(10 in a row):") && line.contains(cause)),
+                .all(|line| line.starts_with("(10 in a row):") && line.contains(cause)),
             "{outage}: {stderr}"
         );
         assert_eq!(requests(&api, "/starts").len(), 1, "{outage}: {stderr}");
