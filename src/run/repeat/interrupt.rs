@@ -1,5 +1,7 @@
 //! What signals have told the loop. It looks between steps, never inside one.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -19,6 +21,31 @@ pub(in crate::run) struct Interrupt {
     interrupt: Signal,
     terminate: Signal,
     told: Told,
+    pub(super) halt_cleanup: Arc<AtomicBool>,
+    _hooks: [Hook; 2],
+}
+
+// The foreground can be waiting on a reply or blocking the single-thread
+// runtime in Git. Neither signal should have to wait for it to poll again
+// before the sweep knows to stop. Tokio still handles the loop's drain.
+struct Hook(signal_hook_registry::SigId);
+
+impl Hook {
+    #[allow(unsafe_code, reason = "only an atomic store in the signal handler")]
+    fn install(signal: libc::c_int, halt: Arc<AtomicBool>) -> Result<Self, Error> {
+        // SAFETY: The handler only stores to a live, lock-free atomic.
+        unsafe {
+            signal_hook_registry::register(signal, move || halt.store(true, Ordering::Relaxed))
+        }
+        .map(Self)
+        .map_err(|e| Error::Input(format!("cannot listen for signal {signal}: {e}")))
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        signal_hook_registry::unregister(self.0);
+    }
 }
 
 impl Interrupt {
@@ -26,10 +53,16 @@ impl Interrupt {
         let listen = |kind, name| {
             signal(kind).map_err(|e| Error::Input(format!("cannot listen for {name}: {e}")))
         };
+        let halt_cleanup = Arc::new(AtomicBool::new(false));
         Ok(Self {
             interrupt: listen(SignalKind::interrupt(), "SIGINT")?,
             terminate: listen(SignalKind::terminate(), "SIGTERM")?,
             told: Told::Nothing,
+            _hooks: [
+                Hook::install(libc::SIGINT, halt_cleanup.clone())?,
+                Hook::install(libc::SIGTERM, halt_cleanup.clone())?,
+            ],
+            halt_cleanup,
         })
     }
 

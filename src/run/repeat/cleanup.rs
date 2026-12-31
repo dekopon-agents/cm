@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -81,6 +82,7 @@ struct Sweep<'a> {
     origins: &'a crate::origins::Origins,
     finished: BTreeMap<String, Option<Terminal>>,
     control: watch::Receiver<Control>,
+    halt: &'a AtomicBool,
     progress: &'a mut Progress,
     began: Instant,
     step: Step,
@@ -178,11 +180,14 @@ impl Pass<'_> {
         let origins = config.origins.clone();
         let lock = lock.clone();
         let (control, receiver) = watch::channel(Control::Pass);
+        let halt = self.interrupt.halt_cleanup.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
+        let context = opentelemetry::Context::current();
         let task = tokio::task::spawn_blocking(move || {
             let _logging = tracing::dispatcher::set_default(&dispatch);
             let _span = span.enter();
+            let _context = context.attach();
             // A motorcade must wait for the sweep even after the pass ends.
             let _locks = (lock, exclusive);
             let mut sweep = Sweep {
@@ -192,6 +197,7 @@ impl Pass<'_> {
                 origins: &origins,
                 finished: BTreeMap::new(),
                 control: receiver,
+                halt: &halt,
                 progress: &mut progress,
                 began: Instant::now(),
                 step: Step::Scratch,
@@ -254,7 +260,7 @@ impl Sweep<'_> {
     }
 
     fn stopped(&self) -> bool {
-        matches!(*self.control.borrow(), Control::Stop)
+        self.halt.load(Ordering::Relaxed) || matches!(*self.control.borrow(), Control::Stop)
     }
 
     fn over(&self) -> bool {
@@ -343,10 +349,18 @@ impl Sweep<'_> {
                 stages.insert(dir.to_owned(), Stage::Finished);
             }
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
+        } else if self.step == Step::Delete && self.stopped() {
+            // If exec fails, the same loop must retry an interrupted group.
+            self.progress
+                .stages
+                .insert(dir.to_owned(), Stage::WaitingForCard);
         }
     }
 
     async fn terminal(&mut self, card: &str) -> Result<Option<Terminal>, Error> {
+        if self.stopped() {
+            return Ok(None);
+        }
         // Share a card read within a pass, never across passes.
         if self.control.borrow_and_update().has_changed() {
             self.finished.clear();

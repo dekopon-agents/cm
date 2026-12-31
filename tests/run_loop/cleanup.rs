@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-fn scene() -> Rig {
+pub(super) fn scene() -> Rig {
     let rig = Rig::new();
     commit(
         &rig.path("work"),
@@ -11,7 +11,7 @@ fn scene() -> Rig {
     rig
 }
 
-fn clone_at(rig: &Rig, tree: &Path) {
+pub(super) fn clone_at(rig: &Rig, tree: &Path) {
     create(tree.parent().unwrap());
     sh(
         &rig.path("work"),
@@ -121,7 +121,11 @@ fn serve_with(
 
 // The shared pass lock now covers both the pass and any unfinished sweep.
 pub(super) fn swept(rig: &Rig) {
-    let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
+    wait_for_lock(rig, "passes.lock");
+}
+
+fn wait_for_lock(rig: &Rig, name: &str) {
+    let lock = fs::File::open(rig.path("state/cm/demo").join(name)).unwrap();
     until(|| match lock.try_lock() {
         Ok(()) => Some(()),
         Err(fs::TryLockError::WouldBlock) => None,
@@ -1728,6 +1732,68 @@ fn a_named_run_waits_for_the_sweep_and_does_not_clean() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_stop_reaches_cleanup_while_registration_blocks_the_runtime_in_git() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let done = claim_clone(&rig, &mut service, "build", "done");
+    let api = serve(service);
+    let script = HOLD_ORIGIN.to_owned()
+        + r#"
+case " $* " in
+    *" fetch "*)
+        if [ -f "$HOME/block-fetch" ]; then
+            touch "$HOME/fetching"
+            while [ -f "$HOME/block-fetch" ]; do sleep .05; done
+        fi ;;
+esac
+"#;
+    let runner = rig.run_with(rig.git_wrapper(&api, &script), "1");
+    calls(&api, LOOP, 1);
+    until(|| rig.path("home/checks").is_file().then_some(()));
+    let block = rig.path("home/block-fetch");
+    fs::write(&block, "").unwrap();
+    until(|| rig.path("home/fetching").is_file().then_some(()));
+    runner.signal("INT");
+    fs::write(rig.path("home/continue"), "").unwrap();
+    // A recheck would need the runtime, which cannot poll until fetch returns.
+    wait_for_lock(&rig, "cleanup.lock");
+    fs::remove_file(block).unwrap();
+    let stderr = text(&runner.finish()).1;
+    assert_eq!(requests(&api, "/cards/done").len(), 1, "{stderr}");
+    assert!(done.join(".git").is_dir(), "{stderr}");
+}
+
+#[test]
+fn a_stop_while_registration_waits_reaches_cleanup_before_the_reply() {
+    for signal in ["INT", "TERM"] {
+        let rig = scene();
+        let mut service = rig.basic(vec![]);
+        let trees = ["done", "judged"].map(|name| claim_clone(&rig, &mut service, "build", name));
+        let api = serve(service);
+        let reply = api.hold(1, |req| req.path == UNREGISTERED);
+        let mut runner = rig.run_with(rig.git_wrapper(&api, HOLD_ORIGIN), "1");
+        calls(&api, UNREGISTERED, 1);
+        let checks = rig.path("home/checks");
+        until(|| checks.is_file().then_some(()));
+        runner.signal(signal);
+        fs::write(rig.path("home/continue"), "").unwrap();
+        // Wait for the sweep to finish while the pass is still in registration.
+        wait_for_lock(&rig, "cleanup.lock");
+        assert!(runner.running());
+        assert_eq!(requests(&api, UNREGISTERED).len(), 1);
+        reply.send(()).unwrap();
+        let stderr = text(&runner.finish()).1;
+        let checks = fs::read_to_string(checks).unwrap();
+        assert_eq!(checks.lines().count(), 1, "{signal}: {stderr}");
+        assert!(!alive(checks.trim()), "{signal}: {stderr}");
+        assert!(
+            trees.iter().all(|t| t.join(".git").is_dir()),
+            "{signal}: {stderr}"
+        );
+    }
 }
 
 #[test]

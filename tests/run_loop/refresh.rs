@@ -1451,9 +1451,7 @@ fn reload_from_is_refused_by_name() {
     assert!(api.requests().is_empty());
 }
 
-#[test]
-fn handover_waits_for_the_sweeps_git_process() {
-    let brew = Brew::new();
+fn held_sweep(brew: &Brew) -> (StandIn, PathBuf) {
     let rig = &brew.rig;
     let mut service = rig.basic(vec![]);
     let done = cleanup::claim_clone(rig, &mut service, "build", "done");
@@ -1469,6 +1467,41 @@ fn handover_waits_for_the_sweeps_git_process() {
         "on-update",
         r#"while [ ! -s "$HOME/checks" ] && [ -d "$HOME" ]; do sleep .05; done"#,
     );
+    (api, done)
+}
+
+#[test]
+fn failed_handover_retries_an_interrupted_nested_checkout() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let (api, done) = held_sweep(&brew);
+    let nested = done.join(".cm/inner");
+    cleanup::clone_at(rig, &nested);
+    fs::write(nested.join(".git/info/exclude"), "cache/\n").unwrap();
+    brew.release(
+        NEW,
+        &on_check(r#"chmod a-x "$0"; touch "$HOME/checked"; exit"#),
+    );
+    let runner = brew.start(
+        &api,
+        &[("CM_REFRESH_MS", "60000")],
+        &["--refresh-from-brew"],
+    );
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    thread::sleep(Duration::from_secs(1));
+    fs::write(rig.path("home/continue"), "").unwrap();
+    drain::more_passes(&api, 3);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("cm 0.31.0 did not start"), "{log}");
+    assert_eq!(brew.lines("checks").len(), 3, "{log}");
+    assert!(!done.join(".git").exists() && !nested.exists(), "{log}");
+}
+
+#[test]
+fn handover_waits_for_the_sweeps_git_process() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let (api, done) = held_sweep(&brew);
     brew.release(
         NEW,
         r#"
