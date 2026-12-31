@@ -49,8 +49,7 @@ fn landed<'a>(line: impl Iterator<Item = &'a Node>, prefix: &str) -> Vec<Landed<
         .filter(|node| reverted.stands(node))
         .filter_map(|node| {
             let named = node
-                .merged()
-                .find_map(|branch| branch.strip_prefix(prefix))
+                .merged_card(prefix)
                 .or_else(|| paths::landed(&node.message))?;
             Some(match named.rsplit_once('/') {
                 Some((epoch, card)) => Landed {

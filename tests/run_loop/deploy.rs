@@ -255,6 +255,16 @@ fn serve_deploy_beside(rig: &Rig, argo: Argo, lanes: Vec<Value>) -> (StandIn, Sc
 }
 
 fn serve_with_facts(rig: &Rig, argo: Argo, lanes: Vec<Value>, wanted: Value) -> (StandIn, Scene) {
+    serve_report(rig, argo, lanes, wanted, None)
+}
+
+fn serve_report(
+    rig: &Rig,
+    argo: Argo,
+    lanes: Vec<Value>,
+    wanted: Value,
+    pending: Option<bool>,
+) -> (StandIn, Scene) {
     let pass = Cell::new(0);
     let state = rig.basic(lanes);
     let scene = Scene {
@@ -271,7 +281,7 @@ fn serve_with_facts(rig: &Rig, argo: Argo, lanes: Vec<Value>, wanted: Value) -> 
             if req.method == "GET" {
                 pass.set(pass.get() + 1);
             }
-            return word::answer(req, pass.get(), &wanted);
+            return word::answer(req, pass.get(), &wanted, pending);
         }
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
@@ -4245,4 +4255,207 @@ fn a_paused_deploy_still_reads_chart_images_and_wanted_hotfixes() {
     assert_eq!(report["rows"][0]["kinds"], json!(["released", "live"]));
     assert_eq!(report["readings"][0]["answer"], "yes", "{report}");
     assert_eq!(report["readings"][1]["answer"], "no", "{report}");
+}
+
+#[test]
+fn pending_cards_follow_the_serving_build_across_tags_rollouts_and_rollback() {
+    use release_paths::{Did::*, main_line};
+
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    advance(&forge); // v0.123.0 pinned, v0.122.0 still serving.
+    let (api, scene) = serve_report(&rig, put_back(&merge), vec![], json!([]), Some(true));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &settings
+            .replace("enabled = true", "enabled = false")
+            .replace(
+                "[release.dekopon]",
+                r#"[release.dekopon]
+paths = ["src/", "!src/tool/"]
+also_counts = ["bump/"]"#,
+            ),
+    );
+    word::publications(
+        &forge,
+        REPO,
+        json!([
+            {"tagName":"v0.122.0","isDraft":false,"description":format!("## Container images\n- {}@{}",IMAGE.replace("123","122"),old())},
+            {"tagName":"v0.123.0","isDraft":false,"description":format!("## Container images\n- {IMAGE}@{}",new())}
+        ]),
+    );
+    word::tag(&forge, "0.122.0", 10, 9, "On main");
+    word::tag(
+        &forge,
+        "0.123.0",
+        30,
+        20,
+        &format!("Release 0.123.0 publish {}", sha(20)),
+    );
+    forge.answer(
+        &format!("repos/{REPO}/pulls/5"),
+        json!({"head":{"ref":"card/demo/one"}}),
+    );
+    forge.answer(
+        &format!("repos/{REPO}/pulls/6"),
+        json!({"head":{"ref":"card/other/away"}}),
+    );
+    let mut commits = vec![
+        (29, GitReverted(28)),
+        (28, From("card/demo/restored")),
+        (27, From("card/demo/tool")),
+        (26, From("card/other/foreign")),
+        (25, From("bump/demo/ordinary")),
+        (24, Titled),
+        (23, Landed),
+        (22, Landed),
+        (21, From("topic/demo/ordinary")),
+        (20, Merged),
+        (19, From("card/DEMO/A")),
+    ];
+    let history = |commits: &[_]| {
+        let mut nodes = main_line(commits, 10);
+        let foreign = nodes
+            .iter_mut()
+            .find(|node| node["oid"] == sha(23))
+            .unwrap();
+        foreign["message"] = json!(
+            foreign["message"]
+                .as_str()
+                .unwrap()
+                .replace("#5", "#6")
+                .replace("one~", "away~")
+        );
+        let rest = nodes.split_off(5);
+        forge.history(
+            &format!("-at-{}", sha(10)),
+            &sha(9),
+            nodes.clone(),
+            Some("next"),
+        );
+        forge.history("", &sha(20), nodes, Some("next"));
+        forge.history("-next", &sha(20), rest, None);
+    };
+    history(&commits);
+    for id in 19..=31 {
+        forge.files(id, &["src/lib.rs"]);
+    }
+    forge.files(27, &["src/tool/main.rs"]);
+    let check = |argo, expected: Option<Value>| {
+        *scene.argo.lock().unwrap() = argo;
+        let n = word::reports(&api).len();
+        let log = passes(&rig, &api, 1);
+        let report = &word::reports(&api)[n];
+        assert_eq!(report["readings"], json!([]));
+        assert_eq!(
+            report["rows"][0].get("pending_cards"),
+            expected.as_ref(),
+            "{report} {log}"
+        );
+    };
+    check(put_back(&merge), Some(json!(["A", "one"])));
+    check(live(&merge), Some(json!(["one"])));
+    word::tag(&forge, "0.124.0", 29, 28, "On main");
+    let mut current = live(&merge);
+    current.tree["nodes"][1]["images"] = json!([IMAGE.replace("123", "124")]);
+    check(current, Some(json!([])));
+    check(put_back(&merge), Some(json!(["A", "one"])));
+    commits.insert(0, (31, Reverted(29)));
+    history(&commits);
+    check(put_back(&merge), Some(json!(["A", "one", "restored"])));
+    // A missing file list would silently drop a card from an otherwise valid row.
+    forge.answer(
+        &format!("repos/{REPO}/commits/{}?per_page=100", sha(28)),
+        json!([{}]),
+    );
+    check(put_back(&merge), None);
+}
+
+#[test]
+fn unknown_pending_cards_leave_other_rows_and_wait_readings_intact() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut wait = word::fact("live", "live", "dekopon");
+    wait["version"] = json!("0.123.0");
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (api, scene) = serve_report(&rig, app.clone(), vec![], json!([wait]), Some(true));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let repo = word::cm_repo();
+    rig.settings(&format!(
+        r#"{}
+[release.runner]
+repository = "{repo}"
+workflow = "release.yml"
+tag_prefix = "cm-"
+every = 6
+card_prefix = "card/"
+jobs = ["build"]
+
+[release.tool]
+repository = "{REPO}"
+workflow = "tool.yml"
+bump = "patch"
+tag_prefix = "tool-"
+every = 6
+card_prefix = "card/"
+jobs = ["build"]
+"#,
+        settings.replace("enabled = true", "enabled = false")
+    ));
+    forge.history_for(
+        repo,
+        "",
+        &sha(9),
+        line(&[(sha(11), "card/demo/runner-change")], &sha(10)),
+        None,
+    );
+    forge.answer(
+        &format!("repos/{repo}/commits/refs/tags/cm-0.122.0"),
+        json!({"sha":sha(10),"parents":[{"sha":sha(9)}],"commit":{"message":"On main"}}),
+    );
+    word::tag(&forge, "0.123.0", 99, 20, "Unrelated fix");
+    let check = |expected: &str, cards: Option<Value>| {
+        let before = argo_calls(&api, "GET", "/api/v1/applications/example/resource-tree");
+        let n = word::reports(&api).len();
+        let mut cmd = rig.cmd(&api);
+        cmd.env("CM_RUN_VERSION", "0.122.0")
+            .env("CM_TEST_FACTS_MS", "1500");
+        let runner = rig.run_with(cmd, "60");
+        let report = until(|| word::reports(&api).get(n).cloned());
+        let log = text(&runner.stop()).1;
+        assert_eq!(
+            argo_calls(&api, "GET", "/api/v1/applications/example/resource-tree"),
+            before + 1
+        );
+        assert_eq!(report["readings"][0]["answer"], expected, "{report} {log}");
+        let rows = &report["rows"];
+        assert_eq!(
+            rows[0].get("pending_cards"),
+            cards.as_ref(),
+            "{report} {log}"
+        );
+        assert_eq!(
+            rows[1]["pending_cards"],
+            json!(["runner-change"]),
+            "{report} {log}"
+        );
+        assert_eq!(rows[2]["name"], "tool");
+        assert_eq!(rows[2].get("pending_cards"), None);
+        log
+    };
+    assert!(check("yes", None).contains("first-parent"));
+    scene.argo.lock().unwrap().tree = Value::Null;
+    assert!(check("unknown", None).contains("500"));
+    *scene.argo.lock().unwrap() = app;
+    word::tag(&forge, "0.123.0", 20, 19, "On main");
+    let held = forge.hold(&format!("repos/{REPO}/commits/refs/tags/v0.123.0"));
+    let reports = word::reports(&api);
+    let runner = rig.run(&api, "60");
+    held.entered();
+    runner.stop();
+    assert_eq!(word::reports(&api), reports);
+    assert!(check("yes", None).contains("timed out"));
+    held.release();
+    check("yes", Some(json!([])));
 }

@@ -444,9 +444,18 @@ pub(super) fn reports(api: &StandIn) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn answer(req: &Request, pass: usize, wanted: &Value) -> Reply<String> {
+pub(super) fn answer(
+    req: &Request,
+    pass: usize,
+    wanted: &Value,
+    pending: Option<bool>,
+) -> Reply<String> {
     let body = if req.method == "GET" {
-        json!({"lineage":"l-1","at":100+pass,"pass":pass,"wanted":wanted})
+        let mut body = json!({"lineage":"l-1","at":100+pass,"pass":pass,"wanted":wanted});
+        if let Some(request) = pending {
+            body["report_pending"] = json!(request);
+        }
+        body
     } else {
         json!({"lanes":[]})
     };
@@ -483,7 +492,7 @@ fn full_reports_follow_each_pass_through_reopening_loss_and_missing_routes() {
                 return Reply::Disconnect;
             }
         }
-        answer(req, pass.get(), &json!([]))
+        answer(req, pass.get(), &json!([]), None)
     });
     let log = passes(&rig, &api, 7);
     assert!(log.contains("unrelated"), "{log}");
@@ -528,7 +537,7 @@ fn fact_api(rig: &Rig, wanted: Value) -> StandIn {
             if req.method == "GET" {
                 pass.set(pass.get() + 1);
             }
-            return answer(req, pass.get(), &wanted);
+            return answer(req, pass.get(), &wanted, None);
         }
         state.answer(req).into()
     })
@@ -538,7 +547,7 @@ pub(super) fn fact(key: &str, kind: &str, row: &str) -> Value {
     json!({"key":key,"kind":kind,"row":row,"repo":REPO,"since":1,"answer":"unknown"})
 }
 
-fn tag(forge: &Forge, version: &str, id: u32, parent: u32, message: &str) {
+pub(super) fn tag(forge: &Forge, version: &str, id: u32, parent: u32, message: &str) {
     forge.answer(
         &format!("repos/{REPO}/commits/refs/tags/v{version}"),
         json!({"sha":sha(id),"parents":[{"sha":sha(parent)}],"commit":{"message":message}}),
@@ -566,7 +575,7 @@ fn compare(forge: &Forge, repo: &str, target: u32, head: u32, changes: &[(u32, &
     );
 }
 
-fn cm_repo() -> &'static str {
+pub(super) fn cm_repo() -> &'static str {
     env!("CARGO_PKG_REPOSITORY")
         .strip_prefix("https://github.com/")
         .unwrap()
@@ -973,4 +982,46 @@ fn rows_in_one_repository_share_the_publication_pages() {
     }
     let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
     assert_eq!(calls.matches("query ReleaseFacts").count(), 2);
+}
+
+#[test]
+fn only_a_request_for_pending_cards_checks_the_running_loop() {
+    let (rig, forge) = loop_release();
+    let repo = cm_repo();
+    let tag = format!("repos/{repo}/commits/refs/tags/cm-0.122.0");
+    forge.answer(
+        &tag,
+        json!({"sha":sha(10),"parents":[{"sha":sha(9)}],
+        "commit":{"message":"On main"}}),
+    );
+    let state = rig.basic(vec![]);
+    let pass = Cell::new(0);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path != FACTS {
+            return state.answer(req).into();
+        }
+        if req.method == "GET" {
+            pass.set(pass.get() + 1);
+        }
+        let pending = match pass.get() {
+            2 => Some(false),
+            3 => Some(true),
+            _ => None,
+        };
+        answer(req, pass.get(), &json!([]), pending)
+    });
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_RUN_VERSION", "0.122.0");
+    let log = passes_by(&rig, &api, 4, cmd);
+    let reports = reports(&api);
+    assert!(reports.len() >= 4, "{log}");
+    for (i, report) in reports.iter().enumerate() {
+        let mut row = json!({"name":"runner","repo":repo,"kinds":["released","live"]});
+        if i == 2 {
+            row["pending_cards"] = json!(["c", "d", "e", "f"]);
+        }
+        assert_eq!(report["rows"], json!([row]), "{log}");
+    }
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(calls.matches(&tag).count(), 1, "{calls}");
 }

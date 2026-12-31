@@ -1117,6 +1117,86 @@ struct MergesData {
     repository: MergesRepository,
 }
 
+impl MergesData {
+    fn history(self) -> HistoryRead {
+        let repository = self.repository;
+        let parent = repository
+            .tag
+            .as_ref()
+            .and_then(Parented::first)
+            .map(str::to_owned);
+        let main = repository.main.ok_or(Problem::NoMain)?;
+        Ok((parent, main.target.history))
+    }
+}
+
+/// Follow first parents across pages. Release checks can reuse journaled nodes,
+/// while a facts pass reads fresh pages under its own deadline.
+struct Walk<'a> {
+    tag: &'a str,
+    parent: Option<String>,
+    line: Line,
+    reverted: Reverted,
+    pages: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(tag: &'a str, parent: Option<String>, history: &History) -> Result<Self, Problem> {
+        let head = history
+            .nodes
+            .first()
+            .ok_or_else(|| Problem::Unreached(tag.to_owned()))?;
+        Ok(Self {
+            tag,
+            parent,
+            line: Line {
+                source: head.oid.clone(),
+                commits: Vec::new(),
+            },
+            reverted: Reverted::default(),
+            pages: 0,
+        })
+    }
+
+    /// The cursor to read next, or none once the line reaches its source.
+    fn advance(
+        &mut self,
+        history: History,
+        s: &Release,
+        known: &mut BTreeMap<String, Node>,
+    ) -> Result<Option<String>, Problem> {
+        self.pages += 1;
+        let unreached = || Problem::Unreached(self.tag.to_owned());
+        known.extend(history.nodes.into_iter().map(|n| (n.oid.clone(), n)));
+        let Line {
+            source: at,
+            commits,
+        } = &mut self.line;
+        while at != self.tag && self.parent.as_ref() != Some(at) {
+            let Some(node) = known.get(at) else {
+                return match history.page_info {
+                    PageInfo {
+                        has_next_page: true,
+                        end_cursor: Some(cursor),
+                    } if self.pages < PAGES => Ok(Some(cursor)),
+                    _ => Err(unreached()),
+                };
+            };
+            let card = self.reverted.stands(node)
+                && (node.merged().any(|branch| s.counts(branch))
+                    || paths::landed(&node.message).is_some());
+            let next = node.parents.nodes.first().ok_or_else(unreached)?;
+            commits.push(Commit {
+                oid: std::mem::replace(at, next.oid.clone()),
+                card,
+            });
+        }
+        let walked: BTreeSet<&str> = commits.iter().map(|c| c.oid.as_str()).collect();
+        known.retain(|oid, _| walked.contains(oid.as_str()));
+        Ok(None)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct MergesRepository {
     tag: Option<Parented>,
@@ -1180,6 +1260,10 @@ impl Node {
                     && pull.base_ref_name == MAIN
             })
             .map(|pull| pull.head_ref_name.as_str())
+    }
+
+    fn merged_card(&self, prefix: &str) -> Option<&str> {
+        self.merged().find_map(|branch| branch.strip_prefix(prefix))
     }
 }
 
@@ -1519,35 +1603,32 @@ impl Gh<'_> {
         })
     }
 
-    fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
+    fn history_args(&self, tag: &str, cursor: Option<&str>) -> Result<Vec<String>, Problem> {
         let (owner, name) = self
             .repo
             .split_once('/')
             .ok_or_else(|| Problem::Repository(self.repo.to_owned()))?;
-        let query = format!("query={MERGES}");
-        let vars = [
+        let mut args = vec!["api".to_owned(), "graphql".to_owned()];
+        for field in [
+            format!("query={MERGES}"),
             format!("owner={owner}"),
             format!("name={name}"),
             format!("tag={tag}"),
-        ];
-        let mut args = vec!["api", "graphql", "-f", &query];
-        for var in &vars {
-            args.extend(["-f", var.as_str()]);
+        ] {
+            args.extend(["-f".to_owned(), field]);
         }
-        let after = cursor.map(|c| format!("cursor={c}"));
-        if let Some(after) = &after {
-            args.extend(["-f", after.as_str()]);
+        if let Some(cursor) = cursor {
+            args.extend(["-f".to_owned(), format!("cursor={cursor}")]);
         }
+        Ok(args)
+    }
+
+    fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
+        let args = self.history_args(tag, cursor)?;
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
         let text = forge::call(self.dir, Class::Local, &args)?;
         let data: Data<MergesData> = forge::read(&text, "the merges into main")?;
-        let repository = data.data.repository;
-        let parent = repository
-            .tag
-            .as_ref()
-            .and_then(Parented::first)
-            .map(str::to_owned);
-        let main = repository.main.ok_or(Problem::NoMain)?;
-        Ok((parent, main.target.history))
+        data.data.history()
     }
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
@@ -1561,45 +1642,12 @@ impl Gh<'_> {
         known: &mut BTreeMap<String, Node>,
         first: Option<HistoryRead>,
     ) -> Result<Line, Problem> {
-        let unreached = || Problem::Unreached(tag.to_owned());
         let (parent, mut history) = first.unwrap_or_else(|| self.history(tag, None))?;
-        let mut at = history.nodes.first().ok_or_else(unreached)?.oid.clone();
-        let mut pages = 1;
-        let mut commits = Vec::new();
-        let mut reverted = Reverted::default();
-        loop {
-            known.extend(history.nodes.drain(..).map(|n| (n.oid.clone(), n)));
-            while at != tag && parent.as_deref() != Some(at.as_str()) {
-                let Some(node) = known.get(&at) else {
-                    break;
-                };
-                let card = reverted.stands(node)
-                    && (node.merged().any(|branch| s.counts(branch))
-                        || paths::landed(&node.message).is_some());
-                let next = node.parents.nodes.first().ok_or_else(unreached)?;
-                commits.push(Commit {
-                    oid: std::mem::replace(&mut at, next.oid.clone()),
-                    card,
-                });
-            }
-            if at == tag || parent.as_deref() == Some(at.as_str()) {
-                let walked: BTreeSet<&str> = commits.iter().map(|c| c.oid.as_str()).collect();
-                known.retain(|oid, _| walked.contains(oid.as_str()));
-                return Ok(Line {
-                    source: at,
-                    commits,
-                });
-            }
-            let cursor = match &history.page_info {
-                PageInfo {
-                    has_next_page: true,
-                    end_cursor: Some(cursor),
-                } if pages < PAGES => cursor.clone(),
-                _ => return Err(unreached()),
-            };
+        let mut walk = Walk::new(tag, parent, &history)?;
+        while let Some(cursor) = walk.advance(history, s, known)? {
             (_, history) = self.history(tag, Some(&cursor))?;
-            pages += 1;
         }
+        Ok(walk.line)
     }
 
     fn cut(
