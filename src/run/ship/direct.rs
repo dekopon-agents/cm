@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::Step;
 use super::forge::{Forge, Pull, State};
 use super::{BROKEN, CLOSED, CONFLICT, End, Halt, MOVED, Mark, Pass};
 use crate::error::{DIRECT_GRANT, Error};
@@ -270,7 +271,7 @@ impl Pass<'_> {
     }
 
     async fn after_revert(&self, why: &str, revert: &Oid) -> Result<End, Halt> {
-        let pull = self.patient(Forge::pull).await?;
+        let pull = self.patient(Step::Pull, Forge::pull).await?;
         if !self.queue().settled(&pull, false) {
             return Err(Halt::Out(format!(
                 "Reverted as {revert}. Check the pull request before retrying. {}",
@@ -295,7 +296,7 @@ impl Pass<'_> {
     /// `workflows` are for a landing an earlier pass made: a new one waits for those its parent
     /// names.
     async fn land(&mut self, workflows: Vec<String>, wait: u32) -> Result<End, Halt> {
-        let mut pull = self.patient(Forge::pull).await?;
+        let mut pull = self.patient(Step::Pull, Forge::pull).await?;
         let tip = git::remote_tip(self.forge.dir, MAIN)?;
         let (landing, workflows) = match self.landed(&tip)? {
             Some(landing) => (landing, workflows),
@@ -333,7 +334,9 @@ impl Pass<'_> {
             State::Merged => {
                 // A maintainer's merge has no landing note and is never ours to revert.
                 let end = self
-                    .patient(|_| self.verified_merge(pull).map_err(super::Failed::Other))
+                    .patient(Step::VerifyMerge, |_| {
+                        self.verified_merge(pull).map_err(super::Failed::Other)
+                    })
                     .await?;
                 if let End::Accept(merge) = &end
                     && let Runs::Red(why) = self.runs(merge, workflows, wait).await?
@@ -395,7 +398,7 @@ impl Pass<'_> {
                 return Ok(Err(End::Conflict(CONFLICT.to_owned())));
             };
             if let Some(paths) = grant.by_hand(dir, &tip, &self.reviewed)? {
-                *pull = self.patient(Forge::pull).await?;
+                *pull = self.patient(Step::Pull, Forge::pull).await?;
                 if let Some(end) = self.before_landing(pull, &grant.workflows, wait).await? {
                     return Ok(Err(end));
                 }
@@ -413,7 +416,7 @@ impl Pass<'_> {
                 && !grant.workflows.is_empty()
                 && self.wait_turn(&grant.workflows, wait).await?
             {
-                *pull = self.patient(Forge::pull).await?;
+                *pull = self.patient(Step::Pull, Forge::pull).await?;
                 if let Some(end) = self.before_landing(pull, &grant.workflows, wait).await? {
                     return Ok(Err(end));
                 }
@@ -475,7 +478,10 @@ impl Pass<'_> {
         self.deadline = start + self.minute.saturating_mul(wait);
         let mut noted = None;
         loop {
-            let Some(run) = self.patient(|f| f.blocking_run(MAIN, workflows)).await? else {
+            let Some(run) = self
+                .patient(Step::BlockingRun, |f| f.blocking_run(MAIN, workflows))
+                .await?
+            else {
                 return Ok(noted.is_some() || self.now().duration_since(start) >= self.minute);
             };
             let blocking = format!("run {} of {} on {MAIN}", run.database_id, run.workflow_name);
@@ -507,7 +513,7 @@ impl Pass<'_> {
         let grace = self.minute.saturating_mul(GRACE);
         loop {
             let last = self.now() >= self.deadline;
-            let listed = self.patient(|f| f.runs(landed)).await?;
+            let listed = self.patient(Step::Workflows, |f| f.runs(landed)).await?;
             let mut passed = Vec::new();
             let mut pending = Vec::new();
             for name in workflows {
@@ -615,7 +621,7 @@ impl Pass<'_> {
         }
         // Origin may be a mirror of the repository: the forge's own main must hold it.
         let confirmed = self
-            .patient(|f| match f.holds(MAIN, landed) {
+            .patient(Step::VerifyLanding, |f| match f.holds(MAIN, landed) {
                 Err(super::Failed::Other(why)) if why.contains("HTTP 404") => {
                     eprintln!("cm run: ship: {why}");
                     Ok(false)
@@ -629,7 +635,7 @@ impl Pass<'_> {
                 self.forge.repo
             )));
         }
-        let pull = self.patient(Forge::pull).await?;
+        let pull = self.patient(Step::Pull, Forge::pull).await?;
         let closed = match pull.state {
             State::Open => {
                 if pull.head_ref_oid != self.head() || pull.base_ref_name != MAIN {

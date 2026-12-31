@@ -56,6 +56,28 @@ fn claim_for(api: &StandIn, card: &str) -> Request {
         .unwrap()
 }
 
+fn assert_shared_events_read(api: &StandIn, expected_starts: usize) {
+    // A worker exit can wake another pass before we stop the loop.
+    let mut pass = 0;
+    let mut reads = 0;
+    let mut starts = 0;
+    for req in api.requests() {
+        if req.path == DEMAND {
+            pass += 1;
+            reads = 0;
+        } else if events_read(&req) {
+            assert!(pass > 0, "events read before demand");
+            reads += 1;
+            assert_eq!(reads, 1, "events reads on pass {pass}");
+        } else if req.path.ends_with("/starts") {
+            assert_eq!(pass, 1, "expected all starts on the first pass");
+            assert_eq!(reads, 1, "events reads before start");
+            starts += 1;
+        }
+    }
+    assert_eq!(starts, expected_starts);
+}
+
 #[test]
 fn a_mapped_work_card_gets_its_review_note_before_the_harness() {
     let rig = Rig::new();
@@ -189,7 +211,7 @@ fn only_non_narrowing_reviews_warn_and_note_before_the_harness() {
         logging::has(&stderr, &[" WARN ", &format!("card={card:?}"), line]);
     }
     assert_eq!(warnings(&stderr), expected.map(|(_, line)| line));
-    assert_eq!(requests(&standin, EVENTS).len(), 1);
+    assert_shared_events_read(&standin, expected.len());
     let notes = requests(&standin, "/notes");
     assert_eq!(notes.len(), 2);
     for (card, line) in expected {
@@ -237,7 +259,7 @@ fn assert_quiet_reviews() {
     let out = runner.stop();
     assert!(warnings(&text(&out).1).is_empty());
     assert!(requests(&standin, "/notes").is_empty());
-    assert_eq!(requests(&standin, EVENTS).len(), 1);
+    assert_shared_events_read(&standin, cards.len());
     for card in cards {
         rig.assert_worker(
             &claim_for(&standin, card),

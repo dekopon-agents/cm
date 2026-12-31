@@ -347,6 +347,35 @@ after the live board. Add `--all` for every page. With `--json`, `board` holds
 the live board, `ended` the finished rows and `left_out` the number still unread.
 `cm card show --card one` says who archived the card and why.
 
+## Find unfiled drafts
+
+From the planning checkout, `cm card drafts` lists the last ten days of additions
+to local HEAD, newest first. It reads the selected epoch’s headers in design
+Markdown matching the Git pathspec `store/designs/*cards*.md`. A factory file
+awaiting registration takes precedence over a design with the same id.
+Check `cm board` for reported registration failures. The list implies no approval.
+
+```sh
+cm card drafts
+cm card drafts --days 40 --settlements decisions.txt
+cm card drafts --all --settlements decisions.txt --include-settled
+```
+
+For each design you set aside, copy the id and Git blob id from the output
+into a local text file and add a reason or successor on the same line.
+
+```text
+wider-table 0123456789abcdef0123456789abcdef01234567 replaced by table-layout
+```
+
+Leave waiting drafts out of the file. A change anywhere in a file brings its
+drafts back. Settlements never hide factory files.
+
+Each visit uses the read token once. The first reads the event history. Later
+visits ask for changes, including when the board is empty. A restore can replace
+the history. Only taken ids and the cursor persist in private local state for
+that API and epoch.
+
 ## Queue cards from main
 
 Land a card as `store/factory/cards/<epoch>/<card>.md` on the planning repository's
@@ -2505,6 +2534,12 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   sign-out wakes separately with `kind=signed_out`, the account and the command
   to run on this host. Only a positive login status clears it. The watch uses
   these reports without checking gauges itself.
+- At `--stale` seconds, `kind=blocked` names a card the loop keeps selecting but
+  cannot start, or a live check or ship gate retrying one operation or waiting for
+  its acceptance receipt. The line gives the lane, step, first observation in UTC,
+  reason and, for a gate worker, expected head. A failed read says nothing about
+  whether checks passed. Time waiting for a turn, capacity, admission, CI, a
+  machine, a manual merge or the merge queue does not count.
 - Three consecutive setup failures on a model lane wake the watch with `kind=setup_hold`,
   the lane and the latest reason. This includes reviews and preflights where no command ran.
   Check the harness error in the launch log. The loop retries automatically.

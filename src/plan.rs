@@ -1,6 +1,7 @@
 //! The plan, run, read and admin commands on the generated client.
 
 mod archive;
+pub(crate) mod drafts;
 mod first;
 mod header;
 pub mod ideas;
