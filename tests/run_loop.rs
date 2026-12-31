@@ -554,9 +554,23 @@ fn calls(api: &StandIn, suffix: &str, count: usize) -> Vec<Request> {
     })
 }
 
+fn question_created(seq: usize, id: &str, commit: &str, text: &str) -> Value {
+    json!({"seq":seq,"at":seq,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
+        "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
+}
+
+fn question_view(created: &Value) -> Value {
+    let card = created["receipt"]["card"].as_str().unwrap();
+    let role = json!({"kind":"work","file":created["event"]["file"],"pin":1,
+        "moves":0,"commits":[],"relies_on":[]});
+    let mut view = repositories::card_view(card, "disputes", "work", role);
+    view["history"] = json!([created]);
+    view
+}
+
 fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
     let repo = rig.path("ledger/origin.git");
-    let events = RefCell::new(Vec::new());
+    let events = RefCell::new(Vec::<Value>::new());
     move |req| {
         if events_read(req) && !events.borrow().is_empty() {
             return Some((
@@ -564,10 +578,13 @@ fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
                 json!({"lineage":"l-1","page":"all","entries":*events.borrow()}).to_string(),
             ));
         }
-        let card = req
-            .path
-            .strip_prefix("/v1/epochs/demo/cards/")?
-            .strip_suffix("/register")?;
+        let path = req.path.strip_prefix("/v1/epochs/demo/cards/")?;
+        if req.method == "GET" {
+            let events = events.borrow();
+            let created = events.iter().find(|row| row["receipt"]["card"] == path)?;
+            return Some((200, question_view(created).to_string()));
+        }
+        let card = path.strip_suffix("/register")?;
         assert_eq!(req.method, "POST");
         assert_eq!(req.json(), json!({"lane":"disputes"}));
         quota::assert_scope(req, "run");
@@ -580,14 +597,11 @@ fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
         assert!(
             !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
         );
-        let receipt = json!({"kind":"created","card":card});
         let seq = events.borrow().len() + 1;
-        events.borrow_mut().push(json!({"seq":seq,"at":seq,"verb":"create","actor":"run","receipt":receipt,
-            "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{card}@{commit}"),"hash":sha256(&text)}}}));
-        Some((
-            200,
-            json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
-        ))
+        let created = question_created(seq, card, &commit, &text);
+        let reply = json!({"repeated":false,"receipt":created["receipt"],"opened":[]});
+        events.borrow_mut().push(created);
+        Some((200, reply.to_string()))
     }
 }
 

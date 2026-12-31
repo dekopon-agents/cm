@@ -2825,6 +2825,7 @@ fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
     let created = requests(&api, &format!("/v1/epochs/demo/cards/{card}/register"));
     assert_eq!(created.len(), 1, "{log}");
     assert_eq!(created[0].json()["lane"], "disputes");
+    assert_eq!(requests(&api, &format!("/cards/{card}")).len(), 1, "{log}");
     let file = sh(
         &rig.path("ledger/origin.git"),
         &["show", &format!("main:store/factory/cards/demo/{card}.md")],
