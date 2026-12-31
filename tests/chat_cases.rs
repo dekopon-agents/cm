@@ -58,7 +58,10 @@ fn play(scenario: &str, cases: &str, exit: i32) -> Run {
         include_str!("chat_cases/playwright-cli.cjs"),
     );
     let mut command = cm_command();
-    if matches!(scenario, "step_timeout" | "expired" | "no_share") {
+    if matches!(
+        scenario,
+        "step_timeout" | "expired" | "no_share" | "deleted" | "public"
+    ) {
         command
             .env("CM_TEST_CHAT_START_AFTER_POLL", "1")
             .env("CM_TEST_GRACE_MS", "200");
