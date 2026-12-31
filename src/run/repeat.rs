@@ -132,14 +132,15 @@ async fn passes(
         settings,
     } = &inputs;
     let (every, key) = (*every, key.as_path());
-    CardFiles::beside(lanes)?;
+    let files = CardFiles::beside(lanes)?;
     git::resets_push_urls(Path::new("."))?;
     let dir = setup::state_dir(epoch)?;
     let (mut scope, refreshes) = match work {
         super::Work::Standing { refresh_from_brew } => (Scope::Standing, refresh_from_brew),
-        super::Work::Motorcade { cards, word } => {
-            (Scope::motorcade(&dir, epoch, cards, &word).await?, false)
-        }
+        super::Work::Motorcade { cards, word, repo } => (
+            Scope::motorcade(&dir, epoch, cards, &word, repo).await?,
+            false,
+        ),
     };
     let mut starting = true;
     let mut waiting = named::Waiting::default();
@@ -192,7 +193,9 @@ async fn passes(
             every,
             running,
         };
-        let pass_lock = if matches!(scope, Scope::Standing) {
+        let pass_lock = if let Scope::Named(family) = &scope {
+            family.pass_lock()
+        } else {
             let Some(lock) = named::standing_pass(&dir)? else {
                 // No pass can record how its work ended. The motorcade's own passes do, but for
                 // a deploy check's answer: that waits here for a pass of this loop.
@@ -202,17 +205,17 @@ async fn passes(
                     break;
                 }
                 let left = waiting.look(&dir, epoch, || notices.waiting(&status))?;
-                // A long motorcade must not look like a dead loop.
-                word.say(epoch, None, &mut interrupt).await;
+                // A repository motorcade sends the current report itself.
+                if !super::motorcade::Motorcade::read(epoch).is_some_and(|hold| hold.scoped()) {
+                    word.say(epoch, None, &mut interrupt).await;
+                }
                 if image::idle(&mut interrupt, every.min(left)).await {
                     break;
                 }
                 continue;
             };
             waiting = named::Waiting::default();
-            Some(Arc::new(lock))
-        } else {
-            None
+            Arc::new(lock)
         };
         let draining = interrupt.draining();
         // Reap exits during the minimum wait before reading demand. This pass
@@ -238,7 +241,7 @@ async fn passes(
         }
         let no_release = runner.is_ok() && !configured;
         let mut unprepared = None;
-        let releases = if matches!(scope, Scope::Standing) && (starting || configured) {
+        let releases = if scope.duties() && (starting || configured) {
             match release::prepare(&dir, &release_table) {
                 Ok((settings, mut files)) => {
                     release::ran(&settings, &mut files, running);
@@ -263,7 +266,7 @@ async fn passes(
             tracing::info!("cm run: renewal: {error}");
         }
         if starting && let Scope::Named(family) = &scope {
-            family.validate(epoch).await?;
+            family.validate(epoch, &files).await?;
         }
         if let Ok(settings) = &runner
             && let Some(machine) = &settings.machine
@@ -348,9 +351,7 @@ async fn passes(
         let mut closed = config
             .as_ref()
             .ok()
-            .filter(|_| {
-                matches!(scope, Scope::Standing) && (releases.is_some() || fact_rows.is_some())
-            })
+            .filter(|_| scope.duties() && (releases.is_some() || fact_rows.is_some()))
             .map(|config| {
                 config
                     .table
@@ -363,7 +364,7 @@ async fn passes(
                     .collect()
             });
         // A failed read leaves selection unknown. A hold still ends the turn.
-        if !matches!(scope, Scope::Standing) || draining || notices.spend_held() {
+        if !scope.duties() || draining || notices.spend_held() {
             notices.status.blocked_starts.clear();
         }
         let pass = Pass {
@@ -387,7 +388,8 @@ async fn passes(
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
             cleanup,
-            pass_lock: pass_lock.as_ref(),
+            pass_lock: &pass_lock,
+            files: &files,
             last_archive_try: &mut last_archive_try,
             ship_gates: &mut ship_gates,
             began: pass_time,
@@ -402,7 +404,7 @@ async fn passes(
         let ((), passed) = tokio::join!(
             settled.begin(rows, table, elapsed),
             telemetry::pass(
-                pass.standing().then_some(epoch),
+                pass.duties().then_some(epoch),
                 super::pass(ctx, epoch, &mut events, Mode::Loop(pass))
             ),
         );
@@ -434,13 +436,10 @@ async fn passes(
         notices.sign_outs(refusals.logins.missing());
         notices.status.setup_holds = setups.model_holds();
         notices.publish(&status)?;
-        if matches!(scope, Scope::Finished) {
-            break;
-        }
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker. The status is written
         // again after it, so what the pass found is told now and not a pass later.
-        if matches!(scope, Scope::Standing) && config.is_ok() {
+        if scope.duties() && config.is_ok() {
             if let Some((mut settings, mut files)) = releases {
                 let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
                 notices.status.releases.keep(&names);
@@ -518,12 +517,17 @@ async fn passes(
         drop(timer);
         drop(pass_lock);
         // Last, so it holds up nothing of the pass.
-        if matches!(scope, Scope::Standing) && !interrupt.stopped() {
+        if scope.duties() && !interrupt.stopped() {
             word.say(epoch, ship_gates, &mut interrupt).await;
             if let (Some(closed), Some(rows)) = (closed, fact_rows) {
                 word.facts(epoch, &rows, running, closed, &mut interrupt)
                     .await;
             }
+        }
+        if let Scope::Named(family) = &scope
+            && matches!(family.progress, named::Progress::Finished)
+        {
+            break;
         }
         if last && !interrupt.stopped() {
             scope.drained();
@@ -673,7 +677,8 @@ pub(super) struct Pass<'a> {
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
     cleanup: &'a mut cleanup::Cleaner,
-    pass_lock: Option<&'a Arc<crate::file_lock::FileLock>>,
+    pass_lock: &'a Arc<crate::file_lock::FileLock>,
+    files: &'a CardFiles,
     pub(super) last_archive_try: &'a mut Option<u64>,
     /// The ship gates on the board, once a pass read it.
     ship_gates: &'a mut Option<Vec<String>>,
@@ -886,8 +891,8 @@ impl<'p> Pass<'p> {
         }
     }
 
-    pub(super) fn standing(&self) -> bool {
-        matches!(self.scope, Scope::Standing)
+    pub(super) fn duties(&self) -> bool {
+        self.scope.duties()
     }
 
     // Demand can rule a start out even if events or the board then fail.
@@ -968,7 +973,9 @@ impl<'p> Pass<'p> {
         // Before a pass can return early. A named run does this too: it keeps the standing loop
         // from its passes.
         self.close_ended(epoch, &events.lineage, &history).await;
-        if self.standing() && !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
+        if matches!(self.scope, Scope::Standing)
+            && !lanes.iter().any(|lane| lane.capacity_left.is_some())
+        {
             self.notices.demand(lanes);
             return Ok(());
         }
@@ -1004,8 +1011,16 @@ impl<'p> Pass<'p> {
                 &mut faulted,
                 Some(self.history),
             );
+            if self.duties() {
+                self.idle(lanes, &board.cards, demand.received);
+                if let Err((span, error)) = super::file_faults(ctx, epoch, &mut faulted).await {
+                    span.in_scope(|| tracing::info!("cm run: faults: {error}"));
+                }
+            }
             if let Scope::Named(family) = self.scope {
-                let read = family.select(epoch, &events.lineage, &board.cards).await;
+                let read = family
+                    .select(epoch, &events.lineage, &board.cards, lanes, self.files)
+                    .await;
                 self.notices.read(Read::Ancestry, &read);
                 // A drain ends the run, whatever still blocks its cards.
                 if read.is_err() || self.interrupt.draining() {
@@ -1020,20 +1035,16 @@ impl<'p> Pass<'p> {
                     .finished(epoch, &board.cards, &mut self.named_blocks, false)
                     .await
                 {
-                    *self.scope = Scope::Finished;
+                    family.progress = named::Progress::Finished;
                     return Ok(());
-                }
-            } else {
-                self.idle(lanes, &board.cards, demand.received);
-                if let Err((span, error)) = super::file_faults(ctx, epoch, &mut faulted).await {
-                    span.in_scope(|| tracing::info!("cm run: faults: {error}"));
                 }
             }
             if self.interrupt.draining() {
                 return Ok(());
             }
             // A named run still needs to distinguish pending starts from work held by spend.
-            if self.notices.spend_held() && (self.standing() || self.notices.spend_limit.is_none())
+            if self.notices.spend_held()
+                && (matches!(self.scope, Scope::Standing) || self.notices.spend_limit.is_none())
             {
                 return Ok(());
             }
@@ -1057,12 +1068,14 @@ impl<'p> Pass<'p> {
                         .finished(epoch, &board.cards, &mut self.named_blocks, true)
                         .await
                 {
-                    *self.scope = Scope::Finished;
+                    family.progress = named::Progress::Finished;
                 }
-                return Ok(());
+                if !self.duties() {
+                    return Ok(());
+                }
             }
             in_flight
-        } else if !self.standing() {
+        } else if !matches!(self.scope, Scope::Standing) {
             return Ok(());
         } else {
             // The board gates starts. Demand and events still suffice for stalls.
@@ -1100,7 +1113,8 @@ impl<'p> Pass<'p> {
             &faulted,
             demand.received,
             |lane, card| {
-                in_flight.contains(card)
+                !self.scope.eligible(card, lane)
+                    || in_flight.contains(card)
                     || (super::waits_for_merge(lane, card, &events.entries)
                         && !self.notices.closed(card))
             },
@@ -1150,7 +1164,7 @@ impl<'p> Pass<'p> {
         card: &str,
         since: u64,
     ) {
-        if self.standing() {
+        if self.duties() {
             self.notices
                 .status
                 .blocked_starts
@@ -1242,7 +1256,8 @@ impl<'p> Pass<'p> {
             return Triage::Agent;
         }
         let read = forge.read_pull().await;
-        self.notices.hand_merge(bug, &forge, &read, self.standing());
+        self.notices
+            .hand_merge(bug, &forge, &read, !self.scope.priority(bug));
         let Ok(pull) = read else {
             return Triage::Skip;
         };
@@ -1316,7 +1331,11 @@ impl<'p> Pass<'p> {
         let mut planned = Vec::new();
         for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
             let lane = row.lane.as_str();
-            if !row.claimable.iter().any(|card| self.scope.includes(card)) {
+            if !row
+                .claimable
+                .iter()
+                .any(|card| self.scope.eligible(card, lane))
+            {
                 continue;
             }
             if self.halted().await {
@@ -1333,10 +1352,14 @@ impl<'p> Pass<'p> {
                 (&events.entries, demand),
                 pending,
                 self.targets,
-                |card| self.scope.includes(card),
+                |card| self.scope.eligible(card, lane),
                 |id| demand.stopped_before_claim(self.history.stopped(id)),
             );
             in_flight.extend(reserved);
+            // Reserve the entire lane in belt order before assigning its free slots.
+            if let Scope::Named(_) = self.scope {
+                cards.sort_by_key(|card| !self.scope.priority(card));
+            }
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
@@ -1522,9 +1545,9 @@ impl<'p> Pass<'p> {
                 .into_iter()
                 .flatten()
                 .filter(|(plan, card, _)| {
-                    !(self.standing()
-                        && same(&plan.row.lane, MERGE)
-                        && self.stepped_over.steps_over(card, &mut landing))
+                    self.scope.priority(card)
+                        || !same(&plan.row.lane, MERGE)
+                        || !self.stepped_over.steps_over(card, &mut landing)
                 })
                 .collect();
             let providers = round.iter().filter_map(|(.., worker)| worker.provider());

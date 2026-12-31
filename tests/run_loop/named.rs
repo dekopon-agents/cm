@@ -33,17 +33,24 @@ fn named(rig: &Rig, api: &StandIn) -> Runner {
 
 #[test]
 fn only_named_trees_take_slots_behind_other_heads() {
-    every_kind_of_card(false);
+    every_kind_of_card(&["--card", "A", "--card", "B"]);
 }
 
 /// The standing loop runs a preflight, a build, a bug, a merge, both reviews, a ship and an
 /// adjudication on settings with no `[lanes]` at all, each in its lane's folders beside them.
 #[test]
 fn settings_without_lanes_run_every_kind_of_card() {
-    every_kind_of_card(true);
+    every_kind_of_card(&[]);
 }
 
-fn every_kind_of_card(standing: bool) {
+#[test]
+fn repository_motorcade_drives_gates_bugs_children_and_ship() {
+    every_kind_of_card(&["--card", "A", "--card", "B", "--repo", "o/r"]);
+}
+
+fn every_kind_of_card(cards: &[&str]) {
+    let standing = cards.is_empty();
+    let scoped = cards.contains(&"--repo");
     use repositories::{reply, target};
     let scene = merge::Scene::new();
     let rig = &scene.rig;
@@ -123,10 +130,18 @@ esac
     let work = rig.path("work");
     let step = Cell::new(0);
     let revision = RefCell::new(Value::Null);
-    // Only the standing loop takes a lane's cards in order, and adjudicates.
+    let pins = ["A", "B", "change"].map(|id| (id, repositories::filed(rig, id, "o/r")));
     let head = (!standing).then_some("head");
-    let api = serve(move |req| {
+    let api = StandIn::start(move |req, _| {
         let path = req.path.as_str();
+        for (id, pin) in &pins {
+            if path.ends_with(&format!("/cards/{id}")) {
+                return (200, pin.clone());
+            }
+        }
+        if path.ends_with("/cards/head") {
+            return ship::gate("head");
+        }
         if path == "/v1/epochs/demo/yields" {
             let line = adjudicate::yield_line(adjudicate::YIELD, 41);
             return (200, json!({ "yields": [line] }).to_string());
@@ -155,7 +170,7 @@ esac
                 lane(worker, &["pending", "earlier", id], 2, 1)
             } else {
                 let cards: Vec<_> = head.into_iter().chain([id]).collect();
-                lane(worker, &cards, 1, 0)
+                lane(worker, &cards, if scoped { 2 } else { 1 }, 0)
             };
             return (200, json!({"lanes":[row]}).to_string());
         }
@@ -177,6 +192,11 @@ esac
                     cards.push(child);
                 }
                 _ => {}
+            }
+            if scoped {
+                let mut competitor = card("head", worker);
+                competitor["subject"] = json!("change");
+                cards.push(competitor);
             }
             cards.insert(0, line);
             return live(json!(cards));
@@ -250,11 +270,6 @@ esac
     command
         .env("ACCEPTED", &scene.accepted)
         .env("CM_SHIP_MINUTE_MS", "200");
-    let cards: &[&str] = if standing {
-        &[]
-    } else {
-        &["--card", "A", "--card", "B"]
-    };
     let runner = rig.run_with_args(command, "1", cards);
     // Each worker now delivers its run before reporting. Bound the wait for
     // each step, including the build's ask, across the sequential starts.
@@ -727,9 +742,17 @@ fn a_motorcade_needs_the_owners_words_before_anything_starts() {
     ];
     for (args, why) in [
         (&["motorcade"][..], "--word <WORDS>"),
+        (
+            &["motorcade", "--repo", "invalid", "--word", WORDS],
+            "--repo needs owner/name",
+        ),
         (&["motorcade", "--word", ""], "give what the owner said"),
         (
             &["motorcade", "--word", " \n\t"],
+            "give what the owner said",
+        ),
+        (
+            &["motorcade", "--repo", "o/r", "--word", " \n\t"],
             "give what the owner said",
         ),
         (&["run", "--loop"], "cm motorcade --card <CARD> --word"),
@@ -769,7 +792,9 @@ fn the_help_says_who_calls_a_motorcade_and_how_a_loop_drains() {
     let motorcade = help("motorcade");
     for said in [
         "Only the owner calls one.",
-        "Nothing else starts until the named cards are done.",
+        "By default the hold covers the whole epoch.",
+        "With --repo, that family gets first use of free slots.",
+        "cm motorcade --repo example/widgets --card patch --word",
         "Work that is already running finishes.",
         "cm motorcade --card topic-1 --card topic-2 --word",
     ] {
@@ -1106,11 +1131,9 @@ fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
     let new = why("land");
     assert_eq!(new["local_motorcade"]["roots"], json!(["B"]));
     assert_ne!(new["local_motorcade"]["since"], since);
-    fs::write(
-        &record,
-        r#"{"pid":1,"roots":["fake"],"since":"old","extra":false}"#,
-    )
-    .unwrap();
+    let mut damaged: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    damaged["extra"] = json!(false);
+    fs::write(&record, damaged.to_string()).unwrap();
     for report in [board(), why("land")] {
         let local = &report["local_motorcade"];
         assert!(
@@ -1783,4 +1806,419 @@ fn missing_provider_registration_or_folder_ends_named_work_after_a_transient_fai
             logging::has(&log, &[&format!("cm run: {card} "), why]);
         }
     }
+}
+
+fn scoped(rig: &Rig, api: &StandIn, root: &str) -> Runner {
+    let mut command = rig.cmd(api);
+    command.env("CM_TEST_EVERY_MS", "150");
+    rig.run_with_args(command, "1", &["--card", root, "--repo", "o/r"])
+}
+
+#[test]
+fn repository_roots_must_match_their_registered_files_before_demand() {
+    let rig = Rig::new();
+    let good = repositories::filed(&rig, "good", "O/R");
+    let other = repositories::filed(&rig, "other", "o/else");
+    let mut bad: Value = serde_json::from_str(&repositories::filed(&rig, "broken", "o/r")).unwrap();
+    bad["detail"]["role"]["file"]["hash"] = json!("00");
+    fs::write(
+        rig.path("cards/work/demo/other.md"),
+        "+++\nrepo = 'o/r'\n+++\n",
+    )
+    .unwrap();
+    fs::write(
+        rig.path("cards/work/demo/good.md"),
+        "+++\nrepo = 'o/else'\n+++\n",
+    )
+    .unwrap();
+    let mut bug = adjudicate::yield_view("bug");
+    bug["line"]["subject"] = json!("gate");
+    let mut gate: Value = serde_json::from_str(&ship::gate("gate").1).unwrap();
+    gate["line"]["subject"] = json!("good");
+    let state = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        "/v1/epochs/demo/cards/good" => (200, good.clone()),
+        "/v1/epochs/demo/cards/other" => (200, other.clone()),
+        "/v1/epochs/demo/cards/broken" => (200, bad.to_string()),
+        "/v1/epochs/demo/cards/bug" => (200, bug.to_string()),
+        "/v1/epochs/demo/cards/gate" => (200, gate.to_string()),
+        _ => state.answer(req),
+    });
+    let pause = api.hold(1, |r| r.path.ends_with("/cards/other"));
+    let wrong = scoped(&rig, &api, "other");
+    calls(&api, "/cards/other", 1);
+    let ordinary = rig.basic(vec![lane("build", &["next"], 1, 0)]).serve();
+    let runner = rig.run(&ordinary, "1");
+    until(|| rig.status()["waiting_at"].as_u64());
+    assert!(ordinary.requests().is_empty());
+    pause.send(()).unwrap();
+    let wrong = wrong.output();
+    assert!(!wrong.status.success());
+    assert!(
+        text(&wrong)
+            .1
+            .contains("--card other is registered in o/else, outside --repo o/r")
+    );
+    calls(&ordinary, "/asks", 1);
+    runner.stop();
+
+    let unreadable = scoped(&rig, &api, "broken").output();
+    assert!(!unreadable.status.success());
+    assert!(text(&unreadable).1.contains("registered hash 00"));
+
+    let mixed = rig
+        .run_with_args(
+            rig.cmd(&api),
+            "1",
+            &[
+                "--card", "good", "--card", "other", "--card", "broken", "--repo", "o/r",
+            ],
+        )
+        .output();
+    assert!(!mixed.status.success());
+    let log = text(&mixed).1;
+    for why in [
+        "--card other is registered in o/else",
+        "cannot verify --card broken",
+        "registered hash 00",
+    ] {
+        assert!(log.contains(why), "{log}");
+    }
+    assert!(requests(&api, DEMAND).is_empty());
+    assert!(requests(&api, "/starts").is_empty());
+    rig.run_with_args(
+        rig.cmd(&api),
+        "1",
+        &["--card", "bug", "--card", "good", "--repo", "o/r"],
+    )
+    .finish();
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+}
+
+#[test]
+fn repository_priority_and_handoff_after_completion_or_blocking() {
+    for slots in [1, 2] {
+        let rig = Rig::new();
+        rig.github("o/free", "origin.git");
+        fs::write(rig.path("home/hold-worker"), "").unwrap();
+        let views = [("front", "o/r"), ("next", "o/free"), ("child", "o/r")]
+            .map(|(id, repo)| (id, repositories::filed(&rig, id, repo)));
+        fs::write(
+            rig.path("cards/work/demo/child.md"),
+            "+++\nrepo = 'o/free'\n+++\n",
+        )
+        .unwrap();
+        let state = rig.basic(vec![]);
+        let done = rig.path("home/done");
+        let api = StandIn::start(move |req, _| {
+            let cards = ["front", "next", "child"];
+            let mut rows = vec![card("front", "build"), card("next", "build")];
+            match req.path.as_str() {
+                "/health" => return health("0.2.11"),
+                DEMAND => {
+                    let started = state.starts.borrow().get("build").map_or(0, BTreeSet::len);
+                    let row = lane("build", &cards, slots, started as u32);
+                    return (200, json!({"lanes":[row]}).to_string());
+                }
+                BOARD => {
+                    if !done.exists() {
+                        rows.push(card("child", "build"));
+                    } else if slots == 2 {
+                        rows.push(card("child", "unconfigured"));
+                    }
+                    return live(json!(rows));
+                }
+                p if p.ends_with("/claims") => {
+                    let mut reply = claimed(req, &state.base);
+                    if reply["card"] == "next" {
+                        reply["target"]["repository"] = json!("o/free");
+                    }
+                    return (200, reply.to_string());
+                }
+                path => {
+                    for (id, view) in &views {
+                        if path.ends_with(&format!("/cards/{id}")) {
+                            return (200, view.clone());
+                        }
+                    }
+                }
+            }
+            state.answer(req)
+        });
+        let holder = scoped(&rig, &api, "child");
+        calls(&api, "/claims", slots as usize);
+        let standing = rig.basic(vec![lane("build", &["front"], 1, 0)]).serve();
+        let runner = rig.run(&standing, "1");
+        until(|| rig.status()["waiting_at"].as_u64());
+        calls(&api, BOARD, 3);
+        assert!(standing.requests().is_empty());
+        let refused = named(&rig, &api).output();
+        assert!(!refused.status.success());
+        let quoted = format!("for child in o/r, called with \"{WORDS}\"");
+        assert!(text(&refused).1.contains(&quoted));
+        let readers = start_views(false);
+        let board = data(&rig, &readers, &["board"]);
+        assert_eq!(readers.requests().len(), 1);
+        let hold = &board["local_motorcade"];
+        assert_eq!(hold["repo"], "o/r");
+        let plain = read(&rig, &readers, "demo", &["board"]);
+        assert!(plain.contains("holds new starts in o/r"), "{plain}");
+        for (id, answer, words) in [
+            ("front", "held", "new start held"),
+            ("next", "free", "outside the local motorcade"),
+            ("child", "family", "first in line"),
+            ("lost", "unknown", "membership unknown"),
+        ] {
+            let why = data(&rig, &readers, &["why", id]);
+            assert_eq!(hold["starts"][id], answer, "{hold}");
+            assert_eq!(why["local_motorcade"]["repo"], "o/r");
+            assert_eq!(why["local_motorcade"]["starts"][id], answer, "{why}");
+            let line = plain.lines().find(|line| line.starts_with(id)).unwrap();
+            assert!(line.contains(words), "{line}");
+            let text = read(&rig, &readers, "demo", &["why", id]);
+            assert!(text.contains(words) && text.contains("in o/r"), "{text}");
+        }
+        assert!(hold["starts"].get("busy").is_none());
+        assert!(plain.contains("busy build working\n"));
+        assert_eq!(
+            data(&rig, &readers, &["why", "busy"])["local_motorcade"]["starts"],
+            json!({})
+        );
+        fs::write(rig.path("home/done"), "").unwrap();
+        let log = text(&holder.finish()).1;
+        assert!(log.contains(&quoted), "{log}");
+        assert!(
+            log.contains(if slots == 1 {
+                "nothing live under child"
+            } else {
+                "child unconfigured settings"
+            }),
+            "{log}"
+        );
+        assert!(
+            data(&rig, &readers, &["board"])
+                .get("local_motorcade")
+                .is_none()
+        );
+        calls(&standing, "/claims", 1);
+        fs::write(rig.path("home/let-worker-finish"), "").unwrap();
+        calls(&api, "/asks", slots as usize);
+        calls(&standing, "/asks", 1);
+        let log = text(&runner.stop()).1;
+        assert!(log.contains(&quoted), "{log}");
+        assert_eq!(requests(&standing, "/starts").len(), 1);
+        assert_eq!(requests(&standing, "/claims")[0].json()["card"], "front");
+        assert_targets(&rig, &api, &["child", "next"][..slots as usize]);
+    }
+}
+
+fn assert_targets(rig: &Rig, api: &StandIn, expected: &[&str]) {
+    let starts = requests(api, "/starts");
+    let claims = requests(api, "/claims");
+    assert_eq!(starts.len(), expected.len());
+    assert_eq!(claims.len(), starts.len());
+    for (start, name) in starts.iter().zip(expected.iter().copied()) {
+        let launch = start.json()["launch"].as_str().unwrap().to_owned();
+        let target = rig.path(&format!("logs/build/{launch}.setup.card"));
+        assert_eq!(
+            fs::read_to_string(target).unwrap().trim(),
+            json!(name).to_string()
+        );
+        assert!(
+            claims
+                .iter()
+                .any(|req| req.json()["card"] == name && req.json()["launch"] == launch)
+        );
+    }
+}
+
+#[test]
+fn repository_retries_missing_links_and_pins_without_claiming_through_a_parent() {
+    let rig = Rig::new();
+    let pins = [
+        "root", "held", "parent", "unknown", "other", "pending", "free",
+    ]
+    .map(|id| {
+        let repo = if matches!(id, "root" | "held") {
+            "o/held"
+        } else {
+            "o/r"
+        };
+        (id, repositories::filed(&rig, id, repo))
+    });
+    let mut state = rig.basic(vec![]);
+    state.events.push(start_event(2, "build", rig.now));
+    create(&rig.path("logs/build"));
+    fs::write(rig.path("logs/build/old-2.setup.card"), r#""pending""#).unwrap();
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            DEMAND => {
+                pass.set(pass.get() + 1);
+                // Both free parents would claim an earlier child. The pending
+                // launch already owns a slot well behind them in the belt.
+                let mut cards = vec!["held", "parent", "unknown", "other", "pending", "kid"];
+                if pass.get() == 1 {
+                    cards.push("free");
+                }
+                let row = lane("build", &cards, if pass.get() <= 2 { 3 } else { 1 }, 1);
+                return (200, json!({"lanes":[row]}).to_string());
+            }
+            BOARD => {
+                let mut cards = vec![card("kid", "build")];
+                cards[0]["parent"] = json!("missing");
+                for (id, _) in &pins {
+                    if *id == "root" {
+                        continue;
+                    }
+                    let mut line = card(id, "build");
+                    match *id {
+                        "held" => line["parent"] = json!("parent"),
+                        "unknown" => line["parent"] = json!("other"),
+                        _ => {}
+                    }
+                    cards.push(line);
+                }
+                return live(json!(cards));
+            }
+            "/v1/epochs/demo/cards/missing" | "/v1/epochs/demo/cards/unknown"
+                if pass.get() == 1 =>
+            {
+                return (404, problem("no_such_card", "unavailable this pass"));
+            }
+            "/v1/epochs/demo/cards/missing" => {
+                let mut bug = adjudicate::yield_view("missing");
+                bug["line"]["subject"] = json!("root");
+                return (200, bug.to_string());
+            }
+            path => {
+                for (id, view) in &pins {
+                    if path.ends_with(&format!("/cards/{id}")) {
+                        return (200, view.clone());
+                    }
+                }
+            }
+        }
+        state.answer(req)
+    });
+    let runner = rig.run_with_args(rig.cmd(&api), "1", &["--card", "root", "--repo", "o/held"]);
+    calls(&api, DEMAND, 3);
+    calls(&api, "/asks", 3);
+    let log = text(&runner.stop()).1;
+    for why in [
+        "cannot verify the ancestry of kid",
+        "cannot verify the repository of unknown",
+        "unavailable this pass",
+    ] {
+        assert!(log.contains(why), "{log}");
+    }
+    assert_eq!(requests(&api, "/cards/missing").len(), 2);
+    assert_targets(&rig, &api, &["free", "kid", "unknown"]);
+}
+
+#[test]
+fn repository_holder_runs_due_duties_once() {
+    let (rig, _forge, head) = release::counted(1, &["card/demo/a"]);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!(
+        r#"{settings}
+[adjudicate]
+skill = "skill.md"
+[adjudicate.epochs.demo]
+harness = "codex-exec"
+model = "model-a"
+effort = "high"
+"#
+    ));
+    fs::write(rig.path("skill.md"), "Adjudicate the yield.").unwrap();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"cat > prompt-seen
+cm moves --card a~bug~1 >> "$HOME/adjudications""#,
+    );
+    let pins = [("root", "o/r"), ("held", "o/r"), ("free", "o/free")]
+        .map(|(id, repo)| (id, repositories::filed(&rig, id, repo)));
+    let mut state = rig.basic(vec![lane("build", &["held"], 0, 0)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    state
+        .events
+        .extend((2..5).map(|seq| start_event(seq, "dead", rig.now - 601)));
+    let first = Cell::new(true);
+    let yielded = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            "/hook" => return (200, "ok".into()),
+            DEMAND if first.replace(false) => {
+                let rows = [
+                    lane("dead", &[], 1, 0),
+                    lane("build", &["held", "free"], 0, 0),
+                ];
+                return (200, json!({"lanes":rows}).to_string());
+            }
+            BOARD => {
+                return live(json!([
+                    card("root", "build"),
+                    card("held", "build"),
+                    card("free", "build")
+                ]));
+            }
+            "/v1/epochs/demo/yields" => {
+                let yields = if yielded.replace(true) {
+                    vec![]
+                } else {
+                    vec![adjudicate::yield_line(adjudicate::YIELD, 41)]
+                };
+                return (200, json!({"yields":yields}).to_string());
+            }
+            adjudicate::MOVES => {
+                return (200, adjudicate::move_list(adjudicate::YIELD).to_string());
+            }
+            path => {
+                if let Some(id @ ("a" | adjudicate::YIELD)) =
+                    path.strip_prefix("/v1/epochs/demo/cards/")
+                {
+                    return (200, adjudicate::yield_view(id).to_string());
+                }
+                for (id, view) in &pins {
+                    if path.ends_with(&format!("/cards/{id}")) {
+                        return (200, view.clone());
+                    }
+                }
+            }
+        }
+        state.answer(req)
+    });
+    fs::write(rig.path("hook-url"), format!("{}/hook\n", api.url)).unwrap();
+    let pause = api.hold(1, |req| req.path == DEMAND);
+    let holder = scoped(&rig, &api, "root");
+    calls(&api, DEMAND, 1);
+    let ordinary = rig.basic(vec![]).serve();
+    let runner = rig.run(&ordinary, "1");
+    until(|| rig.status()["waiting_at"].as_u64());
+    pause.send(()).unwrap();
+    calls(&api, DEMAND, 5);
+    assert!(ordinary.requests().is_empty());
+    let log = text(&holder.stop()).1;
+    // The standing loop must see the dispatch even before the forge lists it.
+    calls(&ordinary, DEMAND, 2);
+    runner.stop();
+    for suffix in ["/faults", "/stalls", adjudicate::MOVES, "/starts"] {
+        assert!(requests(&ordinary, suffix).is_empty(), "{suffix}");
+    }
+    assert_eq!(requests(&api, "/dead/faults").len(), 1, "{log}");
+    assert_eq!(requests(&api, "/stalls").len(), 1, "{log}");
+    assert_eq!(requests(&api, "/stalls")[0].json()["card"], "free");
+    assert_eq!(
+        release::writes(&rig),
+        [release::publish_dispatch(&head)],
+        "{log}"
+    );
+    assert_eq!(requests(&api, adjudicate::MOVES).len(), 1, "{log}");
+    let moves = fs::read_to_string(rig.path("home/adjudications")).unwrap();
+    assert!(moves.contains("move escalate"), "{moves}");
+    assert!(requests(&api, "/starts").is_empty());
 }

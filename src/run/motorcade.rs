@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::{OffsetDateTime, Rfc3339, history, stamp};
-use crate::api::types::CardLine;
+use crate::api::types::{CardLine, LaneDemand};
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
@@ -24,25 +24,129 @@ struct Holder {
     since: String,
 }
 
-// Publish a fresh, already locked inode. A reader probing a dead holder's file
-// cannot delay the next takeover, or read its details under the old lock.
-pub(super) fn publish(dir: &Path, roots: &[Id]) -> Result<FileLock, Error> {
-    let holder = Holder {
-        pid: std::process::id(),
-        roots: roots.to_vec(),
-        since: stamp(tokens::now()),
-    };
-    let path = dir.join(RECORD);
-    let temp = setup::prepared(dir, &holder)?;
-    let (file, name) = temp.into_parts();
-    let lock = FileLock::lock(file).map_err(|e| Error::io(&path, e))?;
-    name.persist(&path).map_err(|e| Error::io(&path, e.error))?;
-    Ok(lock)
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    holder: Holder,
+    selection: Selection,
 }
 
-impl Holder {
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Selection {
+    Epoch,
+    Repository {
+        repo: String,
+        lineage: String,
+        starts: BTreeMap<String, Decision>,
+    },
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Decision {
+    pub(super) lane: String,
+    pub(super) start: Start,
+}
+
+impl Selection {
+    fn repo(&self) -> Option<&str> {
+        match self {
+            Self::Epoch => None,
+            Self::Repository { repo, .. } => Some(repo),
+        }
+    }
+
+    fn start(&self, card: &str, lane: &str) -> Start {
+        match self {
+            Self::Epoch => Start::Held,
+            Self::Repository { starts, .. } => starts
+                .get(&card.to_ascii_lowercase())
+                .filter(|decision| same(lane, &decision.lane))
+                .map_or(Start::Unknown, |decision| decision.start),
+        }
+    }
+}
+
+pub(super) struct Publication {
+    dir: PathBuf,
+    record: Record,
+    lock: Option<FileLock>,
+}
+
+impl Publication {
+    pub(super) fn new(dir: &Path, roots: Vec<Id>, repo: Option<String>) -> Self {
+        let holder = Holder {
+            pid: std::process::id(),
+            roots,
+            since: stamp(tokens::now()),
+        };
+        let selection = match repo {
+            None => Selection::Epoch,
+            Some(repo) => Selection::Repository {
+                repo,
+                lineage: String::new(),
+                starts: BTreeMap::new(),
+            },
+        };
+        let mut publication = Self {
+            dir: dir.to_owned(),
+            record: Record { holder, selection },
+            lock: None,
+        };
+        publication.publish();
+        publication
+    }
+
+    pub(super) fn roots(&self) -> &[Id] {
+        &self.record.holder.roots
+    }
+
+    pub(super) fn repo(&self) -> Option<&str> {
+        self.record.selection.repo()
+    }
+
+    pub(super) fn start(&self, card: &str, lane: &str) -> Start {
+        self.record.selection.start(card, lane)
+    }
+
+    pub(super) fn update(&mut self, current: &str, decisions: BTreeMap<String, Decision>) {
+        if let Selection::Repository {
+            lineage, starts, ..
+        } = &mut self.record.selection
+            && (self.lock.is_none() || lineage != current || *starts != decisions)
+        {
+            *lineage = current.to_owned();
+            *starts = decisions;
+            self.publish();
+        }
+    }
+
+    fn publish(&mut self) {
+        self.lock = match self.replace() {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                tracing::warn!("cm motorcade: cannot show the local hold: {error}");
+                None
+            }
+        };
+    }
+
+    // Publish a fresh, already locked inode. A reader probing a dead holder's file
+    // cannot delay the next takeover, or read its details under the old lock.
+    fn replace(&self) -> Result<FileLock, Error> {
+        let path = self.dir.join(RECORD);
+        let temp = setup::prepared(&self.dir, &self.record)?;
+        let (file, name) = temp.into_parts();
+        let lock = FileLock::lock(file).map_err(|e| Error::io(&path, e))?;
+        name.persist(&path).map_err(|e| Error::io(&path, e.error))?;
+        Ok(lock)
+    }
+}
+
+impl Record {
     fn read(file: File, path: &Path) -> Result<Self, Error> {
-        // The roots fit in the command line. Bound a damaged record too.
+        // Bound the live selection and a damaged record alike.
         const LIMIT: u64 = 4 * 1024 * 1024;
         let mut bytes = Vec::new();
         file.take(LIMIT + 1)
@@ -51,8 +155,9 @@ impl Holder {
         if bytes.len() as u64 > LIMIT {
             return Err(Error::Input("motorcade record exceeds 4 MiB".into()));
         }
-        let holder: Self =
+        let record: Self =
             serde_json::from_slice(&bytes).map_err(|e| Error::Input(e.to_string()))?;
+        let holder = &record.holder;
         OffsetDateTime::parse(&holder.since, &Rfc3339)
             .map_err(|e| Error::Input(format!("invalid takeover time: {e}")))?;
         if holder.pid == 0 || holder.roots.is_empty() || !holder.since.ends_with('Z') {
@@ -60,7 +165,7 @@ impl Holder {
                 "expected a motorcade pid, roots and UTC takeover time".into(),
             ));
         }
-        Ok(holder)
+        Ok(record)
     }
 }
 
@@ -75,12 +180,18 @@ enum Details {
 pub(crate) struct Motorcade {
     #[serde(flatten)]
     details: Details,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    #[serde(skip)]
+    selection: Selection,
     starts: BTreeMap<String, Start>,
 }
 
-#[derive(Serialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Start {
+    Family,
+    Free,
     Held,
     Unknown,
 }
@@ -88,6 +199,8 @@ pub(crate) enum Start {
 impl Start {
     pub(crate) fn plain(self) -> &'static str {
         match self {
+            Self::Family => "first in line with the local motorcade",
+            Self::Free => "new start outside the local motorcade’s repository",
             Self::Held => "new start held by the local motorcade",
             Self::Unknown => "local motorcade membership unknown",
         }
@@ -117,29 +230,41 @@ impl Motorcade {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(Error::io(&path, e)),
         }
-        let details = match Holder::read(file, &path) {
-            Ok(holder) => Details::Known(holder),
-            Err(error) => Details::Unreadable {
-                error: error.to_string(),
-            },
+        let (details, selection) = match Record::read(file, &path) {
+            Ok(record) => (Details::Known(record.holder), record.selection),
+            Err(error) => (
+                Details::Unreadable {
+                    error: error.to_string(),
+                },
+                Selection::Epoch,
+            ),
         };
         Ok(Some(Self {
             details,
+            repo: selection.repo().map(str::to_owned),
+            selection,
             starts: BTreeMap::new(),
         }))
     }
 
+    pub(super) fn scoped(&self) -> bool {
+        self.repo.is_some()
+    }
+
     pub(crate) fn same_holder(&self, other: &Self) -> bool {
-        self.details == other.details
+        self.details == other.details && self.selection == other.selection
     }
 
     pub(crate) fn plain(&self) -> String {
         match &self.details {
             Details::Known(holder) => format!(
-                "Local motorcade pid {} for {} since {} holds new starts outside these cards and their descendants.",
+                "Local motorcade pid {} for {} since {} holds new starts{} outside these cards and their descendants.",
                 holder.pid,
                 names(&holder.roots),
-                holder.since
+                holder.since,
+                self.repo
+                    .as_ref()
+                    .map_or_else(String::new, |repo| format!(" in {repo}"))
             ),
             Details::Unreadable { error } => {
                 format!("Local motorcade active, holder details unreadable ({error}).")
@@ -154,16 +279,26 @@ impl Motorcade {
     pub(crate) async fn classify<'a>(
         &mut self,
         ancestry: &mut Ancestry,
-        candidates: impl Iterator<Item = &'a str>,
+        candidates: impl Iterator<Item = (&'a str, &'a str)>,
         mut lookup: Lookup<'_>,
     ) {
         let Details::Known(holder) = &self.details else {
             self.starts
-                .extend(candidates.map(|card| (card.to_owned(), Start::Unknown)));
+                .extend(candidates.map(|(card, _)| (card.to_owned(), Start::Unknown)));
             return;
         };
+        if let Selection::Repository { lineage, .. } = &self.selection {
+            for (card, lane) in candidates {
+                let start = match &lookup {
+                    Lookup::Why { lineage: read, .. } if *read != lineage => Start::Unknown,
+                    _ => self.selection.start(card, lane),
+                };
+                self.starts.insert(card.to_owned(), start);
+            }
+            return;
+        }
         let roots = root_set(&holder.roots);
-        for card in candidates {
+        for (card, _) in candidates {
             let start = match ancestry.membership(&roots, card, &mut lookup).await {
                 Ok(Membership::Inside) => continue,
                 Ok(Membership::Outside) => Start::Held,
@@ -224,6 +359,47 @@ impl Ancestry {
         self.0.insert(line.card.to_ascii_lowercase(), links(line));
     }
 
+    /// A named claim can take an earlier descendant. Check the original
+    /// order, including pending starts, before giving the family priority.
+    pub(super) fn check_claims(
+        &self,
+        lane: &LaneDemand,
+        decisions: &mut BTreeMap<String, Decision>,
+    ) {
+        let mut deferred = BTreeMap::new();
+        for card in &lane.claimable {
+            let key = card.to_ascii_lowercase();
+            let start = match decisions.get_mut(&key) {
+                Some(decision) if same(&lane.lane, &decision.lane) => {
+                    if decision.start == Start::Free
+                        && let Some(&reason) = deferred.get(&key)
+                    {
+                        decision.start = reason;
+                    }
+                    decision.start
+                }
+                _ => {
+                    tracing::info!(
+                        "cm motorcade: {card} missing from {} on the board. Checking again next pass",
+                        lane.lane
+                    );
+                    Start::Unknown
+                }
+            };
+            if matches!(start, Start::Held | Start::Unknown) {
+                let mut pending = vec![key];
+                while let Some(id) = pending.pop() {
+                    for parent in self.0.get(&id).into_iter().flatten() {
+                        if let Entry::Vacant(entry) = deferred.entry(parent.clone()) {
+                            entry.insert(start);
+                            pending.push(parent.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) async fn membership(
         &mut self,
         roots: &BTreeSet<String>,
@@ -264,7 +440,7 @@ impl Ancestry {
                             "the epoch lineage changed while reading card ancestry".into(),
                         ));
                     }
-                    if matches!(lookup, Lookup::Why { .. }) && !same(&view.line.card, entry.key()) {
+                    if !same(&view.line.card, entry.key()) {
                         return Err(Error::Input(format!(
                             "expected {}, got {}",
                             entry.key(),

@@ -435,7 +435,7 @@ fn has_line<'a>(log: &'a str, text: &str) -> &'a str {
 }
 
 /// The writes `gh` was asked for, in order.
-fn writes(rig: &Rig) -> Vec<String> {
+pub(super) fn writes(rig: &Rig) -> Vec<String> {
     fs::read_to_string(rig.path("home/gh-calls"))
         .unwrap_or_default()
         .lines()
@@ -451,7 +451,7 @@ fn told(api: &StandIn) -> Vec<String> {
         .collect()
 }
 
-fn publish_dispatch(head: &str) -> String {
+pub(super) fn publish_dispatch(head: &str) -> String {
     dispatch_of(head, "0.123.0")
 }
 
@@ -468,7 +468,7 @@ fn cut(source: &str, version: &str, chart: Option<&str>) -> String {
 
 /// A rig whose newest release is tagged on main at `sha(10)`, with `branches` merged above it
 /// (newest first) and two older card merges below it.
-fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
+pub(super) fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
     let rig = Rig::new();
     configure(&rig, every);
     let forge = Forge::new(&rig);

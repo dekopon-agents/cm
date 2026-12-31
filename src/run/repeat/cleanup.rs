@@ -131,7 +131,7 @@ impl Cleaner {
 
 impl Pass<'_> {
     pub(in crate::run) async fn start_cleanup(&mut self, epoch: &Id, events: &Events) {
-        let (Ok(config), Some(lock)) = (self.config, self.pass_lock) else {
+        let Ok(config) = self.config else {
             return;
         };
         if self.interrupt.draining() || self.interrupt.stopped() {
@@ -178,7 +178,7 @@ impl Pass<'_> {
         let folders = config.folders.clone();
         let lanes = config.lanes.clone();
         let origins = config.origins.clone();
-        let lock = lock.clone();
+        let lock = self.pass_lock.clone();
         let (control, receiver) = watch::channel(Control::Pass);
         let halt = self.interrupt.halt_cleanup.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
