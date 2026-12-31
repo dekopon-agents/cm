@@ -685,6 +685,18 @@ fn spent(rig: &Rig) -> Duration {
 }
 
 #[test]
+fn the_next_pass_claims_a_gate_during_a_deploy_read() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (_deploy, _) = serve_deploy(&rig, live(&merge));
+    gate_during_read(
+        &rig,
+        forge.hold(&format!("repos/{DEPLOY}/git/ref/heads/main")),
+    );
+    assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
+}
+
+#[test]
 fn a_ready_release_is_shipped_and_checked_live() {
     let rig = Rig::new();
     let (_, _, merge) = ready(&rig);
@@ -1866,8 +1878,7 @@ fn an_outage_under_one_loop(silence: impl Fn(&Rig, &Scene, bool)) {
     // Now, and not from the start of the next pass: the wait to it is the time in question.
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
     silence(&rig, &scene, true);
-    let seen = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, seen + 3);
+    word::more(&api, 3);
     assert_eq!(spent(&rig), before);
     silence(&rig, &scene, false);
     until(|| {
@@ -1895,6 +1906,27 @@ fn a_forge_falling_silent_between_two_looks_counts_nothing() {
             fs::remove_file(file).unwrap();
         }
     });
+}
+
+#[test]
+fn worker_passes_during_a_round_do_not_break_the_live_check_clock() {
+    let rig = Rig::new();
+    let (api, _, _) = waiting_at_the_pods(&rig);
+    let reports = word::reports(&api).len();
+    let held = api.hold(1, |req| req.path == FACTS && req.method == "PUT");
+    let runner = rig.run(&api, "2");
+    until(|| (word::reports(&api).len() > reports).then_some(()));
+    let before = spent(&rig);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 2);
+    drop(held);
+    until(|| (word::reports(&api).len() >= reports + 2).then_some(()));
+    let after = spent(&rig);
+    runner.stop();
+    // Consecutive looks count up to one interval of the wait between them.
+    assert!(
+        after - before >= Duration::from_secs(2),
+        "{before:?} to {after:?}"
+    );
 }
 
 #[test]
@@ -1926,8 +1958,7 @@ fn time_before_the_merge_and_a_hold_across_it_count_nothing() {
     let (api, _) = serve_deploy(&rig, argo);
     let runner = rig.run(&api, "1");
     until(|| (deploy_writes(&rig).len() == 1).then_some(()));
-    let seen = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, seen + 7);
+    word::more(&api, 7);
     // It merges as the hold begins, after the loop watched it for 6 seconds and more.
     hold(&rig, 6, || {
         let forge = Forge(rig.path("home/gh"));
@@ -1986,11 +2017,9 @@ fn the_minutes_the_loop_watched_the_merge_run_count_from_the_merge() {
     let runner = rig.run(&api, "1");
     let forge = Forge(rig.path("home/gh"));
     until(|| (deploy_writes(&rig).len() == 1).then_some(()));
-    let seen = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, seen + 5);
+    word::more(&api, 5);
     forge.deploy_runs(&[ship_run(502, &sha(40), Some("success"))]);
-    let seen = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, seen + 3);
+    word::more(&api, 3);
     let log = text(&runner.stop()).1;
     has(&log, "waiting at step 3 (the pods)");
     // `ready` dates the merge before the loop's first pass. Two passes alone would count 2.
@@ -2101,18 +2130,18 @@ fn argo_and_forge_outages_between_turn_attempts_pause_the_retry() {
     calls(&api, "/webhooks/check", 1);
     scene.argo.lock().unwrap().fault = Some(Fault::Refused(502));
     drop(reply);
-    drain::more_passes(&api, 3);
+    word::more(&api, 3);
     let forge = Forge(rig.path("home/gh"));
     let error = forge.file(&probe_runs(&sha(42)), "error");
     fs::write(&error, "HTTP 403: API rate limit exceeded").unwrap();
     scene.argo.lock().unwrap().fault = None;
     until(|| (unix_now() >= first + 601).then_some(()));
-    drain::more_passes(&api, 3);
+    word::more(&api, 3);
     assert_eq!(checks(&api), 1);
     assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
     assert!(stands(&rig)[4][2].contains("HTTP 502, outcome failed"));
     fs::remove_file(error).unwrap();
-    drain::more_passes(&api, 4);
+    word::more(&api, 4);
     let log = text(&runner.stop()).1;
     has(&log, "waiting at step 5 (one real turn): HTTP 502");
     has(&log, "no answer at step 1");
@@ -2210,8 +2239,7 @@ fn a_turn_whose_end_cannot_be_kept_at_once_is_not_asked_again() {
     let part = rig.path("state/cm/demo/deploy.part");
     until(|| fs::create_dir(&part).ok());
     answer_the_turn(&kept);
-    let seen = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, seen + 4);
+    word::more(&api, 4);
     fs::remove_dir(&part).unwrap();
     until(|| {
         told(&api)

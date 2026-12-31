@@ -667,6 +667,7 @@ impl Refresh {
         began: Instant,
         minimum: Duration,
         cleanup: &mut super::cleanup::Cleaner,
+        rounds: &mut super::rounds::Rounds,
     ) -> bool {
         if interrupt.wait(Duration::ZERO).await {
             return true;
@@ -690,7 +691,13 @@ impl Refresh {
             // The replacement starts a pass immediately. Observe the same floor
             // before exec and let a signal win over the handoff.
             let wait = if found.is_ok() {
+                rounds.stop().await;
                 cleanup.stop().await;
+                // Dropping a facts read signals its blocking tool to stop. Let
+                // the owner reap it before exec replaces the runtime.
+                if let Err(error) = spawn::tools().wait_for(|tools| tools.is_empty()).await {
+                    tracing::warn!("cm run: waiting for tools before handover: {error}");
+                }
                 minimum.saturating_sub(began.elapsed())
             } else {
                 Duration::ZERO

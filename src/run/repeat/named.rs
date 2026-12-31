@@ -134,7 +134,26 @@ async fn hold(
     Ok((passes, owner))
 }
 
+/// A motorcade may already be waiting for our round's shared pass lock.
+/// Let it take the epoch before beginning any more work.
+pub(super) fn reserved(dir: &Path) -> Result<bool, Error> {
+    let path = dir.join(OWNER);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    match FileLock::try_lock_shared(file) {
+        Ok(_) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(Error::io(&path, e)),
+    }
+}
+
 pub(super) fn standing_pass(dir: &Path) -> Result<Option<FileLock>, Error> {
+    if reserved(dir)? {
+        return Ok(None);
+    }
     let file = lock_file(dir, PASSES)?;
     match FileLock::try_lock_shared(file) {
         Ok(lock) => Ok(Some(lock)),

@@ -1743,16 +1743,20 @@ Upgrade the loop before adding `release-each`. Older versions refuse the key. Ru
 `cm run --loop --check` with the loop's usual arguments and compare the names with the
 old rows before restarting.
 
-Each pass reads the settings and asks `gh` on `PATH` for all the tips of `main` in one
-GraphQL query. After starting agents, it reads runs, tags and history as needed. A row
-that counted zero merges keeps its last report while its tip stays the same. A missing
+After starting agents, the standing loop starts a release round if the previous one
+has finished. The round keeps that pass's settings, checks releases in order and then
+checks deploys. Later passes can start agents while the round waits for GitHub.
+
+Each round asks `gh` on `PATH` for all the tips of `main` in one GraphQL query.
+It reads runs, tags and history as needed. A row that counted zero merges keeps its
+last report while its tip stays the same. A missing
 tip, an edit to the row or a restart prompts a full read. Releases in progress, holds, failures and
-webhook retries still get a turn every pass. The loop compares ready releases with the
+webhook retries still get a turn every round. The loop compares ready releases with the
 app's pins even when every release tip is quiet.
 
 A manual publish or tag made without moving `main` shows up at the
 next full read. The loop staggers those reads over a half hour, checking each row
-on the first pass at or after its turn.
+on the first round at or after its turn.
 
 ```toml
 [release.dekopon]
@@ -1908,15 +1912,15 @@ release that version. A run whose version was tagged from another source neither
 the row nor draws a failure notice. The next cut takes at least the highest version
 named by a listed publish, even if the bump would give a lower one.
 
-Each release makes at most one write per pass and logs a `cm run: release:` line saying
+Each release makes at most one write per round and logs a `cm run: release:` line saying
 where it stopped. The loop records a write in `release.json` before making it and waits
 for the forge to show it, across restarts too. A write still unconfirmed after 30 minutes
 or refused outright (an HTTP 4xx other than credentials or rate) fails the attempt.
-If the tag runs list an older attempt of a re-run, the pass waits. A missing chart
+If the tag runs list an older attempt of a re-run, the round waits. A missing chart
 after the wait or a listed job still failing ends the release as failed.
 
 A finished or failed release is logged once and posted as one line to the webhook.
-`release.json` keeps the line until the webhook takes it, trying again each pass.
+`release.json` keeps the line until the webhook takes it, trying again each round.
 With `tell = "failures"` only a release or deploy that
 failed is posted, one that was taken back included, and the rest is only logged. A release that is
 out while a job not in `jobs` failed did not fail.
@@ -2137,7 +2141,7 @@ values. Each kind, what makes it `true`, and what else it can be:
 one-line `reason` and `since`, when the status last changed. The live check's are the `checks` of the
 deploy in flight, and the wait for a client is `client`. A read that fails is `unknown`, never `true`.
 
-Each deploy makes at most one write per pass (a dispatch, refresh or check) and
+Each deploy makes at most one write per round (a dispatch, refresh or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made. Each row's outcome goes to its webhook unless
 `tell` leaves it out.
@@ -2510,9 +2514,10 @@ The API serves a page of its own at `/progress`, such as `https://cm.example.tes
 far each epoch is, what waits for a person, and where the releases stand. It opens with the secret
 that `cm connector add progress --for 90d` writes, from any device.
 
-Where the releases stand only the loop knows, so `cm run --loop` tells the API at the end of a pass,
-with its `run` token (`PUT /v1/epochs/{epoch}/loop`). For each release row, including those from
-`release-each`, it sends:
+The status file and the API show the last complete release round. Each row keeps the
+time the loop saw it in that state, even when a later row took a long time to read.
+`cm run --loop` tells the API with its `run` token (`PUT /v1/epochs/{epoch}/loop`).
+For each release row, including those from `release-each`, it sends:
 
 - the newest version tagged, and the live one if the row deploys;
 - what it stands at and since when: what the status file's `releases` says of it, else the step of

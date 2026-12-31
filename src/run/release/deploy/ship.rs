@@ -26,11 +26,11 @@ pub(super) struct Last {
 struct Pass<'a> {
     rows: &'a [Release],
     tick: Tick,
-    interrupt: &'a mut Interrupt,
+    interrupt: &'a Control,
     file: &'a mut state::File<Kept>,
     released: &'a state::File<release::Kept>,
     workers: &'a mut BTreeMap<String, release::Releaser>,
-    steps: BTreeMap<String, Stood>,
+    steps: BTreeMap<String, (Stood, u64)>,
     heads: BTreeMap<String, String>,
     snapshots: BTreeMap<(String, String), Arc<Snapshot>>,
 }
@@ -63,16 +63,9 @@ impl Target<'_> {
     }
 }
 
-fn forge(repo: &str) -> Gh<'_> {
-    Gh {
-        dir: Path::new("."),
-        repo,
-    }
-}
-
 pub(in crate::run) async fn deploy(
     tick: Tick,
-    interrupt: &mut Interrupt,
+    interrupt: &Control,
     epoch: &Id,
     rows: &[Release],
     files: &mut state::Files,
@@ -113,12 +106,18 @@ pub(in crate::run) async fn deploy(
         snapshots: BTreeMap::new(),
     };
     for app in apps.values() {
+        if interrupt.stopped() {
+            return;
+        }
         if let Err(problem) = pass.app(app).await {
             for target in app.iter().filter(|t| t.s.enabled) {
                 pass.record(*target, Err(&problem));
             }
         }
         for &target in app.iter().filter(|t| t.s.enabled) {
+            if interrupt.stopped() {
+                return;
+            }
             let row = target.row;
             let name = &row.name;
             if !reports.contains_key(name)
@@ -126,8 +125,12 @@ pub(in crate::run) async fn deploy(
             {
                 reports.insert(name.clone(), quiet);
             }
-            let mut stood = pass.steps.remove(name).unwrap_or(Stood::Stopping);
+            let (mut stood, observed) = pass
+                .steps
+                .remove(name)
+                .unwrap_or_else(|| (Stood::Stopping, now()));
             if let Some(report) = reports.get_mut(name) {
+                report.deployed = Some(observed);
                 report.live = match pass.live(target) {
                     Ok(version) => version,
                     Err(problem) => {
@@ -135,6 +138,9 @@ pub(in crate::run) async fn deploy(
                         None
                     }
                 };
+            }
+            if interrupt.stopped() {
+                return;
             }
             let mut store = target.store(&mut pass);
             tell(row, &mut store).await;
@@ -237,7 +243,7 @@ impl Pass<'_> {
                 problem.stood()
             }
         };
-        self.steps.insert(target.row.name.clone(), stood);
+        self.steps.insert(target.row.name.clone(), (stood, now()));
     }
 
     // Clear all the holds from one deploy together. Older journals have
@@ -299,7 +305,7 @@ impl Pass<'_> {
         if busy {
             return Ok(());
         }
-        if self.interrupt.halted().await {
+        if self.interrupt.halted() {
             for t in enabled() {
                 self.record(t, Ok(&Step::Stopping));
             }
@@ -319,7 +325,7 @@ impl Pass<'_> {
             if kept.last.is_none() && kept.review.is_none() {
                 continue;
             }
-            let gh = forge(&t.s.repository);
+            let gh = self.interrupt.forge(&t.s.repository);
             let runs = gh.runs(&t.s.workflow)?;
             for (f, attempt, reviewed) in kept
                 .review
@@ -348,7 +354,7 @@ impl Pass<'_> {
         let mut ordinary = Vec::new();
         let mut earlier = Vec::new();
         for t in enabled() {
-            match self.candidate(t, &files).await {
+            match self.candidate(t, &files) {
                 Ok(Choice::Earlier(c)) => earlier.push(c),
                 Ok(Choice::Ship(c)) if c.pin.raise.is_none() && c.config.is_empty() => {
                     ordinary.push(c)
@@ -369,7 +375,7 @@ impl Pass<'_> {
                 head.clone(),
                 &[],
             );
-            let merge = flight.introduced(&forge(&t.s.repository), head)?;
+            let merge = flight.introduced(&self.interrupt.forge(&t.s.repository), head)?;
             flight.stage = Stage::Earlier(Live::new(merge, now(), Duration::ZERO));
             t.store(self).keep(flight.clone())?;
             self.follow(t, flight).await;
@@ -411,7 +417,7 @@ impl Pass<'_> {
                 }
                 continue;
             }
-            if self.interrupt.halted().await {
+            if self.interrupt.halted() {
                 return Ok(());
             }
             let step = send(t, &mut t.store(self), flight, &first.config)?;
@@ -429,7 +435,7 @@ impl Pass<'_> {
             Installation::Unread(why) => return Err(Problem::File(why.clone())),
             _ => (),
         }
-        let gh = forge(&s.repository);
+        let gh = self.interrupt.forge(&s.repository);
         let repo = s.repository.to_ascii_lowercase();
         let head = match self.heads.entry(repo.clone()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -469,7 +475,7 @@ impl Pass<'_> {
         Ok(holds(&self.snapshot(t.s)?.text, &lines).then_some(version))
     }
 
-    async fn candidate<'a>(
+    fn candidate<'a>(
         &mut self,
         t: Target<'a>,
         files: &BTreeSet<&str>,
@@ -482,7 +488,7 @@ impl Pass<'_> {
         if s.absent() {
             return Ok(Choice::Wait(Step::NotInstalled(s.file.clone())));
         }
-        let source = forge(&row.repository);
+        let source = self.interrupt.forge(&row.repository);
         let snapshot = self.snapshot(s)?;
         let mut store = Store::new(
             &row.name,
@@ -565,14 +571,14 @@ impl Pass<'_> {
                 hold,
             }))
         };
-        if let Some(why) = worker.held(s, &source, &mut store, core, client).await? {
+        if let Some(why) = worker.held(s, &source, &mut store, core, client)? {
             return held(Hold::Client(why));
         }
         let config = match config::collect(
             row,
             s,
             &source,
-            &forge(&s.repository),
+            &self.interrupt.forge(&s.repository),
             core,
             &snapshot,
             files,
@@ -785,9 +791,16 @@ fn send(
 ) -> Result<Step, Problem> {
     let inputs = flight.inputs(config);
     let inputs: Vec<_> = inputs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if store.interrupt.stopped() {
+        return Ok(Step::Stopping);
+    }
     let previous = store.kept.flight.clone();
     store.keep(flight.clone())?;
-    if let Err(failed) = forge(&t.s.repository).dispatch(&t.s.workflow, &inputs) {
+    if let Err(failed) = store
+        .interrupt
+        .forge(&t.s.repository)
+        .dispatch(&t.s.workflow, &inputs)
+    {
         return match Answer::of(&failed) {
             Answer::Unclear => Err(Problem::Unanswered(failed)),
             Answer::Unmade => {
@@ -836,7 +849,7 @@ impl Deployer {
         store: &mut Store<'_>,
         mut flight: Flight,
     ) -> Result<Step, Problem> {
-        let gh = forge(&t.s.repository);
+        let gh = store.interrupt.forge(&t.s.repository);
         if flight.pin.name.is_empty() {
             flight.pin.name = t.row.name.clone();
             flight.pin.file = t.s.file.clone();
@@ -1006,7 +1019,7 @@ fn rollback(
     merge: &str,
     failed: &str,
 ) -> Result<Step, Problem> {
-    let gh = forge(&t.s.repository);
+    let gh = store.interrupt.forge(&t.s.repository);
     let main = gh.main()?;
     let found = !flight.pinned_at(&gh, &main)?;
     let before = if found {
@@ -1040,7 +1053,7 @@ fn rollback(
             return store.end(Some(back.told(&row.repository, pin.raise, &why)), "");
         };
         if !found && let Some(path) = &s.store_schema {
-            let source = forge(&row.repository);
+            let source = store.interrupt.forge(&row.repository);
             let was = source.file(path, &previous.tag)?;
             let is = source.file(path, &back.core)?;
             if let Some(moved) =

@@ -1523,3 +1523,49 @@ esac
     assert!(!rig.path("home/orphan").exists(), "{log}");
     assert_eq!(brew.lines("checks").len(), 2, "{log}");
 }
+
+#[test]
+fn handover_reaps_release_reads_and_joins_dispatches() {
+    for path in ["tips", "write"] {
+        let brew = Brew::new();
+        let rig = &brew.rig;
+        let (forge, head) = release::due(rig);
+        let hold = forge.hold(path);
+        let api = brew.serve(&[]);
+        brew.flag(
+            "on-update",
+            &format!(
+                r#"while [ ! -s "$HOME/gh/{path}.held" ] && [ -d "$HOME" ]; do sleep .05; done"#
+            ),
+        );
+        brew.release(
+            NEW,
+            &format!(
+                r#"
+case " $* " in
+    *" --check "*) touch "$HOME/checked" ;;
+    *" run --loop "*)
+        if kill -0 "$(cat "$HOME/gh/{path}.held")" 2>/dev/null; then touch "$HOME/orphan"; fi
+        rm -f "$HOME/gh/{path}.hold" ;;
+esac
+"#
+            ),
+        );
+        let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+        until(|| rig.path("home/checked").is_file().then_some(()));
+        if path == "write" {
+            thread::sleep(Duration::from_secs(1));
+            assert!(brew.lines("loops").is_empty());
+            hold.release();
+        }
+        until(|| (brew.lines("loops").len() == 1).then_some(()));
+        calls(&api, FACTS, 2);
+        let log = text(&runner.stop()).1;
+        assert!(!rig.path("home/orphan").exists(), "{log}");
+        assert_eq!(
+            release::writes(rig),
+            [release::publish_dispatch(&head)],
+            "{log}"
+        );
+    }
+}

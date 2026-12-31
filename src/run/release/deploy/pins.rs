@@ -2,8 +2,8 @@
 //! that showed the installation, even when other rows have run in between.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use super::super::{Class, Gh, Release, each::NAME};
@@ -24,11 +24,8 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(repo: &str, file: &str, class: Class) -> Result<Self, Problem> {
-        let gh = Gh {
-            dir: Path::new("."),
-            repo,
-        };
+    fn read(repo: &str, file: &str, class: Class, cancelled: &AtomicBool) -> Result<Self, Problem> {
+        let gh = Gh { cancelled, repo };
         let head = gh.main_with(class)?;
         let path = gh.contents_path(file, &head);
         let text = Gh::decode(gh.api_with(&path, class)?, &path)?;
@@ -41,10 +38,6 @@ impl Snapshot {
 pub(in crate::run) struct PinFiles(BTreeMap<(String, String), BTreeSet<String>>);
 
 impl PinFiles {
-    pub(in crate::run) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(in crate::run::release) fn include(&mut self, s: &Settings, name: &str) {
         if s.enabled {
             let target = (
@@ -63,6 +56,7 @@ impl PinFiles {
         &self,
         rows: &mut [Release],
         until: Option<Instant>,
+        cancelled: &AtomicBool,
     ) -> BTreeMap<String, String> {
         let mut warnings = BTreeMap::new();
         for ((repo, file), templates) in &self.0 {
@@ -76,7 +70,7 @@ impl PinFiles {
             let result = if until.is_some_and(|end| end <= Instant::now()) {
                 Err(Problem::File("pin check timed out".to_owned()))
             } else {
-                Snapshot::read(repo, file, class)
+                Snapshot::read(repo, file, class, cancelled)
             };
             let pins = match result {
                 Ok(pins) => Arc::new(pins),

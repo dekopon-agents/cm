@@ -20,10 +20,10 @@ fn since(release: &mut Value) -> u64 {
     since.as_u64().unwrap()
 }
 
-/// `n` more whole passes of a loop that runs.
-fn more(api: &StandIn, n: usize) {
-    let seen = requests(api, DEMAND).len();
-    calls(api, DEMAND, seen + n + 1);
+/// Wait for complete rounds even if the worker passes are faster.
+pub(super) fn more(api: &StandIn, n: usize) {
+    let enough = reports(api).len() + n;
+    until(|| (reports(api).len() >= enough).then_some(()));
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn the_same_word_is_said_again_when_due_through_a_motorcade_and_broken_settings(
     more(&api, 1);
     let good = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings("not toml");
-    more(&api, 2);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
     let heard = said(&api).len();
     calls(&api, LOOP, heard + 2);
     rig.settings(&good);
@@ -494,7 +494,9 @@ fn full_reports_follow_each_pass_through_reopening_loss_and_missing_routes() {
         }
         answer(req, pass.get(), &json!([]), None)
     });
-    let log = passes(&rig, &api, 7);
+    let runner = start(&rig, &api);
+    until(|| (reports(&api).len() >= 4).then_some(()));
+    let log = text(&runner.stop()).1;
     assert!(log.contains("unrelated"), "{log}");
     let reports = reports(&api);
     assert!(reports.len() >= 4, "{reports:?} {log}");
@@ -1023,8 +1025,13 @@ fn a_slow_forge_can_be_stopped_or_time_out_without_losing_other_readings() {
         json!([{"tagName":"cm-0.122.0","isDraft":false}]),
     );
     let held = forge.hold(&publication_path(cm_repo()));
-    let runner = rig.run(&api, "60");
+    let runner = start(&rig, &api);
     held.entered();
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    assert_eq!(requests(&api, FACTS).len(), 1);
+    let reads = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(reads.matches("query ReleaseFacts").count(), 1);
+    assert_eq!(reads.matches("query ReleaseTips").count(), 1);
     runner.stop();
     assert!(reports(&api).is_empty());
 

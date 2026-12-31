@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -24,7 +24,7 @@ use super::Release;
 use super::condition::{self, After, Condition, Kind, Read, headers, key, secret};
 use super::turn::{self, Heard};
 use super::{
-    Answer, Failed, Gh, GitRef, Interrupt, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread,
+    Answer, Control, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread,
     Version, now, post, stuck,
 };
 use crate::compat;
@@ -1205,7 +1205,7 @@ struct Store<'a> {
     /// The cm that makes the pass.
     running: Version,
     /// Asked just before anything new begins, since the reads that lead there are slow.
-    interrupt: &'a mut Interrupt,
+    interrupt: &'a Control,
 }
 
 impl<'a> Store<'a> {
@@ -1214,7 +1214,7 @@ impl<'a> Store<'a> {
         file: &'a mut super::state::File<Kept>,
         rows: &'a [Release],
         running: Version,
-        interrupt: &'a mut Interrupt,
+        interrupt: &'a Control,
     ) -> Self {
         Self {
             kept: file.get(name).cloned().unwrap_or_default(),
@@ -1462,11 +1462,7 @@ impl DocumentRun {
 
 impl Gh<'_> {
     /// Count every trigger, including a run after CI. GitHub keeps the clock across restarts.
-    async fn fetch_document(
-        &self,
-        workflow: &str,
-        interrupt: &mut Interrupt,
-    ) -> Result<(), Failed> {
+    fn fetch_document(&self, workflow: &str, interrupt: &Control) -> Result<(), Failed> {
         let name = utf8_percent_encode(workflow, PART);
         let path = format!(
             "repos/{}/actions/workflows/{name}/runs?per_page={}",
@@ -1480,7 +1476,7 @@ impl Gh<'_> {
                 return Ok(());
             }
         }
-        if !interrupt.halted().await {
+        if !interrupt.halted() {
             self.dispatch(workflow, &[])?;
         }
         Ok(())
@@ -2257,7 +2253,7 @@ impl Deployer {
     /// Why the release `core` waits for its client, kept with its status; none when it does not:
     /// `client`, the newest ready release of the row the settings name, reads every answer in
     /// the document `core` serves, or they name none.
-    async fn held(
+    fn held(
         &mut self,
         s: &Settings,
         source: &Gh<'_>,
@@ -2277,10 +2273,10 @@ impl Deployer {
             (&mut read, &settings.workflow, client)
         {
             let gh = Gh {
-                dir: source.dir,
+                cancelled: source.cancelled,
                 repo: client.repository,
             };
-            if let Err(failed) = gh.fetch_document(workflow, store.interrupt).await {
+            if let Err(failed) = gh.fetch_document(workflow, store.interrupt) {
                 why.push_str(&format!(
                     "; fetching the document with {workflow}: {failed}"
                 ));
@@ -2341,7 +2337,7 @@ impl Deployer {
         client: &Tagged<'_>,
     ) -> Result<&[String], [Option<Unusable>; 2]> {
         let theirs = Gh {
-            dir: source.dir,
+            cancelled: source.cancelled,
             repo: client.repository,
         };
         let pair: Pair = [
@@ -2385,7 +2381,7 @@ impl Deployer {
         if let (Some((sent, _)), Some((check, _))) = (retry, next)
             && let Some((_, turn)) = self.turn.as_mut().filter(|(turn, _)| *turn == tag)
         {
-            turn.poll(store.interrupt.halted().await).await;
+            turn.poll(store.interrupt.halted()).await;
             match turn {
                 Turn::Open { deadline, .. } => {
                     let left = deadline.saturating_duration_since(Instant::now());
@@ -2444,7 +2440,10 @@ impl Deployer {
         {
             Ok(()) => {
                 if looks.iter().all(|(_, read)| matches!(read, Read::Met(_))) {
-                    let (after, read) = after(s, gh, &live).await;
+                    let Some((after, read)) = store.interrupt.reading(after(s, gh, &live)).await
+                    else {
+                        return Ok(Step::Stopping);
+                    };
                     looks.extend(after);
                     key = read;
                 }
@@ -2457,9 +2456,12 @@ impl Deployer {
             }
             Err(Unheld::State(problem)) => Some(problem),
         };
+        if store.interrupt.stopped() {
+            return Ok(Step::Stopping);
+        }
         // A silent read pauses either clock. Between attempts a drain leaves the
         // retry to the next loop, without using up the time left for it.
-        let halted = next.is_some() && store.interrupt.halted().await;
+        let halted = next.is_some() && store.interrupt.halted();
         let silent = looks
             .iter()
             .any(|(_, read)| matches!(read, Read::Silent(_)));
@@ -2588,12 +2590,18 @@ impl Deployer {
         };
         let argo = Argo::new(s).map_err(unread(first, ""))?;
         if let Some(name) = apps.parent() {
-            let parent = argo.app(name).await.map_err(unread(Check::Parent, ""))?;
+            let parent = store
+                .interrupt
+                .reading(argo.app(name))
+                .await
+                .ok_or_else(|| wrote(Check::Parent, Step::Stopping))?
+                .map_err(unread(Check::Parent, ""))?;
             if !parent
                 .synced_at(&live.merge, gh, flight, apps)
                 .map_err(unread(Check::Parent, ""))?
             {
                 if !live.refreshed
+                    && !store.interrupt.stopped()
                     && now().saturating_sub(live.since) >= REFRESH.as_secs()
                     && !live.left(&self.watch).is_zero()
                 {
@@ -2610,7 +2618,12 @@ impl Deployer {
         }
 
         let name = apps.app();
-        let app = argo.app(name).await.map_err(unread(Check::App, ""))?;
+        let app = store
+            .interrupt
+            .reading(argo.app(name))
+            .await
+            .ok_or_else(|| wrote(Check::App, Step::Stopping))?
+            .map_err(unread(Check::App, ""))?;
         let synced = if apps.parent().is_some() && app.chart_only() {
             let row = flight.pin.row(store.rows).map_err(Unheld::State)?;
             let pins = flight.pin.pins(row);
@@ -2627,7 +2640,12 @@ impl Deployer {
         };
         looks.push((Check::App, read));
         if !s.no_pod {
-            let tree = argo.tree(name).await.map_err(unread(Check::Pods, ""))?;
+            let tree = store
+                .interrupt
+                .reading(argo.tree(name))
+                .await
+                .ok_or_else(|| wrote(Check::Pods, Step::Stopping))?
+                .map_err(unread(Check::Pods, ""))?;
             looks.push((
                 Check::Pods,
                 tree.pods(name, flight, store.rows).map_err(Unheld::State)?,

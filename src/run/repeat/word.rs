@@ -50,6 +50,8 @@ pub(super) fn ship_gates(cards: &[CardLine]) -> Vec<String> {
         .collect()
 }
 
+pub(super) type Report = Result<(SystemTime, api::types::Demand), Error>;
+
 /// The word as the last pass left it. A pass that could not read a part leaves that part.
 #[derive(Default)]
 pub(super) struct Word {
@@ -171,28 +173,40 @@ impl Word {
         epoch: &Id,
         gates: Option<Vec<String>>,
         interrupt: &mut Interrupt,
+        completed: bool,
     ) {
         tokio::select! {
-            () = self.tell(epoch, gates) => {}
+            () = self.tell(epoch, gates, completed) => {}
             _ = interrupt.wait(LIMIT * 3) => {}
         }
     }
 
-    async fn tell(&mut self, epoch: &Id, gates: Option<Vec<String>>) {
+    async fn tell(&mut self, epoch: &Id, gates: Option<Vec<String>>, completed: bool) {
+        let mut waits_changed = false;
         if let Some(gates) = gates {
             let read = timeout(LIMIT, self.machine_waits(epoch, &gates)).await;
             let late = |_| Error::Unreachable(format!("{}s passed", LIMIT.as_secs()));
             match read.map_err(late).and_then(|read| read) {
-                Ok(waits) => self.waits = waits,
+                Ok(waits) => {
+                    waits_changed = self.waits != waits;
+                    self.waits = waits;
+                }
                 Err(error) => tracing::info!(
                     "cm run: cannot read which ship gates wait for a machine: {}",
                     one_line(error)
                 ),
             }
         }
+        // After a lost answer, retry with the next complete observation.
+        // A worker pass can still have new machine waits to report.
+        if !completed && self.sent.is_none() && !waits_changed {
+            return;
+        }
         let Some(body) = self.body() else { return };
         let now = tokens::now();
-        if !self.due(&body, again(), now) {
+        // A busy pass can still report machine waits and the regular heartbeat.
+        let interval = if completed { again() } else { AGAIN };
+        if !self.due(&body, interval, now) {
             return;
         }
         self.sent = None;
@@ -218,12 +232,13 @@ impl Word {
     ) -> Option<(SystemTime, api::types::Demand)> {
         let result = tokio::select! {
             biased;
-            stop = interrupt.wait(Duration::from_secs(120)) => {
-                if stop { return None; }
-                Err(Error::Unreachable("facts pass timed out".into()))
-            }
-            result = self.report(epoch, rows, running, closed) => result,
+            _ = interrupt.wait(Duration::MAX) => return None,
+            result = Self::report(epoch, rows, &self.releases, running, closed) => result,
         };
+        self.received(result)
+    }
+
+    pub(super) fn received(&mut self, result: Report) -> Option<(SystemTime, api::types::Demand)> {
         let error = match result {
             Ok(fresh) => return Some(fresh),
             Err(error) => error,
@@ -240,19 +255,35 @@ impl Word {
         None
     }
 
-    async fn report(
+    pub(super) fn start_report(
         &self,
         epoch: &Id,
-        rows: &[Release],
+        rows: Vec<Release>,
         running: Version,
         closed: Vec<String>,
-    ) -> Result<(SystemTime, api::types::Demand), Error> {
-        let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
-        let pass = call!(client, get_facts, epoch.as_str())?;
-        let body = release::facts::report(epoch, rows, &self.releases, running, closed, pass).await;
-        let requested = SystemTime::now();
-        let demand = call!(client, put_facts, epoch.as_str(), &body)?;
-        Ok((requested, demand))
+    ) -> tokio::task::JoinHandle<Report> {
+        let releases = self.releases.clone();
+        let epoch = epoch.clone();
+        tokio::spawn(async move { Self::report(&epoch, &rows, &releases, running, closed).await })
+    }
+
+    async fn report(
+        epoch: &Id,
+        rows: &[Release],
+        releases: &BTreeMap<String, LoopRelease>,
+        running: Version,
+        closed: Vec<String>,
+    ) -> Report {
+        timeout(Duration::from_secs(120), async {
+            let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
+            let pass = call!(client, get_facts, epoch.as_str())?;
+            let body = release::facts::report(epoch, rows, releases, running, closed, pass).await;
+            let requested = SystemTime::now();
+            let demand = call!(client, put_facts, epoch.as_str(), &body)?;
+            Ok((requested, demand))
+        })
+        .await
+        .map_err(|_| Error::Unreachable("facts pass timed out".into()))?
     }
 
     async fn machine_waits(&self, epoch: &Id, gates: &[String]) -> Result<Vec<MachineWait>, Error> {

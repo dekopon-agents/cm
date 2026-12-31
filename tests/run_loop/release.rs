@@ -17,7 +17,7 @@ printf '%s\n' "$*" >> "$HOME/gh-calls"
 d="$HOME/gh"
 hold() {
     if [ -f "$1.hold" ]; then
-        touch "$1.held"
+        echo $$ > "$1.held"
         while [ -f "$1.hold" ]; do sleep 0.05; done
     fi
 }
@@ -56,6 +56,7 @@ case "$1 $2" in
     if [ -d "$d/after" ]; then
         mv "$d/after" "$d/.next" && cp -R "$d/.next/." "$d/" && rm -r "$d/.next"
     fi
+    hold "$d/write"
     exit 0 ;;
 "run download")
     run="$3"
@@ -212,7 +213,7 @@ impl Forge {
     }
 
     /// The next read of `path` waits until the hold is let go.
-    fn hold(&self, path: &str) -> Hold {
+    pub(super) fn hold(&self, path: &str) -> Hold {
         Hold::new(self.file(path, "hold"))
     }
 
@@ -374,7 +375,7 @@ fn start_by(rig: &Rig, mut command: Command) -> Runner {
     rig.run_with(command, "1")
 }
 
-/// At least `n` whole passes of a loop, then its log. A pass that finds the turn `api` answers
+/// At least `n` complete rounds, then the log. A pass that finds the turn `api` answers
 /// still open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
     passes_by(rig, api, n, rig.cmd(api))
@@ -383,11 +384,11 @@ fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
 fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     let answers = settings.contains(&format!("{}/webhooks/check", api.url));
-    let mut seen = requests(api, DEMAND).len();
-    let mut enough = seen + n + 1;
+    let mut seen = word::reports(api).len();
+    let mut enough = seen + n;
     let runner = start_by(rig, command);
     until(|| {
-        let now = requests(api, DEMAND).len();
+        let now = word::reports(api).len();
         if answers && turn_open(rig) {
             enough += now - seen;
         }
@@ -399,9 +400,9 @@ fn passes_by(rig: &Rig, api: &StandIn, n: usize, command: Command) -> String {
 
 /// As `passes`, with a real second from one pass to the next on the test clock.
 fn whole_second_passes(rig: &Rig, api: &StandIn, n: usize) -> String {
-    let before = requests(api, DEMAND).len();
+    let before = word::reports(api).len();
     let runner = rig.run(api, "1");
-    calls(api, DEMAND, before + n + 1);
+    until(|| (word::reports(api).len() >= before + n).then_some(()));
     text(&runner.stop()).1
 }
 
@@ -435,7 +436,7 @@ fn has_line<'a>(log: &'a str, text: &str) -> &'a str {
 }
 
 /// The writes `gh` was asked for, in order.
-fn writes(rig: &Rig) -> Vec<String> {
+pub(super) fn writes(rig: &Rig) -> Vec<String> {
     fs::read_to_string(rig.path("home/gh-calls"))
         .unwrap_or_default()
         .lines()
@@ -451,7 +452,7 @@ fn told(api: &StandIn) -> Vec<String> {
         .collect()
 }
 
-fn publish_dispatch(head: &str) -> String {
+pub(super) fn publish_dispatch(head: &str) -> String {
     dispatch_of(head, "0.123.0")
 }
 
@@ -609,6 +610,162 @@ fn a_slow_tip_query_does_not_delay_starts_and_full_reads_wait_for_them() {
     );
 }
 
+/// Open a gate five seconds into a forty-second GitHub read. The first
+/// eligible pass must claim it and renew its token while that read is open.
+fn gate_during_read(rig: &Rig, held: Hold) {
+    let gate = rig.path("open");
+    let state = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND && !gate.exists() {
+            return (200, json!({"lanes":[]}).to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "10");
+    held.entered();
+    let began = Instant::now();
+    thread::sleep(Duration::from_secs(5));
+    let token = rig.path("tokens/demo/build.jwt");
+    fs::remove_file(&token).unwrap();
+    fs::write(rig.path("open"), "").unwrap();
+    calls(&api, "/claims", 1);
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    assert!(token.exists());
+    thread::sleep(Duration::from_secs(40).saturating_sub(began.elapsed()));
+    assert!(requests(&api, DEMAND).len() >= 4);
+    assert!(requests(&api, LOOP).is_empty());
+    assert!(requests(&api, FACTS).is_empty());
+    let calls_made = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert_eq!(calls_made.matches("query ReleaseTips").count(), 1);
+    assert_eq!(calls_made.matches(&runs_path(REPO)).count(), 1);
+    held.release();
+    calls(&api, FACTS, 2);
+    runner.stop();
+}
+
+#[test]
+fn the_next_pass_claims_a_gate_during_a_history_read() {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    gate_during_read(&rig, forge.hold(&history_path(REPO)));
+    assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+}
+
+#[test]
+fn a_busy_round_keeps_its_settings_and_the_next_one_uses_the_edit() {
+    let (rig, forge, head) = counted(7, &SIX);
+    let hold = forge.hold(&history_path(REPO));
+    let api = serve(&rig, vec![]);
+    let runner = start(&rig, &api);
+    hold.entered();
+    configure(&rig, 6);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    assert!(word::said(&api).is_empty());
+    hold.release();
+    calls(&api, FACTS, 4);
+    let log = text(&runner.stop()).1;
+    let said = word::said(&api);
+    assert!(
+        said[0]["releases"][0]["stands"]
+            .as_str()
+            .unwrap()
+            .contains("6 of 7 card merges"),
+        "{log}"
+    );
+    assert_eq!(writes(&rig), [publish_dispatch(&head)], "{log}");
+}
+
+#[test]
+fn stopping_or_draining_reaps_reads_and_joins_dispatches() {
+    for signal in ["INT", "TERM"] {
+        for write in [false, true] {
+            let (rig, forge, head) = counted(1, &SIX[..1]);
+            let hold = forge.hold(if write { "write" } else { "tips" });
+            let api = serve(&rig, vec![]);
+            let mut runner = start(&rig, &api);
+            hold.entered();
+            calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+            let pid = fs::read_to_string(hold.0.with_extension("held")).unwrap();
+            assert!(cleanup::alive(pid.trim()));
+            assert_eq!(writes(&rig).len(), usize::from(write));
+            runner.signal(signal);
+            if write {
+                thread::sleep(Duration::from_millis(300));
+                assert!(runner.running());
+                hold.release();
+            }
+            runner.finish();
+            assert!(!cleanup::alive(pid.trim()));
+            if write {
+                assert!(kept(&rig)["pending"].is_object());
+                passes(&rig, &api, 1);
+                assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+            } else {
+                assert!(writes(&rig).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn another_standing_loop_cannot_repeat_a_write_and_a_named_run_waits_for_it() {
+    for write in [false, true] {
+        let (rig, forge, head) = counted(1, &SIX[..1]);
+        let hold = forge.hold(if write { "write" } else { "tips" });
+        let api = serve(&rig, vec![]);
+        let runner = start(&rig, &api);
+        hold.entered();
+        let other_api = serve(&rig, vec![]);
+        let other = start(&rig, &other_api);
+        calls(&other_api, DEMAND, 3);
+        other.stop();
+        let state = rig.basic(vec![lane("build", &["A"], 0, 0)]);
+        let named = named::serve(move |req| match req.path.as_str() {
+            "/health" => named::health("0.2.11"),
+            BOARD => named::live(json!([named::card("A", "build")])),
+            _ => state.answer(req),
+        });
+        let motorcade = rig.run_with_args(rig.cmd(&named), "1", &["--card", "A"]);
+        let owner = rig.path("state/cm/demo/named.lock");
+        until(|| {
+            (owner.exists() && fs::read_to_string(&owner).unwrap().contains("motorcade"))
+                .then_some(())
+        });
+        if write {
+            thread::sleep(Duration::from_millis(300));
+            assert!(requests(&named, BOARD).is_empty());
+            hold.release();
+        }
+        calls(&named, BOARD, 1);
+        let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+        assert_eq!(calls.matches("query ReleaseTips").count(), 1, "{calls}");
+        if write {
+            assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+            assert!(kept(&rig)["pending"].is_object());
+        } else {
+            assert!(writes(&rig).is_empty());
+        }
+        runner.stop();
+        motorcade.stop();
+    }
+}
+
+#[test]
+fn a_crash_with_a_dispatch_unanswered_does_not_repeat_the_write() {
+    let (rig, forge, head) = counted(1, &SIX[..1]);
+    let hold = forge.hold("write");
+    let api = serve(&rig, vec![]);
+    let runner = start(&rig, &api);
+    hold.entered();
+    assert!(kept(&rig)["pending"].is_object());
+    runner.signal("KILL");
+    hold.release();
+    assert!(!runner.output().status.success());
+    forge.runs(&[publish_run(802, &head, None)]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the publish run 802");
+    assert_eq!(writes(&rig), [publish_dispatch(&head)]);
+}
+
 #[test]
 fn no_release_table_reads_nothing_from_the_forge() {
     let rig = Rig::new();
@@ -620,7 +777,7 @@ fn no_release_table_reads_nothing_from_the_forge() {
 }
 
 /// Six merges up to sha(20), enough for a release.
-fn due(rig: &Rig) -> (Forge, String) {
+pub(super) fn due(rig: &Rig) -> (Forge, String) {
     configure(rig, 6);
     let forge = Forge::new(rig);
     let source = sha(20);
@@ -1016,7 +1173,7 @@ fn upgrading_discards_a_preview_and_waits_for_an_already_sent_publish() {
 }
 
 /// A read of the forge held open.
-struct Hold(PathBuf);
+pub(super) struct Hold(PathBuf);
 
 impl Hold {
     fn new(file: PathBuf) -> Self {
@@ -1029,7 +1186,7 @@ impl Hold {
         until(|| held.exists().then_some(()));
     }
 
-    fn release(self) {
+    pub(super) fn release(self) {
         fs::remove_file(self.0).unwrap();
     }
 
@@ -1150,7 +1307,7 @@ fn twelve_settled_rows_share_one_tip_query_per_pass() {
     let (_, repos) = idle_rows(&rig, 12);
     let mut counts = Vec::new();
     let mut first = None;
-    let log = minute_passes(&rig, 7, |_, report, calls| {
+    let log = minute_passes(&rig, 10, |_, report, calls| {
         assert_eq!(report["releases"].as_array().unwrap().len(), repos.len());
         assert_eq!(report["releases"][0]["newest"], "1.0.0");
         assert_eq!(first.get_or_insert_with(|| report.clone()), &report);
@@ -1165,9 +1322,63 @@ fn twelve_settled_rows_share_one_tip_query_per_pass() {
         let graphql = calls.matches("api graphql").count();
         counts.push((calls.lines().count() - graphql, graphql));
     });
-    assert_eq!(counts[1..], [(0, 1); 6]);
+    assert_eq!(counts[1..], [(0, 1); 9]);
     assert_eq!(counts[0], (24, 13));
     assert_eq!(log.matches("0 of 1 card merges").count(), repos.len());
+}
+
+fn land_merge(forge: &Forge, repo: &str) {
+    forge.history_for(
+        repo,
+        "",
+        &sha(9),
+        line(&merges(10, &["card/one"]), &sha(10)),
+        None,
+    );
+    forge.answer(
+        &format!(
+            "repos/{repo}/actions/runs?head_sha={}&per_page=100",
+            sha(11)
+        ),
+        json!({"workflow_runs":[]}),
+    );
+}
+
+fn dispatch_merge(repo: &str) -> String {
+    format!(
+        "workflow run release.yml -R {repo} --ref main -f sha={} -f version=1.1.0 -f publish_commit=now",
+        sha(11)
+    )
+}
+
+#[test]
+fn a_round_dates_the_first_row_before_a_later_read_and_sees_a_merge_next_round() {
+    let rig = Rig::new();
+    let (forge, repos) = idle_rows(&rig, 5);
+    // The fifth read enters the four slots only after the first row finished.
+    let hold = forge.hold(&runs_path(&repos[4]));
+    let api = serve(&rig, vec![]);
+    let runner = start(&rig, &api);
+    hold.entered();
+    let observed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    forge.answer("tips", tips(&[11, 10, 10, 10, 10]));
+    land_merge(&forge, &repos[0]);
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(rig.status()["release_clocks"], json!({}));
+    assert!(word::said(&api).is_empty());
+    assert!(writes(&rig).is_empty());
+    hold.release();
+    calls(&api, FACTS, 4);
+    let log = text(&runner.stop()).1;
+    let said = word::said(&api);
+    let first = &said[0]["releases"];
+    assert_eq!(first.as_array().unwrap().len(), 5);
+    assert!(first[0]["since"].as_u64().unwrap() <= observed, "{first}");
+    assert_eq!(writes(&rig), [dispatch_merge(&repos[0])], "{log}");
 }
 
 #[test]
@@ -1180,30 +1391,11 @@ fn a_hand_merge_is_counted_on_the_next_pass() {
             let mut heads = [10; 12];
             heads[5] = 11;
             forge.answer("tips", tips(&heads));
-            forge.history_for(
-                repo,
-                "",
-                &sha(9),
-                line(&merges(10, &["card/one"]), &sha(10)),
-                None,
-            );
-            forge.answer(
-                &format!(
-                    "repos/{repo}/actions/runs?head_sha={}&per_page=100",
-                    sha(11)
-                ),
-                json!({"workflow_runs":[]}),
-            );
+            land_merge(&forge, repo);
         } else {
             assert_eq!(calls.matches("/actions/workflows/").count(), 1, "{calls}");
             assert!(calls.contains(&runs_path(repo)), "{calls}");
-            assert_eq!(
-                writes(&rig),
-                [format!(
-                    "workflow run release.yml -R {repo} --ref main -f sha={} -f version=1.1.0 -f publish_commit=now",
-                    sha(11)
-                )]
-            );
+            assert_eq!(writes(&rig), [dispatch_merge(repo)]);
         }
     });
     has_line(&log, "the forge does not show it yet");
@@ -1817,7 +2009,7 @@ fn during_drain(rig: &Rig, change: impl FnOnce()) -> (StandIn, String) {
     let api = serve(rig, vec![lane("build", &["card-1"], 1, 0)]);
     let runner = start(rig, &api);
     drain::held(rig, &api);
-    drain::more_passes(&api, 1);
+    calls(&api, FACTS, 2);
     drain::drain(&runner, &api);
     let lock = fs::File::open(rig.path("state/cm/demo/passes.lock")).unwrap();
     lock.lock().unwrap();
@@ -2281,12 +2473,10 @@ fn every_is_read_again_on_each_pass() {
     let (rig, _forge, head) = counted(7, &SIX);
     let api = serve(&rig, vec![]);
     let runner = start(&rig, &api);
-    let before = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, before + 2);
+    calls(&api, FACTS, 2);
     assert_eq!(writes(&rig), Vec::<String>::new());
     configure(&rig, 6);
-    let now = requests(&api, DEMAND).len();
-    calls(&api, DEMAND, now + 2);
+    calls(&api, FACTS, 6);
     let log = text(&runner.stop()).1;
     has_line(&log, "6 of 7 card merges");
     assert_eq!(writes(&rig), vec![publish_dispatch(&head)]);
@@ -2296,7 +2486,6 @@ fn every_is_read_again_on_each_pass() {
 // Only the next pass sees the damage. Keep the same process through the repair.
 fn reload_after_damage(file: &str, broken: &str, diagnostic: &str) {
     let (rig, _forge, head) = counted(7, &SIX);
-    let state = rig.basic(vec![]);
     let settings = rig.path("settings.toml");
     let valid = fs::read_to_string(&settings)
         .unwrap()
@@ -2308,42 +2497,36 @@ fn reload_after_damage(file: &str, broken: &str, diagnostic: &str) {
         broken.to_owned()
     };
     let token = rig.path("tokens/demo/build.jwt");
-    let demands = Cell::new(0);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            demands.set(demands.get() + 1);
-            match demands.get() {
-                1 => {
-                    fs::remove_file(&token).unwrap();
-                    fs::write(&settings, &valid).unwrap();
-                    fs::write(&path, &damaged).unwrap();
-                }
-                2 => {
-                    assert!(token.exists(), "renewal was skipped");
-                    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
-                    if path == settings {
-                        fs::write(&settings, &valid).unwrap();
-                    } else {
-                        fs::remove_file(&path).unwrap();
-                    }
-                }
-                _ => {}
-            }
-        }
-        state.answer(req)
-    });
+    let api = serve(&rig, vec![]);
+    let first = api.hold(1, |req| req.path == LOOP);
+    let second = api.hold(1, |req| req.path == LOOP);
     let runner = start(&rig, &api);
-    calls(&api, DEMAND, 4);
+    calls(&api, LOOP, 1);
+    fs::remove_file(&token).unwrap();
+    fs::write(&settings, &valid).unwrap();
+    fs::write(&path, &damaged).unwrap();
+    drop(first);
+    calls(&api, LOOP, 2);
+    assert!(token.exists(), "renewal was skipped");
+    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    // Only an unused journal allows the cut to proceed on the damaged round.
+    assert_eq!(
+        writes(&rig).len(),
+        usize::from(file.ends_with("deploy.json"))
+    );
+    if path == settings {
+        fs::write(&settings, &valid).unwrap();
+    } else {
+        fs::remove_file(&path).unwrap();
+    }
+    drop(second);
+    calls(&api, LOOP, 3);
     let log = text(&runner.stop()).1;
     has_line(&log, "6 of 7 card merges");
     assert!(
         log.contains(diagnostic) && !log.contains("private-value"),
         "{log}"
     );
-    // Only an unused journal allows the cut to proceed on the damaged pass.
-    let (before, _) = log.split_once("dispatched the publish").unwrap();
-    let expected_pass = if file.ends_with("deploy.json") { 2 } else { 3 };
-    assert_eq!(before.matches(PASS_LINE).count(), expected_pass, "{log}");
     assert_eq!(writes(&rig), [publish_dispatch(&head)]);
 }
 
