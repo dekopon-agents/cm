@@ -243,7 +243,8 @@ fn moved(_card: &str) -> Result<Infallible, &'static str> {
 #[derive(clap::Args)]
 pub(crate) struct LoopInputs {
     /// Seconds between pass starts. An agent exit can start the next pass early.
-    /// Passes start at least 10 seconds apart, even with a smaller value.
+    /// With --repo, events can bring just the next dispatch forward. Dispatches
+    /// start at least 10 seconds apart, even with a smaller value.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     every: u64,
     /// Signing key file used for token renewal before each pass.
@@ -262,7 +263,11 @@ enum Work {
     /// The whole epoch, until stopped.
     Standing { refresh_from_brew: bool },
     /// The cards the owner named, in the owner's words.
-    Motorcade { cards: Vec<Id>, word: String },
+    Motorcade {
+        cards: Vec<Id>,
+        word: String,
+        repo: Option<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -270,12 +275,24 @@ pub(crate) struct MotorcadeArgs {
     /// A card the owner named. Its gates, bugs and children come with it. Repeat for more.
     #[arg(long, required = true, value_name = "CARD")]
     card: Vec<Id>,
+    /// Hold competing starts only in this repository. Every named card must match
+    /// at its registered pin. Omit for the whole epoch.
+    #[arg(long, value_name = "OWNER/NAME", value_parser = motorcade_repo)]
+    repo: Option<String>,
     /// What the owner said to call it. The log of this run, the log of the loop it holds and
     /// the refusal of a second motorcade quote it.
     #[arg(long, value_name = "WORDS", value_parser = words)]
     word: String,
     #[command(flatten)]
     inputs: LoopInputs,
+}
+
+fn motorcade_repo(name: &str) -> Result<String, &'static str> {
+    if crate::adjudicate::why::repository_name(name) {
+        Ok(name.to_owned())
+    } else {
+        Err("--repo needs owner/name")
+    }
 }
 
 /// The owner's words on one line.
@@ -288,8 +305,17 @@ fn words(text: &str) -> Result<String, &'static str> {
 }
 
 pub(crate) async fn motorcade(ctx: &Ctx, args: MotorcadeArgs) -> Result<(), Error> {
-    let MotorcadeArgs { card, word, inputs } = args;
-    let work = Work::Motorcade { cards: card, word };
+    let MotorcadeArgs {
+        card,
+        word,
+        repo,
+        inputs,
+    } = args;
+    let work = Work::Motorcade {
+        cards: card,
+        word,
+        repo,
+    };
     repeating(ctx, inputs, work).await
 }
 
@@ -561,7 +587,7 @@ async fn pass(
         pass.end_leftovers();
     }
     let sessions = match &mut mode {
-        Mode::Loop(pass) if pass.standing() => pass.sessions(epoch).await,
+        Mode::Loop(pass) if pass.duties() => pass.sessions(epoch).await,
         _ => None,
     };
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
@@ -612,7 +638,7 @@ async fn pass(
         return Ok(());
     }
     if let Mode::Loop(pass) = &mut mode {
-        if !pass.standing() {
+        if !pass.duties() {
             return Ok(());
         }
         if let Some(sessions) = sessions {
@@ -1131,7 +1157,7 @@ fn archive_cutoff(last_try: &mut Option<u64>, now: u64) -> Option<u64> {
 
 /// Duty 7: one cutoff for all batches. Count only replies the loop received.
 async fn archive(epoch: &Id, pass: &mut repeat::Pass<'_>, marked: &mut usize) -> Result<(), Error> {
-    let Some(cutoff) = archive_cutoff(pass.last_archive_try, crate::tokens::now()) else {
+    let Some(cutoff) = pass.archive_cutoff() else {
         return Ok(());
     };
     let run = with(epoch, RUN)?;

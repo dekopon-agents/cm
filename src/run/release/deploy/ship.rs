@@ -75,6 +75,16 @@ pub(in crate::run) async fn deploy(
     let Some(file) = &mut files.deploys else {
         return;
     };
+    // A different pass owner may already have recorded this loop's answer.
+    for (name, worker) in workers.iter_mut() {
+        let deployer = &mut worker.deployer;
+        if let Some((id, _)) = &deployer.turn
+            && !deployer.asking()
+            && file.get(name).and_then(Kept::request) != Some(*id)
+        {
+            deployer.turn = None;
+        }
+    }
     let mut apps = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
         let Some(s) = &row.deploy else { continue };

@@ -698,6 +698,9 @@ enum Asked {
     Started {
         /// When first sent, in Unix seconds. Older journals kept the last send.
         sent: u64,
+        /// Identifies this attempt across local changes of pass owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
         /// Time spent waiting for the gateway and checking between attempts.
         /// Older journals cannot distinguish downtime from time spent asking.
         #[serde(default)]
@@ -1109,6 +1112,16 @@ impl Kept {
         self.flight.is_some()
     }
 
+    fn request(&self) -> Option<u64> {
+        let (Stage::Live(live) | Stage::Earlier(live)) = &self.flight.as_ref()?.stage else {
+            return None;
+        };
+        match live.asked {
+            Asked::Started { request, .. } => request,
+            Asked::No | Asked::Answered => None,
+        }
+    }
+
     fn merging(&self) -> bool {
         self.flight
             .as_ref()
@@ -1224,6 +1237,21 @@ impl<'a> Store<'a> {
             running,
             interrupt,
         }
+    }
+
+    fn turn_lock(&self) -> Result<Option<crate::file_lock::FileLock>, Problem> {
+        let dir = self
+            .file
+            .path
+            .parent()
+            .ok_or_else(|| Problem::File("missing deploy directory".into()))?;
+        crate::run::repeat::hold_pass(dir, &format!("turn-{}.lock", self.name)).map_err(state_error)
+    }
+
+    fn answer_path(&self) -> PathBuf {
+        self.file
+            .path
+            .with_file_name(format!("turn-{}.json", self.name))
     }
 
     fn save(&mut self) -> Result<(), Problem> {
@@ -2188,6 +2216,17 @@ impl Watch {
     }
 }
 
+// A pass can move to another process while the gateway has a request open.
+// Its task holds the row lock until the answer is published. Only the pass
+// owner updates deploy.json. One answer per release, replaced on the next send.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Answered {
+    request: u64,
+    heard: Heard,
+    spent: Duration,
+}
+
 /// The turn this loop asked. An answer stays until `deploy.json` holds what it changed, so a
 /// write that fails is made again and the turn is not.
 enum Turn {
@@ -2222,10 +2261,10 @@ impl Turn {
 }
 
 /// What the loop keeps between passes besides `deploy.json`: the turn it asked, for the
-/// release's core tag, and the time it spent looking.
+/// current attempt, and the time it spent looking.
 #[derive(Default)]
 pub(super) struct Deployer {
-    turn: Option<(String, Turn)>,
+    turn: Option<(u64, Turn)>,
     watch: Watch,
     /// Why each client's document cannot read a release's, none when it can. A tag's file does
     /// not change, so each pair is read and judged once.
@@ -2375,11 +2414,34 @@ impl Deployer {
         let next = s.turn(live.answered);
         let retry = match live.asked {
             Asked::Answered => return passed(release, gh, store, flight, &live),
-            Asked::Started { sent, spent } if next.is_some() => Some((sent, spent)),
+            Asked::Started {
+                sent,
+                spent,
+                request,
+            } if next.is_some() => {
+                if let Some(id) = request
+                    && self.turn.as_ref().is_none_or(|(local, _)| *local != id)
+                {
+                    let Some(_lock) = store.turn_lock()? else {
+                        return Ok(Step::Answering {
+                            seconds: now().saturating_sub(sent),
+                        });
+                    };
+                    // No lock and no matching answer means the sender died.
+                    // Retry under the original window, just as after a restart.
+                    if let Some((_, answer)) =
+                        crate::setup::read::<Answered>(&store.answer_path()).map_err(state_error)?
+                        && answer.request == id
+                    {
+                        self.turn = Some((id, Turn::Ended(answer.heard, answer.spent)));
+                    }
+                }
+                Some((sent, spent, request))
+            }
             Asked::No | Asked::Started { .. } => None,
         };
-        if let (Some((sent, _)), Some((check, _))) = (retry, next)
-            && let Some((_, turn)) = self.turn.as_mut().filter(|(turn, _)| *turn == tag)
+        if let (Some((sent, _, Some(request))), Some((check, _))) = (retry, next)
+            && let Some((_, turn)) = self.turn.as_mut().filter(|(local, _)| *local == request)
         {
             turn.poll(store.interrupt.halted()).await;
             match turn {
@@ -2387,6 +2449,7 @@ impl Deployer {
                     let left = deadline.saturating_duration_since(Instant::now());
                     live.asked = Asked::Started {
                         sent,
+                        request: Some(request),
                         spent: turn::LIMIT.saturating_sub(left),
                     };
                     store.keep_live(&flight, &live)?;
@@ -2420,6 +2483,7 @@ impl Deployer {
                     } else {
                         live.asked = Asked::Started {
                             sent,
+                            request: None,
                             spent: *spent,
                         };
                         live.note(check, &Read::Unmet(why.clone()));
@@ -2466,10 +2530,14 @@ impl Deployer {
             .iter()
             .any(|(_, read)| matches!(read, Read::Silent(_)));
         let sent = now();
-        let (first, spent) = if let Some((first, mut spent)) = retry {
+        let (first, spent) = if let Some((first, mut spent, _)) = retry {
             if !silent && !halted {
                 spent += self.watch.take();
-                live.asked = Asked::Started { sent: first, spent };
+                live.asked = Asked::Started {
+                    sent: first,
+                    spent,
+                    request: None,
+                };
             }
             (first, spent)
         } else {
@@ -2562,13 +2630,37 @@ impl Deployer {
         if halted {
             return Ok(Step::Unasked);
         }
-        live.asked = Asked::Started { sent: first, spent };
+        let Some(lock) = store.turn_lock()? else {
+            return Ok(Step::Answering {
+                seconds: now().saturating_sub(first),
+            });
+        };
+        let id = getrandom::u64().map_err(|e| Problem::File(format!("no turn id: {e}")))?;
+        live.asked = Asked::Started {
+            sent: first,
+            spent,
+            request: Some(id),
+        };
         live.note(check, &Read::Unread("sent; no answer yet".to_owned()));
         store.keep_live(&flight, &live)?;
+        let path = store.answer_path();
         let deadline = Instant::now() + limit;
         let request = turn::ask(turn.url.clone(), key, turn.text.clone(), sent, limit);
-        let handle = tokio::spawn(async move { (request.await, Instant::now()) });
-        self.turn = Some((tag, Turn::Open { handle, deadline }));
+        let handle = tokio::spawn(async move {
+            let heard = request.await;
+            let ended = Instant::now();
+            let answer = Answered {
+                request: id,
+                heard,
+                spent: turn::LIMIT.saturating_sub(deadline.saturating_duration_since(ended)),
+            };
+            if let Err(error) = crate::setup::write(&path, &answer) {
+                tracing::warn!("cm run: deploy: cannot share turn answer: {error}");
+            }
+            drop(lock);
+            (answer.heard, ended)
+        });
+        self.turn = Some((id, Turn::Open { handle, deadline }));
         Ok(Step::Sent)
     }
 

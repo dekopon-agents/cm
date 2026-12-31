@@ -15,7 +15,8 @@ pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
 const QUOTED: usize = 200;
 
 /// What came back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) enum Heard {
     /// `200 {"outcome":"answered"}`: the turn finished. The only pass.
     Answered,

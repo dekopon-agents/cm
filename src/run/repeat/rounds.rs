@@ -64,7 +64,6 @@ enum Task {
     Running {
         task: JoinHandle<(Progress, Option<Complete>)>,
         control: Arc<release::Control>,
-        exclusive: Arc<FileLock>,
     },
     Reporting {
         turn: Turn,
@@ -77,9 +76,9 @@ enum Task {
 pub(super) struct Rounds {
     progress: Progress,
     task: Task,
-    // A turn outlives the round that sent it. Other loops must not retry
-    // Asked::Started while this loop can still record the answer.
-    turn: Option<Arc<FileLock>>,
+    // A paid turn has its own lock and durable answer across owners. Keep
+    // waiting for its journal update even while the next round owns progress.
+    unheard: bool,
 }
 
 pub(super) enum Finished {
@@ -132,20 +131,11 @@ impl Rounds {
     }
 
     pub(super) fn unheard(&self) -> bool {
-        self.turn.is_some()
+        self.unheard
     }
 
     pub(super) fn owner(&self, dir: &Path, pass: &Arc<FileLock>) -> Result<Option<Locks>, Error> {
-        let exclusive = match &self.turn {
-            Some(lock) => lock.clone(),
-            None => {
-                let Some(lock) = named::hold_pass(dir, "release.lock")? else {
-                    return Ok(None);
-                };
-                Arc::new(lock)
-            }
-        };
-        Ok(Some((pass.clone(), exclusive)))
+        Ok(named::hold_pass(dir, "release.lock")?.map(|lock| (pass.clone(), Arc::new(lock))))
     }
 
     pub(super) fn report(&mut self, turn: Turn, locks: Locks, task: JoinHandle<word::Report>) {
@@ -157,7 +147,6 @@ impl Rounds {
     }
 
     pub(super) fn start(&mut self, epoch: &Id, round: Round, interrupt: &Interrupt) {
-        let exclusive = round.locks.1.clone();
         let mut progress = std::mem::take(&mut self.progress);
         let epoch = epoch.clone();
         let control = Arc::new(release::Control::new(
@@ -179,11 +168,7 @@ impl Rounds {
             ));
             (progress, complete)
         });
-        self.task = Task::Running {
-            task,
-            control,
-            exclusive,
-        };
+        self.task = Task::Running { task, control };
     }
 
     pub(super) async fn stop(&mut self) {
@@ -209,24 +194,19 @@ impl Rounds {
 
     // Cancellation safe: a worker exit or timer can win while we wait.
     async fn join(&mut self) -> Option<Complete> {
-        let Task::Running {
-            task, exclusive, ..
-        } = &mut self.task
-        else {
+        let Task::Running { task, .. } = &mut self.task else {
             return None;
         };
         let result = task.await;
-        let exclusive = exclusive.clone();
         self.task = Task::Idle;
         match result {
             Ok((progress, complete)) => {
                 self.progress = progress;
-                self.turn = self
+                self.unheard = self
                     .progress
                     .releasers
                     .values()
-                    .any(release::Releaser::unheard)
-                    .then_some(exclusive);
+                    .any(release::Releaser::unheard);
                 complete
             }
             Err(error) => {

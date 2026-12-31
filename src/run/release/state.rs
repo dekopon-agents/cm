@@ -16,7 +16,7 @@ struct Entries<T> {
 }
 
 pub(super) struct File<T> {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     entries: Entries<T>,
 }
 

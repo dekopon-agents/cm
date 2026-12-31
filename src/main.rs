@@ -360,15 +360,19 @@ Example settings.toml prices in USD per million tokens
     Run(run::RunArgs),
     /// Drive the cards the owner names before everything else. Only the owner calls one.
     ///
-    /// The owner says "motorcade for A and B", and an agent runs this with those words. Without
-    /// them, put the cards in line as usual: nothing checks who called it, and it holds the
-    /// whole epoch.
+    /// Give the owner's words with --word. Without the call, put the cards in line as
+    /// usual. Nothing checks who called it. Both loops log the words.
     ///
-    /// Nothing else starts until the named cards are done. The standing loop for the epoch on
-    /// this machine holds its starts, logs the words and goes on by itself afterwards. Work
-    /// that is already running finishes. The cards' gates, bugs and children are driven with
-    /// them, and the epoch's other duties wait: faults, stalls, adjudication, releases and
-    /// daily copies.
+    /// By default the hold covers the whole epoch. Only the named cards, their gates,
+    /// bugs and children can start. Faults, stalls, adjudication, releases and copies wait.
+    ///
+    /// With --repo, that family gets first use of free slots. Other repositories can
+    /// use the rest, even on the same lane. Competing starts in the named repository
+    /// wait across all lanes, including review and ship. Ordinary duties continue.
+    /// Checking a competing start can read its card and fetch its pinned commit.
+    ///
+    /// Work that is already running finishes. The standing loop on this machine yields
+    /// its passes to this run and resumes by itself afterwards.
     ///
     /// It exits when nothing under the cards remains or all that remains is blocked, including
     /// by the spend limit or either account ceiling, and logs why. It waits for capacity and
@@ -380,7 +384,9 @@ Example settings.toml prices in USD per million tokens
     #[command(
         after_long_help = "For example, beside a loop that runs with the same files:\n  \
 cm motorcade --card topic-1 --card topic-2 --word \"motorcade for topic 1 and 2\" --every 30 \
---key signing.pem --lanes lanes.toml --settings settings.toml"
+--key signing.pem --lanes lanes.toml --settings settings.toml\n  \
+cm motorcade --repo example/widgets --card patch --word \"motorcade for patch in example/widgets only\" \
+--every 30 --key signing.pem --lanes lanes.toml --settings settings.toml"
     )]
     Motorcade(run::MotorcadeArgs),
     /// Wait for an operator decision, silent loop, start hold or API outage (read tokens).

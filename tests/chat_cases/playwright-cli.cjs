@@ -147,8 +147,7 @@ global.fetch = async (url, options) => {
                 private: { C0: scenario === "no_share" || !count(method) ? [] : [{ ts: root.ts }] }
             } } });
         case "conversations.replies":
-            if (scenario === "slow") await new Promise(resolve => setTimeout(resolve, 1500));
-            if (scenario === "step_timeout" && count(method)) await hang();
+            if ((scenario === "slow" || scenario === "step_timeout") && count(method)) await hang();
             if (scenario === "expired" && count(method)) {
                 Date.now = () => Infinity;
                 return ok({ messages: [], response_metadata: { next_cursor: "more" } });

@@ -181,12 +181,15 @@ impl Cursor {
 }
 
 // Keep polling the connection while the loop publishes a completed round.
-// Dropping the idle wait drops the set, cancelling the read and its retries.
-pub(super) async fn listen(epoch: &Id, cursor: Option<&Cursor>) {
+// Join cancellation before the command flushes the last API spans.
+pub(super) async fn listen(
+    epoch: &Id,
+    cursor: Option<&Cursor>,
+    read: &mut JoinSet<Result<(), Error>>,
+) {
     if let Some(cursor) = cursor {
         let epoch = epoch.clone();
         let cursor = cursor.clone();
-        let mut read = JoinSet::new();
         read.spawn(
             async move { cursor.wait(&epoch).await }
                 .with_current_context()

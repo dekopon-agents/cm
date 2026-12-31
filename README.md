@@ -981,7 +981,8 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 
 After the daily copy check, the standing loop uses its run token to archive eligible cards
 that finished more than a week ago in its epoch. It tries on the first pass after startup
-and on the first pass 24 hours after each try, even if that try failed. It sets the cutoff
+and on the first pass 24 hours after each try, even if that try failed. A repository
+motorcade shares that schedule through the settings status file. The loop sets the cutoff
 two minutes further back to allow for clock differences. If it archives any cards, it logs
 the total. See them with `cm board --archived --all`. Cards brought back with
 `cm card unarchive` stay visible.
@@ -1004,38 +1005,59 @@ Only the owner calls one. `--word` takes what the owner said:
 
 ```sh
 cm motorcade --card A --card B --word "motorcade for A and B" --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
+cm motorcade --repo example/widgets --card patch --word "motorcade for patch in example/widgets only" --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
 ```
 
 Nothing checks who ran it. The words are a record: this run logs them as it starts, and the
 standing loop's `holding starts` line and the refusal of a second motorcade quote them.
 
-The run follows gates, bugs and children of A and B through shipment. It exits when none
+By default the hold covers the whole epoch. Only the named cards and their gates, bugs
+and children can start. Filing faults and stalls, adjudication, releases, daily copies
+and archiving wait.
+
+With `--repo`, that family gets first use of free slots. Other starts in the repository
+wait on every lane, including review and ship. Other repositories use the remaining slots,
+even on the same lane. The motorcade keeps the ordinary loop's schedule for dispatch
+and maintenance.
+It checks each named card against the repository in its registered file before starting.
+It reads the pinned commit in the lane table's checkout, fetching it if needed. Gates and
+bugs follow their subject. A child has its own file and stays in the family even if its
+repository differs. A start whose repository or ancestry cannot be established waits for
+another look next pass. A claim can take an earlier descendant, so it also waits if it
+could take a held or unverified card. The log says why.
+
+Both forms follow the named family through shipment. The hold ends when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
 the spend limit or missing logins. A provider needs at least one registered account with a
 local login folder. A named run also ends if the API holds every available login at a five-hour
 or weekly ceiling. It waits for running agents, pending starts, lane capacity, hourly ceilings,
-temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
-It skips filing faults and stalls, adjudication, releases, daily copies and archiving. If a ship gate's
-repository has no merge queue and takes no direct commits, the gate waits for a merge by
-hand once the checks pass. The named run identifies the blocked gate and pull request on
+temporary API failures and unreadable gauges. The named run honors cancellations and
+renews tokens. It stops on renewal failure. If a ship gate's repository has no merge
+queue and takes no direct commits, the gate waits for a merge by hand once the checks pass.
+The named run identifies the blocked gate and pull request on
 exit, and the standing loop watches for the merge. SIGTERM
 drains a named run as it does a loop, and it logs the cards it left unfinished.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
-finishes its current pass, holds new starts and lets existing agents finish. It resumes
-on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
+finishes its current pass and yields its passes to the motorcade. Existing workers continue.
+The standing loop resumes on its next pass after the hold ends, even if the motorcade
+was killed. A repository motorcade that sent a deploy check can stay up after releasing
+the hold to record the answer or timeout. The next pass uses the result.
+A second named run reports the holder and exits. `--refresh-from-brew` belongs to the standing loop. A named run keeps
 the version it started with, and replacing its process would release its locks.
 
 On the runner's machine and login, `cm board` and `cm why A` read the same state directory.
 They show the active motorcade's roots, pid and UTC takeover time alongside the API's answer.
-In JSON, `local_motorcade.starts` lists new starts held outside the family as `held` and
-uncertain ones as `unknown`. With `cm board --archived` this stays under `board`.
-The board uses only live rows. For missing subject or parent links, `cm why` can read up to
-eight more cards per snapshot. The owner's words stay in the log.
+In JSON, `local_motorcade.starts` lists competing starts as `held` and uncertain ones as
+`unknown`. A repository hold adds `local_motorcade.repo` and marks priority starts as
+`family` and other eligible starts as `free`. Both commands use the runner's latest
+selection for that hold. A card the runner has yet to classify shows as unknown.
+With `cm board --archived` this stays under `board`. The board uses only live rows.
+For a whole-epoch hold, `cm why` can read up to eight more cards per snapshot to follow
+missing subject or parent links. The owner's words stay in the log.
 
 While the standing loop waits it makes no passes, and its status file says each minute, under
 `waiting_at`, that it waits. SIGTERM ends it at once if nothing it started is running, and
@@ -1547,7 +1569,7 @@ the next card in line instead, and this one once that change has landed or left 
 three hours. A change is about to land when its ship gate is being worked or waits on nothing,
 or when a builder on `merge` has it. The loop compares the submitted heads in a bare clone of its own,
 under `landing` in the epoch's state folder. The log names the change and a file. If Git can't
-compare them, the merge starts and the log says why. `cm motorcade` never steps over one.
+compare them, the merge starts and the log says why. `cm motorcade` never steps over a merge in the named family.
 
 Agents fetch and push through the origin they cloned. Each agent uses
 an independent clone at `trees.noindex/<lane>/<launch>` and appends output to
@@ -1606,8 +1628,8 @@ after a loop restart. The harness gets the same five-second grace period as at l
 cutoff. The agent leaves the clone intact and skips reporting. A cancelled ship
 script stops polling without sending a verdict or removing an existing queue entry.
 
-After an agent exits, the standing loop removes Git-ignored scratch files from its
-clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
+After an agent exits, the standing loop or repository motorcade removes Git-ignored
+scratch files from its clone and from checkouts under `.cm/`, using each checkout's own ignore rules.
 Files tracked by an enclosing checkout stay even if the inner checkout ignores them.
 Cleanup includes logs under an ignored `target/`. Ignored `.gitignore` files stay, also
 inside ignored folders, because they can be all that makes untracked work visible. Keep
@@ -1638,8 +1660,8 @@ the checkout remote-free. The reader’s records, logs and any pending answer st
 The same cleanup applies to individual clones in an adjudication session. When the
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
 checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.
-After starting its agents, the standing loop runs one cleanup sweep alongside registration,
-releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
+After starting its agents, the standing loop or repository motorcade runs one cleanup
+sweep alongside registration, releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
 the current visit and leaves the rest for a later pass. A named run, shutdown or handover waits
 for cleanup to finish.
 
@@ -2602,8 +2624,9 @@ The page also shows pin warnings and the ship gates that wait for a machine, as 
 them. The loop sends an update when something changed, and otherwise every ten minutes,
 behind a motorcade too, so that the page can
 tell a quiet loop from a dead one. An API that restarted hears it again within ten minutes. A send
-that fails is one line in the log, holds up nothing, and is made again on the next pass. A motorcade
-and `cm run --once` send nothing.
+that fails is one line in the log, holds up nothing, and is made again on the next pass.
+A repository motorcade sends the updates while it owns the passes.
+A whole-epoch motorcade and `cm run --once` send nothing.
 
 ### Work per card
 
@@ -2838,9 +2861,9 @@ On Linux, each `cm.worker` span, including a standalone review, records
 in cm's storage I/O counters, including children it waited for. A detached server's
 work is left out. Overlapping attempts in one process share its counters.
 
-Each pass of the standing loop has a `cm.pass` span with `cm.epoch`, even when it
+Each pass of the standing loop or a repository motorcade has a `cm.pass` span with `cm.epoch`, even when it
 starts nothing. Its reads belong to that pass. Each launch keeps its own trace
-or continues the trace the loop inherited. `cm run --once` and `cm motorcade`
+or continues the trace the loop inherited. `cm run --once` and a whole-epoch motorcade
 export API calls without a `cm.pass`.
 
 On Linux, `cm run --loop` also sends a `cm.host` span at startup and every minute,

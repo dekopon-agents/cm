@@ -694,7 +694,7 @@ async fn snapshot(
         let starts = steps
             .iter()
             .filter(|s| s.new_start())
-            .map(|s| s.card.as_str());
+            .map(|s| (s.card.as_str(), s.lane.as_str()));
         hold.classify(
             &mut ancestry,
             starts,

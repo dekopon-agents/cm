@@ -61,7 +61,7 @@ fn play(scenario: &str, cases: &str, exit: i32) -> Run {
     let mut command = cm_command();
     if matches!(
         scenario,
-        "step_timeout" | "expired" | "no_share" | "deleted" | "public"
+        "slow" | "step_timeout" | "expired" | "no_share" | "deleted" | "public"
     ) {
         command
             .env("CM_TEST_CHAT_START_AFTER_POLL", "1")
@@ -141,11 +141,12 @@ fn a_long_pause_does_not_end_the_case() {
     );
 }
 
-fn fails(scenario: &str, check: &str, reason: &str) {
+fn fails(scenario: &str, check: &str, reason: &str) -> Run {
     let run = play(scenario, &case(FIRST, check, 3), 1);
     assert!(run.out.starts_with("fail sample:"), "{}", run.out);
     assert!(run.out.contains(reason), "{}", run.out);
     assert!(run.out.contains(LINK), "{}", run.out);
+    run
 }
 
 #[test]
@@ -471,7 +472,9 @@ fn read_auth_rate_limit_after_file_fails_only_the_current_case() {
 
 #[test]
 fn a_deadline_inside_a_poll_preserves_the_last_judgment() {
-    fails("slow", "", "0 bot messages, expected at least 1");
+    let run = fails("slow", "", "0 bot messages, expected at least 1");
+    assert_eq!(run.calls("chat.postMessage").len(), 1);
+    assert_eq!(run.calls("conversations.replies").len(), 2);
 }
 
 #[test]

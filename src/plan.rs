@@ -945,7 +945,7 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
             .cards
             .iter()
             .filter(|c| c.state == StateWord::Planned && !crate::line::person(&c.lane))
-            .map(|c| c.card.as_str());
+            .map(|c| (c.card.as_str(), c.lane.as_str()));
         hold.classify(&mut ancestry, starts, Lookup::Board).await;
     }
     let out = Live {
