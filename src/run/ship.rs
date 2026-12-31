@@ -6,7 +6,7 @@
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 //! A repository whose main holds a direct grant needs no queue: `direct` lands it by a commit of
-//! its own. With neither, a person merges: the script judges the checks, asks for the merge, and
+//! its own. With neither, a person merges: the script judges the checks, waits for the merge, and
 //! accepts it by the same proof.
 //! A check gate, which comes before any review, is judged here too: the same required checks at
 //! the submitted head, the same one re-run and the same wait, and nothing armed or merged. In a
@@ -51,6 +51,7 @@ pub enum End {
     Fix(String),
     Conflict(String),
     Ask(String),
+    WaitForPull(String),
     Release(String),
     SetupFailed(String),
     Waiting(String),
@@ -761,7 +762,7 @@ impl<'a> Pass<'a> {
     /// An ask decided from a read that shows nothing of the script's still in the queue: a
     /// closing note first, so the next claim of the gate starts with nothing open.
     async fn close(&mut self, end: End) -> Result<End, Halt> {
-        if let End::Ask(why) = &end {
+        if let End::Ask(why) | End::WaitForPull(why) = &end {
             self.note(format!("{CLOSING}{why}")).await?;
         }
         Ok(end)
@@ -1334,7 +1335,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
-    /// they are `R`'s; then the arm, or with no queue the ask for a merge by hand, the one
+    /// they are `R`'s; then the arm, or with no queue the wait for a merge by hand, the one
     /// re-run, a fix or an ask. That read decides on all it holds, as any read does, and the
     /// checks count only when it still calls for them. Where there is a queue, its ask is step
     /// 8's, since that read shows no entry: an open arming note's enqueue may still show one,
@@ -1473,9 +1474,9 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The ask for a head that is ready where this script has no way to land it.
+    /// The wait for a head that is ready where this script has no way to land it.
     fn by_hand(&self, why: String) -> End {
-        End::Ask(format!(
+        End::WaitForPull(format!(
             "{}#{} at {}{REVIEWED}{why}",
             self.forge.repo, self.forge.number, self.reviewed
         ))

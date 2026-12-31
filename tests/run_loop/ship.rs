@@ -1006,7 +1006,17 @@ pub(super) fn no_queue(rig: &Rig, head: &str) {
         "gh",
         r#"
 case "$*" in
-  *"query Pull"*"name=r "*) cat "$HOME/open" ;;
+  *"query Pull"*"owner=o "*"name=r "*"number=7"*)
+    state=open
+    if test -f "$HOME/state"; then state=$(cat "$HOME/state"); fi
+    echo "$state" >> "$HOME/pulls"
+    if test -f "$HOME/next"; then mv "$HOME/next" "$HOME/state"; fi
+    if test "$state" = slow; then sleep 45; fi
+    if test "$state" = unreadable; then echo 'forge down' >&2; exit 1; fi
+    cat "$HOME/$state" ;;
+  "run list -R o/r --commit "*)
+    echo "$*" >> "$HOME/workflows"
+    echo '[{"databaseId":9,"workflowName":"CI","status":"completed","conclusion":"success"}]' ;;
   *"query Pull"*) cat "$HOME/closed" ;;
   "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
@@ -1022,7 +1032,7 @@ pub(super) fn noted(card: &str) -> (u16, String) {
     (200, reply.to_string())
 }
 
-/// A card in a repository with no way to land is asked about, and the lane's one slot goes to
+/// A card in a repository with no way to land waits, and the lane's one slot goes to
 /// the card behind it.
 #[test]
 fn a_repository_with_no_queue_holds_its_own_card_and_not_the_lane() {
@@ -1062,7 +1072,7 @@ fn a_repository_with_no_queue_holds_its_own_card_and_not_the_lane() {
         if path.ends_with("/notes") {
             return noted(card.unwrap());
         }
-        if path.ends_with("/asks") || path.ends_with("/result") {
+        if path.ends_with("/release") || path.ends_with("/result") {
             settled.borrow_mut().insert(card.unwrap().to_owned());
         }
         state.answer(req)
@@ -1071,12 +1081,11 @@ fn a_repository_with_no_queue_holds_its_own_card_and_not_the_lane() {
     let result = calls(&api, "claim-two/result", 1)[0].json();
     let log = text(&runner.stop()).1;
     assert_eq!(result["verdict"], "fix", "{log}");
-    let asks = requests(&api, "claim-one/asks");
-    assert_eq!(asks.len(), 1, "{log}");
-    let reason = asks[0].json()["reason"].as_str().unwrap().to_owned();
-    assert!(reason.contains("to be merged by hand"), "{reason}");
+    let releases = requests(&api, "claim-one/release");
+    assert_eq!(releases.len(), 1, "{log}");
+    assert_eq!(releases[0].json()["until"], "pull");
     assert!(requests(&api, "/faults").is_empty(), "{log}");
-    assert!(requests(&api, "/release").is_empty(), "{log}");
+    assert!(requests(&api, "/asks").is_empty(), "{log}");
     let claims: Vec<_> = requests(&api, CLAIM)
         .iter()
         .map(|r| r.json()["card"].clone())
@@ -1215,6 +1224,7 @@ esac
     (rig, result, head, before)
 }
 
+pub(super) const PULL: &str = "https://forge.example.invalid/o/r/pull/7";
 const LAND: &str = "change~land~1";
 const BUG: &str = "change~land~1~bug~1";
 
@@ -1223,7 +1233,7 @@ fn hand_merge_ask() -> (Rig, Api, String) {
     merge_ask(&[])
 }
 
-fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
+fn reviewed(files: &[(&str, &str)]) -> (Rig, String) {
     let rig = Rig::new();
     rig.configure(&[("triage", "codex-exec", "model-a", "high")]);
     configure(&rig, 6);
@@ -1237,12 +1247,18 @@ fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
     let head = sh(&work, &["rev-parse", "HEAD"]);
     sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
     no_queue(&rig, &head);
+    (rig, head)
+}
+
+fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
+    let (rig, head) = reviewed(files);
     let mut state = rig.basic(vec![lane("ship", &[LAND], 1, 0)]);
     state.base = head.clone();
     let api = StandIn::start(move |req, _| match req.path.as_str() {
         p if p.ends_with(CLAIM) => ship_claim(LAND, "gate", "o/r", &state.base),
         p if p.contains("/cards/") => gate(LAND),
         p if p.ends_with("/notes") => noted(LAND),
+        p if p.ends_with("/release") => (400, problem("bad_request", "unknown field until")),
         _ => state.answer(req),
     });
     let runner = rig.run(&api, "60");
@@ -1252,11 +1268,10 @@ fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
         reason.as_str().unwrap().contains("to be merged by hand"),
         "{reason}"
     );
-    let merge = sh(
-        &work,
-        &["commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "squash"],
-    );
-    sh(&work, &["push", "-q", "origin", &format!("{merge}:main")]);
+    let releases = requests(&api, "/release");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].json(), json!({"until":"pull", "note":reason}));
+    let merge = squash(&rig);
     let mut state = rig.basic(vec![lane("triage", &[BUG], 1, 0)]);
     state.base = head;
     state.events = vec![
@@ -1264,12 +1279,6 @@ fn merge_ask(files: &[(&str, &str)]) -> (Rig, Api, String) {
         "event":{"verb":"ask","card":LAND,"generation":1,"reason":reason},
         "receipt":{"kind":"asked","card":LAND,"bug":BUG},"opened":[BUG]}),
     ];
-    let mut merged: Value =
-        serde_json::from_slice(&fs::read(rig.path("home/open")).unwrap()).unwrap();
-    let pull = &mut merged["data"]["repository"]["pullRequest"];
-    pull["state"] = json!("MERGED");
-    pull["mergeCommit"] = json!({"oid":merge});
-    fs::write(rig.path("home/merged"), merged.to_string()).unwrap();
     tool(
         &rig.path("bin"),
         "gh",
@@ -1283,6 +1292,29 @@ esac
 "#,
     );
     (rig, state, merge)
+}
+
+fn squash(rig: &Rig) -> String {
+    let work = rig.path("work");
+    let merge = sh(
+        &work,
+        &[
+            "commit-tree",
+            &sh(&work, &["write-tree"]),
+            "-p",
+            "HEAD^",
+            "-m",
+            "squash",
+        ],
+    );
+    sh(&work, &["push", "-q", "origin", &format!("{merge}:main")]);
+    let mut merged: Value =
+        serde_json::from_slice(&fs::read(rig.path("home/open")).unwrap()).unwrap();
+    let pull = &mut merged["data"]["repository"]["pullRequest"];
+    pull["state"] = json!("MERGED");
+    pull["mergeCommit"] = json!({"oid":merge});
+    fs::write(rig.path("home/merged"), merged.to_string()).unwrap();
+    merge
 }
 
 fn held_gate(state: &str, bug: &str) -> (u16, String) {
@@ -1336,6 +1368,235 @@ fn the_loop_resumes_a_by_hand_path_after_the_maintainer_merges() {
         )]),
         r#".cm-direct.toml on main leaves these paths to the maintainer: "reviewed""#,
     );
+}
+
+fn pull_api(rig: &Rig, head: &str, parked: bool) -> StandIn {
+    let state = rig.basic(vec![lane("ship", &[LAND], 1, 0)]);
+    let key = format!("pull-7-{head}");
+    let wanted = json!([{"key":key,"kind":"pull","repo":"o/r","pull":PULL,
+        "commit":head,"since":10,"answer":"unknown"}]);
+    let mut held = lane("ship", &[], 1, 0);
+    held["outside"] = json!({(LAND):[{"met":false,"pull":PULL}]});
+    let reviewed = head.to_owned();
+    StandIn::start(move |req, _| match req.path.as_str() {
+        DEMAND if parked => (200, json!({"lanes":[held]}).to_string()),
+        FACTS if parked && req.method == "GET" => (
+            200,
+            json!({"lineage":"l-1","at":100,"pass":1,"wanted":wanted}).to_string(),
+        ),
+        FACTS if parked => {
+            let read = &req.json()["readings"][0];
+            if read["key"] == wanted[0]["key"] && read["answer"] == "yes" {
+                (200, state.demand.to_string())
+            } else {
+                (200, json!({"lanes":[held]}).to_string())
+            }
+        }
+        p if p.ends_with(CLAIM) => ship_claim(LAND, "gate", "o/r", &reviewed),
+        p if p.contains("/cards/") => gate(LAND),
+        p if p.ends_with("/notes") => noted(LAND),
+        _ => state.answer(req),
+    })
+}
+
+/// Restart the loop for one pass. Only a yes on the current question makes
+/// the gate claimable in the reply to PUT facts.
+#[track_caller]
+fn pull_pass(rig: &Rig, head: &str, answer: Option<&str>, end: &str) -> Value {
+    let api = pull_api(rig, head, answer.is_some());
+    let runner = rig.run(&api, "60");
+    calls(&api, FACTS, 2);
+    if let Some(answer) = answer {
+        let read = &requests(&api, FACTS)[1].json()["readings"][0];
+        assert_eq!(read["key"], format!("pull-7-{head}"));
+        assert_eq!(read["answer"], answer, "{read}");
+        if answer == "unknown" {
+            assert!(
+                read["reason"].as_str().unwrap().contains("forge down"),
+                "{read}"
+            );
+        }
+    }
+    let finishes = || {
+        api.requests()
+            .into_iter()
+            .filter(|r| {
+                ["/release", "/asks", "/result"]
+                    .iter()
+                    .any(|s| r.path.ends_with(s))
+            })
+            .collect::<Vec<_>>()
+    };
+    if !end.is_empty() {
+        until(|| (!finishes().is_empty()).then_some(()));
+    }
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, DEMAND).len(), 1, "{log}");
+    assert_eq!(requests(&api, FACTS).len(), 2, "{log}");
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+    let starts = usize::from(!end.is_empty());
+    assert_eq!(requests(&api, "/starts").len(), starts, "{log}");
+    assert_eq!(requests(&api, "/claims").len(), starts, "{log}");
+    let sent = finishes();
+    assert_eq!(sent.len(), starts, "{log}");
+    if end.is_empty() {
+        return Value::Null;
+    }
+    let body = sent[0].json();
+    assert!(sent[0].path.ends_with(end), "{body} {log}");
+    if end == "/release" {
+        assert_eq!(body["until"], "pull");
+        assert!(
+            body["note"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("o/r#7 at {head}")),
+            "{body}"
+        );
+    }
+    body
+}
+
+#[test]
+fn a_pull_wait_frees_ship_until_the_merge_and_checks_its_workflows() {
+    let (rig, head) = reviewed(&[(
+        DIRECT_GRANT.0,
+        "repository = 'o/r'\nby_hand = ['reviewed']\nworkflows = ['CI']\n",
+    )]);
+    let wait = pull_pass(&rig, &head, None, "/release");
+    assert!(
+        wait["note"]
+            .as_str()
+            .unwrap()
+            .contains("leaves these paths to the maintainer")
+    );
+    fs::write(rig.path("home/pulls"), "").unwrap();
+    pull_pass(&rig, &head, Some("no"), "");
+    fs::write(rig.path("home/state"), "unreadable").unwrap();
+    pull_pass(&rig, &head, Some("unknown"), "");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/pulls")).unwrap(),
+        "open\nunreadable\n"
+    );
+    let merge = squash(&rig);
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    let result = pull_pass(&rig, &head, Some("yes"), "/result");
+    assert_eq!(result["verdict"], "accept");
+    assert_eq!(result["merge_commit"], merge);
+    assert!(
+        fs::read_to_string(rig.path("home/workflows"))
+            .unwrap()
+            .contains(&format!("--commit {merge}"))
+    );
+}
+
+#[test]
+fn a_pull_wait_refuses_a_merge_with_other_changes() {
+    let (rig, head) = reviewed(&[]);
+    pull_pass(&rig, &head, None, "/release");
+    fs::write(rig.path("work/other"), "extra").unwrap();
+    sh(&rig.path("work"), &["add", "other"]);
+    let merge = squash(&rig);
+    fs::write(rig.path("home/state"), "merged").unwrap();
+    let ask = pull_pass(&rig, &head, Some("yes"), "/asks");
+    let why = ask["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&merge) && why.contains("its tree is not the reviewed head"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_pull_wait_resumes_on_close_and_waits_again_if_reopened() {
+    let (rig, head) = reviewed(&[]);
+    let wait = pull_pass(&rig, &head, None, "/release");
+    fs::write(rig.path("home/state"), "closed").unwrap();
+    fs::write(rig.path("home/next"), "open").unwrap();
+    assert_eq!(pull_pass(&rig, &head, Some("yes"), "/release"), wait);
+    pull_pass(&rig, &head, Some("no"), "");
+    fs::write(rig.path("home/state"), "closed").unwrap();
+    let result = pull_pass(&rig, &head, Some("yes"), "/result");
+    assert_eq!(result["verdict"], "fix");
+    assert!(
+        result["findings"]
+            .to_string()
+            .contains("closed without a merge"),
+        "{result}"
+    );
+}
+
+#[test]
+fn a_pull_wait_uses_the_new_submission_on_the_same_pull() {
+    let (rig, head) = reviewed(&[]);
+    pull_pass(&rig, &head, None, "/release");
+    pull_pass(&rig, &head, Some("no"), "");
+    let work = rig.path("work");
+    fs::write(work.join("reviewed"), "again").unwrap();
+    sh(&work, &["commit", "-qam", "second submission"]);
+    let next = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    no_queue(&rig, &next);
+    pull_pass(&rig, &next, None, "/release");
+    pull_pass(&rig, &next, Some("no"), "");
+}
+
+#[test]
+fn a_merge_during_the_last_check_needs_no_pull_wait() {
+    let (rig, head) = reviewed(&[(
+        DIRECT_GRANT.0,
+        "repository = 'o/r'\nby_hand = ['reviewed']\n",
+    )]);
+    let merge = squash(&rig);
+    fs::write(rig.path("home/next"), "merged").unwrap();
+    let result = pull_pass(&rig, &head, None, "/result");
+    assert_eq!(result["verdict"], "accept");
+    assert_eq!(result["merge_commit"], merge);
+}
+
+#[test]
+fn a_slow_pull_read_can_be_stopped_or_time_out_without_starting_ship() {
+    let (rig, head) = reviewed(&[]);
+    let api = pull_api(&rig, &head, true);
+    fs::write(rig.path("home/state"), "slow").unwrap();
+    let runner = rig.run(&api, "60");
+    until(|| rig.path("home/pulls").exists().then_some(()));
+    runner.stop();
+    assert_eq!(requests(&api, FACTS).len(), 1);
+
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_TEST_FACTS_MS", "500");
+    let runner = rig.run_with(cmd, "60");
+    let report = calls(&api, FACTS, 3)[2].json();
+    calls(&api, "/health", 1);
+    runner.stop();
+    let read = &report["readings"][0];
+    assert_eq!(read["answer"], "unknown");
+    assert!(
+        read["reason"].as_str().unwrap().contains("timed out"),
+        "{read}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn a_lost_pull_wait_reply_retries_the_release_without_asking() {
+    let (rig, head) = reviewed(&[]);
+    let state = rig.basic(vec![lane("ship", &[LAND], 1, 0)]);
+    let lost = Cell::new(false);
+    let api = StandIn::start_with(move |req, _| match req.path.as_str() {
+        p if p.ends_with(CLAIM) => ship_claim(LAND, "gate", "o/r", &head).into(),
+        p if p.contains("/cards/") => gate(LAND).into(),
+        p if p.ends_with("/notes") => noted(LAND).into(),
+        p if p.ends_with("/release") && !lost.replace(true) => Reply::Disconnect,
+        _ => state.answer(req).into(),
+    });
+    let runner = rig.run(&api, "60");
+    let releases = calls(&api, "/release", 2);
+    runner.stop();
+    assert_eq!(releases[0].json()["until"], "pull");
+    assert_eq!(releases[0].body, releases[1].body);
+    assert!(requests(&api, "/asks").is_empty());
 }
 
 fn resumes_and_ships((rig, state, merge): (Rig, Api, String), cause: &str) {

@@ -4,7 +4,7 @@
 //! loop from a dead one. Nothing here is read back.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::timeout;
 
@@ -215,26 +215,29 @@ impl Word {
         running: Version,
         closed: Vec<String>,
         interrupt: &mut Interrupt,
-    ) {
+    ) -> Option<(SystemTime, api::types::Demand)> {
         let result = tokio::select! {
             biased;
             stop = interrupt.wait(Duration::from_secs(120)) => {
-                if stop { return; }
+                if stop { return None; }
                 Err(Error::Unreachable("facts pass timed out".into()))
             }
             result = self.report(epoch, rows, running, closed) => result,
         };
-        if let Err(error) = result {
-            if matches!(&error, Error::Refused(api::types::Problem::Plain(p)) if p.code == api::types::ProblemPlainCode::NoPath)
-                && std::mem::replace(&mut self.missing_facts_logged, true)
-            {
-                return;
-            }
-            tracing::info!(
-                "cm run: cannot report facts, trying again next pass: {}",
-                one_line(error)
-            );
+        let error = match result {
+            Ok(fresh) => return Some(fresh),
+            Err(error) => error,
+        };
+        if matches!(&error, Error::Refused(api::types::Problem::Plain(p)) if p.code == api::types::ProblemPlainCode::NoPath)
+            && std::mem::replace(&mut self.missing_facts_logged, true)
+        {
+            return None;
         }
+        tracing::info!(
+            "cm run: cannot report facts, trying again next pass: {}",
+            one_line(error)
+        );
+        None
     }
 
     async fn report(
@@ -243,11 +246,13 @@ impl Word {
         rows: &[Release],
         running: Version,
         closed: Vec<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<(SystemTime, api::types::Demand), Error> {
         let client = api::client_within(Some(&Token::read(epoch, "run")?), LIMIT)?;
         let pass = call!(client, get_facts, epoch.as_str())?;
         let body = release::facts::report(epoch, rows, &self.releases, running, closed, pass).await;
-        call!(client, put_facts, epoch.as_str(), &body).map(|_| ())
+        let requested = SystemTime::now();
+        let demand = call!(client, put_facts, epoch.as_str(), &body)?;
+        Ok((requested, demand))
     }
 
     async fn machine_waits(&self, epoch: &Id, gates: &[String]) -> Result<Vec<MachineWait>, Error> {

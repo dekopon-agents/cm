@@ -395,6 +395,10 @@ impl Pass<'_> {
                 return Ok(Err(End::Conflict(CONFLICT.to_owned())));
             };
             if let Some(paths) = grant.by_hand(dir, &tip, &self.reviewed)? {
+                *pull = self.patient(Forge::pull).await?;
+                if let Some(end) = self.before_landing(pull, &grant.workflows, wait).await? {
+                    return Ok(Err(end));
+                }
                 return Ok(Err(
                     self.by_hand(format!("{}{paths}", super::reserved_paths()))
                 ));

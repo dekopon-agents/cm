@@ -970,9 +970,9 @@ local login folder. A named run also ends if the API holds every available login
 or weekly ceiling. It waits for running agents, pending starts, lane capacity, hourly ceilings,
 temporary API failures and unreadable gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
 It skips filing faults and stalls, adjudication, releases, daily copies and archiving. If a ship gate's
-repository has no merge queue and takes no direct commits, the named run asks for a merge by
-hand once the checks pass. An open pull request waiting for that merge counts as blocked.
-The named run identifies it on exit, and the standing loop watches for the merge. SIGTERM
+repository has no merge queue and takes no direct commits, the gate waits for a merge by
+hand once the checks pass. The named run identifies the blocked gate and pull request on
+exit, and the standing loop watches for the merge. SIGTERM
 drains a named run as it does a loop, and it logs the cards it left unfinished.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
@@ -1147,14 +1147,20 @@ uses the ship token and the target repository's merge queue, writes to
 counts ships still holding their log locks against that capacity.
 Ship lands a card only through a merge queue on the target branch, or in a repository that
 takes direct commits (below). Anywhere else it judges the checks the same way, and once they
-pass it asks about that card alone, naming the pull request and the reviewed head to merge by
-hand. Other cards go on shipping. The question stays in `cm queue --lane triage`. While it
-is unclaimed, the loop checks the pull request each pass without starting an agent or filing
-a stall. `cm run --once` leaves these questions out of its start counts without checking
-the pull request. Closing it without merging sends the question back to triage. Once the
-maintainer merges it as a squash or a merge commit, the loop resumes ship automatically.
-Ship checks that the merge's tree is the reviewed head put on its first parent. If it differs,
-ship asks a new question naming the merge commit.
+pass it gives the claim back with `until = "pull"`. Its note names the pull request, the
+reviewed head and why a person must merge it. Other cards go on shipping. The standing
+loop checks the pull request each pass without opening a bug or starting a review.
+An unreadable pull request keeps the gate waiting.
+
+Once the pull request merges or closes, the same pass can start ship again. Ship reads
+the pull request again. If it reopened, ship can wait again. If it closed without a merge,
+ship reports `fix`. For a squash or merge commit, ship checks that the merge's tree is
+the reviewed head put on its first parent. If it differs, ship asks a question naming
+the merge commit.
+
+On an older API that refuses the wait, ship asks for the merge in `cm queue --lane triage`.
+The loop still watches unclaimed questions from earlier versions. It resumes ship after
+a merge and leaves a pull request closed without merging to triage.
 
 If the repository takes direct commits and the maintainer has already merged the pull
 request, ship checks the same tree and waits for the named workflows on the merge commit.
@@ -1222,7 +1228,7 @@ the workflow checks.
 `by_hand` lists literal paths from the repository root. End a folder with `/`.
 Ship checks changes since the reviewed head's merge base with `main`, counting both
 names of a rename. Conflicts go to the merge worker first. If the head merges
-cleanly and any paths match, ship names them and asks the maintainer to merge
+cleanly and any paths match, ship names them and waits for the maintainer to merge
 the pull request. The loop resumes ship after the merge as described
 above. A direct `cm submit` checks the rebased change and refuses to push it
 if any paths match.

@@ -244,6 +244,18 @@ impl Report {
         }
     }
 
+    pub(crate) fn wait(until: types::UntilBody, note: String, usage: Option<types::Usage>) -> Self {
+        Self::Release {
+            body: types::ReleaseBody {
+                reason: None,
+                setup: None,
+                until: Some(until),
+                note: Some(note),
+                usage,
+            },
+        }
+    }
+
     pub(crate) fn setup_release(reason: String, usage: Option<types::Usage>) -> Self {
         Self::Release {
             body: types::ReleaseBody {
@@ -265,25 +277,30 @@ impl Report {
         else {
             return None;
         };
-        if body.until.is_none()
-            || matches!(
-                problem.code,
-                Code::NotHolder
-                    | Code::NoOpenClaim
-                    | Code::NoSuchClaim
-                    | Code::EpochClosed
-                    | Code::KeyReused
-            )
-        {
+        let until = body.until.as_ref()?;
+        if matches!(
+            problem.code,
+            Code::NotHolder
+                | Code::NoOpenClaim
+                | Code::NoSuchClaim
+                | Code::EpochClosed
+                | Code::KeyReused
+        ) {
             return None;
         }
         let note = body.note.as_deref()?;
+        let reason = match until {
+            // Older APIs reject the new fields. The loop recognizes the original ask verbatim.
+            types::UntilBody::PullWord(_) if problem.code == Code::BadRequest => note.to_owned(),
+            types::UntilBody::PullWord(_) => return None,
+            types::UntilBody::WaitFor(_) => format!(
+                "The API refused the wait ({}: {}). How should work continue? {note}",
+                problem.code, problem.sentence
+            ),
+        };
         Some(Self::Ask {
             body: types::Closing {
-                reason: format!(
-                    "The API refused the wait ({}: {}). How should work continue? {note}",
-                    problem.code, problem.sentence
-                ),
+                reason,
                 usage: body.usage.clone(),
             },
         })
@@ -662,7 +679,14 @@ pub(crate) async fn deliver_ship(
         ..held.launch(None)
     };
     let trace = Reserved::new();
-    answered(held, Signer::Lane, &report, launch, &trace, api::patience()).await
+    let result = answered(held, Signer::Lane, &report, launch, &trace, api::patience()).await;
+    if let Err(error) = &result
+        && let Some(ask) = report.refused_wait(error)
+    {
+        eprintln!("cm run: ship: {error}, asking for the merge by hand");
+        return answered(held, Signer::Lane, &ask, launch, &trace, api::patience()).await;
+    }
+    result
 }
 
 /// Keep the resolved bug across retries. A lost receipt may mean the
@@ -3663,18 +3687,7 @@ async fn report_worker(
         }
         Outcome::Ask(ask) => Ok((Report::Ask { body: closing(ask) }, Said::Ask)),
         Outcome::Wait { until, note } => match save_branch(held, bounds).await {
-            Ok(()) => Ok((
-                Report::Release {
-                    body: types::ReleaseBody {
-                        reason: None,
-                        setup: None,
-                        until: Some(types::UntilBody::WaitFor(until)),
-                        note: Some(note),
-                        usage: usage.clone(),
-                    },
-                },
-                Said::Wait,
-            )),
+            Ok(()) => Ok((Report::wait(until.into(), note, usage.clone()), Said::Wait)),
             Err(Pushing::Cancelled) => return Ok(None),
             Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => Err(stop),
         },
