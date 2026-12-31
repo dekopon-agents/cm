@@ -5877,13 +5877,41 @@ fn submit_as(
     )
 }
 
-/// Case table 23, S7, S8 and W3 (Fable 22c note 1 and its lesser path, design B): a direct
-/// submit stops in a conflicted rebase and its claim ends there. The next claim into the
-/// folder, another card's, first ends that rebase, so it is not given back, and the earlier
-/// card's change, staged or not, is not carried into it: the next worker's submit puts only
-/// its own change on main.
+fn refused_operation(
+    work: &std::path::Path,
+    api: &StandIn,
+    out: &std::process::Output,
+    advice: &str,
+) {
+    let said = text(out).1;
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains(work.to_str().unwrap()), "{said}");
+    assert!(said.contains(advice), "{said}");
+    assert!(api.requests().is_empty(), "{said}");
+}
+
+fn refused_changes(
+    work: &std::path::Path,
+    api: &StandIn,
+    out: &std::process::Output,
+    change: &str,
+) {
+    assert!(!out.status.success(), "{:?}", text(out));
+    let sent = api.requests();
+    assert_eq!(sent.len(), 2, "{:?}", text(out));
+    assert!(sent[0].path.ends_with("/claims"));
+    assert!(sent[1].path.ends_with("/claims/claim-2/release"));
+    let release = sent[1].json();
+    assert_eq!(release["setup"], true);
+    for said in [text(out).1.as_str(), release["reason"].as_str().unwrap()] {
+        assert!(said.contains(work.to_str().unwrap()), "{said}");
+        assert!(said.contains(change), "{said}");
+        assert!(said.contains("another folder"), "{said}");
+    }
+}
+
 #[test]
-fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
+fn a_direct_claim_waits_for_the_person_to_end_a_stopped_rebase() {
     for staged in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "card one\n")]);
@@ -5900,11 +5928,16 @@ fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
             sh(&work, &["add", "src.txt"]);
         }
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let unchanged = unchanged_checkout(&work);
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        refused_operation(&work, &next, &out, "git rebase --continue or --abort");
+        unchanged();
+
+        sh(&work, &["rebase", "--abort"]);
         let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
         assert!(out.status.success(), "{staged}: {:?}", text(&out));
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{staged}");
         assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{staged}");
-        assert!(!marked(&work, "rebase-merge"), "{staged}");
         std::fs::write(work.join("two.txt"), "card two\n").unwrap();
         let out = submit_as(&next, &tokens, &work, "launch-2", "two");
         assert!(out.status.success(), "{staged}: {:?}", text(&out));
@@ -5915,12 +5948,8 @@ fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
     }
 }
 
-/// Case table 23, S9 and S10 (design B2): a direct claim leaves uncommitted changes and is
-/// released. The next claim, another card's, stashes them under a name holding the ended
-/// claim's card before it moves `HEAD`: none is carried into its commit, and a change to a
-/// file main changed since does not give the claim back.
 #[test]
-fn an_ended_claims_changes_in_a_detached_folder_are_stashed_before_the_next_claim() {
+fn a_direct_claim_leaves_detached_edits_in_place_even_when_main_moves() {
     for clash in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (api, work, tokens, _) = direct_claimed(dir.path(), &[]);
@@ -5947,24 +5976,15 @@ fn an_ended_claims_changes_in_a_detached_folder_are_stashed_before_the_next_clai
         };
         let tip = elsewhere(dir.path(), &[(changed, "main's\n")], "main moves on");
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
-        let (_, out) = claimed_later(&work, &tokens, later, &["--direct"]);
-        assert!(out.status.success(), "{clash}: {:?}", text(&out));
-        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{clash}");
-        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{clash}");
-        let stashes = sh(&work, &["stash", "list"]);
-        assert_eq!(stashes.lines().count(), 1, "{clash}: {stashes}");
-        assert!(stashes.contains("card card-1"), "{clash}: {stashes}");
-        let kept = sh(&work, &["show", "stash@{0}^3:notes.txt"]);
-        assert_eq!(kept, "card one's notes", "{clash}");
-        assert!(sh(&work, &["stash", "show", "-p"]).contains("card one, unfinished"));
+        let unchanged = unchanged_checkout(&work);
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        refused_changes(&work, &next, &out, "src.txt");
+        unchanged();
     }
 }
 
-/// Case table 23, S4 and S5 (designs B and B2), a pull-request card: a merge of main left
-/// conflicted and untouched is ended, and changes in a folder that is not on the card's
-/// branch are stashed, so the next claim is laid out on the branch, clean, and not given back.
 #[test]
-fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
+fn a_pull_request_claim_stops_for_a_merge_or_edits_off_its_branch() {
     for left in ["merge", "changes"] {
         let dir = tempfile::tempdir().unwrap();
         let mut files = vec![(".gitignore", "/target/\n"), ("src.txt", "a\n")];
@@ -6001,17 +6021,34 @@ fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
                 ("card-2", "card/demo/card-2")
             }
         };
-        let head = sh(&work, &["rev-parse", "HEAD"]);
         let later = ("claim-2", card, tip.as_str(), branch);
-        let (_, out) = claimed_later(&work, &tokens, later, &[]);
-        assert!(out.status.success(), "{left}: {:?}", text(&out));
-        assert_eq!(sh(&work, &["branch", "--show-current"]), branch, "{left}");
-        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{left}");
-        assert!(!marked(&work, "MERGE_HEAD"), "{left}");
+        let unchanged = unchanged_checkout(&work);
+        let (next, out) = claimed_later(&work, &tokens, later, &[]);
         match left {
-            "merge" => assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head),
-            _ => assert_eq!(sh(&work, &["stash", "list"]).lines().count(), 1),
+            "merge" => refused_operation(&work, &next, &out, "git merge --continue or --abort"),
+            _ => refused_changes(&work, &next, &out, "src.txt"),
         }
+        unchanged();
+    }
+}
+
+#[test]
+fn a_claim_leaves_ignored_files_and_untracked_cm_files_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[(".gitignore", "/target/\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    for folder in ["target", ".cm"] {
+        std::fs::create_dir(work.join(folder)).unwrap();
+        std::fs::write(work.join(folder).join("kept"), "keep").unwrap();
+    }
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["stash", "list"]), "");
+    for path in ["target/kept", ".cm/kept"] {
+        assert_eq!(std::fs::read(work.join(path)).unwrap(), b"keep");
     }
 }
 
@@ -6155,18 +6192,15 @@ fn a_restore_is_sent_once() {
     assert_eq!(api.requests().len(), 1);
 }
 
-/// Design B, narrowed by ruling 156's check: a `git am`, a `git rebase --apply` or a
-/// cherry-pick left stopped by an ended claim gets its one ordinary ending. A `git am` and a
-/// `git rebase --apply` share `rebase-apply`, and only the first marks it `applying`, which
-/// selects `git am --abort`; a submit in either names the command that ends it. A `git
-/// rebase --apply` gets `git rebase --abort`, which puts back the edits it stashed itself, so
-/// setup's stash keeps them; `git am --abort` would drop them.
+/// Both submit and claim distinguish git am from git rebase --apply.
 #[test]
-fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
+fn a_claim_leaves_am_rebase_and_cherry_pick_for_the_person_to_finish() {
     for (left, ends) in [
         ("am", "git am --continue or --abort"),
         ("rebase --apply", "git rebase --continue or --abort"),
         ("cherry-pick", "git cherry-pick --continue or --abort"),
+        ("revert", "git revert --continue or --abort"),
+        ("sequencer", "git cherry-pick --quit or git revert --quit"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
@@ -6183,6 +6217,11 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
                 let autostash = "rebase.autoStash=true";
                 vec!["-c", autostash, "rebase", "--apply", side.as_str()]
             }
+            "revert" => {
+                local(&work, &[("src.txt", "more work\n")], "more");
+                vec!["revert", "--no-edit", "HEAD~1"]
+            }
+            "sequencer" => vec!["cherry-pick", side.as_str(), "HEAD"],
             _ => vec!["cherry-pick", side.as_str()],
         };
         let stopped = std::process::Command::new("git")
@@ -6191,21 +6230,20 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
             .output()
             .unwrap();
         assert!(!stopped.status.success(), "{left}: it did not stop");
+        if left == "sequencer" {
+            // Between picks only the sequencer directory marks the operation.
+            sh(&work, &["update-ref", "-d", "CHERRY_PICK_HEAD"]);
+            assert!(marked(&work, "sequencer"));
+        }
         let out = submit_as(&api, &tokens, &work, "launch-1", "one");
         assert!(!out.status.success(), "{left}: {:?}", text(&out));
         assert!(text(&out).1.contains(ends), "{left}: {:?}", text(&out));
         let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
-        let (_, out) = claimed_later(&work, &tokens, later, &["--direct"]);
-        assert!(out.status.success(), "{left}: {:?}", text(&out));
-        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{left}");
-        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{left}");
-        assert!(!marked(&work, "rebase-apply"), "{left}");
-        let stashes = sh(&work, &["stash", "list"]).lines().count();
-        assert_eq!(stashes, usize::from(left == "rebase --apply"), "{left}");
-        if left == "rebase --apply" {
-            assert!(sh(&work, &["stash", "show", "-p"]).contains("card one's edit"));
-        }
+        let unchanged = unchanged_checkout(&work);
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        refused_operation(&work, &next, &out, ends);
+        unchanged();
     }
 }
 
@@ -6218,10 +6256,7 @@ fn git_in(work: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// What an ended claim can leave in its folder that Git will not settle with the ordinary
-/// command (R26c-1, Fable's three states), made in `work`, detached at a card commit holding
-/// `src.txt` and `rules/r.md`. Returns the mark Git leaves, if any, and the reason when
-/// setup meets it.
+/// Leave a conflict or bisect in the checkout. Return its marker and the expected advice.
 fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'static str) {
     match state {
         // A conflicting `git stash pop`: unmerged entries and no mark.
@@ -6233,7 +6268,7 @@ fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'st
             (None, "a conflict is not resolved in src.txt")
         }
         // A merge that conflicts in one file and merges another cleanly, which is then
-        // edited and not staged. Setup sees the edit before trying to abort.
+        // edited and not staged.
         "merge" => {
             sh(work, &["checkout", "-q", "-b", "side"]);
             let side = [("src.txt", "side\n"), ("rules/r.md", "side's rule\n")];
@@ -6242,7 +6277,7 @@ fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'st
             local(work, &[("src.txt", "card one\n")], "card one");
             assert!(!git_in(work, &["merge", "-q", "side"]).status.success());
             std::fs::write(work.join("rules/r.md"), "edited, not staged\n").unwrap();
-            (Some("MERGE_HEAD"), "changes since AUTO_MERGE")
+            (Some("MERGE_HEAD"), "git merge --continue or --abort")
         }
         // A bisect, and an edit to a file that differs where it started: `git bisect
         // reset` refuses.
@@ -6252,17 +6287,13 @@ fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'st
             }
             sh(work, &["bisect", "start", "HEAD", "HEAD~3"]);
             std::fs::write(work.join("src.txt"), "edited mid-bisect\n").unwrap();
-            (Some("BISECT_LOG"), "would be overwritten by checkout")
+            (Some("BISECT_LOG"), "git bisect reset")
         }
     }
 }
 
-/// R26c-1, ruling 156's check: a gate's or a preflight's folder is scratch, so whatever an
-/// ended claim left there, a merge whose abort Git refuses or a bisect whose reset it
-/// refuses, the next claim checks out with `--detach --force` and cleans, and is not given
-/// back.
 #[test]
-fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
+fn a_gate_claim_leaves_a_merge_or_bisect_and_its_edits_in_place() {
     for state in ["merge", "bisect"] {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
@@ -6279,54 +6310,42 @@ fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
             &[("src.txt", "an earlier gate's\n")],
             "a card commit",
         );
-        unsettled(&work, state);
+        let (mark, advice) = unsettled(&work, state);
+        assert!(marked(&work, mark.unwrap()));
+        let unchanged = unchanged_checkout(&work);
         let (api, out) = gate_claim(dir.path(), &judged, &work, &[]);
-        assert!(out.status.success(), "{state}: {:?}", text(&out));
-        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), judged, "{state}");
-        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{state}");
-        assert!(!marked(&work, "MERGE_HEAD"), "{state}");
-        assert!(work.join(".cm/claim.json").is_file(), "{state}");
-        assert_eq!(api.requests().len(), 1, "{state}");
+        refused_operation(&work, &api, &out, advice);
+        assert!(!work.join(".cm/claim.json").exists());
+        unchanged();
     }
 }
 
-/// A work or bug card's folder is left for a person when setup finds a conflicting
-/// stash pop, an edit during a merge, or a bisect whose reset Git refuses.
 #[test]
-fn a_folder_git_will_not_settle_gives_the_claim_back_with_gits_words() {
+fn only_a_conflict_without_an_operation_marker_needs_a_setup_release() {
     for state in ["stash pop", "merge", "bisect"] {
         let dir = tempfile::tempdir().unwrap();
         let (_, work, tokens, _) = direct_claimed(dir.path(), &[]);
         let (mark, words) = unsettled(&work, state);
-        let head = sh(&work, &["rev-parse", "HEAD"]);
         let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let unchanged = unchanged_checkout(&work);
         let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
-        assert!(!out.status.success(), "{state}: {:?}", text(&out));
-        let said = text(&out).1;
-        assert!(said.contains("so it is given back"), "{state}: {said}");
-        assert!(said.contains(words), "{state}: {said}");
-        let release = next.requests().last().unwrap().clone();
-        assert!(release.path.ends_with("/claims/claim-2/release"), "{state}");
-        let reason = release.json()["reason"].as_str().unwrap().to_owned();
-        assert!(reason.contains(words), "{state}: {reason}");
-        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head, "{state}");
-        assert!(mark.is_none_or(|mark| marked(&work, mark)), "{state}");
-        assert_eq!(
-            sh(&work, &["stash", "list"]).lines().count(),
-            usize::from(state == "stash pop")
-        );
-        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
-        assert!(file.contains("claim-1"), "{state}: {file}");
+        if let Some(mark) = mark {
+            assert!(marked(&work, mark));
+            refused_operation(&work, &next, &out, words);
+        } else {
+            refused_changes(&work, &next, &out, words);
+        }
+        unchanged();
     }
 }
 
-/// Fable 26c note 3: what Git's stash does not take, a repository inside the folder and files
-/// the stashed `.gitignore` edit had hidden, is a change Git shows after the stash. The claim
-/// is given back naming it, so it is never carried into another card's commit.
 #[test]
-fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
-    for (left, shown) in [("a repository", "dep/"), ("an ignore rule", "secret/s")] {
+fn a_claim_names_visible_changes_without_exposing_ignored_files() {
+    for (left, shown) in [
+        ("a repository", "?? dep/"),
+        ("an ignore rule", "M .gitignore"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (_, work, tokens, _) = direct_claimed(dir.path(), &[]);
         match left {
@@ -6343,15 +6362,17 @@ fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
         }
         let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
         let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let unchanged = unchanged_checkout(&work);
         let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
-        assert!(!out.status.success(), "{left}: {:?}", text(&out));
-        let said = text(&out).1;
-        assert!(said.contains("so it is given back"), "{left}: {said}");
-        assert!(said.contains(&format!("?? {shown}")), "{left}: {said}");
-        let release = next.requests().last().unwrap().clone();
-        assert!(release.path.ends_with("/claims/claim-2/release"), "{left}");
-        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
-        assert!(file.contains("claim-1"), "{left}: {file}");
+        refused_changes(&work, &next, &out, shown);
+        assert!(!text(&out).1.contains("secret/s"));
+        assert!(
+            !next.requests()[1].json()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("secret/s")
+        );
+        unchanged();
     }
 }
 

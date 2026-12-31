@@ -32,6 +32,11 @@ use crate::worktree::{self, Checkout, ClaimFile, Place};
 use crate::{Ctx, Out};
 use types::{CardKind, RecipeKind};
 
+const REUSE: &str = "If a Git operation is in progress, cm stops before claiming. It resets \
+    scratch checkouts (preflight, review, ship) and keeps changes on the card's own branch. \
+    In other checkouts, uncommitted changes or untracked files make cm give the claim back. \
+    Neither refusal spends an attempt.";
+
 #[derive(clap::Args)]
 pub struct ClaimArgs {
     #[arg(long)]
@@ -47,8 +52,10 @@ pub struct ClaimArgs {
     /// The commit of the target repository the agent's checkout is at (without --worktree).
     #[arg(long, conflicts_with = "worktree")]
     base: Option<String>,
-    /// Put this worktree on the card's commit and lay out `.cm/` there.
-    #[arg(long, requires = "card")]
+    #[arg(long, requires = "card", help = format!(
+        "Put this worktree on the card's commit and lay out `.cm/` there. {REUSE}\n\
+         Example: cm --epoch demo claim --lane build --card A --worktree ./checkout"
+    ))]
     worktree: Option<PathBuf>,
     /// For a work card, work detached and commit straight to main. Requires a matching
     /// .cm-direct.toml on origin/main.
@@ -2978,9 +2985,11 @@ fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, 
 #[command(override_usage = "cm work [OPTIONS] --lane <LANE> [-- <COMMAND>...]
        cm work --resend --worktree <WORKTREE>")]
 pub struct WorkArgs {
-    /// The card's own worktree: one lane's, holding its newest claim in `.cm/claim.json`.
-    /// Defaults to trees.noindex/<lane>/<launch> beside the runner settings file.
-    #[arg(long)]
+    #[arg(long, help = format!(
+        "The card's worktree holds the newest claim in `.cm/claim.json`. Defaults to \
+         trees.noindex/<lane>/<launch> beside the runner settings file. {REUSE}\n\
+         Example: cm --epoch demo work --lane build --card A --worktree ./checkout"
+    ))]
     worktree: Option<PathBuf>,
     /// Send the report kept in `.cm/unsent.json` without starting an agent. A receipt
     /// or a final refusal removes the file. With no answer it stays.

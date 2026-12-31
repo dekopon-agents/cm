@@ -2907,10 +2907,11 @@ fn kitless_replay_uses_fetched_main_for_unpinned_direct_work() {
                 .args(["--", "harness"])
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{:?}", text(&out));
-            assert!(api.workflow()[1].path.ends_with("/asks"));
+            (out, api.workflow())
         };
-        replay("recorded", claim.clone());
+        let (out, sent) = replay("recorded", claim.clone());
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(sent[1].path.ends_with("/asks"));
         assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), tip);
         assert!(sh(&dir, &["branch", "--show-current"]).is_empty());
         assert_eq!(std::fs::read(dir.join(".cm/packet-seen")).unwrap(), b"");
@@ -2921,13 +2922,21 @@ fn kitless_replay_uses_fetched_main_for_unpinned_direct_work() {
             claim["claim"] = json!("claim-2");
             claim["card"] = json!("card-2");
             claim["target"]["branch"] = json!("card/demo/card-2");
-            tool(
-                &op.path("bin"),
-                "harness",
-                &format!("set -e\ngit status --porcelain > \"$HOME/status\"\n{ASK}"),
+            tool(&op.path("bin"), "harness", "touch \"$HOME/started\"");
+            let unchanged = unchanged_checkout(&dir);
+            let (out, sent) = replay("next", claim);
+            assert!(!out.status.success(), "{:?}", text(&out));
+            let said = text(&out).1;
+            assert!(
+                said.contains(dir.to_str().unwrap()) && said.contains("src.txt"),
+                "{said}"
             );
-            replay("next", claim);
-            assert_eq!(std::fs::read_to_string(op.path("status")).unwrap(), "");
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].path.ends_with("/claims"));
+            assert!(sent[1].path.ends_with("/claims/claim-2/release"));
+            assert_eq!(sent[1].json()["setup"], true);
+            assert!(!op.path("started").exists());
+            unchanged();
         }
     }
 }
