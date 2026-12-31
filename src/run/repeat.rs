@@ -170,7 +170,7 @@ async fn passes(
     let mut history = History::open(epoch)?;
     let mut events = None;
     let mut cursor = None;
-    let mut merges = HandMerges::default();
+    let mut checks = ShipChecks::default();
     let mut schedule = wake::Schedule::new(every, minimum);
     let status = super::Status::path(settings);
     let mut notices = Notices::new(epoch, &dir, &status)?;
@@ -343,7 +343,6 @@ async fn passes(
             refusals.logins.check(account);
         }
         let mut setup_holds = BTreeSet::new();
-        let mut ship_gates = None;
         let rows = releases
             .as_ref()
             .map_or(&[][..], |(rows, _)| rows.as_slice());
@@ -374,11 +373,11 @@ async fn passes(
             notices.status.blocked_starts.clear();
         }
         if turn != Turn::Maintenance {
-            merges.deferred.clear();
+            checks.deferred.clear();
         }
         let mut pass = Pass {
             turn,
-            merges: &mut merges,
+            checks: &mut checks,
             word: &mut word,
             running,
             rows: fact_rows.as_deref().unwrap_or(rows),
@@ -401,7 +400,6 @@ async fn passes(
             cleanup,
             pass_lock: pass_lock.as_ref(),
             last_archive_try: &mut last_archive_try,
-            ship_gates: &mut ship_gates,
             began: pass_time,
             every,
             key,
@@ -429,12 +427,12 @@ async fn passes(
         );
         passed?;
         if turn == Turn::Maintenance {
-            if !merges.ready.is_empty() {
+            if !checks.ready.is_empty() {
                 schedule.request_dispatch();
             }
         } else {
             // A scheduled answer is good for just the following dispatch.
-            merges.ready.clear();
+            checks.ready.clear();
         }
         traces.refresh();
         // Warn about expiring idle Claude logins too, after starts.
@@ -549,7 +547,7 @@ async fn passes(
         drop(pass_lock);
         // Last, so it holds up nothing of the pass.
         if maintain && matches!(scope, Scope::Standing) && !interrupt.stopped() {
-            word.say(epoch, ship_gates, &mut interrupt).await;
+            word.say(epoch, checks.gates.take(), &mut interrupt).await;
             if let (Some(closed), Some(rows)) = (closed, fact_rows) {
                 let fresh = word
                     .facts(epoch, &rows, running, closed, &mut interrupt)
@@ -691,7 +689,7 @@ fn renew(
 
 pub(super) struct Pass<'a> {
     pub(super) turn: Turn,
-    merges: &'a mut HandMerges,
+    checks: &'a mut ShipChecks,
     word: &'a mut word::Word,
     running: release::Version,
     rows: &'a [release::Release],
@@ -714,8 +712,6 @@ pub(super) struct Pass<'a> {
     cleanup: &'a mut cleanup::Cleaner,
     pass_lock: Option<&'a Arc<crate::file_lock::FileLock>>,
     pub(super) last_archive_try: &'a mut Option<u64>,
-    /// The ship gates on the board, once a pass read it.
-    ship_gates: &'a mut Option<Vec<String>>,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -893,10 +889,12 @@ struct PlannedLane<'a> {
     budget: Budget,
 }
 
-// An early dispatch can select a hand merge, but only scheduled turns
-// consult the forge. A restored history cannot reuse a previous answer.
 #[derive(Default)]
-struct HandMerges {
+struct ShipChecks {
+    /// Gates on the board for this scheduled report.
+    gates: Option<Vec<String>>,
+    // Early dispatch can select a hand merge, but only scheduled turns
+    // consult the forge. A restored history cannot reuse a previous answer.
     deferred: BTreeSet<(String, String)>,
     ready: BTreeMap<(String, String), super::forge::Pull>,
 }
@@ -995,8 +993,10 @@ impl<'p> Pass<'p> {
         let board =
             start_read(async || call!(with(epoch, "read")?, get_board, epoch.as_str(), None)).await;
         self.read(Read::Board, &board);
-        if let Ok(board) = &board {
-            *self.ship_gates = Some(word::ship_gates(&board.cards));
+        if self.turn != Turn::Dispatch
+            && let Ok(board) = &board
+        {
+            self.checks.gates = Some(word::ship_gates(&board.cards));
         }
         board
     }
@@ -1008,7 +1008,7 @@ impl<'p> Pass<'p> {
         let Ok(board) = self.board(epoch).await else {
             return;
         };
-        for (lineage, bug) in std::mem::take(&mut self.merges.deferred) {
+        for (lineage, bug) in std::mem::take(&mut self.checks.deferred) {
             if self.halted().await {
                 return;
             }
@@ -1018,7 +1018,7 @@ impl<'p> Pass<'p> {
                 && let Some(pull) = self.check_pull(&bug, &forge).await
                 && pull.state != super::forge::State::Open
             {
-                self.merges.ready.insert((lineage, bug), pull);
+                self.checks.ready.insert((lineage, bug), pull);
             }
         }
     }
@@ -1341,8 +1341,11 @@ impl<'p> Pass<'p> {
         };
         let pull = if self.turn == Turn::Dispatch {
             let key = (events.lineage.clone(), bug.to_owned());
-            let Some(pull) = self.merges.ready.remove(&key) else {
-                self.merges.deferred.insert(key);
+            // Admission can still refuse this start. Keep the question for
+            // the next scheduled check until the board shows it resolved.
+            let pull = self.checks.ready.remove(&key);
+            self.checks.deferred.insert(key);
+            let Some(pull) = pull else {
                 return Triage::Skip;
             };
             pull

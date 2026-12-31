@@ -443,3 +443,72 @@ fn hints_neither_split_nor_combine_the_maintenance_due_on_exits() {
         assert_eq!(requests(&api, "/starts").len(), 2);
     }
 }
+
+#[test]
+fn scheduled_facts_can_request_a_fresh_dispatch_without_an_event() {
+    let rig = Rig::new();
+    let mut parked = lane("ship", &[], 1, 0);
+    parked["outside"] = json!({"waiting":[{"met":false,"pull":ship::PULL}]});
+    let state = rig.basic(vec![parked]);
+    let first = Cell::new(true);
+    let reports = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if waiting(req) {
+            return (200, first.replace(false).to_string());
+        }
+        if req.path == FACTS && req.method == "PUT" {
+            reports.set(reports.get() + 1);
+            if reports.get() == 2 {
+                return (
+                    200,
+                    json!({"lanes":[lane("ship", &["waiting"], 1, 0)]}).to_string(),
+                );
+            }
+            return (200, state.demand.to_string());
+        }
+        if req.path == DEMAND && reports.get() >= 2 {
+            // Another worker took the ship gate before the floor expired.
+            return (
+                200,
+                json!({"lanes":[lane("build", &["fresh"], 1, 0)]}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let began = Instant::now();
+    let runner = rig.run(&api, "15");
+    calls(&api, FACTS, 4);
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    assert!(requests(&api, "/starts").is_empty());
+    assert_eq!(calls(&api, "/claims", 1)[0].json()["card"], "fresh");
+    assert!((20..26).contains(&began.elapsed().as_secs()));
+    calls(&api, "/asks", 1);
+    runner.stop();
+    assert_eq!(requests(&api, FACTS).len(), 4);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+}
+
+#[test]
+fn a_failed_cursor_leaves_the_tail_and_admission_to_the_normal_pass() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
+    let before = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            before.set(false);
+        }
+        if events_read(req) && before.get() {
+            return (503, problem("store", "cursor unavailable"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("cursor unavailable"), "{log}");
+    let reads = requests(&api, EVENTS);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].path, EVENTS);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, EVENTS_WAIT).is_empty());
+}

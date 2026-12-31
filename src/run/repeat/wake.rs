@@ -29,8 +29,8 @@ pub(super) struct Schedule {
     minimum: Duration,
     maintenance: Instant,
     dispatch: Instant,
-    exit: bool,
-    requested: bool,
+    exit_pending: bool,
+    dispatch_pending: bool,
 }
 
 impl Schedule {
@@ -41,39 +41,43 @@ impl Schedule {
             minimum,
             maintenance: now,
             dispatch: now,
-            exit: false,
-            requested: false,
+            exit_pending: false,
+            dispatch_pending: false,
         }
     }
 
     pub(super) fn request_dispatch(&mut self) {
-        self.requested = true;
+        self.dispatch_pending = true;
     }
 
     pub(super) fn begin(&mut self, now: Instant, ended: bool, draining: bool) -> Turn {
-        self.exit |= ended;
+        self.exit_pending |= ended;
         let due = now.duration_since(self.maintenance) >= self.interval();
         // An exit reaped at the boundary also belongs to this turn. If only
         // one duty can run, leave the other on its own clock.
         if due && !draining && now.duration_since(self.dispatch) < self.minimum {
             self.maintenance = now;
-            self.requested |= ended;
-            self.exit = false;
+            self.dispatch_pending |= ended;
+            self.exit_pending = false;
             return Turn::Maintenance;
         }
         self.dispatch = now;
-        let requested = std::mem::take(&mut self.requested);
+        let requested = std::mem::take(&mut self.dispatch_pending);
         if requested && !due && !draining {
             Turn::Dispatch
         } else {
             self.maintenance = now;
-            self.exit = false;
+            self.exit_pending = false;
             Turn::Full
         }
     }
 
     fn interval(&self) -> Duration {
-        if self.exit { self.minimum } else { self.every }
+        if self.exit_pending {
+            self.minimum
+        } else {
+            self.every
+        }
     }
 
     pub(super) fn until_pass(&self) -> Duration {
@@ -92,13 +96,13 @@ impl Schedule {
     ) {
         loop {
             let mut left = self.until_pass();
-            if self.requested {
+            if self.dispatch_pending {
                 left = left.min(self.floor());
             }
             if left.is_zero() {
                 return;
             }
-            if self.exit {
+            if self.exit_pending {
                 // Both duties already know about this exit. Reap any others
                 // together at the start of the turn.
                 interrupt.rest(left).await;
@@ -107,11 +111,11 @@ impl Schedule {
             let wake = tokio::select! {
                 biased;
                 wake = image::idle(interrupt, left) => wake,
-                () = listen(epoch, cursor), if !self.requested && !interrupt.draining() => Wake::Hint,
+                () = listen(epoch, cursor), if !self.dispatch_pending && !interrupt.draining() => Wake::Hint,
             };
             match wake {
                 Wake::Timer => return,
-                Wake::Exit => self.exit = true,
+                Wake::Exit => self.exit_pending = true,
                 Wake::Hint => {}
             }
             self.request_dispatch();
@@ -133,8 +137,12 @@ impl Cursor {
     ) -> Option<Self> {
         // This optional read must not spend the retry budget of a start.
         let page = crate::run::events_page(epoch, saved.as_ref());
-        match tokio::time::timeout(Duration::from_secs(5), page).await {
-            Ok(Ok(page)) => {
+        let read = tokio::time::timeout(Duration::from_secs(5), page)
+            .await
+            .map_err(|error| Error::Unreachable(error.to_string()))
+            .and_then(|page| page);
+        match read {
+            Ok(page) => {
                 let log = crate::run::append_events(saved, page);
                 Some(Self {
                     lineage: log.lineage.clone(),
@@ -142,10 +150,6 @@ impl Cursor {
                 })
             }
             Err(error) => {
-                tracing::warn!("cm run: reading events before demand: {error}");
-                None
-            }
-            Ok(Err(error)) => {
                 tracing::warn!("cm run: reading events before demand: {error}");
                 None
             }
