@@ -114,18 +114,29 @@ fn one_pass(rig: &Rig, api: &StandIn, workers: usize) -> (Vec<String>, String) {
 #[test]
 fn lanes_read_their_cards_engines_together() {
     let rig = Rig::new();
-    let state = starts::three(&rig, 1);
+    let expected = [("build", "a"), ("check", "c"), ("review", "e")];
+    let mut state = starts::three(&rig, 1);
+    // A worker exit can wake another pass before we stop the loop.
+    for lane in state.demand["lanes"].as_array_mut().unwrap() {
+        lane["claimable"].as_array_mut().unwrap().truncate(1);
+    }
     rig.two_engines();
     let api = serve(state);
     let first = api.hold(1, |r| read_of(r).is_some());
     let runner = rig.run(&api, "60");
-    for card in ["a", "c", "e"] {
+    for (_, card) in expected {
         calls(&api, &format!("/cards/{card}"), 1);
     }
     drop(first);
-    calls(&api, "/asks", 3);
+    for (_, card) in expected {
+        calls(&api, &format!("/claim-{card}/asks"), 1);
+    }
     runner.stop();
-    assert_eq!(requests(&api, "/starts").len(), 3);
+    assert_eq!(requests(&api, "/starts").len(), expected.len());
+    assert_eq!(requests(&api, "/claims").len(), expected.len());
+    for (name, card) in expected {
+        starts::check_launches(&api, name, &[card]);
+    }
 }
 
 #[test]
