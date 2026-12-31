@@ -576,6 +576,11 @@ expanded once, indented under the first card that needs them. A suffix like
 `~pre~1` continues the parent card's name. Text shows the count and first three
 claimable cards ahead in queue order. JSON keeps every name and the full IDs.
 
+Each step lists every UTC date and whether the API says it is met, even when
+a dependency comes first. JSON keeps the `after` and `met` pairs in `outside`.
+The API checks dates at claim time. An operator with read and plan access can
+change them by re-pinning the work card with `cm card repin`.
+
 The current submission includes accepted gates that have left the board, even
 after an owner continues a submission or gives a verdict. Later stages come from
 the local lane table. `--lanes` overrides the path in `config.toml`, which defaults

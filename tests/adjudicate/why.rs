@@ -124,6 +124,154 @@ fn explain_with(
 }
 
 #[test]
+fn dates_stay_visible_after_the_api_lifts_the_hold() {
+    for met in [false, true] {
+        let dates = json!([
+            {"after":"1999-02-01T10:00:00Z","met":true},
+            {"after":"1999-02-02T10:00:00Z","met":met}
+        ]);
+        let mut a = work("a", "build", &[]);
+        a["line"]["outside"] = dates.clone();
+        let hold = if met {
+            Value::Null
+        } else {
+            json!({"kind":"outside"})
+        };
+        let mut q = queue("build", &[("a", hold)]);
+        q["cards"][0]["outside"] = dates.clone();
+        let parts = if met {
+            &[
+                "planned, claimable",
+                "after 1999-02-01T10:00:00Z: met",
+                "after 1999-02-02T10:00:00Z: met\nlocal plan:",
+                "next: wait for the builder on a (build)",
+            ][..]
+        } else {
+            &[
+                "after 1999-02-01T10:00:00Z: met",
+                "after 1999-02-02T10:00:00Z: unmet",
+                "API checks dates at claim time",
+                "operator with read and plan access",
+                "re-pinning a with cm card repin",
+                "next: wait until 1999-02-02T10:00:00Z for a",
+            ][..]
+        };
+        let data = explain(vec![a], vec![q], None, parts);
+        let step = &data["steps"][0];
+        assert_eq!(step["outside"], dates);
+        if met {
+            assert!(step.get("date_advice").is_none());
+            assert_eq!(step["queue"]["claimable"]["count"], 0);
+        } else {
+            assert_eq!(step["queue"]["held"]["kind"], "outside");
+            let advice = step["date_advice"].as_str().unwrap();
+            assert!(
+                advice.contains("claim time") && advice.contains("re-pinning a with cm card repin")
+            );
+            assert!(data["demand"].is_null());
+        }
+    }
+}
+
+#[test]
+fn dates_along_a_dependency_chain_keep_the_person_as_the_next_action() {
+    let first = json!([{"after":"2032-05-10T00:00:00Z","met":false}]);
+    let second = json!([{"after":"2032-05-11T00:00:00Z","met":false}]);
+    let mut a = work("a", "build", &[("seed", "build")]);
+    a["line"]["outside"] = first.clone();
+    let mut q = queue(
+        "build",
+        &[
+            ("a", json!({"kind":"waits","cards":["seed"]})),
+            ("seed", json!({"kind":"waits","cards":["choice"]})),
+        ],
+    );
+    q["cards"][1]["outside"] = second.clone();
+    let data = explain(
+        vec![
+            a,
+            work("seed", "build", &[("choice", "disputes")]),
+            work("choice", "disputes", &[]),
+        ],
+        vec![q, queue("disputes", &[("choice", Value::Null)])],
+        None,
+        &[
+            "a on build: planned, waits on seed",
+            "\n  after 2032-05-10T00:00:00Z: unmet",
+            "re-pinning a with cm card repin",
+            "\n  seed on build: planned, waits on choice",
+            "\n    after 2032-05-11T00:00:00Z: unmet",
+            "re-pinning seed with cm card repin",
+            "\n    choice on disputes: planned, claimable",
+            "next: wait for disputes on choice",
+        ],
+    );
+    assert_eq!(data["steps"][0]["outside"], first);
+    assert_eq!(data["steps"][0]["waits_on"], json!(["seed"]));
+    assert_eq!(data["steps"][1]["outside"], second);
+    assert_eq!(data["steps"][1]["waits_on"], json!(["choice"]));
+    assert_eq!(data["steps"][2]["card"], "choice");
+}
+
+#[test]
+fn a_preflight_waits_for_the_last_unmet_date_on_its_work_card() {
+    let (a, mut pre) = preflight();
+    pre["line"]["outside"] = json!([
+        {"after":"2031-02-01T09:00:00.500Z","met":false},
+        {"after":"2031-02-01T09:00:00Z","met":false}
+    ]);
+    let data = explain(
+        vec![a, pre],
+        vec![
+            queue("build", &[("a", json!({"kind":"preflight"}))]),
+            queue("screen", &[("pre", json!({"kind":"outside"}))]),
+        ],
+        None,
+        &[
+            "pre on screen: planned, preflight open",
+            "after 2031-02-01T09:00:00.500Z: unmet",
+            "after 2031-02-01T09:00:00Z: unmet",
+            "re-pinning a with cm card repin",
+            "next: wait until 2031-02-01T09:00:00.500Z for pre",
+        ],
+    );
+    assert!(
+        data["steps"][1]["date_advice"]
+            .as_str()
+            .unwrap()
+            .contains("re-pinning a with cm card repin")
+    );
+}
+
+#[test]
+fn absent_and_empty_dates_keep_the_same_explanation() {
+    let mut a = work("a", "build", &[]);
+    let mut q = queue("build", &[("a", Value::Null)]);
+    let parts = &[
+        "a on build: planned, claimable\nlocal plan:",
+        "next: wait for the builder on a (build)",
+    ];
+    let absent = explain(vec![a.clone()], vec![q.clone()], Some(TABLE), parts);
+    a["line"]["outside"] = json!([]);
+    q["cards"][0]["outside"] = json!([]);
+    let empty = explain(vec![a], vec![q], Some(TABLE), parts);
+    assert_eq!(absent, empty);
+    assert!(empty["steps"][0].get("outside").is_none());
+    assert!(empty["steps"][0].get("date_advice").is_none());
+}
+
+#[test]
+fn a_date_passing_between_reads_retries_before_giving_advice() {
+    let mut a = work("a", "build", &[]);
+    a["line"]["outside"] = json!([{"after":"2032-05-10T00:00:00Z","met":false}]);
+    let mut q = queue("build", &[("a", Value::Null)]);
+    q["cards"][0]["outside"] = json!([{"after":"2032-05-10T00:00:00Z","met":true}]);
+    let api = changing_api(vec![a.clone(), a], vec![q.clone(), q]);
+    assert_eq!(read_once(&api), json!({"changing":"a","next":null}));
+    assert_eq!(api.requests().len(), 4);
+}
+
+#[test]
 fn behind_only_claimable_cards() {
     let data = explain(
         vec![
