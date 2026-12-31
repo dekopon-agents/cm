@@ -2237,21 +2237,36 @@ fn argo_and_forge_outages_between_turn_attempts_pause_the_retry() {
     rig.settings(&settings);
     scene.turns.lock().unwrap().push_back(Turn::Failed);
     let reply = api.hold(1, |req| req.path == "/webhooks/check");
-    let first = nearly_out_of_turn_time(&rig);
+    // Cross ten minutes since the first send, but leave a minute for the open request.
+    let first = unix_now() - 595;
+    restage(&rig, |stage| {
+        let turn = &mut stage["asked"]["started"];
+        turn["sent"] = json!(first);
+        turn["spent"] = json!(Duration::from_secs(540));
+    });
     let runner = start(&rig, &api);
     calls(&api, "/webhooks/check", 1);
     scene.argo.lock().unwrap().fault = Some(Fault::Refused(502));
     drop(reply);
+    let failed_turn = || {
+        let live = &journal(&rig, "deploy")["dekopon"]["flight"]["stage"]["live"];
+        let reason = live["checks"][4]["reason"].as_str().unwrap();
+        reason.contains("HTTP 502, outcome failed").then(|| {
+            serde_json::from_value::<Duration>(live["asked"]["started"]["spent"].clone()).unwrap()
+        })
+    };
+    let before = until(failed_turn);
     word::more(&api, 3);
+    assert_eq!(failed_turn(), Some(before));
     let forge = Forge(rig.path("home/gh"));
     let error = forge.file(&probe_runs(&sha(42)), "error");
     fs::write(&error, "HTTP 403: API rate limit exceeded").unwrap();
     scene.argo.lock().unwrap().fault = None;
     until(|| (unix_now() >= first + 601).then_some(()));
     word::more(&api, 3);
+    assert_eq!(failed_turn(), Some(before));
     assert_eq!(checks(&api), 1);
     assert_eq!(deploy_writes(&rig), [dispatch(&sha(40))]);
-    assert!(stands(&rig)[4][2].contains("HTTP 502, outcome failed"));
     fs::remove_file(error).unwrap();
     word::more(&api, 4);
     let log = text(&runner.stop()).1;
