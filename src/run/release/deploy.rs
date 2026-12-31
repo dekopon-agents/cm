@@ -999,13 +999,11 @@ impl Step {
                 key: "silent",
                 what,
             },
-            // Each client release, or branch pushed, changes the reason, not the hold.
-            Self::Held { hold, .. } => Stood::Step {
+            Self::Held { hold, .. } => Stood::Held {
                 key: match hold {
                     Hold::Client(_) => "held",
                     Hold::Config(_) | Hold::Pin(_) => "config",
-                }
-                .to_owned(),
+                },
                 what,
             },
             Self::Ship(_) => Stood::Step {
@@ -3121,6 +3119,90 @@ mod tests {
         assert_eq!(live(vec![ended("v0.1.0", true)]), None);
         let both = vec![ended("v0.1.0", false), ended("v0.2.0", true)];
         assert_eq!(live(both).as_deref(), Some("v0.1.0"));
+    }
+
+    fn deploying(step: &Step, version: &str) -> stuck::Row {
+        let release = Report {
+            failed: vec![],
+            waits: None,
+            stood: Stood::Idle(None),
+            version: None,
+        };
+        stuck::Row {
+            deploy: Some(Report {
+                stood: step.stood(),
+                version: Some(version.to_owned()),
+                ..release.clone()
+            }),
+            release,
+            ended: None,
+        }
+    }
+
+    #[test]
+    fn a_deploy_hold_counts_from_the_first_release_and_is_told_once() {
+        let held = |version: &str| Step::Held {
+            tag: format!("v{version}"),
+            hold: Hold::Client(format!("cannot read v{version}")),
+        };
+        let due = 2 * 60 * 60;
+        // The third release may first be seen on the pass that reports the stall.
+        for third in [due - 1, due] {
+            let mut releases = stuck::Releases::default();
+            for (now, version) in [
+                (0, "1.0.0"),
+                (1800, "1.1.0"),
+                (third, "1.2.0"),
+                (due, "1.2.0"),
+            ] {
+                let step = held(version);
+                let stands = releases
+                    .observe("app", deploying(&step, version), now)
+                    .unwrap();
+                assert_eq!(stands.what, step.to_string());
+                assert_eq!(stands.since, Some(0));
+                assert_eq!(stands.needs_somebody, now == due);
+            }
+            let told = json!([{
+                "release": "app", "part": "deploy", "state": "stalled",
+                "version": "1.2.0", "what": held("1.2.0").to_string(), "since": 0
+            }]);
+            assert_eq!(json!(releases.stuck), told);
+            let mut restarted: stuck::Releases = serde_json::from_value(json!(releases)).unwrap();
+            restarted.observe("app", deploying(&held("1.3.0"), "1.3.0"), due + 60);
+            assert_eq!(json!(restarted.stuck), told);
+        }
+    }
+
+    #[test]
+    fn only_a_continuous_deploy_hold_keeps_its_clock_across_versions() {
+        let mut releases = stuck::Releases::default();
+        let mut since = |now, step, version| {
+            releases
+                .observe("app", deploying(&step, version), now)
+                .and_then(|s| s.since)
+        };
+        let held = |hold| Step::Held {
+            tag: "v1.0.0".into(),
+            hold,
+        };
+        assert_eq!(
+            since(10, held(Hold::Client("old".into())), "1.0.0"),
+            Some(10)
+        );
+        assert_eq!(
+            since(20, held(Hold::Config("missing".into())), "1.0.0"),
+            Some(20)
+        );
+        let pin = || Step::Held {
+            tag: "v1.1.0".into(),
+            hold: Hold::Pin("moved".into()),
+        };
+        assert_eq!(since(30, pin(), "1.1.0"), Some(20));
+        assert_eq!(since(40, Step::Unasked, "1.1.0"), None);
+        assert_eq!(since(50, pin(), "1.1.0"), Some(50));
+        assert_eq!(since(60, Step::Sent, "1.1.0"), Some(60));
+        assert_eq!(since(70, Step::Sent, "1.2.0"), Some(70));
     }
 
     #[test]
