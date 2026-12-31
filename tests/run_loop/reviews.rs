@@ -484,6 +484,9 @@ fn a_released_round_warns_again_and_notes_follow_the_events() {
             api.answer(req).into()
         });
         let runner = rig.run(&standin, "1");
+        // Each release makes the next start possible, so give each attempt its own wait.
+        calls(&standin, "/release", 1);
+        calls(&standin, "/release", 2);
         let releases = calls(&standin, "/release", 3);
         let out = runner.stop();
         let round_two = "card-1: round 2 reviews are not narrowing: review-a 2, 3";
