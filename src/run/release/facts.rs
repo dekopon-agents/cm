@@ -153,13 +153,18 @@ impl Evidence<'_> {
             .collect())
     }
 
-    async fn observe(&self, fact: &ReleaseFact, running: Version) -> Result<Workload, Read> {
+    async fn observe(
+        &self,
+        kind: ReleaseKind,
+        fact: &ReleaseFact,
+        running: Version,
+    ) -> Result<Workload, Read> {
         let healthy = |version| Workload {
             version,
             problem: None,
         };
-        match fact.kind {
-            FactKind::Released => {
+        match kind {
+            ReleaseKind::Released => {
                 let versions = self
                     .versions
                     .get_or_init(|| async {
@@ -180,7 +185,7 @@ impl Evidence<'_> {
                     .map(healthy)
                     .ok_or_else(|| Read::Unmet("no published release yet".into()))
             }
-            FactKind::Live => match self.row.live() {
+            ReleaseKind::Live => match self.row.live() {
                 Some(Live::Loop) => Ok(healthy(running)),
                 Some(Live::Pods(settings)) => self
                     .live
@@ -189,7 +194,6 @@ impl Evidence<'_> {
                     .clone(),
                 None => Err(Read::Unread("no workload to check".into())),
             },
-            FactKind::Pull => Err(Read::Unread("no pull reading".into())),
         }
     }
 
@@ -322,6 +326,37 @@ impl Gh<'_> {
     }
 }
 
+/// The fact only wakes ship. The claim names the reviewed head, and ship
+/// checks the actual merge against it, even when the pull now names another head.
+async fn pull(fact: &ReleaseFact, pulls: &mut BTreeMap<(String, u64), Read>) -> Read {
+    let Some(url) = &fact.pull else {
+        return Read::Unread("missing pull request".into());
+    };
+    let Some(number) = forge::number(url, &fact.repo) else {
+        return Read::Unread(format!("pull request {url} is not one of {}", fact.repo));
+    };
+    let key = (fact.repo.to_ascii_lowercase(), number);
+    if let Some(read) = pulls.get(&key) {
+        return read.clone();
+    }
+    let forge = forge::Forge {
+        dir: Path::new("."),
+        repo: fact.repo.clone(),
+        number,
+    };
+    let name = format!("{}#{number}", fact.repo);
+    let read = match forge.read_pull().await {
+        Ok(pull) => match pull.state {
+            forge::State::Open => Read::Unmet(format!("{name} is open")),
+            forge::State::Closed => Read::Met(format!("{name} was closed")),
+            forge::State::Merged => Read::Met(format!("{name} was merged")),
+        },
+        Err(error) => Read::Unread(format!("{name}: {error}")),
+    };
+    pulls.insert(key, read.clone());
+    read
+}
+
 pub(in crate::run) async fn readings(
     rows: &[Release],
     stands: &BTreeMap<String, LoopRelease>,
@@ -359,6 +394,7 @@ pub(in crate::run) async fn readings(
         Err(_) => limit,
     };
     let deadline = tokio::time::Instant::from_std(received) + limit;
+    let mut pulls = BTreeMap::new();
     let mut readings = Vec::with_capacity(wanted.len());
     for fact in wanted {
         tokio::task::yield_now().await;
@@ -369,16 +405,20 @@ pub(in crate::run) async fn readings(
             if tokio::time::Instant::now() >= deadline {
                 return Read::Unread("facts reading deadline passed".into());
             }
+            let kind = match fact.kind {
+                FactKind::Pull => return pull(&fact, &mut pulls).await,
+                FactKind::Live => ReleaseKind::Live,
+                FactKind::Released => ReleaseKind::Released,
+            };
             match evidence
                 .get(name)
                 .filter(|e| e.gh.repo.eq_ignore_ascii_case(&fact.repo))
             {
-                None if fact.kind == FactKind::Pull => Read::Unread("no pull reading".into()),
                 None => Read::Unread(format!("no release {name} for {}", fact.repo)),
                 Some(_) if fact.version.is_none() && fact.commit.is_none() => {
                     Read::Unread("missing merge commit".into())
                 }
-                Some(e) => match e.observe(&fact, running).await {
+                Some(e) => match e.observe(kind, &fact, running).await {
                     Err(why) => why,
                     Ok(workload) => {
                         seen = Some(workload.version.to_string());
@@ -405,7 +445,8 @@ pub(in crate::run) async fn readings(
         if let Some(card) = &fact.card {
             reason = format!("{card}: {reason}");
         }
-        if answer != Answer::Yes
+        if fact.kind != FactKind::Pull
+            && answer != Answer::Yes
             && let Some(row) = stands.get(name)
         {
             reason.push_str(&format!(". {}", row.stands));
