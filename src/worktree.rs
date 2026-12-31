@@ -567,10 +567,13 @@ pub(crate) fn rebased(dir: &Path, main: &Oid) -> Result<Vec<Oid>, Error> {
     Ok(record.before)
 }
 
-pub(crate) fn disposable(dir: &Path, direct: bool) -> Result<crate::git::Publication, Error> {
+pub(crate) fn disposable(
+    dir: &Path,
+    source: &crate::git::PublicationSource,
+) -> Result<crate::git::Publication, Error> {
     check_changes(dir)?;
     check_operations(dir, OperationCheck::Submit)?;
-    crate::git::publication(dir, direct)
+    crate::git::publication(dir, source)
 }
 
 /// A clean status alone can miss hidden edits or an unreadable directory.

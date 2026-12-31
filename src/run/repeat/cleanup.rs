@@ -7,10 +7,12 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Interrupt, Pass, SHIP, adjudicate, history};
-use crate::api::types::{Events, StateView};
+use super::adjudicate::{self, SessionKind};
+use super::{Config, Interrupt, Pass, SHIP, history};
+use crate::api::types::{Events, RoleView, StateView};
+use crate::card_files::CardFiles;
 use crate::error::Error;
-use crate::git::{self, CleanError};
+use crate::git::{self, CleanError, PublicationSource};
 use crate::id::{Id, same};
 use crate::worktree::{self, ClaimFile};
 
@@ -60,13 +62,15 @@ pub(super) struct Progress {
 
 enum Owner<'a> {
     Worker { lane: &'a str, launch: &'a Id },
-    Session,
+    Session(SessionKind),
 }
 
 struct Sweep<'a> {
     epoch: &'a Id,
     lineage: &'a str,
-    finished: BTreeMap<String, bool>,
+    config: &'a Config,
+    // Only terminal cards supply a role. A forecast needs its registered file.
+    finished: BTreeMap<String, Option<RoleView>>,
     interrupt: &'a mut Interrupt,
     progress: &'a mut Progress,
     began: Instant,
@@ -80,6 +84,7 @@ impl Pass<'_> {
         let mut sweep = Sweep {
             epoch,
             lineage: &events.lineage,
+            config,
             finished: BTreeMap::new(),
             interrupt: self.interrupt,
             progress: self.cleanup,
@@ -109,16 +114,25 @@ impl Pass<'_> {
                         .await;
                 }
             }
-            let sessions = match adjudicate::sessions(&config.folders, epoch) {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    tracing::info!("cm run: cannot find adjudication sessions: {error}");
-                    Vec::new()
+            for kind in SessionKind::ALL {
+                if sweep.over() {
+                    return;
                 }
-            };
-            for (dir, log, card) in sessions {
-                if let Err(error) = sweep.session(&dir, &log, &card).await {
-                    tracing::info!("cm run: keeping session {}: {error}", dir.display());
+                let stage = kind.stage();
+                let sessions = match adjudicate::sessions(&config.folders, stage, epoch) {
+                    Ok(sessions) => sessions,
+                    Err(error) => {
+                        tracing::info!("cm run: cannot find {stage} sessions: {error}");
+                        continue;
+                    }
+                };
+                for (dir, log, card) in sessions {
+                    if sweep.over() {
+                        return;
+                    }
+                    if let Err(error) = sweep.session(&dir, &log, &card, kind).await {
+                        tracing::info!("cm run: keeping session {}: {error}", dir.display());
+                    }
                 }
             }
         }
@@ -143,13 +157,27 @@ impl Sweep<'_> {
         done || self.progress.visited.contains(&(self.step, dir.to_owned()))
     }
 
-    async fn session(&mut self, dir: &Path, log: &Path, card: &str) -> Result<(), Error> {
-        if !is_dir(dir)? || !regular(log)? || metadata(&dir.join(".git"))?.is_some() {
+    async fn session(
+        &mut self,
+        dir: &Path,
+        log: &Path,
+        card: &str,
+        kind: SessionKind,
+    ) -> Result<(), Error> {
+        if !is_dir(dir)? || !regular(log)? {
             return Ok(());
         }
         let Some(_lock) = super::super::setup::lock_log(log)? else {
             return Ok(());
         };
+        // The preceptor owns the root checkout. Adjudicators own only clones below it.
+        if matches!(kind, SessionKind::Preceptor) {
+            self.visit(dir, card, Owner::Session(kind)).await;
+            return Ok(());
+        }
+        if metadata(&dir.join(".git"))?.is_some() {
+            return Ok(());
+        }
         let mut todo = vec![dir.to_owned()];
         while let Some(parent) = todo.pop() {
             for child in directories(&parent)? {
@@ -161,7 +189,7 @@ impl Sweep<'_> {
                 }
                 // Stop at the first checkout, including a linked worktree.
                 if metadata(&child.join(".git"))?.is_some() {
-                    self.visit(&child, card, Owner::Session).await;
+                    self.visit(&child, card, Owner::Session(kind)).await;
                 } else if self.step == Step::Scratch
                     && regular(&child.join("CACHEDIR.TAG"))?
                     && kept(&child)?.disposable_cache()
@@ -258,29 +286,46 @@ impl Sweep<'_> {
             return Ok(());
         }
         let finished = match self.finished.entry(card.to_ascii_lowercase()) {
-            Entry::Occupied(entry) => *entry.get(),
+            Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let view = history::standing(self.epoch, card).await?;
-                *entry.insert(
-                    view.lineage == self.lineage
-                        && same(&view.line.card, card)
-                        && matches!(
-                            view.detail.standing,
-                            StateView::JudgedView(_)
-                                | StateView::DoneView(_)
-                                | StateView::ForcedView(_)
-                                | StateView::CancelledView(_)
-                        ),
-                )
+                let terminal = view.lineage == self.lineage
+                    && same(&view.line.card, card)
+                    && matches!(
+                        view.detail.standing,
+                        StateView::JudgedView(_)
+                            | StateView::DoneView(_)
+                            | StateView::ForcedView(_)
+                            | StateView::CancelledView(_)
+                    );
+                entry.insert(terminal.then_some(view.detail.role))
             }
         };
-        if !finished || self.interrupt.wait(Duration::ZERO).await || !owned()? {
+        let Some(role) = finished else { return Ok(()) };
+        if self.interrupt.wait(Duration::ZERO).await || !owned()? {
             return Ok(());
         }
         // Report each retained clone once, even if origin cannot be reached.
         let stages = &mut self.progress.stages;
         stages.insert(dir.to_owned(), Stage::Finished);
-        let direct = matches!(owner, Owner::Worker { .. }) && ClaimFile::read(dir)?.direct;
+        let source = match owner {
+            Owner::Worker { .. } if ClaimFile::read(dir)?.direct => PublicationSource::Direct,
+            Owner::Worker { .. } | Owner::Session(SessionKind::Adjudicator) => {
+                PublicationSource::Origin
+            }
+            Owner::Session(SessionKind::Preceptor) => {
+                let RoleView::WorkView(work) = role else {
+                    return Err(Error::Input("forecast has no registered work card".into()).into());
+                };
+                let card = card.parse().map_err(Error::Input)?;
+                let files = CardFiles::beside(&self.config.lanes)?;
+                let (repo, _) = files.registered(self.epoch, &card, &work.file)?;
+                PublicationSource::Registered {
+                    root: files.root,
+                    url: self.config.origins.of(&repo),
+                }
+            }
+        };
         let paths = checkouts(dir)?;
         let mut locks = Vec::new();
         for path in &paths {
@@ -294,7 +339,12 @@ impl Sweep<'_> {
                 return Ok(());
             }
             git::top(path)?;
-            proofs.push(worktree::disposable(path, direct && path == dir)?);
+            let from = if path == dir {
+                &source
+            } else {
+                &PublicationSource::Origin
+            };
+            proofs.push(worktree::disposable(path, from)?);
         }
         // No checkout goes until all are still the ones we checked and all are clean.
         if self.interrupt.wait(Duration::ZERO).await || !owned()? {

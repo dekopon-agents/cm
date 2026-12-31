@@ -553,8 +553,11 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     rig.settings(&format!("{settings}\n[adjudicate]\n"));
     let logs = rig.path("adjudicate/logs");
     create(&logs);
-    for name in ["later", "no-log", "no-record", "other"] {
+    for name in ["later", "no-log", "no-record", "other", "root"] {
         let session = rig.path("adjudicate/sessions").join(name);
+        if name == "root" {
+            clone_at(&rig, &session);
+        }
         clone_at(&rig, &session.join("one"));
         if name != "no-log" {
             fs::write(logs.join(format!("{name}.log")), "log").unwrap();
@@ -615,7 +618,8 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
     assert!(session.join("notes.md").is_file());
     assert!(logs.join("later.yield.json").is_file());
     assert_eq!(requests(&api, "/cards/later").len(), 2);
-    for name in ["no-log", "no-record", "other"] {
+    assert!(rig.path("adjudicate/sessions/root/cache/output").is_file());
+    for name in ["no-log", "no-record", "other", "root"] {
         assert!(
             rig.path("adjudicate/sessions")
                 .join(name)

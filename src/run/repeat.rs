@@ -648,12 +648,12 @@ impl Folders {
         self.0.join("logs").join(lane.to_ascii_lowercase())
     }
 
-    fn adjudicator_logs(&self) -> PathBuf {
-        self.0.join("adjudicate/logs")
+    fn reader_logs(&self, stage: &str) -> PathBuf {
+        self.0.join(stage).join("logs")
     }
 
-    fn adjudicator_sessions(&self) -> PathBuf {
-        self.0.join("adjudicate/sessions")
+    fn reader_sessions(&self, stage: &str) -> PathBuf {
+        self.0.join(stage).join("sessions")
     }
 }
 

@@ -926,30 +926,45 @@ pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
     remote_tip(dir, "main")
 }
 
+pub(crate) enum PublicationSource {
+    Origin,
+    Direct,
+    /// List tips outside the remote-free checkout, away from its Git configuration.
+    Registered {
+        root: PathBuf,
+        url: String,
+    },
+}
+
 /// Prove reachability from current origin tips, never stale tracking refs.
-pub(crate) fn publication(dir: &Path, direct: bool) -> Result<Publication, Error> {
+pub(crate) fn publication(dir: &Path, source: &PublicationSource) -> Result<Publication, Error> {
+    let (root, origin) = match source {
+        PublicationSource::Origin | PublicationSource::Direct => (dir, "origin"),
+        PublicationSource::Registered { root, url } => (root.as_path(), url.as_str()),
+    };
     let args = [
         "ls-remote",
         "--refs",
-        "origin",
+        "--",
+        origin,
         "refs/heads/*",
         "refs/tags/*",
         "refs/pull/*/head",
     ];
-    let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    let listed = checked_text(root, &args, run_class(root, &args, Class::Network)?)?;
     let mut main = None;
     let mut tips = String::new();
     let mut branches = std::collections::BTreeSet::new();
     for line in listed.lines() {
         let (id, name) = line
             .split_once('\t')
-            .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
-        let tip = Oid::parse(id).map_err(|why| failed(dir, &args, why))?;
+            .ok_or_else(|| failed(root, &args, "missing ref name".into()))?;
+        let tip = Oid::parse(id).map_err(|why| failed(root, &args, why))?;
         tips.push_str(&format!("{tip}\n"));
         if name.starts_with("refs/heads/") {
             branches.insert(tip.to_string());
         }
-        if direct && name == "refs/heads/main" {
+        if matches!(source, PublicationSource::Direct) && name == "refs/heads/main" {
             main = Some(tip);
         }
     }
@@ -997,7 +1012,8 @@ pub(crate) fn publication(dir: &Path, direct: bool) -> Result<Publication, Error
             "--no-write-fetch-head",
             "--refmap=",
             "--stdin",
-            "origin",
+            "--",
+            origin,
         ];
         with_input(dir, &fetch, Class::Network, missing.as_bytes())?;
         for id in missing.lines() {
