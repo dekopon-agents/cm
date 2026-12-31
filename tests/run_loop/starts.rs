@@ -69,6 +69,22 @@ fn check_launches(api: &StandIn, name: &str, cards: &[&str]) {
 }
 
 #[test]
+fn only_claimable_cards_start_when_demand_includes_date_waits() {
+    let rig = Rig::new();
+    let mut row = lane("build", &["ready", "plain"], 3, 0);
+    row["outside"] = json!({
+        "held": [{"after": "2000-01-01T00:00:00Z", "met": false}],
+        "ready": [{"after": "2099-01-01T00:00:00Z", "met": true}]
+    });
+    let api = rig.basic(vec![row]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 2);
+    runner.stop();
+    check_launches(&api, "build", &["ready", "plain"]);
+}
+
+#[test]
 fn a_five_second_admission_outage_keeps_both_rounds_in_one_pass() {
     let rig = Rig::new();
     rig.configure(&["build", "check"].map(|name| (name, "codex-exec", "model-a", "high")));

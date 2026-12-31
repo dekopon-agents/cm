@@ -160,17 +160,16 @@ fn unknown(document: &Value, schema: &Value, value: &Value, at: &str, keys: &mut
     }
     match value {
         Value::Object(map) => {
-            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-                return;
-            };
-            let closed = schema["additionalProperties"] == Value::Bool(false);
             for (key, inner) in map {
-                match properties.get(key) {
-                    Some(property) => {
+                let property = schema["properties"]
+                    .get(key)
+                    .unwrap_or(&schema["additionalProperties"]);
+                match property {
+                    Value::Object(_) => {
                         unknown(document, property, inner, &format!("{at}.{key}"), keys)
                     }
-                    None if closed => keys.push(format!("{at}.{key}")),
-                    None => {}
+                    Value::Bool(false) => keys.push(format!("{at}.{key}")),
+                    _ => {}
                 }
             }
         }

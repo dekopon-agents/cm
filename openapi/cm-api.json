@@ -344,6 +344,12 @@
           "lane": {
             "type": "string"
           },
+          "outside": {
+            "items": {
+              "$ref": "#/components/schemas/Outside"
+            },
+            "type": "array"
+          },
           "parent": {
             "type": "string"
           },
@@ -2510,6 +2516,9 @@
             "$ref": "#/components/schemas/EventView_RestoreView"
           },
           {
+            "$ref": "#/components/schemas/EventView_FactView"
+          },
+          {
             "$ref": "#/components/schemas/EventView_CheckView"
           },
           {
@@ -2534,6 +2543,7 @@
             "claim": "#/components/schemas/EventView_ClaimEvent",
             "create": "#/components/schemas/EventView_CreateView",
             "edit": "#/components/schemas/EventView_EditView",
+            "fact": "#/components/schemas/EventView_FactView",
             "file": "#/components/schemas/EventView_FileView",
             "force": "#/components/schemas/EventView_ForceView",
             "lapse": "#/components/schemas/EventView_LapseView",
@@ -2886,6 +2896,34 @@
           "edits"
         ],
         "title": "EventView_EditView",
+        "type": "object"
+      },
+      "EventView_FactView": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "value": {
+            "type": "boolean"
+          },
+          "verb": {
+            "enum": [
+              "fact"
+            ],
+            "example": "fact",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "target",
+          "source"
+        ],
+        "title": "EventView_FactView",
         "type": "object"
       },
       "EventView_FileView": {
@@ -4288,6 +4326,9 @@
             "$ref": "#/components/schemas/HoldView_WaitsHold"
           },
           {
+            "$ref": "#/components/schemas/HoldView_OutsideHold"
+          },
+          {
             "$ref": "#/components/schemas/HoldView_CappedHold"
           },
           {
@@ -4307,6 +4348,7 @@
             "full": "#/components/schemas/HoldView_FullHold",
             "last_attempt": "#/components/schemas/HoldView_LastAttemptHold",
             "leased": "#/components/schemas/HoldView_LeasedHold",
+            "outside": "#/components/schemas/HoldView_OutsideHold",
             "paused": "#/components/schemas/HoldView_PausedHold",
             "preflight": "#/components/schemas/HoldView_PreflightHold",
             "submitted": "#/components/schemas/HoldView_SubmittedHold",
@@ -4390,6 +4432,24 @@
           "kind"
         ],
         "title": "HoldView_LeasedHold",
+        "type": "object"
+      },
+      "HoldView_OutsideHold": {
+        "additionalProperties": false,
+        "description": "A condition in outside is unmet.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "outside"
+            ],
+            "example": "outside",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_OutsideHold",
         "type": "object"
       },
       "HoldView_PausedHold": {
@@ -4777,6 +4837,15 @@
           },
           "lane": {
             "type": "string"
+          },
+          "outside": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Outside"
+              },
+              "type": "array"
+            },
+            "type": "object"
           },
           "starts_pending": {
             "format": "uint32",
@@ -6382,6 +6451,23 @@
         "title": "Operators",
         "type": "object"
       },
+      "Outside": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "type": "string"
+          },
+          "met": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "after",
+          "met"
+        ],
+        "title": "Outside",
+        "type": "object"
+      },
       "Packet": {
         "additionalProperties": false,
         "description": "The packet a claim was handed, the bytes kept when it was compiled, `hash`, the\nSHA-256 of its text, and the revisions of the card files it holds. None on a lane with\nno recipe. `engine` is what the claim was started on, given only for a card that names\na model.",
@@ -6651,6 +6737,7 @@
             "epoch_exists": "#/components/schemas/Problem_Plain",
             "epoch_live": "#/components/schemas/Problem_Plain",
             "epoch_open": "#/components/schemas/Problem_Plain",
+            "fact_source": "#/components/schemas/Problem_Plain",
             "front_needs_subject": "#/components/schemas/Problem_Plain",
             "gate_submits": "#/components/schemas/Problem_Plain",
             "github_refused": "#/components/schemas/Problem_Plain",
@@ -6838,6 +6925,7 @@
               "ring",
               "no_open_claim",
               "stale_call",
+              "fact_source",
               "wrong_lane",
               "lane_full",
               "no_live_lease",
@@ -7048,6 +7136,12 @@
           },
           "hold": {
             "$ref": "#/components/schemas/HoldView"
+          },
+          "outside": {
+            "items": {
+              "$ref": "#/components/schemas/Outside"
+            },
+            "type": "array"
           },
           "position": {
             "format": "uint32",
@@ -7705,6 +7799,9 @@
             "$ref": "#/components/schemas/Receipt_Forced"
           },
           {
+            "$ref": "#/components/schemas/Receipt_Nothing"
+          },
+          {
             "$ref": "#/components/schemas/Receipt_Restored"
           }
         ],
@@ -7718,6 +7815,7 @@
             "claimed": "#/components/schemas/Receipt_ClaimedCard",
             "created": "#/components/schemas/Receipt_Created",
             "edited": "#/components/schemas/Receipt_Edited",
+            "fact": "#/components/schemas/Receipt_Nothing",
             "filed": "#/components/schemas/Receipt_Filed",
             "forced": "#/components/schemas/Receipt_Forced",
             "judged": "#/components/schemas/Receipt_Judged",
@@ -8034,6 +8132,24 @@
         "title": "Receipt_Noted",
         "type": "object"
       },
+      "Receipt_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "fact"
+            ],
+            "example": "fact",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Receipt_Nothing",
+        "type": "object"
+      },
       "Receipt_Released": {
         "additionalProperties": false,
         "properties": {
@@ -8059,8 +8175,20 @@
         "additionalProperties": false,
         "description": "The card, and the commit of the revision it is pinned at now.",
         "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/WaitFor"
+            },
+            "type": "array"
+          },
           "card": {
             "type": "string"
+          },
+          "dropped": {
+            "items": {
+              "$ref": "#/components/schemas/WaitFor"
+            },
+            "type": "array"
           },
           "kind": {
             "enum": [
@@ -10667,6 +10795,7 @@
           "repin",
           "file",
           "force",
+          "fact",
           "restore",
           "start",
           "preflights",
@@ -10710,6 +10839,19 @@
           "lane"
         ],
         "title": "Wait",
+        "type": "object"
+      },
+      "WaitFor": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "after"
+        ],
+        "title": "WaitFor",
         "type": "object"
       },
       "WhyWord": {
@@ -11350,7 +11492,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`)."
+        "summary": "Create a root card from its file on a lane. An optional carded_from names one\nregistered idea or study, e.g. cmrn::study/reading. A re-pin keeps this revision.\nThe optional header key `kind` (for example, `kind = \"study\"`) sets the\ncard's `promise`: build, study, eval or design. A re-pin replaces it.\nA lane or follows in the header must agree with any supplied value.\nOmit follows in both places to start a new line. A matching accepted draft\ncheck skips preflight only when the file omits `waits_for` (`check_draft`).\nFor example, `waits_for = [{ after = \"2026-12-31T05:00:00Z\" }]` holds\npreflight, build and merge until that UTC time. All dates must be met."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/bugs": {
@@ -11815,7 +11957,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Release, ship, cancel, reset a counter of, resume or continue a card, with a\nreason and what its caller read of the card. One read before a restore, or a\nrelease, ship, resume or continue read before the card was claimed again or its\nclaim submitted, is `stale_edit`. A resume of a card with no live bug card is\n`not_stopped`. A continue of anything but a planned work card that waits on nothing\nelse, its preflight accepted, is `not_ready`, and one whose last submission no gate\njudged with the card pinned and on the lane where it is now is `not_judged`."
+        "summary": "Release, ship, cancel, reset a counter of, resume or continue a card, with a\nreason and what its caller read of the card. One read before a restore, or a\nrelease, ship, resume or continue read before the card was claimed again or its\nclaim submitted, is `stale_edit`. A resume of a card with no live bug card is\n`not_stopped`. Continue requires a planned work card with its dates met,\nits preflight accepted and only its own bug cards outstanding (`not_ready`).\nA card whose last submission no gate\njudged with the card pinned and on the lane where it is now is `not_judged`."
       }
     },
     "/v1/epochs/{epoch}/cards/{card}/forecast": {
@@ -12351,7 +12493,7 @@
     },
     "/v1/epochs/{epoch}/cards/{card}/supersede": {
       "post": {
-        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nWith `card:combine:epoch`, replace at least two cards on the new card's lane\nin the bound epoch. Omit `follows` from both the request and the file.\nWith `card:supersede:all`, the ordinary placement rules apply.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
+        "description": "The new card is made as `create_card` makes one, with a preflight of its own. In\nthe same write each card in `replaces` is cancelled with its unread preflight, and\nevery live card that waited on one of them waits on the new card. The new card\ntakes the place in line of the one furthest ahead on its lane, or goes to the back\nwhen none was on it. All of it happens, or none.\n\nIf the header lists replaces, its local ids must match the request pins.\nName the cards by the `detail.role.file` of their reads. A replaced card is planned\nand never claimed, with no preflight being read and no bug card on it, and its `repo`\nis the new card's. The new file relies on whatever the replaced cards still wait on,\nand on none of them. A refusal names every card that is not so, and why.\n\n```json\n{\"file\":{\"commit\":\"<commit>\",\"path\":\"cards/c.md\",\"hash\":\"<sha256>\",\"text\":\"...\"},\n\"lane\":\"build\",\"reason\":\"one change does both\",\n\"replaces\":[{\"reference\":\"cmrn:demo:card/a@<commit>\",\"hash\":\"<sha256>\"},\n{\"reference\":\"cmrn:demo:card/b@<commit>\",\"hash\":\"<sha256>\"}]}\n```\n\nThe receipt gives the new card, `replaced` and `waiting`, the cards that now wait on\nit. Send the same body again after a lost reply: the answer is the first receipt,\nwhatever has become of the card since. Another body for the same card is\n`key_reused`. The new card's read lists them under `detail.replaces`, and a replaced\ncard's `detail.standing.superseded` names the new one.",
         "operationId": "supersede_cards",
         "parameters": [
           {
@@ -12505,7 +12647,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Compile the preflight packet a draft's card would be handed going down `lane` of the\nepoch's applied table, with `base` as its claim's base, and keep the check. The card\nis not registered, and a refusal is the one its create would meet. A line with as\nmany checks judged `fix` as the API allows is refused `check_limit`, naming them. A\nlater root create with the same bytes on any lane that names a preflight starts\npast that preflight, with the check's base and findings, if the newest check\nis accepted and every recipe revision its packet carried is still accepted."
+        "summary": "Compile the preflight packet a draft's card would be handed going down `lane` of the\nepoch's applied table, with `base` as its claim's base, and keep the check. The card\nis not registered, and a refusal is the one its create would meet. A line with as\nmany checks judged `fix` as the API allows is refused `check_limit`, naming them. A\nlater root create with the same bytes on any lane that names a preflight starts\npast that preflight, with the check's base and findings, if the newest check\nis accepted, every recipe revision its packet carried is still accepted,\nand the file omits `waits_for`. A file with waits always runs its configured\npreflight, including when it supersedes other cards."
       }
     },
     "/v1/epochs/{epoch}/checks/lines/{line}/reset": {
@@ -15818,8 +15960,7 @@
       },
       "POST /v1/epochs/{epoch}/cards/{card}/supersede": {
         "any_of": [
-          "card:supersede:all",
-          "card:combine:epoch"
+          "card:supersede:all"
         ]
       },
       "POST /v1/epochs/{epoch}/checks": {
@@ -16062,9 +16203,6 @@
         "epoch",
         "lane"
       ],
-      "card:combine:epoch": [
-        "epoch"
-      ],
       "card:create:all": [],
       "card:edit:all": [],
       "card:force:all": [],
@@ -16264,9 +16402,6 @@
         "queue:read:all",
         "quota:read",
         "yield:read:all"
-      ],
-      "combinator": [
-        "card:combine:epoch"
       ],
       "editor": [
         "card:archive:all",

@@ -344,6 +344,106 @@ fn queue_gives_the_claim_order_and_each_hold() {
     assert_eq!(api.requests()[0].path, "/v1/epochs/demo/lanes/build/queue");
 }
 
+#[test]
+fn card_board_queue_and_demand_read_absent_empty_and_populated_date_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    for scope in ["read", "run"] {
+        token(dir.path(), "demo", scope, None);
+    }
+    let dates = json!([
+        {"after": "2026-01-01T00:00:00Z", "met": true},
+        {"after": "2027-01-01T00:00:00Z", "met": false}
+    ]);
+    for waits in [None, Some(json!([])), Some(dates.clone())] {
+        let mut view = subject_view();
+        let mut queue: Value = serde_json::from_str(&common::queue("build", &["a"])).unwrap();
+        let mut lane = json!({"lane": "build", "claimable": ["a"], "capacity_left": 1,
+            "starts_pending": 0, "starts_unclaimed": 0});
+        let held = waits.as_ref() == Some(&dates);
+        if let Some(waits) = &waits {
+            view["line"]["outside"] = waits.clone();
+            queue["cards"][0]["outside"] = waits.clone();
+            lane["outside"] = if held { json!({"a": waits}) } else { json!({}) };
+        }
+        if held {
+            queue["cards"][0]["claimable"] = json!(false);
+            queue["cards"][0]["hold"] = json!({"kind": "outside"});
+            lane["claimable"] = json!([]);
+        }
+        let mut board: Value = serde_json::from_str(&common::empty_board()).unwrap();
+        board["cards"] = json!([view["line"]]);
+        let demand = json!({"lanes": [lane]});
+        let api = StandIn::start(move |req, _| match req.path.split('?').next().unwrap() {
+            "/v1/epochs/demo/cards/a" => (200, view.to_string()),
+            "/v1/epochs/demo/board" => (200, board.to_string()),
+            "/v1/epochs/demo/lanes/build/queue" => (200, queue.to_string()),
+            "/v1/epochs/demo/demand" => (200, demand.to_string()),
+            _ => (404, problem("no_path", "no such route")),
+        });
+        let read = |args: &[&str]| {
+            let args = [&["--epoch", "demo", "--json"][..], args].concat();
+            json_of(&cm(&api.url, dir.path(), &args))
+        };
+        let queued = read(&["queue", "--lane", "build"]);
+        let row = &queued["cards"][0];
+        assert_eq!(row["claimable"], !held);
+        for line in [
+            &read(&["card", "show", "--card", "a"])["line"],
+            &read(&["board"])["cards"][0],
+            row,
+        ] {
+            assert_eq!(line["card"], "a");
+            if held {
+                assert_eq!(line["outside"], dates);
+            }
+        }
+        assert_eq!(read(&["demand"])["lanes"][0], lane);
+        if held {
+            assert_eq!(row["hold"]["kind"], "outside");
+            let args = ["--epoch", "demo", "queue", "--lane", "build"];
+            let out = cm(&api.url, dir.path(), &args);
+            assert_eq!(
+                text(&out).0,
+                "build: 1 cards\n1 a work/1 held: waiting for a date\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn events_keep_facts_and_the_waits_added_and_dropped_by_a_repin() {
+    let page = json!({"lineage": "l-1", "page": "all", "entries": [
+        {"seq": 1, "at": 1, "actor": "planner", "verb": "repin",
+         "event": {"verb": "repin", "from": "old", "file": {"reference": "new", "hash": "00"}},
+         "receipt": {"kind": "repinned", "card": "a", "pin": "new",
+            "added": [{"after": "2027-01-01T00:00:00Z"}],
+            "dropped": [{"after": "2026-01-01T00:00:00Z"}]}},
+        {"seq": 2, "at": 2, "actor": "clock", "verb": "fact",
+         "event": {"verb": "fact", "source": "clock", "target": "a", "value": false},
+         "receipt": {"kind": "fact"}}
+    ]});
+    let body = page.to_string();
+    let api = StandIn::start(move |_, _| (200, body.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let args = ["--epoch", "demo", "--json", "events"];
+    assert_eq!(json_of(&cm(&api.url, dir.path(), &args)), page);
+}
+
+#[test]
+fn demand_names_an_unknown_key_inside_a_date_wait() {
+    let demand = json!({"lanes": [{"lane": "build", "claimable": [],
+        "starts_pending": 0, "starts_unclaimed": 0,
+        "outside": {"a": [{"after": "2027-01-01T00:00:00Z", "met": false, "extra": 1}]}}]});
+    let api = StandIn::start(move |_, _| (200, demand.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "run", None);
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "demand"]);
+    assert!(!out.status.success());
+    let err = text(&out).1;
+    assert!(err.contains("$.lanes[0].outside.a[0].extra"), "{err}");
+}
+
 /// A yield with no claim packet: the packet is built from its view, its subject's and those of
 /// the gates their histories name, with the bug card's text, both histories, every round's
 /// findings from every gate (the verdict the yield and its gate both hold shown once) and each
