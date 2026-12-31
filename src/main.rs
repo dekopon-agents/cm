@@ -182,7 +182,7 @@ Codex
     #[command(subcommand)]
     Clobber(clobber::Command),
     /// Cards.
-    #[command(subcommand)]
+    #[command(subcommand, after_help = plan::WAIT_HELP)]
     Card(CardCommand),
     /// Cards parked outside an epoch.
     #[command(subcommand)]
@@ -984,6 +984,18 @@ kind = "study"
         #[arg(long)]
         line: bool,
     },
+    /// Wait for one work card to ship, return for repair or merge, or stop (read).
+    ///
+    /// A cancellation, park or blocking bug on disputes stops the wait. An unclaimed
+    /// return counts immediately. After the first read, a new return counts even if
+    /// a builder has already reclaimed the card. A current shipment or stop wins.
+    /// Prints one line, or one object with card, outcome and reason with --json.
+    #[command(after_help = plan::WAIT_HELP)]
+    Wait {
+        /// Work card id, including archived work.
+        #[arg(long)]
+        card: Id,
+    },
     /// Show a work card's line and file its question on disputes at two failed builds.
     ///
     /// From the cards checkout, run `cm card stop --card topic` with any version.
@@ -1359,6 +1371,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             plan::show_card(&ctx, &card).await
         }
         Command::Card(CardCommand::Show { card, line: true }) => line::show(&ctx, &card).await,
+        Command::Card(CardCommand::Wait { card }) => return plan::wait(&ctx, &card).await,
         Command::Card(CardCommand::Stop { card }) => line::stop(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,

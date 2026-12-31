@@ -571,6 +571,22 @@ lanes:
 2026-12-01 08:10 UTC plan build: it needs the build lane's model
 ```
 
+### Wait for one work card
+
+`cm card wait --card sample` uses the epoch's read token to read that card immediately
+and every 60 seconds. It prints one line with `card`, `outcome` and `reason`, or one
+object with `--json`. Use the exit status in a script.
+
+- **0 shipped** — the work itself shipped, even if it has since been archived.
+- **3 returned** — a completed stage sent it back for repair or merge. A return still
+  awaiting a claim counts on the first read. Later reads catch new returns even if a
+  builder has already reclaimed the card.
+- **4 stopped** — the work was cancelled, parked or blocked by its own bug on disputes.
+  The command names a replacement without following it.
+
+A current shipment or stop takes precedence over a return. A park lifted between reads
+can go unseen. An error, including a change of epoch lineage, exits 1. Usage errors exit 2.
+
 ## What a card still needs
 
 With read and plan access, hold a work card with a note. `cm card show`, `cm board`,

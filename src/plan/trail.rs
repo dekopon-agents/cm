@@ -109,7 +109,7 @@ fn write(verb: VerbWord, card: Option<&str>) -> String {
 
 /// A cause on one line: the reason, each bug card's result, each gate's verdict and the cap
 /// reached. `None` when it says nothing.
-fn cause(why: &CauseView) -> Option<String> {
+pub(super) fn cause(why: &CauseView) -> Option<String> {
     let mut parts: Vec<String> = why.reason.iter().map(|text| one_line(text)).collect();
     parts.extend(
         why.results
