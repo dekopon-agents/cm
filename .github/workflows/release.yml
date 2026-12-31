@@ -24,19 +24,18 @@ jobs:
   version:
     name: check the tag
     runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      reuse: ${{ steps.version.outputs.reuse }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &toolchain
+        run: rustup toolchain install
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}
@@ -45,25 +44,42 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo run --locked --quiet -p cm-ci -- check-tag "$TAG" "$GITHUB_SHA")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::releasing $TAG from $GITHUB_SHA"
+
+  main_ci:
+    name: check CI on main
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reuse: ${{ steps.ci.outputs.reuse }}
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - id: ci
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cargo run --locked --quiet -p cm-ci -- release-ci "$TAG" "$GITHUB_SHA" "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
-          echo "::notice::releasing $TAG from $GITHUB_SHA"
 
   ci:
-    needs: version
-    if: needs.version.result == 'success' && needs.version.outputs.reuse != 'yes'
+    needs: main_ci
+    if: needs.main_ci.result == 'success' && needs.main_ci.outputs.reuse != 'yes'
     uses: ./.github/workflows/ci.yml
 
-  # A skipped ci would skip every downstream job by default. Check each dependency explicitly.
   build:
     name: build ${{ matrix.target }}
-    needs: [version, ci]
-    if: >-
-      ${{ !cancelled() && needs.version.result == 'success' &&
-      (needs.ci.result == 'success' ||
-       (needs.version.outputs.reuse == 'yes' && needs.ci.result == 'skipped')) }}
+    needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -85,11 +101,6 @@ jobs:
       - run: |
           rustup toolchain install
           rustup target add "$TARGET"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: cm
-          key: ${{ hashFiles('rust-toolchain.toml') }}-${{ matrix.target }}
-          save-if: false
       # The TLS stack's C code needs a musl C compiler for the Linux targets.
       - if: contains(matrix.target, 'linux-musl')
         run: |
@@ -120,10 +131,15 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Reusing main skips ci. Both release and tap need explicit status checks to run past that skip.
   release:
     name: publish cm-${{ needs.version.outputs.version }}
-    needs: [version, build]
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' }}
+    needs: [version, build, main_ci, ci]
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' &&
+      needs.main_ci.result == 'success' &&
+      (needs.ci.result == 'success' ||
+       (needs.main_ci.outputs.reuse == 'yes' && needs.ci.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
