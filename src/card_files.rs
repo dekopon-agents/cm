@@ -1,8 +1,9 @@
 //! The card files' repository, as the checkout of it that the lane table is in.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::api::types::Pin;
+use crate::api::types::{Events, Pin, Receipt};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
@@ -17,6 +18,27 @@ pub(crate) fn prefix(epoch: &Id) -> String {
 
 pub(crate) fn card_path(epoch: &Id, card: &str) -> String {
     format!("{}{card}.md", prefix(epoch))
+}
+
+/// Names taken by an events page, including finished work the live board omits.
+pub(crate) fn taken(events: &Events) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for row in &events.entries {
+        ids.extend(row.opened.iter().map(|name| name.to_ascii_lowercase()));
+        match &row.receipt {
+            Some(Receipt::Created(r)) => {
+                ids.insert(r.card.to_ascii_lowercase());
+            }
+            Some(Receipt::Superseded(r)) => {
+                ids.insert(r.card.to_ascii_lowercase());
+            }
+            Some(Receipt::Cancelled(r)) => {
+                ids.extend(r.cards.iter().map(|name| name.to_ascii_lowercase()))
+            }
+            _ => {}
+        }
+    }
+    ids
 }
 
 pub(crate) struct CardFiles {

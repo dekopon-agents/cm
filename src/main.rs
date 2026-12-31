@@ -182,7 +182,10 @@ Codex
     #[command(subcommand)]
     Clobber(clobber::Command),
     /// Cards.
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        after_help = "Read-only example from the planning checkout (one request for events)\n  cm card drafts --days 40 --settlements decisions.txt"
+    )]
     Card(CardCommand),
     /// Cards parked outside an epoch.
     #[command(subcommand)]
@@ -761,6 +764,13 @@ enum CardCommand {
     /// invalid result, check_limit or another failure. At check_limit, stop and leave the
     /// draft unregistered for batch review. The judge does not run.
     Check(run::CheckDraft),
+    /// List design drafts needing a decision and factory files awaiting registration (read).
+    ///
+    /// Reads local HEAD and one events page. The first read covers the epoch.
+    /// Later reads ask for changes. A restore can return the whole epoch again.
+    /// A listing says nothing about approval or readiness to build.
+    #[command(after_help = plan::drafts::HELP)]
+    Drafts(plan::drafts::Args),
     /// Create a card from its file at a commit on origin/main, on a lane (plan; with
     /// follows or --replaces, read too).
     ///
@@ -1290,6 +1300,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             promises::check(&file, &declaration)
         }
         Command::Card(CardCommand::Check(args)) => return args.run(&ctx).await,
+        Command::Card(CardCommand::Drafts(args)) => args.run(&ctx).await,
         Command::Card(CardCommand::Create {
             card,
             lane,
