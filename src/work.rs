@@ -268,7 +268,11 @@ impl Report {
         if body.until.is_none()
             || matches!(
                 problem.code,
-                Code::NotHolder | Code::NoOpenClaim | Code::NoSuchClaim | Code::EpochClosed
+                Code::NotHolder
+                    | Code::NoOpenClaim
+                    | Code::NoSuchClaim
+                    | Code::EpochClosed
+                    | Code::KeyReused
             )
         {
             return None;
@@ -354,8 +358,7 @@ impl Report {
     }
 }
 
-/// `.cm/unsent.json`: a report that never reached the API, with the claim and token it goes
-/// with, kept until `cm work --resend` gets an answer.
+/// `.cm/unsent.json`: a report awaiting a final answer, with the claim and signer it goes with.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Unsent {
@@ -397,18 +400,29 @@ impl Unsent {
         Ok(kept)
     }
 
-    /// If the API refuses a saved wait, persist the ask before sending it.
-    /// Even a restart after a lost ask receipt must resend the ask.
     async fn resend(&mut self, dir: &Path, patience: Duration) -> Result<types::Written, Error> {
         let answer = self.send(patience).await;
         if let Err(error) = &answer
-            && let Some(ask) = self.report.refused_wait(error)
+            && self.save_ask(dir, error)?
         {
-            self.report = ask;
-            setup::write(&dir.join(worktree::UNSENT), self)?;
             return self.send(patience).await;
         }
         answer
+    }
+
+    /// On both first delivery and resend, replace a refused wait before sending
+    /// the ask. A restart after a lost ask receipt must resend only the ask.
+    fn save_ask(&mut self, dir: &Path, error: &Error) -> Result<bool, Error> {
+        let Some(ask) = self.report.refused_wait(error) else {
+            return Ok(false);
+        };
+        let wait = std::mem::replace(&mut self.report, ask);
+        if let Err(why) = setup::write(&dir.join(worktree::UNSENT), self) {
+            self.report = wait;
+            eprintln!("cm: {error}");
+            return Err(why);
+        }
+        Ok(true)
     }
 
     /// Sends the report as it was kept, for up to `patience`. A receipt or an
@@ -703,47 +717,12 @@ struct ReportSite<'a> {
 async fn delivered_in(
     held: &Held,
     signer: Signer,
-    mut report: Report,
+    report: Report,
     delivery: Delivery<'_>,
     site: ReportSite<'_>,
 ) -> Result<types::Written, Error> {
-    let account = telemetry::account();
-    let launch = telemetry::Launch {
-        card: Some(site.card),
-        ..held.launch(account.as_deref())
-    };
-    let (trace, error) = loop {
-        let trace = Reserved::new();
-        match answered(held, signer, &report, launch, &trace, api::patience()).await {
-            Err(error) => match report.refused_wait(&error) {
-                Some(ask) => report = ask,
-                None => break (trace, error),
-            },
-            answer => return answer,
-        }
-    };
-    let Some(dir) = site.dir else {
-        return Err(error);
-    };
-    left(site.card, &report);
-    // A forge call while checking a replacement can fail before the API
-    // has a final answer. Preserve the completed result for the next pass.
-    let check_failed = report.replaces() && matches!(error, Error::Tool { .. });
-    let keep = match (delivery, &error) {
-        (Delivery::Worker(Some(status)), Error::Refused(problem)) => {
-            if let Err(why) = setup::write(&setup::refusal(status), &report.refusal(problem)) {
-                eprintln!("cm work: could not record the report refusal: {why}");
-            }
-            return Err(error);
-        }
-        (Delivery::Hand, _) => error.retried(),
-        (Delivery::Worker(_), _) => error.unfinal(),
-    };
-    if !keep && !check_failed {
-        return Err(error);
-    }
-    let route = report.route();
-    let unsent = Unsent {
+    let mut trace = Reserved::new();
+    let mut unsent = Unsent {
         signer,
         epoch: held.epoch().clone(),
         lane: held.lane().clone(),
@@ -752,13 +731,74 @@ async fn delivered_in(
         card: site.card.to_owned(),
         report,
         trace: trace.carrier(),
-        card_kind: launch.card_kind,
-        account,
+        card_kind: held.launch(None).card_kind,
+        account: telemetry::account(),
     };
+    // A restart during the first call must find the wait and its usage.
+    let saved = match (&unsent.report, site.dir) {
+        (Report::Release { body }, Some(dir)) if body.until.is_some() => Some(unsent.keep(dir)?),
+        _ => None,
+    };
+    let answer = loop {
+        let launch = telemetry::Launch {
+            card: Some(site.card),
+            ..held.launch(unsent.account.as_deref())
+        };
+        let answer = answered(
+            held,
+            signer,
+            &unsent.report,
+            launch,
+            &trace,
+            api::patience(),
+        )
+        .await;
+        if let (Err(error), Some(dir)) = (&answer, site.dir)
+            && unsent.save_ask(dir, error)?
+        {
+            trace = Reserved::new();
+            continue;
+        }
+        break answer;
+    };
+    let Some(dir) = site.dir else {
+        return answer;
+    };
+    if let Err(error) = &answer {
+        left(site.card, &unsent.report);
+        if let (Delivery::Worker(Some(status)), Error::Refused(problem)) = (&delivery, error)
+            && let Err(why) = setup::write(&setup::refusal(status), &unsent.report.refusal(problem))
+        {
+            eprintln!("cm work: could not record the report refusal: {why}");
+        }
+    }
+    let error = match answer {
+        Ok(_) | Err(Error::Refused(_)) => {
+            if saved.is_some() {
+                Unsent::remove(dir)?;
+            }
+            return answer;
+        }
+        Err(error) => error,
+    };
+    // A forge call while checking a replacement can fail before the API
+    // has a final answer. Preserve the completed result for the next pass.
+    let check_failed = unsent.report.replaces() && matches!(error, Error::Tool { .. });
+    let keep = match delivery {
+        Delivery::Hand => error.retried(),
+        Delivery::Worker(_) => error.unfinal(),
+    };
+    if saved.is_none() && !keep && !check_failed {
+        return Err(error);
+    }
     eprintln!("cm: {error}");
-    let path = unsent.keep(dir)?;
+    let path = match saved {
+        Some(path) => path,
+        None => unsent.keep(dir)?,
+    };
     Err(Error::Unsent(format!(
-        "{route} got no final answer; kept in {}",
+        "{} got no final answer; kept in {}",
+        unsent.report.route(),
         path.display()
     )))
 }

@@ -34,6 +34,7 @@ fn a_wait_pushes_only_the_branch_and_releases_once_with_usage() {
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let out = turn(dir.path(), &work, &tokens, &api, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!work.join(".cm/unsent.json").exists());
     let [release]: [Request; 1] = results(&api).try_into().unwrap();
     assert!(release.path.ends_with("/claim-1/release"));
     assert_eq!(release.json(), wait());
@@ -184,6 +185,84 @@ fn an_unanswered_wait_is_resent_and_only_a_refusal_changes_it_to_an_ask() {
     assert_eq!(retried.path, ask.path);
     assert_eq!(retried.body, ask.body);
     assert!(!path.exists());
+}
+
+#[test]
+fn an_interrupted_wait_resends_the_same_release() {
+    interrupted("/release", "released");
+}
+
+#[test]
+fn an_interrupted_ask_resends_only_the_refusal_and_usage() {
+    interrupted("/asks", "asked");
+}
+
+fn interrupted(route: &'static str, receipt_kind: &'static str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), move |req, _| {
+        (route == "/asks" && req.path.ends_with("/release"))
+            .then(|| (409, problem("already_met", "lib is already released")))
+    });
+    // Stop the worker after the API sees the report but before it gets a receipt.
+    let held = api.hold(1, move |req| req.path.ends_with(route));
+    let bin = forge(dir.path(), OPENS_ONE);
+    let mut child = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .args(["sh", "-c", WAIT])
+        .spawn()
+        .unwrap();
+    let seen = wait_for(60, || results(&api).iter().any(|r| r.path.ends_with(route)));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(held);
+    assert!(seen, "no {route} request");
+    let sent = results(&api);
+    assert_eq!(sent[0].json(), wait());
+    let last = sent.last().unwrap();
+    assert_eq!(last.json()["usage"], usage());
+    if route == "/asks" {
+        assert!(
+            last.json()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("already_met: lib is already released")
+        );
+    }
+
+    let up = StandIn::start(move |_, _| (200, receipt(receipt_kind)));
+    let out = resend(&up.url, &tokens, &work);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let [retry]: [Request; 1] = results(&up).try_into().unwrap();
+    assert_eq!(retry.path, last.path);
+    assert_eq!(retry.body, last.body);
+    assert!(!work.join(".cm/unsent.json").exists());
+}
+
+#[test]
+fn a_claim_already_reported_does_not_get_an_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |req, _| {
+        req.path.ends_with("/release").then(|| {
+            (
+                409,
+                problem("key_reused", "claim already reported otherwise"),
+            )
+        })
+    });
+    let out = turn(dir.path(), &work, &tokens, &api, &[]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("claim already reported otherwise"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(results(&api).len(), 1);
+    assert!(!work.join(".cm/unsent.json").exists());
 }
 
 #[test]

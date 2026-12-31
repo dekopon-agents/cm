@@ -682,8 +682,10 @@ with `after`. Give the next builder a note. For example, a wrapper can write
 ```
 
 cm pushes the branch without opening a pull request and releases the claim with its usage.
-The first wait is free. Each later wait spends an attempt. A failed push gives back the
-claim with the error. If the API refuses the wait, cm asks with the refusal.
+The first wait costs no attempt. Each later wait spends an attempt. All waits count
+toward the loop’s hourly ceiling. A failed push gives back the claim with the error.
+If the API refuses the wait, cm asks with the refusal. Before sending the wait or the
+resulting ask, cm saves it in `.cm/unsent.json` so a restart can send the same report.
 
 Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
 `findings`. Set it to `null` if you checked anything. If you could check nothing,

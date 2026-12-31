@@ -105,8 +105,22 @@ impl Role {
             Self::Bug { .. } => None,
         };
         let target = work.unwrap_or("the work card");
+        let mut actions = Vec::new();
+        let mut dates = line.outside.iter().filter(|w| !w.met && w.after.is_some());
+        if dates.clone().any(|w| w.claim.is_none()) {
+            actions.push(format!(
+                "change dates in the card file by re-pinning {target} with cm card repin"
+            ));
+        }
+        if dates.any(|w| w.claim.is_some()) {
+            actions.push(format!(
+                "lift the builder's wait with cm unpark {}",
+                line.card
+            ));
+        }
         format!(
-            "The API checks dates at claim time. An operator with read and plan access can change them by re-pinning {target} with cm card repin."
+            "The API checks dates at claim time. An operator with read and plan access can {}.",
+            actions.join(" and ")
         )
     }
 }

@@ -1029,7 +1029,7 @@ mod tests {
     }
 }
 
-pub const WAIT_HELP: &str = r#"On a work branch, wait for a fact. Ask for a decision. A wait pushes the branch without opening a pull request and frees the builder. The first wait is free. Each later wait spends an attempt.
+pub const WAIT_HELP: &str = r#"On a work branch, wait for a fact. Ask for a decision. A wait pushes the branch without opening a pull request and frees the builder. The first wait costs no attempt. Each later wait spends an attempt. All waits count toward the loop’s hourly ceiling.
 Set live or released to a release name, optionally with version, or set after to a UTC date and time. Give the next builder a note. Leave the other fields null.
 Example .cm/result.json
 {"summary":null,"ask":null,"adopt":null,"until":{"live":"app","released":null,"version":"1.2.3","after":null},"note":"Run the smoke test once the app is live."}"#;
