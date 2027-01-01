@@ -748,30 +748,62 @@ impl From<ClaudeCounts> for Counts {
     }
 }
 
+/// Claude's top-level usage can omit earlier replies and subagents. Only a
+/// complete breakdown can replace it, even when there's just one model.
+fn model_counts(models: &Value) -> Option<Counts> {
+    let models = models.as_object().filter(|m| !m.is_empty())?;
+    let sum = |key: &str| {
+        models.values().try_fold(0_u64, |total, model| {
+            total.checked_add(model[key].as_u64()?)
+        })
+    };
+    Some(Counts {
+        input_tokens: sum("inputTokens")?,
+        cached_input_tokens: sum("cacheReadInputTokens")?,
+        cache_write_input_tokens: sum("cacheCreationInputTokens")?,
+        output_tokens: sum("outputTokens")?,
+    })
+}
+
 /// Keep each harness's input convention and the cost on the same line as the counts.
 fn usage(line: &[u8]) -> Option<Meter> {
     #[derive(Deserialize)]
-    struct Line<T> {
-        #[serde(
-            deserialize_with = "object",
-            bound(deserialize = "T: Deserialize<'de>")
-        )]
-        usage: T,
-        total_cost_usd: Option<serde_json::Value>,
+    struct Codex {
+        #[serde(deserialize_with = "object")]
+        usage: Counts,
+    }
+
+    #[derive(Deserialize)]
+    struct Claude {
+        #[serde(default)]
+        r#type: Value,
+        usage: Option<Value>,
+        #[serde(default, rename = "modelUsage")]
+        models: Value,
+        total_cost_usd: Option<Value>,
     }
 
     let line = std::str::from_utf8(line).ok()?;
-    if let Ok(line) = whole::<Line<Counts>>(line) {
+    if let Ok(line) = whole::<Codex>(line) {
         return Some(Meter::Codex(line.usage));
     }
-    let Line {
-        usage,
-        total_cost_usd,
-    } = whole::<Line<ClaudeCounts>>(line).ok()?;
-    let cost = total_cost_usd.and_then(|v| v.as_f64()).filter(|v| *v >= 0.);
-    let meter = Meter::Claude(usage.into(), cost);
-    meter.api()?;
-    Some(meter)
+    let line = whole::<Claude>(line).ok()?;
+    let cost = line
+        .total_cost_usd
+        .and_then(|v| v.as_f64())
+        .filter(|v| *v >= 0.);
+    let meter = |counts| {
+        let meter = Meter::Claude(counts, cost);
+        meter.api()?;
+        Some(meter)
+    };
+    if line.r#type == "result"
+        && let Some(total) = model_counts(&line.models).and_then(meter)
+    {
+        return Some(total);
+    }
+    let usage: ClaudeCounts = object(line.usage?).ok()?;
+    meter(usage.into())
 }
 
 /// A stopped run may have named its session without printing any counts.
@@ -1021,6 +1053,30 @@ mod tests {
             };
             assert_eq!(counts.input_tokens, 3);
             assert_eq!(price, (cost == 0).then_some(0.));
+        }
+    }
+
+    #[test]
+    fn claude_model_totals_must_fit_the_usage_record() {
+        let model = json!({"inputTokens":1, "cacheReadInputTokens":0,
+            "cacheCreationInputTokens":0, "outputTokens":1});
+        let mut line = json!({"type":"result", "modelUsage":{"A":model, "B":model}});
+        let input = |line: &serde_json::Value| {
+            usage(line.to_string().as_bytes())
+                .and_then(|meter| meter.api())
+                .map(|counts| counts.input_tokens)
+        };
+        assert_eq!(input(&line), Some(2));
+        line["usage"] = json!({"input_tokens":3, "cache_creation_input_tokens":10,
+            "cache_read_input_tokens":8, "output_tokens":4});
+        for (key, value) in [
+            ("outputTokens", json!(-1)),
+            ("outputTokens", json!(u64::MAX)),
+            ("cacheReadInputTokens", json!(u64::MAX)),
+        ] {
+            let mut invalid = line.clone();
+            invalid["modelUsage"]["B"][key] = value;
+            assert_eq!(input(&invalid), Some(21), "{invalid}");
         }
     }
 
