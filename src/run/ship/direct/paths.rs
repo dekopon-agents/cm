@@ -109,8 +109,7 @@ fn read(dir: &Path, landed: &Oid, after: &Oid) -> Result<BTreeMap<String, Paths>
     Ok(found)
 }
 
-/// Only a positive path list for a push that includes main. An unsupported
-/// pattern anywhere in the list can change the answer, even after a match.
+/// Only a push filter that includes main and has at least one positive path.
 fn classify(push: &Value, changed: &[&str]) -> Option<Paths> {
     let push = push.as_mapping()?;
     if push
@@ -127,16 +126,25 @@ fn classify(push: &Value, changed: &[&str]) -> Option<Paths> {
             return None;
         }
     }
-    let patterns = push.get("paths")?.as_sequence()?;
-    let mut matched = false;
-    for pattern in patterns {
-        matched |= matches_path(pattern.as_str()?, changed)?;
+    let mut result = None;
+    for pattern in push.get("paths")?.as_sequence()? {
+        let pattern = pattern.as_str()?;
+        if pattern.starts_with('!') {
+            // A negative can undo a match, but cannot add one. A later
+            // positive can still establish a match on its own.
+            if matches!(result, Some(Paths::Matched)) {
+                result = Some(Paths::Unknown);
+            }
+            continue;
+        }
+        let paths = result.get_or_insert(Paths::Excluded);
+        match matches_path(pattern, changed) {
+            Some(true) => *paths = Paths::Matched,
+            None if matches!(paths, Paths::Excluded) => *paths = Paths::Unknown,
+            _ => {}
+        }
     }
-    (!patterns.is_empty()).then_some(if matched {
-        Paths::Matched
-    } else {
-        Paths::Excluded
-    })
+    result
 }
 
 fn literal(path: &str) -> bool {
@@ -148,8 +156,24 @@ fn literal(path: &str) -> bool {
     })
 }
 
+/// Complete literal directories required even by a glob we cannot evaluate.
+fn glob_directory(pattern: &str) -> Option<&str> {
+    let (before, _) = pattern.split_once(['*', '?', '+', '['])?;
+    let slash = before.rfind('/')?;
+    // A '?' immediately after the slash makes the slash optional.
+    if !literal(&before[..slash]) || pattern[slash..].starts_with("/?") {
+        return None;
+    }
+    Some(&before[..=slash])
+}
+
 /// A literal file, a whole subtree, or a file below zero or more directories.
 fn matches_path(pattern: &str, changed: &[&str]) -> Option<bool> {
+    if let Some(dir) = glob_directory(pattern)
+        && !changed.iter().any(|path| path.starts_with(dir))
+    {
+        return Some(false);
+    }
     let Some((prefix, suffix)) = pattern.split_once("**") else {
         return literal(pattern).then(|| changed.contains(&pattern));
     };
