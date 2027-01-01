@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
+use std::num::NonZeroU16;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -705,21 +706,21 @@ impl Reader {
         since: Option<u64>,
         page: Page<'_>,
     ) -> Result<Option<RunPage>, Error> {
-        let read = async |after: Option<&str>| {
+        let read = async |after: Option<&str>, limit| {
             call!(
                 self.client,
                 list_runs,
                 epoch.as_str(),
                 after,
                 None,
-                None,
+                NonZeroU16::new(limit),
                 since,
                 None
             )
         };
         let result = match page {
-            Page::Totals => crate::run::start_read(|| read(None)).await,
-            Page::Runs(after) => read(after).await,
+            Page::Totals => crate::run::start_read(|| read(None, 1)).await,
+            Page::Runs(after) => read(after, 512).await,
         };
         match result {
             Ok(page) => Ok(Some(page)),

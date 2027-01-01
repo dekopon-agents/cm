@@ -416,15 +416,57 @@ fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
 fn an_escaped_grandchild_cannot_hold_the_run_open() {
     brief_grace();
     let tree = Tree::new();
+    // Record the PID before leaving the group so Tree owns cleanup even if setup stalls.
+    let script = r#"perl -MPOSIX -e '
+    open my $f, ">", "grandchild" or die $!;
+    print $f "$$\n" or die $!;
+    close $f or die $!;
+    POSIX::setsid() == $$ or die $!;
+    open my $ready, ">", "ready" or die $!;
+    sleep 30
+' &
+while [ ! -e ready ]; do kill -0 "$!" || exit 1; sleep 0.01; done
+echo line; exit 0"#;
+    let mut child = shell(script)
+        .current_dir(tree.path())
+        .command()
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Leave the exited leader for run to observe and reap.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cause = match peek(&child) {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => io::Error::other(format!("fixture exited with {status}")),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(TICK);
+                continue;
+            }
+            Ok(None) => io::ErrorKind::TimedOut.into(),
+            Err(cause) => cause,
+        };
+        let error = failed(&mut child, "fixture shell", Step::Waiting, cause);
+        panic!("fixture setup failed: {error:?}");
+    }
+
     let start = Instant::now();
-    let error = tree
-        .run(
-            r#"perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!; open my $f, ">", "grandchild" or die $!; print $f "$$\n"; close $f; exec "sleep", "30"' &
-while [ ! -s grandchild ]; do sleep 0.01; done
-echo line; exit 0"#,
-            options(SHORT, None),
-        )
-        .unwrap_err();
+    let error = run(
+        &mut child,
+        "fixture shell",
+        Limit::Run {
+            class: Class::Probe,
+            effective: SHORT,
+        },
+        None,
+        start,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     check_elapsed(start, SHORT);
     // Only the dead leader is left in the group, so both signals find nothing to end.
     assert!(

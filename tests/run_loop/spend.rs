@@ -222,9 +222,9 @@ fn six_starts_read_spend_once_per_folder_in_one_pass() {
     assert_eq!(
         reads,
         [
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/first/runs",
-            "/v1/epochs/second/runs"
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/first/runs?limit=1",
+            "/v1/epochs/second/runs?limit=1"
         ]
     );
 }
@@ -238,7 +238,7 @@ fn three_passes_keep_other_epochs_spend_until_reset() {
     }
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
     let api = StandIn::start(move |req, _| {
-        if req.path == "/v1/epochs/first/runs" {
+        if req.path == "/v1/epochs/first/runs?limit=1" {
             return (
                 200,
                 json!({"runs":[],"by_model":{},"by_stage":{"build":{"runs":1,"cost_usd":6.}}})
@@ -258,11 +258,11 @@ fn three_passes_keep_other_epochs_spend_until_reset() {
     assert_eq!(
         spend_reads(&api),
         [
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/first/runs",
-            "/v1/epochs/second/runs",
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/demo/runs",
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/first/runs?limit=1",
+            "/v1/epochs/second/runs?limit=1",
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/demo/runs?limit=1",
         ]
     );
     fs::write(rig.path("state/cm/spend.reset"), r#"{"since":43}"#).unwrap();
@@ -273,9 +273,9 @@ fn three_passes_keep_other_epochs_spend_until_reset() {
     assert_eq!(
         &spend_reads(&api)[5..],
         [
-            "/v1/epochs/demo/runs?since=43",
-            "/v1/epochs/first/runs?since=43",
-            "/v1/epochs/second/runs?since=43",
+            "/v1/epochs/demo/runs?limit=1&since=43",
+            "/v1/epochs/first/runs?limit=1&since=43",
+            "/v1/epochs/second/runs?limit=1&since=43",
         ],
         "{log}"
     );
@@ -294,7 +294,7 @@ fn a_failed_other_epoch_holds_starts_and_retries_next_pass() {
         if req.path == "/health" {
             offline.set(false);
         }
-        if req.path == "/v1/epochs/second/runs" && offline.get() {
+        if req.path == "/v1/epochs/second/runs?limit=1" && offline.get() {
             return (503, problem("store", "runs offline"));
         }
         if spend_read(req) {
@@ -308,14 +308,21 @@ fn a_failed_other_epoch_holds_starts_and_retries_next_pass() {
     assert!(requests(&api, "/starts").is_empty());
     let before = spend_reads(&api);
     assert!(before.len() > 3);
-    assert!(before[2..].iter().all(|p| p == "/v1/epochs/second/runs"));
+    assert!(
+        before[2..]
+            .iter()
+            .all(|p| p == "/v1/epochs/second/runs?limit=1")
+    );
     drop(first);
     calls(&api, "/starts", 1);
     let log = text(&runner.stop()).1;
     logging::has(&log, &["runs offline", "Skipping starts"]);
     assert_eq!(
         &spend_reads(&api)[before.len()..],
-        ["/v1/epochs/demo/runs", "/v1/epochs/second/runs"],
+        [
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/second/runs?limit=1"
+        ],
         "{log}"
     );
 }
@@ -331,7 +338,7 @@ fn a_delivery_after_the_cached_read_keeps_the_limit_held() {
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
     let other = RunStore::default();
     let api = StandIn::start(move |req, _| {
-        if req.path == "/v1/epochs/other/runs" {
+        if req.path.split('?').next() == Some("/v1/epochs/other/runs") {
             return other.answer(req);
         }
         if spend_read(req) {
@@ -353,11 +360,11 @@ fn a_delivery_after_the_cached_read_keeps_the_limit_held() {
     assert_eq!(
         spend_reads(&api),
         [
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/other/runs",
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/new/runs",
-            "/v1/epochs/demo/runs",
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/other/runs?limit=1",
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/new/runs?limit=1",
+            "/v1/epochs/demo/runs?limit=1",
         ],
         "{log}"
     );
@@ -578,7 +585,7 @@ fn push_imports_once_and_keeps_the_price_across_a_lost_reply() {
             .last()
             .unwrap()
             .path
-            .ends_with("/runs?since=43")
+            .ends_with("/runs?limit=512&since=43")
     );
 }
 
@@ -631,7 +638,7 @@ fn a_spend_outage_retries_only_the_failed_epoch_and_starts_once_that_pass() {
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
     let first = Cell::new(true);
     let api = StandIn::start(move |req, _| {
-        if spend_read(req) && req.path == "/v1/epochs/other/runs" {
+        if spend_read(req) && req.path == "/v1/epochs/other/runs?limit=1" {
             if first.replace(false) {
                 return (503, problem("store", "runs offline"));
             }
@@ -649,9 +656,9 @@ fn a_spend_outage_retries_only_the_failed_epoch_and_starts_once_that_pass() {
     assert_eq!(
         spend_reads(&api),
         [
-            "/v1/epochs/demo/runs",
-            "/v1/epochs/other/runs",
-            "/v1/epochs/other/runs"
+            "/v1/epochs/demo/runs?limit=1",
+            "/v1/epochs/other/runs?limit=1",
+            "/v1/epochs/other/runs?limit=1"
         ],
         "{log}"
     );
@@ -677,7 +684,7 @@ fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
         if req.path.contains("/runs") {
             let raw = req.path.split('/').nth(3).unwrap().to_ascii_lowercase();
             let epoch = raw.as_str();
-            let second = req.path.ends_with("?after=more");
+            let second = req.path.ends_with("?after=more&limit=512");
             if epoch == "demo" && fail.exists() {
                 return (503, problem("store", "missing page"));
             }
@@ -720,6 +727,49 @@ fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     assert!(requests(&api, "/starts").is_empty());
 }
 
+fn store_run(store: &RunStore, epoch: &str, id: u32) {
+    let run = json!({"id":format!("{id:032x}"),"epoch":epoch,"card":"item","stage":"build",
+        "harness":"test","model":"example","effort":"high","ended":42,"client_version":"old",
+        "record":null,"cost_usd":4.});
+    let (status, body) = store.answer(&Request {
+        method: "POST".into(),
+        path: String::new(),
+        headers: vec![],
+        body: run.to_string().into_bytes(),
+    });
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn spend_reports_eleven_hundred_runs_in_three_pages() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    for id in 1..=1100 {
+        store_run(&state.runs, "demo", id);
+    }
+    let api = state.serve();
+    let report = spend_json(&rig, &api, &[]);
+    assert_eq!(
+        report,
+        json!({
+            "sources":{"api":1100,"outbox":0},
+            "since":42,
+            "total":{"runs":1100,"cost_usd":4400.,"unknown":0},
+            "by_model":[{"name":"example","runs":1100,"cost_usd":4400.,"unknown":0}],
+            "by_lane":[{"name":"build","runs":1100,"cost_usd":4400.,"unknown":0}],
+            "by_card":[{"name":"demo/item","runs":1100,"cost_usd":4400.,"unknown":0}]
+        })
+    );
+    assert_eq!(
+        spend_reads(&api),
+        [
+            "/v1/epochs/demo/runs?limit=512",
+            "/v1/epochs/demo/runs?after=512&limit=512",
+            "/v1/epochs/demo/runs?after=1024&limit=512",
+        ]
+    );
+}
+
 #[test]
 fn the_limit_reads_one_page_for_a_hundred_acknowledged_runs() {
     let rig = Rig::new();
@@ -752,17 +802,19 @@ fn the_limit_reads_one_page_for_a_hundred_acknowledged_runs() {
     assert_eq!(remote["total"], local["total"]);
     assert_eq!(remote["total"]["cost_usd"], 100.);
     assert_eq!(remote["sources"], json!({"api":100,"outbox":0}));
-    let before = requests(&api, "/runs").len();
-    assert_eq!(before, 1 + 100 + 4);
+    assert_eq!(posts(&api).len(), 100);
+    let before = spend_reads(&api);
+    assert_eq!(before, ["/v1/epochs/demo/runs?limit=512&since=42"; 2]);
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     assert_eq!(rig.status()["held_since_reset"], 42);
     let log = text(&runner.stop()).1;
     logging::has(&log, &["spent $100.00", "100 from API, 0 from outbox"]);
     assert!(requests(&api, "/starts").is_empty());
-    let calls = requests(&api, "/runs");
-    assert_eq!(calls.len(), before + 1);
-    assert_eq!(calls[before].path, "/v1/epochs/demo/runs?since=42");
+    assert_eq!(
+        &spend_reads(&api)[before.len()..],
+        ["/v1/epochs/demo/runs?limit=1&since=42"]
+    );
 }
 
 #[test]
@@ -784,13 +836,13 @@ fn old_reset_at_eof_uses_marker_time_until_the_next_line() {
     assert_eq!(spend_json(&rig, &api, &[])["total"]["runs"], 0);
     assert_eq!(
         requests(&api, "/runs")[0].path,
-        format!("/v1/epochs/demo/runs?since={time}")
+        format!("/v1/epochs/demo/runs?limit=512&since={time}")
     );
     record(&path, Some(1.));
     assert_eq!(spend_json(&rig, &api, &[])["total"]["cost_usd"], 11.);
     assert_eq!(
         requests(&api, "/runs")[1].path,
-        "/v1/epochs/demo/runs?since=42"
+        "/v1/epochs/demo/runs?limit=512&since=42"
     );
 }
 
@@ -858,18 +910,8 @@ fn one_read_token_reads_every_epoch_with_a_token_folder() {
     fs::write(&path, pending("workonly", 1, 3.)).unwrap();
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
     let (finished, workonly) = (RunStore::default(), RunStore::default());
-    let mut old = json!({"id":format!("{:032x}", 2),"epoch":"finished","card":"item","stage":"build",
-        "harness":"test","model":"example","effort":"high","ended":42,"client_version":"old",
-        "record":null,"cost_usd":4.});
-    let store = |run: &Value| Request {
-        method: "POST".into(),
-        path: String::new(),
-        headers: vec![],
-        body: run.to_string().into_bytes(),
-    };
-    finished.answer(&store(&old));
-    old["id"] = json!(format!("{:032x}", 3));
-    finished.answer(&store(&old));
+    store_run(&finished, "finished", 2);
+    store_run(&finished, "finished", 3);
     let api = StandIn::start(move |req, _| {
         if let Some(refused) = run_out(req) {
             return refused;

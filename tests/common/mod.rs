@@ -471,12 +471,14 @@ impl RunStore {
         assert_eq!(req.method, "GET");
         let mut since = 0;
         let mut after = 0;
+        let mut limit = 32;
         if let Some((_, query)) = req.path.split_once('?') {
             for pair in query.split('&') {
                 let (key, value) = pair.split_once('=').unwrap();
                 match key {
                     "since" => since = value.parse().unwrap(),
                     "after" => after = value.parse().unwrap(),
+                    "limit" => limit = value.parse().unwrap(),
                     _ => panic!("unexpected runs query: {pair}"),
                 }
             }
@@ -495,7 +497,7 @@ impl RunStore {
                 stage["cost_usd"] = json!(stage["cost_usd"].as_f64().unwrap_or_default() + cost);
             }
         }
-        let end = runs.len().min(after + 32);
+        let end = runs.len().min(after + limit);
         let mut page = json!({"runs":runs[after..end],"by_stage":stages,"by_model":{}});
         if end < runs.len() {
             page["next"] = json!(end.to_string());
