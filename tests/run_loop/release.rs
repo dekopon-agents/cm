@@ -212,6 +212,10 @@ impl Forge {
         fs::write(self.file(path, "json"), body.to_string()).unwrap();
     }
 
+    pub(super) fn published(&self, repo: &str, tag: &str) {
+        word::publications(self, repo, json!([{"tagName":tag,"isDraft":false}]));
+    }
+
     /// The next read of `path` waits until the hold is let go.
     pub(super) fn hold(&self, path: &str) -> Hold {
         Hold::new(self.file(path, "hold"))

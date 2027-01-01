@@ -108,6 +108,19 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     })
 }
 
+pub(crate) fn release_wait_text(wait: &types::Outside) -> Option<String> {
+    let (row, action) = match (&wait.released, &wait.live) {
+        (Some(row), _) => (row, "be released"),
+        (_, Some(row)) => (row, "go live"),
+        _ => return None,
+    };
+    let version = wait
+        .version
+        .as_ref()
+        .map_or(String::new(), |v| format!(" {v}"));
+    Some(format!("waits for {row}{version} to {action}"))
+}
+
 pub(crate) fn park_text(wait: &types::Outside) -> Option<String> {
     let actor = wait.parked.as_ref()?;
     let mut text = format!("parked by {actor}");

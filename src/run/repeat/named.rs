@@ -245,7 +245,7 @@ impl Scope {
     pub(super) fn duties(&self) -> bool {
         match self {
             Self::Standing => true,
-            Self::Named(family) => family.publication.repo().is_some(),
+            Self::Named(family) => family.duties(),
         }
     }
 
@@ -268,6 +268,10 @@ impl Scope {
 }
 
 impl Family {
+    fn duties(&self) -> bool {
+        self.publication.repo().is_some()
+    }
+
     // Take the last pass's result before any reads so even a failed pass
     // breaks the streak.
     pub(super) fn begin_pass(&mut self) {
@@ -436,11 +440,15 @@ impl Family {
             } else if let Some(reason) = unavailable(config, &line.lane) {
                 reasons.push(format!("{} settings: {reason}", line.lane));
             }
-            for wait in &line.outside {
-                if !wait.met
-                    && let Some(pull) = &wait.pull
-                {
+            for wait in line.outside.iter().filter(|wait| !wait.met) {
+                if let Some(pull) = &wait.pull {
                     reasons.push(format!("needs the maintainer to merge {pull}"));
+                }
+                // Only a run with duties can report the reading that lifts this wait.
+                if !self.duties()
+                    && let Some(reason) = crate::adjudicate::release_wait_text(wait)
+                {
+                    reasons.push(reason);
                 }
             }
             for wait in &line.waits_on {

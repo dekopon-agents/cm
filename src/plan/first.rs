@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{call, swap_with, view, with};
 use crate::Ctx;
-use crate::adjudicate::{lane_queue, park_text};
+use crate::adjudicate::{lane_queue, park_text, release_wait_text};
 use crate::api::{
     self,
     types::{self, StateWord},
@@ -288,16 +288,11 @@ fn plain(out: &First) -> String {
         }
     }
     for wait in &out.outside {
-        let version = wait
-            .version
-            .as_ref()
-            .map_or(String::new(), |v| format!(" {v}"));
         rows.push(
-            match (&wait.after, &wait.released, &wait.live, park_text(wait)) {
-                (Some(after), _, _, _) => format!("it still waits until {after}"),
-                (_, Some(row), _, _) => format!("it still waits for {row}{version} to be released"),
-                (_, _, Some(row), _) => format!("it still waits for {row}{version} to go live"),
-                (_, _, _, Some(park)) => format!("it is {park}"),
+            match (&wait.after, release_wait_text(wait), park_text(wait)) {
+                (Some(after), _, _) => format!("it still waits until {after}"),
+                (_, Some(release), _) => format!("it still {release}"),
+                (_, _, Some(park)) => format!("it is {park}"),
                 _ => "it still waits for an outside condition".to_owned(),
             },
         );
