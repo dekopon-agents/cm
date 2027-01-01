@@ -5,8 +5,10 @@
 
 mod common;
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Output, Stdio};
 
 use common::*;
 use serde_json::json;
@@ -38,6 +40,221 @@ fn made(req: &Request) -> (u16, String) {
     let ends = req.json()["ends"].as_u64().unwrap();
     let body = json!({"connector": name, "secret": SECRET,"scopes":req.json()["scopes"], "made": 1_000, "ends": ends});
     (200, body.to_string())
+}
+
+const WORDS: [&str; 4] = ["--template", "traces:words", "--template", "mcp:use"];
+const SELECT: &str = "--trace-selection-stdin";
+
+fn local_words(file: &Path) -> [&str; 4] {
+    std::fs::write(file, "[templates]\nlocal = [\"traces:words\", \"mcp:use\"]").unwrap();
+    ["--templates", file.to_str().unwrap(), "--template", "local"]
+}
+
+fn selection(thread: &str) -> serde_json::Value {
+    json!({
+        "transport":"private-transport", "kind":"private-kind",
+        "container":"private-container", "channel":"private-channel",
+        "thread":thread, "since":1700000000, "until":1700007200
+    })
+}
+
+fn issue(api: &StandIn, tokens: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = cm_command()
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", tokens)
+        .args(["--epoch", "demo", "connector", "add", "fern"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = text(&out);
+    for printed in [&stdout, &stderr] {
+        assert!(!leaks(printed));
+        for marker in ["private-", "1700000000", "1700007200"] {
+            assert!(!printed.contains(marker), "{printed}");
+        }
+    }
+    out
+}
+
+#[test]
+fn words_binds_one_conversation_from_stdin_with_direct_or_local_scopes() {
+    for thread in ["", "private-Thread/42"] {
+        for local in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tokens = dir.path();
+            token(tokens, "demo", "admin", None);
+            let api = StandIn::start(|req, _| made(req));
+            let file = tokens.join("local.toml");
+            let mut args = vec!["--for", "15m", SELECT];
+            if local {
+                args.extend(local_words(&file));
+                args.push("--json");
+            } else {
+                args.extend(WORDS);
+            }
+            let given = selection(thread);
+            let before = now();
+            let out = issue(&api, tokens, &args, &format!("{given}\n"));
+            assert!(out.status.success(), "{:?}", text(&out));
+            let requests = api.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "PUT");
+            assert_eq!(requests[0].path, "/v1/connectors/fern");
+            let body = requests[0].json();
+            let ends = body["ends"].as_u64().unwrap();
+            assert!((before + 900..=now() + 900).contains(&ends));
+            assert_eq!(
+                body,
+                json!({"ends":ends,"scopes":["mcp:use","traces:words"],"trace_selection":given})
+            );
+            let folder = tokens.join("connectors");
+            assert_eq!(mode(&folder), 0o700);
+            assert_eq!(mode(&folder.join("fern.secret")), 0o600);
+            assert_eq!(
+                std::fs::read_to_string(folder.join("fern.secret")).unwrap(),
+                SECRET
+            );
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn words_refuses_invalid_input_before_creating_a_file_or_sending_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let api = StandIn::start(|req, _| made(req));
+    let mut args = WORDS.to_vec();
+    args.extend([SELECT, "--for", "5m"]);
+    let refuse = |input: &str, cause: &str| {
+        let out = issue(&api, tokens, &args, input);
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{input}");
+        assert!(stderr.contains(cause), "{stderr}");
+        assert!(api.requests().is_empty());
+        assert!(!tokens.join("connectors").exists());
+    };
+    let valid = selection("private-thread");
+    let input = valid.to_string();
+    for wrong in [
+        String::new(),
+        format!("{input} {{}}"),
+        format!("{input} private-tail"),
+        input.replace('{', r#"{"private-extra":null,"#),
+        input.replace('{', r#"{"thread":"private-duplicate","#),
+        input.replace("1700000000", r#""private-value""#),
+        input.replace("1700000000", "-1"),
+        input.replace(r#""private-thread""#, "null"),
+        json!([
+            "private-channel",
+            "private-container",
+            "private-kind",
+            1700000000,
+            "",
+            "private-transport",
+            1700007200
+        ])
+        .to_string(),
+    ] {
+        refuse(&wrong, "invalid trace_selection");
+    }
+    for key in valid.as_object().unwrap().keys() {
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        refuse(&missing.to_string(), "invalid trace_selection");
+    }
+    for key in ["transport", "kind", "container", "channel"] {
+        let mut empty = valid.clone();
+        empty[key] = json!("");
+        refuse(&empty.to_string(), "Only thread may be empty");
+    }
+    for (since, until) in [(2, 1), (1, 1), (1, 7202), (now() + 3600, now() + 3700)] {
+        let mut invalid = valid.clone();
+        invalid["since"] = json!(since);
+        invalid["until"] = json!(until);
+        refuse(&invalid.to_string(), "completed trace_selection window");
+    }
+    refuse(&format!("{input:8193}"), "8192 bytes");
+}
+
+#[test]
+fn only_the_words_pair_takes_and_requires_a_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let api = StandIn::start(|req, _| made(req));
+    let file = tokens.join("local.toml");
+    let mut extra = WORDS.to_vec();
+    extra.extend([SELECT, "--template", "board:read:all"]);
+    for mut args in [
+        WORDS.to_vec(),
+        local_words(&file).to_vec(),
+        vec![SELECT],
+        vec![SELECT, "--template", "traces:words"],
+        vec![SELECT, "--template=mcp:use", "--template=traces:shape"],
+        extra,
+    ] {
+        args.extend(["--for", "10m", "--json"]);
+        let out = issue(&api, tokens, &args, &selection("").to_string());
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("exactly mcp:use and traces:words"));
+    }
+    let mut args = WORDS.to_vec();
+    args.extend([SELECT, "--for", "901s"]);
+    let out = issue(&api, tokens, &args, &selection("").to_string());
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("--for 15m or less"));
+    assert!(api.requests().is_empty());
+    assert!(!tokens.join("connectors").exists());
+}
+
+#[test]
+fn words_api_refusal_keeps_the_code_but_no_selector_secret_or_file() {
+    for json in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let api = StandIn::start(|req, _| {
+            (
+                400,
+                problem(
+                    "bad_request",
+                    &format!("{} {SECRET}", req.json()["trace_selection"]),
+                ),
+            )
+        });
+        let mut args = WORDS.to_vec();
+        args.extend([SELECT, "--for", "1m"]);
+        if json {
+            args.push("--json");
+        }
+        let out = issue(
+            &api,
+            tokens,
+            &args,
+            &selection("private-thread").to_string(),
+        );
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("bad_request"));
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(
+            std::fs::read_dir(tokens.join("connectors"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }
 
 #[test]
@@ -477,6 +694,14 @@ fn a_connector_can_request_only_board_or_explicitly_request_control() {
             json!(["board:read:all", "mcp:use"]),
         ),
         (vec!["--template", "chat_control"], scopes("chat_control")),
+        (
+            vec!["--template", "mcp:use", "--template", "traces:shape"],
+            json!(["mcp:use", "traces:shape"]),
+        ),
+        (
+            vec!["--template", "mcp:use", "--template", "traces:suggestions"],
+            json!(["mcp:use", "traces:suggestions"]),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         token(dir.path(), "demo", "admin", None);
@@ -485,6 +710,9 @@ fn a_connector_can_request_only_board_or_explicitly_request_control() {
         args.extend(selection);
         let out = cm(&api.url, dir.path(), &args);
         assert!(out.status.success(), "{:?}", text(&out));
-        assert_eq!(api.requests()[0].json()["scopes"], list);
+        let requests = api.requests();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].json();
+        assert_eq!(body, json!({"ends": body["ends"], "scopes": list}));
     }
 }

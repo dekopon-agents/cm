@@ -127,7 +127,7 @@ enum Command {
     Token(TokenCommand),
     /// Connectors: one scoped secret per hosted client, read-only by default, kept in
     /// <folder>/connectors/<name>.secret (admin token).
-    #[command(subcommand)]
+    #[command(subcommand, after_help = connector::help())]
     Connector(connector::Command),
     /// Subscription logins the API reads usage with, made on this machine (no token or API).
     #[command(subcommand)]
