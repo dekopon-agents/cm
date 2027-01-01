@@ -420,6 +420,7 @@ fn timeout() -> Duration {
 
 fn http_client() -> Result<reqwest::Client, ConfigError> {
     reqwest::Client::builder()
+        .no_gzip()
         .timeout(timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()

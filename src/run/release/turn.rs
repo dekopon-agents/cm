@@ -153,6 +153,7 @@ pub(super) async fn ask(
         let http = HTTP
             .get_or_try_init(|| async {
                 reqwest::Client::builder()
+                    .no_gzip()
                     .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()

@@ -49,6 +49,7 @@ impl Registry {
     pub(super) async fn versions(&self, prefix: &str) -> Result<BTreeSet<Version>, Read> {
         static HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
             Client::builder()
+                .no_gzip()
                 .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))

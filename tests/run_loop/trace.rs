@@ -1561,6 +1561,48 @@ fn raw_reads_trace_their_fixed_routes_and_refusals() {
 }
 
 #[test]
+fn the_runner_retries_cut_gzip_and_plain_events_as_body_read_failures() {
+    let rig = Rig::new();
+    for compressed in [false, true] {
+        let state = rig.basic(vec![]);
+        let first = Cell::new(true);
+        let api = StandIn::start_with(move |req, _| {
+            let (status, body) = state.answer(req);
+            if events_read(req) && first.replace(false) {
+                if !compressed {
+                    return Reply::Truncated;
+                }
+                let mut short = gzip(&body);
+                short.truncate(short.len() / 2);
+                return Reply::Gzip(status, short);
+            }
+            Reply::Answer(status, body)
+        });
+        let otlp = collector();
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        let out = command
+            .args(["run", "--once", "--no-ship"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let reads = requests(&api, EVENTS);
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].path, reads[1].path);
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        let failed = api_span(&reads[0], &all);
+        assert_eq!(
+            attribute(failed, "error.type")["stringValue"],
+            "read response body"
+        );
+        assert!(attribute(failed, "http.response.body.size").is_null());
+        for request in otlp.requests() {
+            assert_eq!(request.header("accept-encoding"), None);
+        }
+    }
+}
+
+#[test]
 fn an_unanswered_call_and_a_short_body_record_only_the_failure_category() {
     let rig = Rig::new();
     let short = StandIn::start_with(|_, _| Reply::<String>::Truncated);

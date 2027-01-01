@@ -302,6 +302,7 @@ pub fn client_within(token: Option<&Token>, limit: Duration) -> Result<Client, E
     let stay_within_api =
         telemetry::api_headers(&mut headers) || headers.contains_key("cm-session");
     let http = http
+        .gzip(true)
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
         .timeout(limit)

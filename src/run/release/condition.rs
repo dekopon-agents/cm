@@ -210,6 +210,7 @@ pub(super) async fn http(url: &str, header_files: &[PathBuf], pointer: &str, equ
     };
     let answer = async {
         let http = reqwest::Client::builder()
+            .no_gzip()
             .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
             .timeout(ANSWER)
             .default_headers(headers)

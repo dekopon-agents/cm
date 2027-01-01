@@ -202,11 +202,21 @@ struct Held {
 
 pub enum Reply<B> {
     Answer(u16, B),
+    /// Already encoded, so a test can cut the stream short with a correct Content-Length.
+    Gzip(u16, Vec<u8>),
     Redirect(u16, String),
     /// Close after sending headers that promise a body.
     Truncated,
     Disconnect,
     Stop,
+}
+
+pub fn gzip(body: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    flate2::read::GzEncoder::new(body.as_bytes(), flate2::Compression::fast())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
 }
 
 impl<B> From<(u16, B)> for Reply<B> {
@@ -307,6 +317,7 @@ impl StandIn {
                     operations += 1;
                     match answer(&request, n) {
                         Reply::Answer(status, body) => Reply::Answer(status, body.into()),
+                        Reply::Gzip(status, body) => Reply::Gzip(status, body),
                         Reply::Redirect(status, to) => Reply::Redirect(status, to),
                         Reply::Truncated => Reply::Truncated,
                         Reply::Disconnect => Reply::Disconnect,
@@ -315,6 +326,9 @@ impl StandIn {
                 };
                 let (status, body, extra) = match reply {
                     Reply::Answer(status, body) => (status, body, String::new()),
+                    Reply::Gzip(status, body) => {
+                        (status, body, "content-encoding: gzip\r\n".into())
+                    }
                     Reply::Redirect(status, to) => {
                         (status, Vec::new(), format!("location: {to}\r\n"))
                     }

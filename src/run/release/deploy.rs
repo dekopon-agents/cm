@@ -2068,6 +2068,7 @@ impl Argo {
         headers.entry(AUTHORIZATION).or_insert(bearer);
         // The token and headers go to `argo_url` alone: a redirect is an answer, not followed.
         let http = reqwest::Client::builder()
+            .no_gzip()
             .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .default_headers(headers)
