@@ -109,6 +109,7 @@ pub(super) struct Notices {
     merges: BTreeMap<String, Result<State, String>>,
     failed: BTreeMap<Read, String>,
     unread: BTreeMap<String, Window>,
+    totals: spend::Totals,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
@@ -164,6 +165,7 @@ impl Notices {
                 releases,
             },
             unread: BTreeMap::new(),
+            totals: spend::Totals::default(),
             spend_limit: None,
             lanes: BTreeMap::new(),
             merges: BTreeMap::new(),
@@ -273,7 +275,7 @@ impl Notices {
             self.failed.remove(&Read::Spend);
             return None;
         };
-        let reading = spend::current(&self.status.epoch).await;
+        let reading = self.totals.current(&self.status.epoch).await;
         self.check_spend(limit, reading)
     }
 
