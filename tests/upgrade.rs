@@ -6,7 +6,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{StandIn, copy_executable};
+use common::{Reply, StandIn, copy_executable, gzip};
 
 fn target() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
@@ -110,10 +110,10 @@ fn a_matching_release_replaces_the_binary() {
 fn with_no_version_the_api_names_the_oldest_it_accepts_whatever_else_it_answers() {
     let (archive, name, listed) = release("0.20.4", b"#!/bin/sh\necho min\n");
     let releases = serve(archive, name, listed);
-    let api = StandIn::start(|_, _| {
-        (
+    let api = StandIn::start_with(|_, _| {
+        Reply::<String>::Gzip(
             200,
-            r#"{"version":2,"schema":1,"a_newer_key":{},"min_client":"0.20.4"}"#.to_owned(),
+            gzip(r#"{"version":2,"schema":1,"a_newer_key":{},"min_client":"0.20.4"}"#),
         )
     });
     let (_dir, binary) = installed();
@@ -129,5 +129,9 @@ fn with_no_version_the_api_names_the_oldest_it_accepts_whatever_else_it_answers(
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(api.requests()[0].path, "/health");
+    assert_eq!(api.requests()[0].header("accept-encoding"), Some("gzip"));
+    for request in releases.requests() {
+        assert_eq!(request.header("accept-encoding"), None);
+    }
     assert_eq!(std::fs::read(&binary).unwrap(), b"#!/bin/sh\necho min\n");
 }

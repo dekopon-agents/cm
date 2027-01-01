@@ -199,7 +199,95 @@ fn writes_send_the_first_usable_session() {
         let requests = api.requests();
         let sent = requests.last().unwrap();
         assert_eq!(sent.method, "POST");
+        assert_eq!(sent.header("accept-encoding"), Some("gzip"));
+        assert_eq!(sent.header("content-encoding"), None);
         assert_eq!(sent.header("cm-session"), expected, "{claude:?}, {codex:?}");
+    }
+}
+
+#[test]
+fn gzip_and_plain_events_print_the_same_large_page() {
+    let entries: Vec<_> = (1..=10_000)
+        .map(|seq| json!({"seq":seq, "at":60, "actor":"writer", "verb":"edit"}))
+        .collect();
+    let page = json!({"lineage":"l-1", "page":"all", "entries":entries});
+    let body = page.to_string();
+    let api = StandIn::start_with(move |_, n| match n {
+        0 => Reply::Answer(200, body.clone()),
+        _ => Reply::Gzip(200, gzip(&body)),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let events = || {
+        cm(
+            &api.url,
+            dir.path(),
+            &["--epoch", "demo", "events", "--json"],
+        )
+    };
+    let plain = events();
+    let compressed = events();
+    for out in [&plain, &compressed] {
+        assert!(out.status.success(), "{}", text(out).1);
+    }
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&plain.stdout).unwrap(),
+        page
+    );
+    assert!(plain.stdout == compressed.stdout);
+    for request in api.requests() {
+        assert!(events_read(&request));
+        assert_eq!(request.header("accept-encoding"), Some("gzip"));
+    }
+}
+
+#[test]
+fn offering_gzip_preserves_empty_answers_and_json_refusals() {
+    let refusal = problem("no_such_card", "no such card");
+    let api = StandIn::start_with(move |_, n| match n {
+        0 => Reply::Answer(204, String::new()),
+        1 => Reply::Answer(404, refusal.clone()),
+        _ => Reply::Gzip(404, gzip(&refusal)),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let health = || cm(&api.url, dir.path(), &["health"]);
+    let empty = health();
+    assert!(!empty.status.success());
+    assert!(
+        text(&empty)
+            .1
+            .contains("get_health answered outside the document: status 204")
+    );
+    let plain = health();
+    let compressed = health();
+    assert!(!plain.status.success());
+    assert!(
+        text(&plain)
+            .1
+            .contains("refused no_such_card: no such card")
+    );
+    assert_eq!(compressed.status, plain.status);
+    assert_eq!(text(&compressed), text(&plain));
+    for request in api.requests() {
+        assert_eq!(request.header("accept-encoding"), Some("gzip"));
+    }
+}
+
+#[test]
+fn events_reports_a_cut_gzip_stream_as_a_failed_read_without_retrying() {
+    let body = gzip(r#"{"lineage":"l-1","page":"all","entries":[]}"#);
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    // With only the footer missing, the JSON itself is already complete.
+    for length in [body.len() / 2, body.len() - 8] {
+        let short = body[..length].to_vec();
+        let api = StandIn::start_with(move |_, _| Reply::<String>::Gzip(200, short.clone()));
+        let out = cm(&api.url, dir.path(), &["--epoch", "demo", "events"]);
+        assert!(!out.status.success());
+        let (stdout, err) = text(&out);
+        assert!(err.contains("the API did not answer"), "{err}");
+        assert!(stdout.is_empty());
+        assert_eq!(api.requests().len(), 1);
     }
 }
 

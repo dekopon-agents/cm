@@ -143,6 +143,7 @@ impl fmt::Display for Unstarted {
 /// The client every request goes through, and the runtime that runs them.
 fn http() -> Result<(Client, Runtime), Unstarted> {
     let client = Client::builder()
+        .no_gzip()
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("cm-ci/", env!("CARGO_PKG_VERSION")))

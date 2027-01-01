@@ -3058,6 +3058,7 @@ async fn tell(settings: &Release, store: &mut Store<'_>) {
 async fn post(file: &Path, line: &str) -> Result<(), String> {
     let url = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let http = reqwest::Client::builder()
+        .no_gzip()
         .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()

@@ -110,6 +110,7 @@ pub async fn upgrade(version: Option<String>) -> Result<(String, PathBuf), Error
     let name = format!("{top}.tar.gz");
     let url = format!("{}/cm-{version}/{name}", releases.trim_end_matches('/'));
     let http = reqwest::Client::builder()
+        .no_gzip()
         .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| Error::Unreachable(e.to_string()))?;
