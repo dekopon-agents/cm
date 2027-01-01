@@ -8,7 +8,7 @@ use opentelemetry::trace::FutureExt;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
-use super::{Interrupt, image};
+use super::{Interrupt, Scope, image};
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::Id;
@@ -137,14 +137,20 @@ impl Cursor {
     // intervening claims, but must not hide an opening from the idle wait.
     pub(super) async fn before_demand(
         epoch: &Id,
+        scope: &Scope,
         saved: &mut Option<types::Events>,
     ) -> Option<Self> {
-        // This optional read must not spend the retry budget of a start.
+        // Give the standing loop's full history one normal request. Only
+        // the required read after demand gets retries.
         let page = crate::run::events_page(epoch, saved.as_ref());
-        let read = tokio::time::timeout(Duration::from_secs(5), page)
-            .await
-            .map_err(|error| Error::Unreachable(error.to_string()))
-            .and_then(|page| page);
+        let read = if matches!(scope, Scope::Standing) && saved.is_none() {
+            page.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), page)
+                .await
+                .map_err(|error| Error::Unreachable(error.to_string()))
+                .and_then(|page| page)
+        };
         match read {
             Ok(page) => {
                 let log = crate::run::append_events(saved, page);

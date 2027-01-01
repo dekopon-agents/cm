@@ -1,6 +1,6 @@
 //! Exercise the standing loop's idle wait with the real worker and Git fixtures.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 
@@ -135,11 +135,91 @@ fn openings(local: bool) {
     assert_eq!(api.admissions().len(), 2);
 }
 
+fn slow_first_pass(rig: &Rig, api: &StandIn) -> (Runner, Instant) {
+    let history = api.hold(1, events_read);
+    let began = Instant::now();
+    let runner = rig.run(api, "60");
+    calls(api, EVENTS, 1);
+    thread::sleep(Duration::from_secs(6));
+    history.send(()).unwrap();
+    calls(api, EVENTS, 2);
+    let reads: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter(|req| events_read(req) || req.path == DEMAND)
+        .map(|req| req.path)
+        .collect();
+    assert_eq!(
+        reads,
+        [EVENTS, DEMAND, &format!("{EVENTS}?after=1&lineage=oak")]
+    );
+    let waits = calls(api, EVENTS_WAIT, 1);
+    assert_eq!(waits[0].path, format!("{EVENTS_WAIT}?after=1&lineage=oak"));
+    (runner, began)
+}
+
+#[test]
+fn a_gate_opening_during_the_first_wait_after_slow_history_starts_once() {
+    let rig = Rig::new();
+    drain::hold_workers(&rig);
+    let state = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
+    let gate = Arc::new(AtomicBool::new(false));
+    let remote = gate.clone();
+    let api = StandIn::start(move |req, _| {
+        let opened = remote.load(Ordering::SeqCst);
+        if waiting(req) {
+            return (200, req.path.contains("after=1").to_string());
+        }
+        if req.path == DEMAND && !opened {
+            return (200, json!({"lanes":[lane("build",&[],1,0)]}).to_string());
+        }
+        if events_read(req) {
+            let page = if req.path == EVENTS {
+                json!({"lineage":"oak","page":"all","entries":state.events})
+            } else if opened && req.path.contains("after=1") {
+                json!({"lineage":"oak","page":"after","entries":[
+                    {"seq":2,"at":2,"actor":"reader","verb":"verdict","opened":["ready"]}]})
+            } else {
+                json!({"lineage":"oak","page":"after","entries":[]})
+            };
+            return (200, page.to_string());
+        }
+        state.answer(req)
+    });
+    let wake = api.hold(1, waiting);
+    let (runner, began) = slow_first_pass(&rig, &api);
+    gate.store(true, Ordering::SeqCst);
+    wake.send(()).unwrap();
+    calls(&api, DEMAND, 2);
+    assert!(began.elapsed() >= Duration::from_secs(10));
+    assert_eq!(calls(&api, "/claims", 1)[0].json()["card"], "ready");
+    assert!(began.elapsed() < Duration::from_secs(60));
+    drain::held(&rig, &api);
+    let waits = calls(&api, EVENTS_WAIT, 2);
+    assert_eq!(waits[1].path, format!("{EVENTS_WAIT}?after=2&lineage=oak"));
+    assert_eq!(requests(&api, DEMAND).len(), 2);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(requests(&api, "/claims").len(), 1);
+    drain::let_go(&rig);
+    calls(&api, "/asks", 1);
+    runner.stop();
+}
+
 #[test]
 fn changes_on_both_sides_of_the_tail_survive_until_idle_and_a_restore_replaces_history() {
+    opening_before_tail(false);
+}
+
+#[test]
+fn a_claim_after_fresh_demand_prevents_starting_the_newly_opened_card() {
+    opening_before_tail(true);
+}
+
+fn opening_before_tail(taken: bool) {
     let rig = Rig::new();
     drain::hold_workers(&rig);
     let state = rig.basic(vec![]);
+    let now = rig.now;
     let demands = Cell::new(0);
     let opened = Cell::new(false);
     let restored = Cell::new(false);
@@ -165,6 +245,10 @@ fn changes_on_both_sides_of_the_tail_survive_until_idle_and_a_restore_replaces_h
                 // A verdict between demand and its tail.
                 json!({"lineage":"oak","page":"after","entries":[
                     {"seq":2,"at":2,"actor":"reader","verb":"verdict","opened":["ready"]}]})
+            } else if taken && demands.get() == 2 {
+                let start = start_event(3, "build", now);
+                let claim = claim_event(4, "build", now, &start["launch"], "ready", 1);
+                json!({"lineage":"oak","page":"after","entries":[start, claim]})
             } else if !restored.get() {
                 json!({"lineage":"oak","page":"after","entries":[]})
             } else {
@@ -185,14 +269,20 @@ fn changes_on_both_sides_of_the_tail_survive_until_idle_and_a_restore_replaces_h
         state.answer(req)
     });
     let restore = api.hold(2, waiting);
-    let runner = rig.run(&api, "60");
+    let (runner, began) = slow_first_pass(&rig, &api);
     let waits = calls(&api, EVENTS_WAIT, 2);
-    assert_eq!(waits[0].path, format!("{EVENTS_WAIT}?after=1&lineage=oak"));
+    assert!((10..60).contains(&began.elapsed().as_secs()));
     assert_eq!(waits[1].path, format!("{EVENTS_WAIT}?after=2&lineage=oak"));
-    assert_eq!(
-        requests(&api, EVENTS)[2].path,
-        format!("{EVENTS}?after=2&lineage=oak")
-    );
+    let pages = requests(&api, EVENTS);
+    assert_eq!(pages[2].path, format!("{EVENTS}?after=2&lineage=oak"));
+    assert_eq!(pages[3].path, pages[2].path);
+    if taken {
+        runner.stop();
+        assert_eq!(requests(&api, DEMAND).len(), 2);
+        assert!(requests(&api, "/starts").is_empty());
+        assert!(requests(&api, "/claims").is_empty());
+        return;
+    }
     assert_eq!(calls(&api, "/claims", 1)[0].json()["card"], "ready");
     drain::held(&rig, &api);
     restore.send(()).unwrap();
@@ -513,4 +603,27 @@ fn a_failed_cursor_leaves_the_tail_and_admission_to_the_normal_pass() {
     assert_eq!(reads[1].path, EVENTS);
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert!(requests(&api, EVENTS_WAIT).is_empty());
+}
+
+#[test]
+fn a_stalled_optional_tail_with_saved_history_gives_up_after_five_seconds() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if waiting(req) {
+            return (200, "true".into());
+        }
+        state.answer(req)
+    });
+    let _stalled = api.hold(3, events_read);
+    let runner = rig.run(&api, "60");
+    calls(&api, EVENTS, 3);
+    let held = Instant::now();
+    calls(&api, DEMAND, 2);
+    assert!((4..9).contains(&held.elapsed().as_secs()));
+    let pages = calls(&api, EVENTS, 4);
+    assert_eq!(pages[2].path, format!("{EVENTS}?after=1&lineage=l-1"));
+    assert_eq!(pages[3].path, pages[2].path);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("reading events before demand"), "{log}");
 }
