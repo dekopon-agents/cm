@@ -657,8 +657,11 @@ On `study` and `eval`, a researcher does the work. When a card waits for an agen
 `cm why` names the role and the lane.
 
 A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
-over waiting. The preview requires planned work the card can pass. When waiting
-for an agent, cm tries `/health` once for the age of the last demand read.
+over waiting. The preview requires earlier claimable, planned work on the same
+lane. During a local whole-epoch motorcade, each card must be a named card or
+a confirmed descendant of one. The count and order still come from the API.
+
+When waiting for an agent, cm tries `/health` once for the age of the last demand read.
 Even a manual `cm demand` updates that age. Only the operator can tell you
 whether the loop is stopped. JSON reports `demand` as `{"seconds_ago":300}`,
 `"never"` or `"unavailable"`, and `null` when no lookup was needed.

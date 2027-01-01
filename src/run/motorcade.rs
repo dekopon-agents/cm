@@ -276,11 +276,18 @@ impl Motorcade {
         self.starts.get(card).copied()
     }
 
+    pub(crate) fn epoch_roots(&self) -> Option<BTreeSet<String>> {
+        match &self.details {
+            Details::Known(holder) if !self.scoped() => Some(root_set(&holder.roots)),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn classify<'a>(
         &mut self,
         ancestry: &mut Ancestry,
         candidates: impl Iterator<Item = (&'a str, &'a str)>,
-        mut lookup: Lookup<'_>,
+        lookup: &mut Lookup<'_>,
     ) {
         let Details::Known(holder) = &self.details else {
             self.starts
@@ -289,7 +296,7 @@ impl Motorcade {
         };
         if let Selection::Repository { lineage, .. } = &self.selection {
             for (card, lane) in candidates {
-                let start = match &lookup {
+                let start = match lookup {
                     Lookup::Why { lineage: read, .. } if *read != lineage => Start::Unknown,
                     _ => self.selection.start(card, lane),
                 };
@@ -299,16 +306,10 @@ impl Motorcade {
         }
         let roots = root_set(&holder.roots);
         for (card, _) in candidates {
-            let start = match ancestry.membership(&roots, card, &mut lookup).await {
-                Ok(Membership::Inside) => continue,
-                Ok(Membership::Outside) => Start::Held,
-                Ok(Membership::Unknown) => Start::Unknown,
-                Err(error) => {
-                    tracing::debug!(%error, "checking motorcade ancestry of {card}");
-                    Start::Unknown
-                }
-            };
-            self.starts.insert(card.to_owned(), start);
+            let start = ancestry.epoch_start(&roots, card, lookup).await;
+            if start != Start::Family {
+                self.starts.insert(card.to_owned(), start);
+            }
         }
     }
 }
@@ -357,6 +358,23 @@ fn links(line: &CardLine) -> Vec<String> {
 impl Ancestry {
     pub(crate) fn record(&mut self, line: &CardLine) {
         self.0.insert(line.card.to_ascii_lowercase(), links(line));
+    }
+
+    pub(crate) async fn epoch_start(
+        &mut self,
+        roots: &BTreeSet<String>,
+        card: &str,
+        lookup: &mut Lookup<'_>,
+    ) -> Start {
+        match self.membership(roots, card, lookup).await {
+            Ok(Membership::Inside) => Start::Family,
+            Ok(Membership::Outside) => Start::Held,
+            Ok(Membership::Unknown) => Start::Unknown,
+            Err(error) => {
+                tracing::debug!(%error, "checking motorcade ancestry of {card}");
+                Start::Unknown
+            }
+        }
     }
 
     /// A named claim can take an earlier descendant. Check the original
