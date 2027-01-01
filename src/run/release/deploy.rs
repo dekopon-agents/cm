@@ -628,7 +628,7 @@ impl Back {
         match self.how {
             How::Rollback => format!("Rolled back to {restored}, merged as {merge}"),
             How::Found if restored == self.core => format!("main still pins {restored} at {merge}"),
-            How::Found => format!("main had already gone back to {restored}, at {merge}"),
+            How::Found => format!("Main pins {restored} at {merge}"),
         }
     }
 

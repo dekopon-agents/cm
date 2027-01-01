@@ -1056,7 +1056,7 @@ fn a_later_merge_that_moves_the_pins_times_out_and_checks_what_main_pins() {
     let log = passes(&rig, &api, 3);
     has(
         &log,
-        &format!("main had already gone back to v0.122.0, at {later}: its live check passed"),
+        &format!("Main pins v0.122.0 at {later}: its live check passed"),
     );
     assert_eq!(deploy_writes(&rig), vec![dispatch(&sha(40))]);
 }
@@ -2576,7 +2576,7 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     let log = passes(&rig, &api, 4);
     let line = format!(
         "{REPO}: the deploy of v0.123.0 failed at step 4 (the probe): the probe run 610 ended \
-         failure; it merged as {merge}. main had already gone back to v0.122.0, at {reverted}: \
+         failure; it merged as {merge}. Main pins v0.122.0 at {reverted}: \
          its live check passed. {UNTIL}"
     );
     has(&log, &line);
@@ -2688,6 +2688,141 @@ fn a_refused_rollback_is_not_tried_again_and_the_failed_release_stays_up() {
     assert_eq!(
         deploy_writes(&rig),
         vec![dispatch(&sha(40)), dispatch_back(&merge),]
+    );
+}
+
+fn unmerged_rollback(failed: &Forge, merge: &str, at: &str, pins: &str) {
+    failed.deploy_runs(&[ship_run(512, merge, Some("failure"))]);
+    failed.main_at(at);
+    failed.parent_of(at, merge);
+    failed.pins_at(at, pins);
+}
+
+#[test]
+fn an_unmerged_rollback_checks_the_new_release_and_keeps_the_hold() {
+    for probe in ["success", "failure"] {
+        let rig = Rig::new();
+        let (api, scene, merge) = failing_step_3(&rig);
+        let at = sha(48);
+        let image = digest(0xee);
+        let pins = format!("appVersion: 0.124.0\nchartVersion: 1.4.2\nimage: {image}\n");
+        let failed = Forge(rig.path("home/gh")).after();
+        unmerged_rollback(&failed, &merge, &at, &pins);
+        failed.probe(&at, probe);
+        passes(&rig, &api, 3);
+        *scene.argo.lock().unwrap() = Argo {
+            app: app_on("1.4.2", "Synced", &at, "Healthy", "Succeeded", "1.4.2"),
+            tree: tree(&image, &image),
+            ..live(&at)
+        };
+        passes(&rig, &api, 6);
+        next_released(&rig);
+        has(&passes(&rig, &api, 3), &holds_the_next());
+        let told = deploy_told(&api);
+        assert_eq!(told.len(), 1, "{told:?}");
+        let outcome = if probe == "success" {
+            "passed."
+        } else {
+            "failed at step 4 (the probe): the probe run 610 ended failure"
+        };
+        assert!(
+            told[0].contains(&format!(
+                "it merged as {merge}. Main pins v0.124.0 at {at}: its live check {outcome}"
+            )),
+            "{told:?}"
+        );
+        assert!(told[0].ends_with(UNTIL));
+        assert_eq!(checks(&api), usize::from(probe == "success"));
+        assert_eq!(
+            deploy_writes(&rig),
+            [dispatch(&sha(40)), dispatch_back(&merge)]
+        );
+        let kept = &journal(&rig, "deploy")["dekopon"];
+        assert_eq!(kept["flight"], Value::Null);
+        assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
+        assert_eq!(kept["ended"][0]["failed"]["merged"], true);
+    }
+}
+
+#[test]
+fn an_unmerged_rollback_reports_unchanged_pins_once() {
+    let rig = Rig::new();
+    let (api, _, merge) = failing_step_3(&rig);
+    let failed = Forge(rig.path("home/gh")).after();
+    unmerged_rollback(&failed, &merge, &sha(48), &pins(false));
+    passes(&rig, &api, 4);
+    passes(&rig, &api, 3);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].ends_with(&format!(
+            "The rollback to v0.122.0 failed: ship run 512 ended failure without a deploy. \
+             Nothing more is tried: v0.123.0 stays up and needs the owner. {UNTIL}"
+        )),
+        "{told:?}"
+    );
+    assert_eq!(checks(&api), 0);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&merge)]
+    );
+}
+
+#[test]
+fn an_unmerged_rollback_reports_unrecognizable_pins_without_claiming_what_runs() {
+    let rig = Rig::new();
+    let (api, _, merge) = failing_step_3(&rig);
+    let failed = Forge(rig.path("home/gh")).after();
+    let at = sha(48);
+    unmerged_rollback(&failed, &merge, &at, "replicas: 2\n");
+    passes(&rig, &api, 5);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].ends_with(&format!(
+            "The pins on main at {at} do not read as a release. Nothing was checked and the app needs the owner. {UNTIL}"
+        )),
+        "{told:?}"
+    );
+    assert_eq!(checks(&api), 0);
+    assert_eq!(deploy_writes(&rig).len(), 2);
+}
+
+#[test]
+fn an_unmerged_rollback_retries_the_read_and_probes_the_commit_that_changed_the_pins() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let (at, tip) = (sha(48), sha(49));
+    let forge = Forge(rig.path("home/gh"));
+    let failed = forge.after();
+    unmerged_rollback(&failed, &merge, &at, &pins(true));
+    failed.probe(&at, "success");
+    failed.main_at(&tip);
+    failed.parent_of(&tip, &at);
+    failed.pins_at(&tip, &pins(true));
+    let path = format!("repos/{DEPLOY}/contents/apps/example/pins.yaml?ref={tip}");
+    fs::write(failed.file(&path, "error"), "HTTP 503").unwrap();
+    has(&passes(&rig, &api, 5), "HTTP 503");
+    assert!(journal(&rig, "deploy")["dekopon"]["flight"]["stage"]["ship"].is_object());
+    assert!(deploy_told(&api).is_empty());
+    assert_eq!(checks(&api), 0);
+    assert_eq!(deploy_writes(&rig).len(), 2);
+
+    fs::remove_file(forge.file(&path, "error")).unwrap();
+    *scene.argo.lock().unwrap() = put_back(&at);
+    passes(&rig, &api, 6);
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].ends_with(&format!(
+            "Main pins v0.122.0 at {at}: its live check passed. {UNTIL}"
+        )),
+        "{told:?}"
+    );
+    assert_eq!(checks(&api), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        [dispatch(&sha(40)), dispatch_back(&merge)]
     );
 }
 
@@ -4232,6 +4367,32 @@ fn a_schema_move_on_another_row_stops_the_whole_revert_and_names_that_row() {
             .len(),
         1
     );
+}
+
+#[test]
+fn an_unmerged_rollback_detects_only_a_siblings_digest_changing() {
+    let rig = Rig::new();
+    let (forge, merged, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    beside(&rig, &forge, BOTH);
+    forge.pins_at(&sha(40), &together(BOTH, true).join("\n"));
+    let deployed = together(BOTH, false).join("\n");
+    forge.pins_at(&merge, &deployed);
+    merged.probe(&merge, "failure");
+    let at = sha(48);
+    let changed = deployed.replace(
+        &format!("wind-image: {}", new()),
+        &format!("wind-image: {}", digest(0xee)),
+    );
+    let failed = merged.after();
+    unmerged_rollback(&failed, &merge, &at, &changed);
+    failed.probe(&at, "success");
+    passes(&rig, &api, 4);
+    *scene.argo.lock().unwrap() = live(&at);
+    let log = passes(&rig, &api, 2);
+    assert!(has(&log, "waiting at step 3").contains(&digest(0xee)));
+    assert_eq!(deploy_writes(&rig).len(), 2);
+    assert!(deploy_told(&api).is_empty());
 }
 
 #[test]
