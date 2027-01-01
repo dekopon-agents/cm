@@ -358,12 +358,12 @@ fn board_replaces_failures_and_the_loop_respects_a_stopped_line() {
         if path.ends_with("/line") {
             let id = path.split('/').nth(5).unwrap();
             let count = if id == "previous" { 2 } else { 1 };
-            let refusals: Vec<_> = (1..=count)
-                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":id,"bug":"bug"}))
+            let caps: Vec<_> = (1..=count)
+                .map(|seq| json!({"seq":seq,"at":seq,"why":"cap_rounds","card":id,"bug":"bug"}))
                 .collect();
             return (
                 200,
-                json!({"line":id, "cards":[], "answers":[], "refusals_since":refusals}).to_string(),
+                json!({"line":id, "cards":[], "answers":[], "refusals_since":caps}).to_string(),
             );
         }
         if path.ends_with("/timeout/register") {
@@ -400,7 +400,7 @@ fn board_replaces_failures_and_the_loop_respects_a_stopped_line() {
         ("missing", "no lane lists o/other. Set lane"),
         (
             "retry",
-            "line of previous was refused twice. could not file previous-stopped",
+            "line of previous stops at 2 failed builds (could not file previous-stopped",
         ),
         ("timeout", "github_timeout: read timed out"),
     ] {
@@ -735,15 +735,18 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
             } else {
                 ("build", "planned")
             };
-            let mut seqs = vec![2, 3];
+            let mut seqs = vec![3, 4];
             if events.borrow().len() > 1 {
-                // The owner answered the question filed at 4, then two more refusals.
+                // The owner answered the question filed at 5, then two more builds failed.
                 seqs.extend([6, 7]);
             }
-            let refused: Vec<_> = seqs.into_iter()
-                .map(|seq| json!({"seq":seq,"at":seq,"why":"refusal","card":"older","bug":format!("bug-{seq}")}))
+            let caps: Vec<_> = seqs.into_iter()
+                .map(|seq| json!({"seq":seq,"at":seq,"why":"cap_rounds","card":"older","bug":format!("bug-{seq}")}))
                 .collect();
-            return (200,json!({"line":"older","answers":[], "refusals_since":refused,
+            let mut refused = vec![json!({"seq":2,"at":2,"why":"refusal","card":"older",
+                "bug":"bug-2","reason":"missing example"})];
+            refused.extend_from_slice(&caps);
+            return (200,json!({"line":"older","answers":[], "refusals_since":caps,
                 "cards":[{"card":"older","seq":1,"version":1,"lane":lane,"state":state,"refusals":refused}]}).to_string());
         }
         if path.ends_with("/cards/older") {
@@ -793,7 +796,8 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
     let failed = pass(&rig, &api);
     let reason = failed[0]["reason"].as_str().unwrap();
     for phrase in [
-        "line of older was refused twice",
+        "line of older stops at 2 failed builds",
+        "A build counts when it runs out of review rounds. Preflight returns do not count.",
         "queued older-stopped on main",
         "read timed out",
     ] {
@@ -806,7 +810,9 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
     assert!(
         !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
     );
-    assert!(file.contains("v1 older; preflight, bug-2; preflight, bug-3"));
+    assert!(file.contains(
+        "v1 older; preflight, bug-2: missing example; round cap, bug-3; round cap, bug-4"
+    ));
     let next = pass(&rig, &api);
     assert_eq!(next.as_array().unwrap().len(), 1, "{next}");
     assert_eq!(next[0]["file"], "retry.md");
@@ -814,7 +820,8 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
         next[0]["reason"]
             .as_str()
             .unwrap()
-            .contains("refused twice")
+            .contains("stops at 2 failed builds"),
+        "{next}"
     );
     assert_eq!(requests(&api, "/older-stopped/register").len(), 2);
     assert_eq!(requests(&api, "/register").len(), 2);
@@ -822,7 +829,7 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
 }
 
 fn question_created(id: &str, commit: &str, text: &str) -> Value {
-    json!({"seq":4,"at":4,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
+    json!({"seq":5,"at":5,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
         "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
 }
 
@@ -868,7 +875,7 @@ fn retry_question(args: &[&str]) {
             let out = command.output().unwrap();
             let err = text(&out).1;
             assert!(
-                !out.status.success() && err.contains("refused twice"),
+                !out.status.success() && err.contains("2 failed builds"),
                 "{err}"
             );
             assert!(err.contains(&format!("queued {id} on main")), "{err}");
@@ -902,7 +909,7 @@ fn retry_question(args: &[&str]) {
         let question = sh(&repo, &["show", &format!("main:{second}")]) + "\n";
         assert!(question.contains("bug-7"), "{question}");
         assert!(
-            question.contains("refusals since older-stopped was filed: 2"),
+            question.contains("failed builds since older-stopped was filed: 2"),
             "{question}"
         );
 

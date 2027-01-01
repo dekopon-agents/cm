@@ -302,9 +302,11 @@ Example settings.toml prices in USD per million tokens
     /// Write a child card under a bug or carding card's claim (work token; with --follows,
     /// read too). A stopped line queues a question for the loop to register.
     ///
-    /// On a work lane, add --follows <card> if this is another try at that card's work, so its
-    /// refusals count; or --new-line if it isn't. A child on disputes or mac takes neither. A line
-    /// refused twice registers nothing, as `card create`. The header can supply `follows`.
+    /// On a work lane, add --follows <card> for another try at that card's work or --new-line
+    /// for new work. The header can supply `follows`. A child on disputes or mac takes neither.
+    ///
+    /// As with `card create`, two failed builds since the last ship or owner answer stop the
+    /// new version. A build counts when it runs out of review rounds. Preflight returns do not count.
     ///
     /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
     /// commit on main's tip holding that file alone, whatever else the checkout changed. The
@@ -485,10 +487,11 @@ cm motorcade --repo example/widgets --card patch --word \"motorcade for patch in
         When cm moves lists replace, use the hash from cm packet\n  \
         cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
         --why-file why.toml --packet-sha256 \"$hash\"\n\n\
-        Before checking the why, cm reads the published file and counts refusals on the subject's line.\n\
+        Before checking the why, cm reads the published file and counts failed builds on the subject's line.\n\
+        {}\n\
         At two it prints the history and stops without filing a stop card.\n\
         A refused replace wrote nothing on the yield. If the file was refused, correct it, push it and\n\
-        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`.", git::filing_help())
+        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`.", git::filing_help(), line::COUNT_RULE)
     )]
     Decide {
         #[arg(long)]
@@ -984,7 +987,7 @@ kind = "study"
         #[arg(long, conflicts_with_all=["name","answer"])]
         lane: Option<Id>,
         /// The full id of the commit that holds the owner's answer (admin, read). It carries
-        /// the owner's own answer only, and restarts that card's line: the refusals before it
+        /// the owner's own answer only, and restarts that card's line: failed builds before it
         /// no longer count. Put it on the version that failed; a card on disputes or mac is
         /// refused.
         #[arg(long, value_name = "COMMIT", conflicts_with = "name")]

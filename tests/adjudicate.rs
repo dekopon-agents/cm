@@ -141,7 +141,11 @@ fn with_refusals(refusals: Vec<Value>, answer: (u16, String)) -> StandIn {
         }
         let path = req.path.as_str();
         if path == LINE {
-            let line = json!({"line": "a", "answers": [], "refusals_since": refusals,
+            let caps: Vec<_> = refusals
+                .iter()
+                .filter(|r| r["why"] == "cap_rounds")
+                .collect();
+            let line = json!({"line": "a", "answers": [], "refusals_since": caps,
                 "cards": [{"card": "a", "seq": 1, "version": 1, "lane": "build",
                     "state": "planned", "refusals": refusals}]});
             return (200, line.to_string());
@@ -205,7 +209,9 @@ fn decide_help_explains_replace_and_refusals() {
         assert!(out.status.success(), "{help}");
         for part in [
             "replace --file a-2.md --at HEAD --on build",
-            "counts refusals on the subject's line",
+            "counts failed builds on the subject's line",
+            "runs out of review rounds",
+            "Preflight returns do not count",
             "retry with the new commit",
             "stopped line or unlisted move, use `cm escalate`",
         ] {
@@ -846,7 +852,9 @@ fn replace_counts_the_subject_even_when_renamed_and_never_files_a_stop() {
     let new = Replacement::new(dir.path());
     let pre = json!({"card": "a", "bug": "a~bug~0", "why": "refusal", "seq": 2, "at": 60,
         "reason": "fizzle: missing example"});
-    let api = with_refusals(vec![pre, capped()], (200, WRITTEN.to_owned()));
+    let another = json!({"card": "a", "bug": "a~bug~2", "why": "cap_rounds", "seq": 51, "at": 120,
+        "reason": "The empty lane still fails."});
+    let api = with_refusals(vec![pre, capped(), another], (200, WRITTEN.to_owned()));
     // The line stops before even reading the why.
     std::fs::write(new.work.join("why.toml"), "move = 'drop'").unwrap();
     let out = new.run(&api, &new.at, "stale");
@@ -854,7 +862,10 @@ fn replace_counts_the_subject_even_when_renamed_and_never_files_a_stop() {
     let (_, err) = text(&out);
     for part in [
         "v1 a build planned; preflight, a~bug~0: fizzle: missing example; round cap, a~bug~1: Round two said fix",
-        "refusals since the line began: 2",
+        "round cap, a~bug~2: The empty lane still fails.",
+        "A build counts when it runs out of review rounds. Preflight returns do not count.",
+        "failed builds since the line began: 2",
+        "This line stops at 2 failed builds.",
         "It is the owner's",
         "cm escalate",
         "No stop card was filed",

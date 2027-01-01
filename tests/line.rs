@@ -1,6 +1,6 @@
-//! A card line refused twice stops. `cm card create` and `cm child` say which card a new one
+//! A card line stops after two failed builds. `cm card create` and `cm child` say which card a new one
 //! follows, or that it starts a line. For one that follows another they read the line from the
-//! API, and at two refusals register nothing and file one stop card on `disputes`. The owner's
+//! API, and at two failed builds register nothing and file one stop card on `disputes`. The owner's
 //! answer, by that card or by `cm card note --answer`, starts the count again, and `cm card
 //! show --line` prints it all. Runs against a stand-in that keeps an epoch's events, cards and
 //! lines, with real card files in a scratch repository.
@@ -443,7 +443,7 @@ fn misnamed(epoch: &str, card: &str, file: &Value) -> Option<(u16, String)> {
 const ANSWER: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// What a registration is told that names neither option, or both.
-const CHOOSE: &str = "Add --follows <card> if this is another try at that card's work, so its refusals count; or --new-line if it isn't.";
+const CHOOSE: &str = "Add --follows <card> if this is another try at that card's work, so its failed builds count. Otherwise add --new-line.";
 
 impl Rig {
     /// Card files `x`, `x-2`, `x-3`, `x-4`, `y`, `y-2`, `z` and `z-2` in `cards/demo/`, on origin's
@@ -645,7 +645,10 @@ fn twice_refused(rig: &Rig) {
 }
 
 /// The line `twice_refused` leaves, as cm prints it.
-const TWICE: &str = "v1 x lane-a cancelled; round cap, x~bug~1: still wrong\nv2 y lane-a planned; round cap, y~bug~1: still wrong\nrefusals since the line began: 2";
+const TWICE: &str = "v1 x lane-a cancelled; round cap, x~bug~1: still wrong\n\
+    v2 y lane-a planned; round cap, y~bug~1: still wrong\n\
+    A build counts when it runs out of review rounds. Preflight returns do not count.\n\
+    failed builds since the line began: 2";
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -670,7 +673,7 @@ fn fails(out: &Output, why: &str) -> String {
 }
 
 fn refused(out: &Output) -> String {
-    fails(out, "This line has been refused twice.")
+    fails(out, "This line stops at 2 failed builds.")
 }
 
 /// The refusal ends with the command that records an answer on the stop card `card`.
@@ -705,6 +708,15 @@ fn only_a_child_must_choose_a_line_on_a_work_lane() {
     // Refused before anything was pushed or sent.
     assert!(rig.api.requests().is_empty());
     assert_eq!(rig.origin_main(), before);
+    let help = text(&rig.run(&["child", "--help"])).0;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "two failed builds",
+        "runs out of review rounds",
+        "Preflight returns do not count",
+    ] {
+        assert!(help.contains(part), "{help}");
+    }
     let help = text(&rig.run(&["card", "create", "--help"])).0;
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
@@ -785,12 +797,12 @@ fn stop_shows_preflight_reasons_but_counts_only_spent_build_rounds() {
     std::fs::remove_file(rig.tokens.join("demo/@run.jwt")).unwrap();
     let out = rig.stop("y");
     assert_eq!(registers(&out), "");
-    assert_eq!(
-        text(&out).0,
-        "v1 x lane-a planned; preflight, x~bug~1: fizzle: x cannot work as written\n\
+    let expected = "v1 x lane-a planned; preflight, x~bug~1: fizzle: x cannot work as written\n\
          v2 y lane-a planned; round cap, y~bug~1: still wrong\n\
-         refusals since the line began: 1\n"
-    );
+         A build counts when it runs out of review rounds. Preflight returns do not count.\n\
+         failed builds since the line began: 1\n";
+    assert_eq!(text(&out).0, expected);
+    assert_eq!(rig.shown("x"), expected);
     assert!(rig.api.writes().is_empty());
     assert_eq!(rig.origin_main(), before);
 }
@@ -819,7 +831,7 @@ fn stop_counts_only_caps_after_a_ship_or_recorded_answer() {
         let shown = text(&out).0;
         assert_eq!(shown.matches("round cap").count(), 2, "{shown}");
         assert!(
-            shown.ends_with(&format!("refusals since {restart}: 1\n")),
+            shown.ends_with(&format!("failed builds since {restart}: 1\n")),
             "{shown}"
         );
         assert_eq!(rig.api.writes().len(), writes);
@@ -833,15 +845,28 @@ fn stop_from_either_version_files_one_question_without_a_draft() {
         let y = card_file("demo", "y").replace("o/r", "current/repo");
         let rig = Rig::from_files(&[
             ("cards/demo/x.md", &card_file("demo", "x")),
+            ("cards/demo/x-2.md", &card_file("demo", "x-2")),
             ("cards/demo/y.md", &y),
         ]);
-        twice_refused(&rig);
+        rig.with(|w| {
+            w.create("x", None);
+            w.refuse("x");
+            w.create("x-2", Some("x"));
+            w.cap("x-2");
+            w.create("y", Some("x-2"));
+            w.fix("y", "review~3", "cap_rounds", "missing test");
+        });
+        let mixed = "v1 x lane-a planned; preflight, x~bug~1: fizzle: x cannot work as written\n\
+             v2 x-2 lane-a planned; round cap, x-2~bug~1: still wrong\n\
+             v3 y lane-a planned; round cap, y~bug~1: missing test\n\
+             A build counts when it runs out of review rounds. Preflight returns do not count.\n\
+             failed builds since the line began: 2";
         std::fs::remove_file(rig.tokens.join("demo/@plan.jwt")).unwrap();
         let local = rig.work.join("cards/demo/y.md");
         std::fs::write(&local, "local edits").unwrap();
         let before = rig.origin_main();
         let versions = rig.with(|w| w.line_view("x"));
-        assert_eq!(rig.shown(first), format!("{TWICE}\n"));
+        assert_eq!(rig.shown(first), format!("{mixed}\n"));
         assert!(rig.api.writes().is_empty());
         assert_eq!(rig.origin_main(), before);
 
@@ -849,7 +874,7 @@ fn stop_from_either_version_files_one_question_without_a_draft() {
         assert_eq!(registers(&out), "");
         let shown = text(&out).0;
         assert!(
-            shown.starts_with(&format!("{TWICE}\nfiled x-stopped on disputes")),
+            shown.starts_with(&format!("{mixed}\nfiled x-stopped on disputes")),
             "{shown}"
         );
         assert!(!shown.contains("register this version"), "{shown}");
@@ -858,14 +883,22 @@ fn stop_from_either_version_files_one_question_without_a_draft() {
             sh(&rig.work, &["diff", "--name-only", &before, &pushed]),
             "store/factory/cards/demo/x-stopped.md"
         );
+        assert_eq!(sh(&rig.work, &["rev-parse", "origin/main^"]), before);
         let question = rig.stop_text();
+        for part in [
+            "title = \"The card line x stopped after 2 failed builds. What next?\"",
+            "+++\n\nThe card line x stopped after 2 failed builds and awaits the owner's answer.",
+            &mixed.replace(" lane-a planned;", ";"),
+        ] {
+            assert!(question.contains(part), "{question}");
+        }
         assert!(question.contains("repo = \"current/repo\""), "{question}");
 
         let again = rig.stop(other);
         assert_eq!(registers(&again), "");
         let shown = text(&again).0;
         assert!(
-            shown.starts_with(&format!("{TWICE}\nx-stopped is already waiting")),
+            shown.starts_with(&format!("{mixed}\nx-stopped is already waiting")),
             "{shown}"
         );
         assert!(!shown.contains("register this version"), "{shown}");
@@ -980,7 +1013,7 @@ fn a_line_refused_twice_registers_nothing_and_files_one_stop_card_named_after_it
     assert_eq!(
         stop,
         format!(
-            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 refusals: what next?\"\nclasses = [\"owner-question\"]\nlane = \"disputes\"\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x was refused 2 times and stops until the owner answers this card.\n\n```text\n{}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n",
+            "+++\nname = \"cmrn:demo:card/x-stopped\"\ntitle = \"The card line x stopped after 2 failed builds. What next?\"\nclasses = [\"owner-question\"]\nlane = \"disputes\"\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nThe card line x stopped after 2 failed builds and awaits the owner's answer.\n\n```text\n{}\n```\n\n## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n## Acceptance\n\nAn answer from the owner.\n",
             TWICE
                 .replace(" lane-a cancelled;", ";")
                 .replace(" lane-a planned;", ";")
@@ -1032,7 +1065,7 @@ fn a_shipped_stop_card_answers_the_refusals_it_was_filed_for() {
     rig.with(|w| w.cap("z"));
     let shown = rig.shown("z");
     assert!(
-        shown.ends_with("\nrefusals since x-stopped was filed: 1\n"),
+        shown.ends_with("\nfailed builds since x-stopped was filed: 1\n"),
         "{shown}"
     );
     registers(&rig.create("x-4", "z"));
@@ -1063,7 +1096,7 @@ fn a_refusal_between_a_stop_cards_filing_and_its_shipping_still_counts() {
     rig.ship("x-stopped", "go on");
     let shown = rig.shown("z");
     assert!(
-        shown.ends_with("\nrefusals since x-stopped was filed: 1\n"),
+        shown.ends_with("\nfailed builds since x-stopped was filed: 1\n"),
         "{shown}"
     );
     registers(&rig.create("x-4", "z"));
@@ -1170,7 +1203,8 @@ fn a_version_that_shipped_starts_the_count_again() {
     });
     let shown = rig.shown("x");
     assert!(
-        shown.ends_with("\nv3 z lane-a shipped\nrefusals since z shipped: 0\n"),
+        shown.contains("\nv3 z lane-a shipped\n")
+            && shown.ends_with("failed builds since z shipped: 0\n"),
         "{shown}"
     );
     registers(&rig.create("z-2", "z"));
@@ -1198,7 +1232,8 @@ fn show_line_prints_each_version_the_answers_between_them_and_the_count() {
          v2 y lane-a planned; round cap, y~bug~1: still wrong\n\
          owner (0123456): keep the first half\n\
          v3 z lane-a planned; preflight, z~bug~1\n\
-         refusals since the owner's answer on y: 0\n"
+         A build counts when it runs out of review rounds. Preflight returns do not count.\n\
+         failed builds since the owner's answer on y: 0\n"
     );
     // Any card of the line reads the same, and --json gives the API's read.
     assert_eq!(rig.shown("z"), shown);
@@ -1213,9 +1248,9 @@ fn show_line_prints_the_versions_and_fails_when_it_cannot_count() {
     twice_refused(&rig);
     let elsewhere = rig.dir.path();
     let show = ["card", "show", "--card", "y", "--line"];
-    let (versions, _) = TWICE.rsplit_once('\n').unwrap();
+    let (versions, _) = TWICE.split_once("\nA build counts").unwrap();
     let uncounted = |out: &Output, why: &str| {
-        fails(out, &format!("refusals can't be counted here: {why}"));
+        fails(out, &format!("failed builds can't be counted here: {why}"));
         assert_eq!(text(out).0, format!("{versions}\n"));
     };
     // In the right checkout, a failed read of the events is no success.
@@ -1248,7 +1283,7 @@ fn a_pruned_epochs_line_shows_as_unavailable_and_stops_the_registration() {
     let out = rig.create("z", "y");
     fails(
         &out,
-        "the line of y in epoch demo can't be read, so its refusals can't be counted: refused history_unavailable",
+        "the line of y in epoch demo can't be read, so its failed builds can't be counted: refused history_unavailable",
     );
     assert!(rig.api.writes().is_empty());
 }
