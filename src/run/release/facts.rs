@@ -54,6 +54,12 @@ struct Publication {
     description: Option<String>,
 }
 
+impl Publication {
+    fn version(&self, prefix: &str) -> Option<Version> {
+        Version::parse(self.tag_name.strip_prefix(prefix)?)
+    }
+}
+
 type Publications = OnceCell<Result<Vec<Publication>, Read>>;
 
 struct Evidence<'a> {
@@ -104,6 +110,39 @@ impl Release {
 }
 
 impl Gh<'_> {
+    pub(super) async fn has_publication(&self, row: &Release) -> Result<bool, Failed> {
+        self.published_versions(row, &Publications::new())
+            .await
+            .map(|versions| !versions.is_empty())
+            .map_err(|why| Failed::Other(why.reason()))
+    }
+
+    async fn published_versions(
+        &self,
+        row: &Release,
+        github: &Publications,
+    ) -> Result<BTreeSet<Version>, Read> {
+        if let Some(registry) = &row.registry {
+            return registry.versions(&row.tag_prefix).await;
+        }
+        let releases = self.github_releases(github).await?;
+        Ok(releases
+            .iter()
+            .filter_map(|r| r.version(&row.tag_prefix))
+            .collect())
+    }
+
+    async fn github_releases<'a>(
+        &self,
+        github: &'a Publications,
+    ) -> Result<&'a [Publication], Read> {
+        github
+            .get_or_init(|| self.publications())
+            .await
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
     async fn publications(&self) -> Result<Vec<Publication>, Read> {
         let (owner, name) = self
             .repo
@@ -147,16 +186,11 @@ impl Gh<'_> {
 
 impl Evidence<'_> {
     async fn publications(&self) -> Result<BTreeMap<Version, &str>, Read> {
-        let published = self
-            .github
-            .get_or_init(|| self.gh.publications())
-            .await
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let published = self.gh.github_releases(self.github).await?;
         Ok(published
             .iter()
             .filter_map(|r| {
-                let version = Version::parse(r.tag_name.strip_prefix(&self.row.tag_prefix)?)?;
+                let version = r.version(&self.row.tag_prefix)?;
                 Some((version, r.description.as_deref().unwrap_or_default()))
             })
             .collect())
@@ -177,12 +211,7 @@ impl Evidence<'_> {
             ReleaseKind::Released => {
                 let versions = self
                     .versions
-                    .get_or_init(|| async {
-                        match &self.row.registry {
-                            Some(registry) => registry.versions(&self.row.tag_prefix).await,
-                            None => Ok(self.publications().await?.into_keys().collect()),
-                        }
-                    })
+                    .get_or_init(|| self.gh.published_versions(self.row, self.github))
                     .await
                     .as_ref()
                     .map_err(Clone::clone)?;

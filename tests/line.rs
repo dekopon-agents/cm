@@ -48,6 +48,18 @@ enum Registration {
     Taken(&'static str),
 }
 
+#[derive(Default, Clone, Copy)]
+enum QuestionRead {
+    #[default]
+    Normal,
+    NoCreation,
+    NoReceipt,
+    OtherReceipt,
+    Malformed,
+    Refused(u16, &'static str),
+    NeitherScope,
+}
+
 /// The epoch `demo`, as the API keeps it.
 #[derive(Default)]
 struct World {
@@ -62,6 +74,7 @@ struct World {
     /// Whether the epoch's events were pruned.
     pruned: bool,
     registration: Registration,
+    question_read: QuestionRead,
     /// Whether the API gives no events for now.
     mute: bool,
 }
@@ -146,7 +159,7 @@ impl World {
             why: None,
             subject: None,
             claim: None,
-            history: Vec::new(),
+            history: vec![self.events[seq - 1].clone()],
             file,
             seq,
             follows: follows.map(str::to_owned),
@@ -173,6 +186,7 @@ impl World {
             lane: "triage".to_owned(),
             why: Some(why),
             subject: Some(card.to_owned()),
+            history: Vec::new(),
             refusals: Vec::new(),
             follows: None,
             seq,
@@ -317,6 +331,12 @@ impl World {
         let ok = |body: Value| (200, body.to_string());
         let unknown = || (404, problem("no_such_card", "no such card"));
         match (req.method.as_str(), &parts[1..]) {
+            ("GET", ["events"])
+                if matches!(self.question_read, QuestionRead::NeitherScope)
+                    && self.cards.contains_key("x-stopped") =>
+            {
+                (403, problem("wrong_scope", "cannot read events"))
+            }
             ("GET", ["events"]) if self.mute => (503, json!({"error": "unavailable"}).to_string()),
             ("GET", ["events"]) => {
                 ok(json!({"lineage": "l-1", "page": "all", "entries": self.events}))
@@ -331,10 +351,36 @@ impl World {
                     .collect();
                 ok(board)
             }
-            ("GET", ["cards", card]) => match self.cards.get(&card.to_ascii_lowercase()) {
-                Some(card) => ok(Self::view(card)),
-                None => unknown(),
-            },
+            ("GET", ["cards", card]) => {
+                let Some(found) = self.cards.get(&card.to_ascii_lowercase()) else {
+                    return unknown();
+                };
+                let mut view = Self::view(found);
+                if *card != "x-stopped" {
+                    return ok(view);
+                }
+                match self.question_read {
+                    QuestionRead::Normal => (),
+                    QuestionRead::NoCreation => view["history"] = json!([]),
+                    QuestionRead::NoReceipt => {
+                        view["history"][0]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("receipt");
+                    }
+                    QuestionRead::OtherReceipt => {
+                        view["history"][0]["receipt"]["card"] = json!("other")
+                    }
+                    QuestionRead::Malformed => view["history"] = json!("unreadable"),
+                    QuestionRead::Refused(status, code) => {
+                        return (status, problem(code, "cannot read card"));
+                    }
+                    QuestionRead::NeitherScope => {
+                        return (403, problem("wrong_scope", "cannot read card"));
+                    }
+                }
+                ok(view)
+            }
             ("GET", ["cards", _, "line"]) if self.pruned => (
                 409,
                 problem("history_unavailable", "the epoch's events were pruned"),
@@ -589,6 +635,31 @@ impl Rig {
 
     fn stop(&self, card: &str) -> Output {
         self.run(&["card", "stop", "--card", card])
+    }
+
+    fn check_confirmation(&self, fallback: bool) {
+        let requests = self.api.requests();
+        let mut confirmation = requests
+            .iter()
+            .skip_while(|r| !r.path.ends_with("/register"));
+        assert_eq!(
+            confirmation.next().unwrap().path,
+            "/v1/epochs/demo/cards/x-stopped/register"
+        );
+        let read = confirmation.next().unwrap();
+        assert_eq!(read.method, "GET");
+        assert_eq!(read.path, "/v1/epochs/demo/cards/x-stopped");
+        quota::assert_scope(read, "read");
+        if fallback {
+            let events = confirmation.next().unwrap();
+            assert!(events_read(events));
+            quota::assert_scope(events, "read");
+        }
+        assert!(confirmation.next().is_none());
+        assert!(
+            self.origin_holds("store/factory/cards/demo/x-stopped.md")
+                .is_some()
+        );
     }
 
     /// The cards the stand-in was asked to create, as `<card> on <lane>`, with the card each
@@ -872,6 +943,7 @@ fn stop_from_either_version_files_one_question_without_a_draft() {
 
         let out = rig.stop(first);
         assert_eq!(registers(&out), "");
+        rig.check_confirmation(false);
         let shown = text(&out).0;
         assert!(
             shown.starts_with(&format!("{mixed}\nfiled x-stopped on disputes")),
@@ -946,6 +1018,7 @@ fn stop_checks_a_racing_registration_and_counts_from_the_answered_question() {
         twice_refused(&rig);
         rig.with(|w| w.registration = Registration::Taken(lane));
         let out = rig.stop("x");
+        rig.check_confirmation(false);
         if lane != "disputes" {
             let why = fails(&out, "registration unconfirmed");
             assert!(why.contains("different file or destination"), "{why}");
@@ -968,6 +1041,64 @@ fn stop_checks_a_racing_registration_and_counts_from_the_answered_question() {
         );
         assert_eq!(rig.api.writes().len(), 1);
         assert_eq!(rig.origin_main(), pushed);
+    }
+}
+
+#[test]
+fn stop_keeps_the_question_queued_without_creation_evidence() {
+    for (read, cause) in [
+        (QuestionRead::NoCreation, "no create event for x-stopped"),
+        (QuestionRead::NoReceipt, "no create event for x-stopped"),
+        (QuestionRead::OtherReceipt, "no create event for x-stopped"),
+        (QuestionRead::Malformed, "get_card"),
+        (QuestionRead::Refused(403, "wrong_epoch"), "wrong_epoch"),
+        (
+            QuestionRead::Refused(503, "github_timeout"),
+            "github_timeout",
+        ),
+    ] {
+        let rig = Rig::new();
+        twice_refused(&rig);
+        rig.with(|w| w.question_read = read);
+        let out = rig.stop("x");
+        let why = fails(&out, "queued x-stopped on main, registration unconfirmed");
+        assert!(why.contains(cause), "{why}");
+        assert_eq!(text(&out).0, format!("{TWICE}\n"));
+        rig.check_confirmation(false);
+    }
+}
+
+#[test]
+fn stop_checks_events_only_when_the_question_read_lacks_scope() {
+    let events = QuestionRead::Refused(403, "wrong_scope");
+    for (read, registration, cause) in [
+        (events, Registration::Ready, None),
+        (
+            events,
+            Registration::Taken("lane-a"),
+            Some("different file or destination"),
+        ),
+        (
+            QuestionRead::NeitherScope,
+            Registration::Ready,
+            Some("cannot read events"),
+        ),
+    ] {
+        let rig = Rig::new();
+        twice_refused(&rig);
+        rig.with(|w| {
+            w.question_read = read;
+            w.registration = registration;
+        });
+        let out = rig.stop("x");
+        rig.check_confirmation(true);
+        if let Some(cause) = cause {
+            let why = fails(&out, "queued x-stopped on main, registration unconfirmed");
+            assert!(why.contains(cause), "{why}");
+        } else {
+            registers(&out);
+            assert!(text(&out).0.contains("filed x-stopped on disputes"));
+        }
     }
 }
 

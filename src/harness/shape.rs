@@ -80,12 +80,21 @@ pub(super) struct Handed {
     pub(super) sent: Option<Sent>,
 }
 
-/// What cm wrote to the harness's standard input.
+/// What cm planned to write to the harness's standard input and how the write ended.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Sent {
     pub(super) packet_bytes: usize,
-    /// What cm sent after the packet.
     pub(super) added_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) added_write: Option<AddedWrite>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AddedWrite {
+    Complete,
+    Failed,
+    Unknown,
 }
 
 /// The keys are the API's `shape` and, under `cm.shape.`, the worker span's.

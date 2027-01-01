@@ -1322,15 +1322,21 @@ A pull request based on another branch lands nothing.
 
 Ship checks named runs on the landed commit. For a push it made, ship compares
 that commit with its parent and reads the workflows from the landed tree. On restart
-it uses the workflow names from the verified parent's grant. If a
-uniquely named workflow's push paths exclude every change and the first listing
-shows no run, ship notes `excluded by paths` before waiting for other workflows.
-It understands literal files, `src/**` and `src/**/Cargo.toml` (including
-`src/Cargo.toml`). A listed run always takes precedence.
-If the paths match and the run is still missing after five minutes, ship finishes
-watching the other runs and asks for help. For a maintainer's merge, changed workflow
-definitions or filters and comparisons ship can't verify, a missing run still counts
-as passed after five minutes.
+it uses the workflow names from the verified parent's grant. A listed run always
+takes precedence.
+
+If a uniquely named workflow is absent from the first listing, ship notes
+`excluded by paths` when every change misses every positive push pattern.
+A negative pattern can remove a match, and a later positive can add one back.
+For `packages/**/*.yaml`, a change outside `packages/` is a definite miss.
+A change inside leaves the match uncertain.
+
+Ship can confirm matches for literal files, `src/**` and `src/**/Cargo.toml`
+(including `src/Cargo.toml`). If a confirmed match still has no run after five
+minutes, ship finishes watching the other runs and asks for help. When a match
+is uncertain, ship counts a missing run as passed after five minutes. The same
+wait applies to a maintainer's merge, changed workflow definitions, duplicate
+names and comparisons ship can't verify.
 
 When the runs pass and the forge's own main holds the commit, ship closes the pull request with a
 comment naming it. If the head or base has changed, ship leaves the pull request open
@@ -1821,8 +1827,16 @@ On each pass the loop takes the distinct repositories in all the lanes' `repos`,
 ASCII case. Use exactly one `*` in `repositories`. It must match at least one repository,
 and two patterns cannot match the same one. The part the star matches, in lowercase, is
 the release name and replaces `{name}` in string values throughout the table. For example,
-`acme/plugin-weather` gets the row `weather`. A person cuts its first release. Until then
-its row waits while other releases go on.
+`acme/plugin-weather` gets the row `weather`.
+
+For a `release-each` row without a chart or a tag, cm checks for a published
+version with the row's `tag_prefix` in GitHub Releases or, when configured, the
+OCI `registry`. If it finds one, cm waits for the Git tag before counting.
+Otherwise, once the workflow is available, cm counts eligible changes from the
+start of `main`. At `every`, cm publishes `0.1.0` from the usual source, taking
+`paths` into account. A listed publish run can raise that version as for any
+other release. The row's `bump` or CI floor applies from the second release on.
+A generated row with a chart still waits for its first release.
 
 A handwritten row for the same repository takes its place in full, even under another
 name. To hold back a deploy, give that repository its own release table and leave out
@@ -2348,12 +2362,15 @@ the epoch.
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold all new starts, including ship, adjudication and preceptors, at $5,000.
 The limit is optional and accepts any finite non-negative dollar amount. At the start
-of each pass the loop reads unsent runs, then adds the stage totals from the first page
-for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover every page.
+of each pass the loop reads the local outbox and checks its own epoch's stage totals
+with its `read` token. The first page carries totals for every page. With the same token
+the loop checks each other epoch when it first sees its token folder, after a reset
+and once an hour. A late run from another machine in one of those epochs can take up
+to an hour to count. Restarting the loop or running `cm spend` reads every epoch afresh.
 Before each start and before filing stalls, the loop adds any new lines in the local
-outbox to the total. Runs from other machines and resets take effect next pass.
-A run sent during the API read can count twice until then. A lost receipt can also
-make a run count twice until a retry succeeds.
+outbox to the total. A local run still counts after delivery until the loop reads that
+epoch again. A run sent during the API read or one with a lost receipt can count twice
+until the loop has both the receipt and a fresh total.
 In-flight starts and agents finish, so the recorded total can go over the limit.
 Unknown costs do not count. If a file read fails or an epoch's total is still unreadable
 after retries, all starts wait for the next pass. The loop skips stall filing during either hold.
@@ -2388,12 +2405,16 @@ stops before the result. For Codex, when `thread.started` is
 present, `record` is an array with that event followed by the last usage event
 if any, and `session_id` is the thread ID.
 
-The line's `shape` says what the run did, counted when it ended from what the harness
-had already written. The API stores it with the run:
+The line's `shape` says what cm observed by the end of the run. The API stores it with the run:
 
 - `wall_ms` is how long the command ran, with the seconds of grace if cm stopped it.
-  `packet_bytes` is the size of the packet and `added_bytes` what cm sent after it, such as a
-  pull request's diff and files.
+- `packet_bytes` is the size of the packet. `added_bytes` is the number of bytes cm planned
+  to append to it on stdin, such as a pull request's diff and files. Zero means no addition.
+- For a nonzero `added_bytes`, `added_write` is `complete` if the pipe accepted the packet
+  and the entire addition, `failed` if the write returned an error, or `unknown` if cm
+  had no result when supervision ended. A positive count on an older run without
+  `added_write` also means the outcome is unknown. Even a complete write says nothing
+  about how much the worker read.
 - `model_calls` counts Claude's different reply IDs, or the different running token totals in
   the Codex thread's journal.
 - `tool_calls` counts calls by tool name for Claude and by item type for Codex, which needs
@@ -2487,7 +2508,7 @@ Processes the command leaves behind are ended with it.
   push` chooses them.
 - A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
 - Its `shape` is as an agent's, with the current folder in place of the worktree and without
-  `packet_bytes` and `added_bytes`, since cm gave it no packet. An imported session has none.
+  `packet_bytes`, `added_bytes` or `added_write`, since cm gave it no packet. An imported session has none.
 
 What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
 row.
@@ -2536,8 +2557,9 @@ Drafts carry a check ID without a launch.
   or cutoff. It does not imply the server received a report.
 
 `cm spend attempts --json` returns one row per start with the available identities,
-generation, pins and SHA-256 of the packet. `added_bytes` counts what cm sent on stdin
-after the packet: 0 when nothing, null in a record from before cm kept the count.
+generation, pins and SHA-256 of the packet. `added_bytes` counts the bytes cm planned to
+append after the packet at attempt start, 0 for none and null in a record from before cm
+kept the count. The run's `shape` records how the write ended.
 Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named

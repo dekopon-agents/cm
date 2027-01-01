@@ -138,11 +138,16 @@ fn passes(rig: &Rig, api: &StandIn) -> String {
 
 fn passes_with(rig: &Rig, api: &StandIn, mut cmd: Command) -> String {
     let n = requests(api, UNREGISTERED).len();
+    // Cleanup starts before registration. Hold the second reply so no new sweep can start.
+    let release = api.hold(2, |req| req.path == UNREGISTERED);
     cmd.env("CM_TEST_EVERY_MS", "250");
     let runner = rig.run_with(cmd, "1");
     calls(api, UNREGISTERED, n + 2);
-    cleanup::swept(rig);
-    text(&runner.stop()).1
+    // A pending facts report can still hold passes.lock after the sweep finishes.
+    cleanup::wait_for_lock(rig, "cleanup.lock");
+    runner.interrupt();
+    release.send(()).unwrap();
+    text(&runner.finish()).1
 }
 
 #[test]

@@ -434,21 +434,29 @@ echo '{"ask":"decision"}' > .cm/result.json"#;
 }
 
 /// The line keeps the shape, so a run that could not be sent goes out later with it. A line
-/// from before the shape was kept still reads, and goes out without one.
+/// from before the shape or the write outcome was kept goes out without it.
 #[test]
 fn a_run_kept_in_the_outbox_goes_out_later_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
-    let old = json!({"epoch": "demo", "card": "card-1", "lane": "lane-a", "launch": "old",
+    let (work, tokens, base) = scene(dir.path(), "review", FILES);
+    let head = change::branch(&work, &base, &[("src.txt", "changed\n")]);
+    let claim = change::judging(reply("review", "claim-1", &base, FAR), &head);
+    let old = json!({"epoch": "demo", "card": "card-1", "lane": "review", "launch": "old",
         "harness": "sh", "model": null, "effort": null, "session_id": null, "ended_at": 42,
         "usage": null, "cost_usd": null, "record": null,
         "delivery": {"id": "0".repeat(32), "client_version": "0.1.0", "generation": 1,
             "packet_hash": "ab", "pins": [], "input_tokens": null}});
     let spend = tokens.join("state/cm/spend.jsonl");
     std::fs::create_dir_all(spend.parent().unwrap()).unwrap();
-    std::fs::write(&spend, format!("{old}\n")).unwrap();
+    let mut planned = old.clone();
+    planned["delivery"]["id"] = json!("1".repeat(32));
+    planned["shape"] = json!({"packet_bytes": 13, "added_bytes": 123});
+    std::fs::write(&spend, format!("{old}\n{planned}\n")).unwrap();
     let down = std::sync::atomic::AtomicBool::new(true);
-    let api = api(reply("work", "claim-1", &base, FAR), move |req, _| {
+    let api = api(claim, move |req, _| {
+        if req.path.ends_with("/result") {
+            return Some((200, receipt("judged")));
+        }
         let first =
             req.path.ends_with("/runs") && down.swap(false, std::sync::atomic::Ordering::Relaxed);
         first.then(|| (503, problem("store", "down")))
@@ -456,9 +464,9 @@ fn a_run_kept_in_the_outbox_goes_out_later_as_it_was() {
     let out = run(
         (&api.url, &tokens),
         &work,
-        "lane-a",
+        "review",
         &[],
-        r#"echo '{"ask":"decision"}' > .cm/result.json"#,
+        &format!("cat >/dev/null\n{ACCEPT}"),
         &[],
         None,
     );
@@ -473,19 +481,21 @@ fn a_run_kept_in_the_outbox_goes_out_later_as_it_was() {
         .output()
         .unwrap();
     assert!(push.status.success(), "{:?}", text(&push));
-    assert_eq!(text(&push).0.trim(), r#"{"stored":2,"unsent":0}"#);
+    assert_eq!(text(&push).0.trim(), r#"{"stored":3,"unsent":0}"#);
     let sent: Vec<Value> = api
         .requests()
         .iter()
         .filter(|req| req.path.ends_with("/runs"))
         .map(Request::json)
         .collect();
-    let [failed, before, later] = sent.as_slice() else {
+    let [failed, before, legacy, later] = sent.as_slice() else {
         panic!("{sent:?}");
     };
     assert_eq!(before["launch"], "old");
     assert_eq!(before.get("shape"), None);
+    assert_eq!(legacy["shape"], planned["shape"]);
     assert!(failed["shape"]["wall_ms"].is_u64(), "{failed}");
+    assert_eq!(failed["shape"]["added_write"], "complete");
     assert_eq!(failed, later);
-    assert_eq!(records(&tokens)[1]["shape"], failed["shape"]);
+    assert_eq!(records(&tokens)[2]["shape"], failed["shape"]);
 }

@@ -15,14 +15,71 @@ use crate::id::{Id, same};
 use crate::plan::{call, with};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Working,
     Wasted,
     Reported,
     Cancelled,
 }
 
-type Claim = (String, u64);
+pub(super) type Claim = (String, u64);
+
+/// A standing can rule out a claim whose closing event names only its parent.
+/// Only the card's history can also settle its hourly charge.
+#[derive(Default)]
+pub(super) struct Settled {
+    lineage: String,
+    by_launch: BTreeMap<String, (u64, Option<Outcome>)>,
+}
+
+pub(super) enum Standing {
+    OtherLineage,
+    Open(types::StateViewClaimView, Vec<types::Logged>),
+    Over(Option<Outcome>),
+}
+
+impl Settled {
+    pub(super) fn refresh(&mut self, lineage: &str, history: &History) {
+        if self.lineage != lineage {
+            self.by_launch.clear();
+            lineage.clone_into(&mut self.lineage);
+        }
+        self.by_launch.retain(|launch, (generation, _)| {
+            history
+                .working(launch)
+                .is_some_and(|(_, g)| g == generation)
+        });
+    }
+
+    pub(super) fn contains(&self, launch: &str) -> bool {
+        self.by_launch.contains_key(&launch.to_ascii_lowercase())
+    }
+
+    pub(super) async fn check(
+        &mut self,
+        epoch: &Id,
+        launch: &str,
+        key: &Claim,
+    ) -> Result<Standing, Error> {
+        let launch = launch.to_ascii_lowercase();
+        if let Some((_, outcome)) = self.by_launch.get(&launch) {
+            return Ok(Standing::Over(*outcome));
+        }
+        let view = standing(epoch, &key.0).await?;
+        if view.lineage != self.lineage {
+            return Ok(Standing::OtherLineage);
+        }
+        if let StateView::ClaimView(open) = view.detail.standing
+            && open.generation == key.1
+            && same(&open.launch, &launch)
+        {
+            return Ok(Standing::Open(open, view.history));
+        }
+        let outcome = History::recorded(&view.history, key);
+        self.by_launch.insert(launch, (key.1, outcome));
+        Ok(Standing::Over(outcome))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct History {
@@ -113,6 +170,14 @@ impl History {
         }
     }
 
+    fn recorded(events: &[types::Logged], key: &Claim) -> Option<Outcome> {
+        Self::read(events)
+            .outcomes
+            .get(key)
+            .copied()
+            .filter(|outcome| *outcome != Outcome::Working)
+    }
+
     /// A working claim can expire without another log entry. Read only unresolved
     /// claims whose starts still have a slot to charge on this lane.
     pub(super) async fn resolve_leases(
@@ -121,47 +186,45 @@ impl History {
         lane: &str,
         events: &types::Events,
         now: u64,
+        settled: &mut Settled,
     ) {
         for start in recent_starts(&events.entries, lane, now) {
-            let Some((card, generation)) = self.claim(start) else {
+            let Some(launch) = start.launch.as_deref() else {
                 continue;
             };
-            let key = (card.clone(), *generation);
-            if self.outcomes.get(&key) != Some(&Outcome::Working) {
+            let Some(key) = self.working(launch) else {
                 continue;
-            }
-            let lease = tracing::info_span!("lease", lane, card, launch = start.launch.as_deref());
-            match standing(epoch, card).instrument(lease).await {
-                Ok(view) if view.lineage == events.lineage => {
+            };
+            let card = key.0.as_str();
+            let lease = tracing::info_span!("lease", lane, card, launch);
+            let outcome = match settled.check(epoch, launch, key).instrument(lease).await {
+                Ok(Standing::Over(outcome)) => outcome,
+                Ok(Standing::Open(claim, history)) => {
                     // A report or release may have landed during the card read.
-                    let recent = Self::read(&view.history);
-                    if let Some(
-                        &outcome @ (Outcome::Reported | Outcome::Wasted | Outcome::Cancelled),
-                    ) = recent.outcomes.get(&key)
-                    {
-                        self.outcomes.insert(key, outcome);
-                    } else if matches!(&view.detail.standing, StateView::ClaimView(claim)
-                        if claim.generation == key.1
-                            && start.launch.as_deref().is_some_and(|id| same(id, &claim.launch))
-                            && lapsed(claim, now))
-                    {
-                        self.outcomes.insert(key, Outcome::Wasted);
-                    }
+                    Self::recorded(&history, key)
+                        .or_else(|| lapsed(&claim, now).then_some(Outcome::Wasted))
                 }
-                Ok(_) => {
+                Ok(Standing::OtherLineage) => {
                     tracing::info!(
                         lane,
                         card,
-                        launch = start.launch.as_deref(),
+                        launch,
                         "cm run: cannot check the lease of {card}: the epoch lineage changed"
-                    )
+                    );
+                    continue;
                 }
-                Err(error) => tracing::info!(
-                    lane,
-                    card,
-                    launch = start.launch.as_deref(),
-                    "cm run: cannot check the lease of {card}: {error}"
-                ),
+                Err(error) => {
+                    tracing::info!(
+                        lane,
+                        card,
+                        launch,
+                        "cm run: cannot check the lease of {card}: {error}"
+                    );
+                    continue;
+                }
+            };
+            if let Some(outcome) = outcome {
+                self.outcomes.insert(key.clone(), outcome);
             }
         }
     }

@@ -9,8 +9,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::{Duration, Instant};
 
-use super::{Counts, Price, Record, Reset, Run, RunId};
+use super::{Counts, Price, Record, Reset, Run, RunId, Total};
 use crate::api::types::{Problem, ProblemPlainCode, RunPage};
 use crate::file_lock::FileLock;
 use crate::line::no_such_epoch;
@@ -65,18 +66,36 @@ fn append(path: &Path, value: &impl Serialize) -> Result<(), Error> {
         .map_err(|e| Error::io(path, e))
 }
 
-/// The latest journal entry of each run.
-fn entries(path: &Path) -> Result<BTreeMap<RunId, Entry>, Error> {
+#[derive(Default)]
+struct Journal {
+    imports: BTreeMap<RunId, (String, Option<f64>)>,
+    sent: BTreeMap<RunId, (u64, Answer)>,
+    end: u64,
+}
+
+fn entries(path: &Path) -> Result<Journal, Error> {
     let journal = path.with_extension("delivery");
-    let mut entries = BTreeMap::new();
+    let mut entries = Journal::default();
     match File::open(&journal) {
         Ok(log) => {
             let log = FileLock::lock_shared(log).map_err(|e| Error::io(&journal, e))?;
-            lines(&journal, log, Position::default(), |_, entry| {
-                let (Entry::Sent { id, .. } | Entry::Import { id, .. }) = &entry;
-                entries.insert(id.clone(), entry);
+            let end = lines(&journal, log, Position::default(), |offset, entry| {
+                match entry {
+                    Entry::Import {
+                        id,
+                        client_version,
+                        cost_usd,
+                    } => {
+                        entries.imports.insert(id, (client_version, cost_usd));
+                    }
+                    Entry::Sent { id, answer } => {
+                        // Repeated sends keep the first receipt's position.
+                        entries.sent.entry(id).or_insert((offset, answer)).1 = answer;
+                    }
+                }
                 Ok(())
             })?;
+            entries.end = end.offset;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(Error::io(&journal, e)),
@@ -208,7 +227,7 @@ fn lines<T: serde::de::DeserializeOwned>(
 
 enum Scan<'a> {
     Read,
-    Counter,
+    Counter(Option<&'a Totals>),
     Retry,
     Push(&'a BTreeMap<String, Price>),
 }
@@ -219,12 +238,14 @@ struct Outbox {
     since: Option<u64>,
     // None only when the file did not exist.
     end: Option<Position>,
+    receipts: u64,
+    delivered: BTreeMap<String, Total>,
 }
 
 fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     let mut outbox = Outbox::default();
     let mut legacy = None;
-    if matches!(scan, Scan::Counter)
+    if matches!(scan, Scan::Counter(_))
         && let Some((modified, reset)) = setup::read(&path.with_extension("reset"))?
     {
         outbox.since = Some(match reset {
@@ -255,6 +276,7 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     .map_err(|e| Error::io(path, e))?;
     let journal = path.with_extension("delivery");
     let entries = entries(path)?;
+    outbox.receipts = entries.end;
     let end = lines(path, lock, Position::default(), |offset, row: Record| {
         let old = row.delivery.is_none();
         let mut run = row.into_run(offset)?;
@@ -263,19 +285,33 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
             outbox.since = Some(run.ended);
             legacy = None;
         }
-        match entries.get(&run.id) {
-            Some(Entry::Sent { .. }) => return Ok(()),
-            Some(Entry::Import {
-                client_version,
-                cost_usd,
-                ..
-            }) => {
+        if let Some(&(offset, _)) = entries.sent.get(&run.id) {
+            // A receipt newer than the saved API total cannot replace the local cost yet.
+            if let Scan::Counter(Some(totals)) = scan
+                && run.ended >= totals.since.unwrap_or_default()
+                && let Some(saved) = totals.other.get(&run.epoch.to_ascii_lowercase())
+                && offset >= saved.receipts
+            {
+                let cost = entries
+                    .imports
+                    .get(&run.id)
+                    .map_or(run.cost_usd, |(_, cost)| *cost);
+                outbox
+                    .delivered
+                    .entry(run.epoch.to_ascii_lowercase())
+                    .or_default()
+                    .add(cost);
+            }
+            return Ok(());
+        }
+        match entries.imports.get(&run.id) {
+            Some((client_version, cost_usd)) => {
                 run.client_version.clone_from(client_version);
                 run.cost_usd = *cost_usd;
             }
             None if old => match scan {
                 Scan::Retry => return Ok(()),
-                Scan::Read | Scan::Counter => {}
+                Scan::Read | Scan::Counter(_) => {}
                 Scan::Push(prices) => {
                     if run.cost_usd.is_none()
                         && let (Some(price), Some(input_tokens), Some(output_tokens)) =
@@ -304,7 +340,7 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
             None if captured(&run) && matches!(scan, Scan::Retry) => return Ok(()),
             None => {}
         }
-        if matches!(scan, Scan::Read | Scan::Counter) {
+        if matches!(scan, Scan::Read | Scan::Counter(_)) {
             run.record = serde_json::Value::Null;
         }
         outbox.runs.push(run);
@@ -367,10 +403,7 @@ pub(super) fn captures(path: &Path) -> Result<Vec<Captured>, Error> {
     lines(path, lock, Position::default(), |offset, row: Record| {
         let run = row.into_run(offset)?;
         if captured(&run) {
-            let settled = match entries.get(&run.id) {
-                Some(Entry::Sent { answer, .. }) => Some(*answer),
-                Some(Entry::Import { .. }) | None => None,
-            };
+            let settled = entries.sent.get(&run.id).map(|(_, answer)| *answer);
             captures.push(Captured { run, settled });
         }
         Ok(())
@@ -699,6 +732,7 @@ impl Reader {
 }
 
 /// The spend limit's running total for one pass.
+#[derive(Default)]
 pub(crate) struct Counter {
     pub(crate) reset: u64,
     pub(crate) amount: f64,
@@ -748,33 +782,99 @@ impl Counter {
     }
 }
 
-/// Read pending runs and remember the end of the file before asking the API.
-/// A racing delivery or a lost receipt can then hold starts early, but cannot
-/// leave a run out of both totals.
-pub(crate) async fn current(token: &Id) -> Result<Counter, Error> {
-    let Outbox { runs, since, end } = scan(&super::path()?, Scan::Counter)?;
-    let mut counter = Counter {
-        reset: since.unwrap_or_default(),
-        amount: 0.,
-        sources: Sources::default(),
-        end,
-    };
-    for run in runs {
-        counter.add(run);
+/// The loop keeps one total per other token folder, only for the current reset.
+#[derive(Default)]
+pub(crate) struct Totals {
+    since: Option<u64>,
+    other: BTreeMap<String, Saved>,
+}
+
+struct Saved {
+    at: Instant,
+    receipts: u64,
+    total: Total,
+}
+
+impl Totals {
+    /// Read pending runs and remember the end of both files before asking the API.
+    /// A racing delivery or a lost receipt can then hold starts early, but cannot
+    /// leave a run out of both totals.
+    pub(crate) async fn current(&mut self, token: &Id) -> Result<Counter, Error> {
+        let mut outbox = scan(&super::path()?, Scan::Counter(Some(self)))?;
+        let mut counter = Counter {
+            reset: outbox.since.unwrap_or_default(),
+            end: outbox.end.take(),
+            ..Counter::default()
+        };
+        for run in outbox.runs.drain(..) {
+            counter.add(run);
+        }
+        if let Some(reader) = Reader::all(|| Ok(token))? {
+            self.add_epochs(
+                token,
+                &reader.epochs,
+                &outbox,
+                &mut counter,
+                async |epoch| reader.page(epoch, outbox.since, Page::Totals).await,
+            )
+            .await?;
+        } else {
+            self.other.clear();
+        }
+        Ok(counter)
     }
-    if let Some(reader) = Reader::all(|| Ok(token))? {
-        for epoch in &reader.epochs {
-            // Every page carries the totals for the entire selection.
-            let Some(page) = reader.page(epoch, since, Page::Totals).await? else {
+
+    async fn add_epochs(
+        &mut self,
+        token: &Id,
+        epochs: &[Id],
+        outbox: &Outbox,
+        counter: &mut Counter,
+        mut read: impl AsyncFnMut(&Id) -> Result<Option<RunPage>, Error>,
+    ) -> Result<(), Error> {
+        if self.since != outbox.since {
+            self.since = outbox.since;
+            self.other.clear();
+        }
+        self.other.retain(|name, saved| {
+            saved.at.elapsed() < Duration::from_secs(60 * 60)
+                && epochs.iter().any(|e| crate::id::same(e.as_str(), name))
+        });
+        for epoch in epochs {
+            let name = epoch.as_str().to_ascii_lowercase();
+            if let Some(saved) = self.other.get(&name) {
+                counter.sources.api += saved.total.runs;
+                counter.amount += saved.total.cost_usd;
+                if let Some(local) = outbox.delivered.get(&name) {
+                    counter.sources.outbox += local.runs;
+                    counter.amount += local.cost_usd;
+                }
                 continue;
-            };
-            for stage in page.by_stage.values() {
-                counter.sources.api += stage.runs;
-                counter.amount += stage.cost_usd.unwrap_or_default();
+            }
+
+            // Every page carries the totals for the entire selection.
+            let mut total = Total::default();
+            if let Some(page) = read(epoch).await? {
+                for stage in page.by_stage.values() {
+                    total.runs += stage.runs;
+                    total.cost_usd += stage.cost_usd.unwrap_or_default();
+                }
+            }
+            counter.sources.api += total.runs;
+            counter.amount += total.cost_usd;
+            if epoch != token {
+                self.other.insert(
+                    name,
+                    Saved {
+                        at: Instant::now(),
+                        receipts: outbox.receipts,
+                        total,
+                    },
+                );
             }
         }
+        Ok(())
     }
-    Ok(counter)
 }
 
 /// Reports need individual runs and can eliminate duplicates by ID.
@@ -784,7 +884,14 @@ pub(super) async fn runs(
     counter: bool,
     mut visit: impl FnMut(Run, Source),
 ) -> Result<(), Error> {
-    let Outbox { runs, since, .. } = scan(path, if counter { Scan::Counter } else { Scan::Read })?;
+    let Outbox { runs, since, .. } = scan(
+        path,
+        if counter {
+            Scan::Counter(None)
+        } else {
+            Scan::Read
+        },
+    )?;
     let mut seen = BTreeSet::new();
     for (reader, epoch) in reader
         .into_iter()
@@ -823,4 +930,34 @@ pub(super) async fn runs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn other_epochs_refresh_after_an_hour() {
+        let epochs = ["demo", "first", "second"].map(|name| name.parse::<Id>().unwrap());
+        let mut totals = Totals::default();
+        let mut amount = 0.;
+        for (minutes, reads, cost) in [(0, 3, 3.), (59, 1, 4.), (2, 3, 9.), (0, 1, 10.)] {
+            tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+            let mut counter = Counter::default();
+            let mut calls = Vec::new();
+            amount += 1.;
+            let page = async |epoch: &Id| {
+                calls.push(epoch.clone());
+                Ok(Some(serde_json::from_value(serde_json::json!({
+                    "runs": [], "by_model": {}, "by_stage": {"build": {"runs": 1, "cost_usd": amount}}
+                })).unwrap()))
+            };
+            totals
+                .add_epochs(&epochs[0], &epochs, &Outbox::default(), &mut counter, page)
+                .await
+                .unwrap();
+            assert_eq!(calls, &epochs[..reads]);
+            assert_eq!(counter.amount, cost);
+        }
+    }
 }

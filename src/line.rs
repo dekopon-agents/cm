@@ -978,8 +978,16 @@ pub(crate) async fn register_question(
                 if why.code == ProblemPlainCode::CardExists => {}
             Err(why) => return Err(why),
         }
-        let events = call!(read, list_events, epoch.as_str(), None, None)?;
-        confirm(&events.entries, card, hash, None)
+        let history = match call!(read, get_card, epoch.as_str(), card.as_str()) {
+            Ok(view) => view.history,
+            Err(Error::Refused(Problem::Plain(why)))
+                if why.code == ProblemPlainCode::WrongScope =>
+            {
+                call!(read, list_events, epoch.as_str(), None, None)?.entries
+            }
+            Err(why) => return Err(why),
+        };
+        confirm(&history, card, hash, None)
     }
     .await;
     result.map_err(|why| {

@@ -14,7 +14,7 @@ use crate::id::{Id, same};
 
 impl Gh<'_> {
     async fn main_page(&self, source: &str, cursor: Option<&str>) -> Result<History, Problem> {
-        let args = self.history_args(source, cursor)?;
+        let args = self.history_args(Some(source), cursor)?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let data: Data<MergesData> = forge::query(&args).await?;
         Ok(data.data.history()?.1)
@@ -58,7 +58,7 @@ impl Evidence<'_> {
         let mut history = self.gh.main_page(&source, None).await?;
         let mut nodes = BTreeMap::new();
         // The tag read already resolved any version stamp to its source.
-        let mut walk = Walk::new(&source, None, &history)?;
+        let mut walk = Walk::new(Some(&source), None, &history)?;
         while let Some(cursor) = walk.advance(history, self.row, &mut nodes)? {
             history = self.gh.main_page(&source, Some(&cursor)).await?;
         }

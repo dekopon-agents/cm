@@ -554,9 +554,23 @@ fn calls(api: &StandIn, suffix: &str, count: usize) -> Vec<Request> {
     })
 }
 
+fn question_created(seq: usize, id: &str, commit: &str, text: &str) -> Value {
+    json!({"seq":seq,"at":seq,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
+        "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
+}
+
+fn question_view(created: &Value) -> Value {
+    let card = created["receipt"]["card"].as_str().unwrap();
+    let role = json!({"kind":"work","file":created["event"]["file"],"pin":1,
+        "moves":0,"commits":[],"relies_on":[]});
+    let mut view = repositories::card_view(card, "disputes", "work", role);
+    view["history"] = json!([created]);
+    view
+}
+
 fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
     let repo = rig.path("ledger/origin.git");
-    let events = RefCell::new(Vec::new());
+    let events = RefCell::new(Vec::<Value>::new());
     move |req| {
         if events_read(req) && !events.borrow().is_empty() {
             return Some((
@@ -564,10 +578,13 @@ fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
                 json!({"lineage":"l-1","page":"all","entries":*events.borrow()}).to_string(),
             ));
         }
-        let card = req
-            .path
-            .strip_prefix("/v1/epochs/demo/cards/")?
-            .strip_suffix("/register")?;
+        let path = req.path.strip_prefix("/v1/epochs/demo/cards/")?;
+        if req.method == "GET" {
+            let events = events.borrow();
+            let created = events.iter().find(|row| row["receipt"]["card"] == path)?;
+            return Some((200, question_view(created).to_string()));
+        }
+        let card = path.strip_suffix("/register")?;
         assert_eq!(req.method, "POST");
         assert_eq!(req.json(), json!({"lane":"disputes"}));
         quota::assert_scope(req, "run");
@@ -580,14 +597,11 @@ fn questions(rig: &Rig) -> impl Fn(&Request) -> Option<(u16, String)> + use<> {
         assert!(
             !sh(&repo, &["log", "-1", "--format=%B", "main"]).contains("Cm-Registration: explicit")
         );
-        let receipt = json!({"kind":"created","card":card});
         let seq = events.borrow().len() + 1;
-        events.borrow_mut().push(json!({"seq":seq,"at":seq,"verb":"create","actor":"run","receipt":receipt,
-            "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{card}@{commit}"),"hash":sha256(&text)}}}));
-        Some((
-            200,
-            json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
-        ))
+        let created = question_created(seq, card, &commit, &text);
+        let reply = json!({"repeated":false,"receipt":created["receipt"],"opened":[]});
+        events.borrow_mut().push(created);
+        Some((200, reply.to_string()))
     }
 }
 
@@ -2449,16 +2463,16 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         }
         api.answer(req)
     });
-    let release_facts = api.hold(1, |req| req.method == "PUT" && req.path == FACTS);
+    let release_loop = api.hold(1, |req| req.method == "PUT" && req.path == LOOP);
     let runner = rig.run(&api, "5");
     calls(&api, DEMAND, 1);
     thread::sleep(Duration::from_millis(5100));
     release.send(()).unwrap();
-    // The facts PUT is the last reply the first pass waits for.
-    assert_eq!(calls(&api, FACTS, 2)[1].method, "PUT");
+    // The pass waits for the loop PUT, then reports facts in the background.
+    assert_eq!(calls(&api, LOOP, 1)[0].method, "PUT");
     assert_eq!(requests(&api, DEMAND).len(), 1);
     let released = Instant::now();
-    release_facts.send(()).unwrap();
+    release_loop.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
@@ -2470,15 +2484,16 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     assert!(pass_time(passes[1]) >= pass_time(passes[0]) + 5, "{stderr}");
     let gap = second
         .checked_duration_since(released)
-        .expect("second demand arrived before the facts reply was released");
+        .expect("second demand arrived before the loop reply was released");
     assert!(gap < Duration::from_secs(4), "gap between passes: {gap:?}");
     let paths: Vec<_> = api
         .requests()
         .into_iter()
         .map(|req| req.path.split('?').next().unwrap().to_owned())
+        .filter(|path| path != FACTS)
         .collect();
     assert_eq!(
-        &paths[..10],
+        &paths[..8],
         [
             DEMAND,
             EVENTS,
@@ -2487,8 +2502,6 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
             "/v1/copies",
             ARCHIVE,
             LOOP,
-            FACTS,
-            FACTS,
             DEMAND
         ]
     );

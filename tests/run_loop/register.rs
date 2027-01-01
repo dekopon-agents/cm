@@ -651,15 +651,93 @@ fn a_batch_registers_dependencies_and_predecessors_before_their_users() {
 
 mod studies;
 
+fn queued_question() -> (Rig, String, String) {
+    let rig = planning();
+    let text = card("question", "o/r", "lane = 'disputes'").replace("'change'", "'owner-question'");
+    push(&rig, &[("question", &text)]);
+    let commit = sh(&rig.path("cards/work"), &["rev-parse", "HEAD"]);
+    (rig, text, commit)
+}
+
+#[test]
+fn confirmation_reads_one_card_as_unrelated_events_double() {
+    let (rig, text, commit) = queued_question();
+    let view = question_view(&question_created(129, "question", &commit, &text));
+    for taken in [false, true] {
+        let bytes = [64, 128].map(|count| {
+            let mut service = rig.basic(vec![]);
+            service.events = (1..=count)
+                .map(|seq| {
+                    json!({"seq":seq,"at":rig.now,"actor":"t","verb":"create",
+                        "opened":[format!("other-{seq}")]})
+                })
+                .collect();
+            let body = view.to_string();
+            let (sent, received) = mpsc::channel();
+            let confirming = Cell::new(false);
+            let api = StandIn::start(move |req, _| {
+                if req.path.ends_with("/question/register") {
+                    confirming.set(true);
+                    return if taken {
+                        (409, problem("card_exists", "already filed"))
+                    } else {
+                        created("question")
+                    };
+                }
+                if req.path == UNREGISTERED {
+                    confirming.set(false);
+                }
+                let question = req.path.ends_with("/cards/question");
+                let reply = if question {
+                    assert!(confirming.get());
+                    assert_eq!(req.method, "GET");
+                    quota::assert_scope(req, "read");
+                    (200, body.clone())
+                } else {
+                    service.answer(req)
+                };
+                if confirming.get() && (question || events_read(req)) {
+                    sent.send((req.path.clone(), reply.1.len())).unwrap();
+                }
+                reply
+            });
+            assert_eq!(pass(&rig, &api), json!([]));
+            assert_eq!(requests(&api, "/register").len(), 1);
+            assert_eq!(requests(&api, "/cards/question").len(), 1);
+            let reads: Vec<_> = received.try_iter().collect();
+            assert_eq!(reads.len(), 1, "{reads:?}");
+            assert_eq!(reads[0].0, "/v1/epochs/demo/cards/question");
+            reads[0].1
+        });
+        assert!(bytes[0] > 0);
+        assert_eq!(bytes[0], bytes[1]);
+    }
+}
+
 #[test]
 fn racing_and_already_taken_questions_require_the_same_file_and_destination() {
     for (destination, other) in [("disputes", false), ("disputes", true), ("build", false)] {
-        let rig = planning();
-        let text =
-            card("question", "o/r", "lane = 'disputes'").replace("'change'", "'owner-question'");
-        push(&rig, &[("question", &text)]);
-        let commit = sh(&rig.path("cards/work"), &["rev-parse", "HEAD"]);
-        let hash = sha256(if other { "a different question" } else { &text });
+        let (rig, text, commit) = queued_question();
+        let mismatch = other || destination != "disputes";
+        let mut creation = question_created(
+            2,
+            "question",
+            &commit,
+            if other { "a different question" } else { &text },
+        );
+        creation["event"]["lane"] = json!(destination);
+        let mut view = question_view(&creation);
+        // A later edit can hide a mismatch, or change a file that did match.
+        let current = if mismatch { &text } else { "edited question" };
+        let pin = "b".repeat(40);
+        let file =
+            json!({"reference":format!("cmrn:demo:card/question@{pin}"), "hash":sha256(current)});
+        view["detail"]["role"]["file"] = file.clone();
+        view["history"].as_array_mut().unwrap().push(
+            json!({"seq":3,"at":3,"actor":"planner","verb":"repin",
+            "event":{"verb":"repin","file":file,"from":commit},
+            "receipt":{"kind":"repinned","card":"question","pin":pin}}),
+        );
         let service = rig.basic(vec![]);
         let taken = Cell::new(false);
         let api = StandIn::start(move |req, _| {
@@ -669,30 +747,32 @@ fn racing_and_already_taken_questions_require_the_same_file_and_destination() {
                 quota::assert_scope(req, "run");
                 return (409, problem("card_exists", "already filed"));
             }
+            if req.path.ends_with("/cards/question") {
+                assert!(taken.get());
+                return (200, view.to_string());
+            }
             if events_read(req) && taken.get() {
-                return (200,json!({"lineage":"l-1","page":"all","entries":[{
-                    "seq":1,"at":1,"verb":"create","actor":"run","receipt":{"kind":"created","card":"question"},
-                    "event":{"verb":"create","lane":destination,"file":{"reference":format!("cmrn:demo:card/question@{commit}"),"hash":hash}}
-                }]}).to_string());
+                return (
+                    200,
+                    json!({"lineage":"l-1","page":"all","entries":view["history"]}).to_string(),
+                );
             }
             service.answer(req)
         });
-        for _ in 0..2 {
+        for pass_number in 1..=2 {
             let files = pass(&rig, &api);
-            if other || destination != "disputes" {
+            if mismatch {
                 assert_eq!(files[0]["file"], "question.md", "{files}");
-                assert!(
-                    files[0]["reason"]
-                        .as_str()
-                        .unwrap()
-                        .contains("different file or destination"),
-                    "{files}"
-                );
+                let reason = files[0]["reason"].as_str().unwrap();
+                if pass_number == 1 {
+                    assert!(reason.contains("registration unconfirmed"), "{files}");
+                }
+                assert!(reason.contains("different file or destination"), "{files}");
             } else {
                 assert_eq!(files, json!([]));
             }
         }
-        if !other && destination == "disputes" {
+        if !mismatch {
             push(
                 &rig,
                 &[(
@@ -703,6 +783,7 @@ fn racing_and_already_taken_questions_require_the_same_file_and_destination() {
             assert_eq!(pass(&rig, &api), json!([]));
         }
         assert_eq!(requests(&api, "/question/register").len(), 1);
+        assert_eq!(requests(&api, "/cards/question").len(), 1);
     }
 }
 
@@ -753,8 +834,7 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
             return (200, view.to_string());
         }
         if path.ends_with("/cards/older-stopped") {
-            let mut answered = view.clone();
-            answered["line"] = named::card("older-stopped", "disputes");
+            let mut answered = question_view(&events.borrow()[1]);
             answered["line"]["state"] = json!("shipped");
             answered["detail"]["standing"] = json!({"kind":"done","submission":{"adopts":[]}});
             return (200, answered.to_string());
@@ -773,7 +853,7 @@ fn stopped_line(rig: &Rig, older: &str, fail_once: bool) -> StandIn {
             ) + "\n";
             events
                 .borrow_mut()
-                .push(question_created("older-stopped", &commit, &text));
+                .push(question_created(5, "older-stopped", &commit, &text));
             return created("older-stopped");
         }
         service.answer(req)
@@ -826,11 +906,6 @@ fn the_loop_keeps_the_line_refusal_when_registering_its_question_fails() {
     assert_eq!(requests(&api, "/older-stopped/register").len(), 2);
     assert_eq!(requests(&api, "/register").len(), 2);
     assert!(!sh(&repo, &["ls-tree", "-r", "--name-only", "main"]).contains("stopped-2"));
-}
-
-fn question_created(id: &str, commit: &str, text: &str) -> Value {
-    json!({"seq":5,"at":5,"verb":"create","actor":"run","receipt":{"kind":"created","card":id},
-        "event":{"verb":"create","lane":"disputes","file":{"reference":format!("cmrn:demo:card/{id}@{commit}"),"hash":sha256(text)}}})
 }
 
 #[test]
@@ -903,6 +978,7 @@ fn retry_question(args: &[&str]) {
         assert_eq!(pass(&rig, &api), json!([]));
         assert_eq!(requests(&api, "/register").len(), 1);
         assert_eq!(requests(&api, "/older-stopped/register").len(), 1);
+        assert_eq!(requests(&api, "/cards/older-stopped").len(), 1);
 
         attempt("older-stopped-2");
         let second = format!("{CARDS}/older-stopped-2.md");

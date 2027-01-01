@@ -17,6 +17,7 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ChildStdin;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -36,7 +37,7 @@ use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
-use shape::{Handed, Items, Sent, Session as Transcript, Shape, Unseen};
+use shape::{AddedWrite, Handed, Items, Sent, Session as Transcript, Shape, Unseen};
 use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
@@ -346,14 +347,9 @@ pub fn ran(
         Ends::Private { until, .. } | Ends::WithWrite { until, .. } => (Some(until), None),
         Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
-    let added = ends.added().to_owned();
     let harness = Harness {
         dir,
         profile,
-        sent: Some(Sent {
-            packet_bytes: packet.len(),
-            added_bytes: added.len(),
-        }),
         command,
         program,
         options,
@@ -369,19 +365,35 @@ pub fn ran(
         Ends::WithResult { switch, .. } => switch,
         _ => None,
     };
-    let mut run = supervise(harness, authorize, switch, move |mut stdin| {
+    let packet_bytes = packet.len();
+    let added = ends.added().to_owned();
+    let added_bytes = added.len();
+    let outcome = Arc::new(OnceLock::new());
+    let writer = Arc::clone(&outcome);
+    let feed = move |mut stdin: ChildStdin| {
         let sent = stdin
             .write_all(&packet)
             .and_then(|()| stdin.write_all(added.as_bytes()));
-        // The start record counts the added bytes before they are sent.
+        writer.get_or_init(|| match sent {
+            Ok(()) => AddedWrite::Complete,
+            Err(_) => AddedWrite::Failed,
+        });
         if let Err(cause) = sent
-            && !added.is_empty()
+            && added_bytes > 0
         {
             eprintln!(
-                "cm work: the agent closed its standard input before all {} added bytes: {cause}",
-                added.len()
+                "cm work: the agent closed its standard input before all {added_bytes} added bytes: {cause}"
             );
         }
+    };
+    // A surviving reader can hold stdin open indefinitely. Never wait for the writer.
+    let mut run = supervise(harness, authorize, switch, feed, || {
+        Some(Sent {
+            packet_bytes,
+            added_bytes,
+            added_write: (added_bytes > 0)
+                .then(|| outcome.get().copied().unwrap_or(AddedWrite::Unknown)),
+        })
     })?;
     if matches!(ends, Ends::Review { .. } | Ends::Draft { .. })
         && let Some(account) = launch.account
@@ -414,7 +426,6 @@ pub(crate) fn wrapped(
     let harness = Harness {
         dir: Path::new("."),
         profile: None,
-        sent: None,
         command: Spec::new(program),
         program,
         options,
@@ -443,6 +454,7 @@ pub(crate) fn wrapped(
                 eprintln!("cm capture: passing on standard input: {cause}");
             }
         },
+        || None,
     )
 }
 
@@ -464,8 +476,6 @@ struct Harness<'a> {
     dir: &'a Path,
     /// The login's config directory. None is the one Claude inherits from cm.
     profile: Option<&'a Path>,
-    /// None for a wrapped command, whose input cm only passes on.
-    sent: Option<Sent>,
     /// The program with what comes before `options`.
     command: Spec,
     program: &'a str,
@@ -484,11 +494,11 @@ fn supervise(
     authorize: impl FnOnce() -> Result<(), Error>,
     switch: Option<&str>,
     feed: impl FnOnce(ChildStdin) + Send + 'static,
+    sent: impl FnOnce() -> Option<Sent>,
 ) -> Result<Run, Error> {
     let Harness {
         dir,
         profile,
-        sent,
         mut command,
         program,
         options,
@@ -533,7 +543,7 @@ fn supervise(
         None
     };
     // Wrapped commands have no packet. What a person's own command leaves is theirs.
-    let mut child = sent
+    let mut child = ends
         .as_ref()
         .map(|_| leftovers::Run::new(launch.id, launch.card))
         .transpose()
@@ -665,7 +675,7 @@ fn supervise(
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
     let handed = Handed {
         wall_ms: ended.duration_since(started).as_millis() as u64,
-        sent,
+        sent: sent(),
     };
     let answer = items.answer.take();
     let codex = thread.is_some() || launch.account.or(executable) == Some("codex");
