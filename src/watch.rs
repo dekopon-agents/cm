@@ -1,7 +1,7 @@
 //! The operator's watch. A poll observes all the current conditions, but only the one
 //! printed is remembered as said. A failed read is no evidence that a condition cleared.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -131,8 +131,29 @@ struct Epoch {
     #[serde(default)]
     blocked: Vec<Cause>,
     noted: BTreeSet<String>,
+    #[serde(default)]
+    filings: BTreeMap<String, Filing>,
     live: BTreeSet<String>,
     read_to: Option<(String, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Filing {
+    Owner,
+    Routine(String),
+}
+
+impl Filing {
+    fn of(shown: &api::types::CardView) -> Self {
+        if matches!(shown.detail.role, api::types::RoleView::WorkView(_))
+            && let Some(by) = shown.history.first().map(|row| &row.actor)
+            && (same(by, "triage") || same(by, "plan"))
+        {
+            Self::Routine(by.clone())
+        } else {
+            Self::Owner
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -457,7 +478,7 @@ impl Args {
     async fn read(
         &self,
         epoch: &Id,
-        seen: &Epoch,
+        seen: &mut Epoch,
         loops: &[&Local],
         read: &mut Read,
         api: &mut Api,
@@ -468,6 +489,10 @@ impl Args {
         // Every poll stops at its first failed call. The first success therefore
         // breaks any streak, even if a later call in this poll fails.
         *api = Api::Up;
+        // A filing survives claims and moves. The board alone tells us when to forget it,
+        // even if a later read fails and we must keep the previous notices.
+        read.live = board.cards.iter().map(|line| line.card.clone()).collect();
+        seen.filings.retain(|card, _| read.live.contains(card));
         let listed = call!(with(epoch, "read")?, list_yields, name)?;
         for line in &listed.yields {
             if line.age.is_some_and(|age| age > self.yield_grace)
@@ -485,8 +510,6 @@ impl Args {
             }
         }
         for line in &board.cards {
-            // The filing actor and role stay the same even through a claim
-            // and release. Keep the note until the card leaves the board.
             if seen.noted.contains(&line.card) {
                 read.noted.insert(line.card.clone());
                 continue;
@@ -497,28 +520,33 @@ impl Args {
             {
                 continue;
             }
-            let card = line.card.parse().map_err(Error::Input)?;
-            let shown = view(epoch, &card).await?;
-            if shown.line.state != StateWord::Planned || !same(&shown.line.lane, DISPUTES) {
-                continue;
-            }
-            if matches!(shown.detail.role, api::types::RoleView::WorkView(_))
-                && let Some(by) = shown.history.first().map(|row| &row.actor)
-                && (same(by, "triage") || same(by, "plan"))
-            {
-                if self.log.is_some() {
+            let filing = match seen.filings.entry(line.card.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let card = line.card.parse().map_err(Error::Input)?;
+                    let shown = view(epoch, &card).await?;
+                    let filing = entry.insert(Filing::of(&shown));
+                    // The card may have moved since the board read.
+                    if shown.line.state != StateWord::Planned || !same(&shown.line.lane, DISPUTES) {
+                        continue;
+                    }
+                    filing
+                }
+            };
+            match filing {
+                Filing::Routine(by) if self.log.is_some() => {
                     read.noted.insert(line.card.clone());
                     read.log
-                        .push(format!("work on {DISPUTES}: {card} filed by {by}"));
+                        .push(format!("work on {DISPUTES}: {} filed by {by}", line.card));
                 }
-            } else {
-                read.cards.push(Cause::Owner {
+                Filing::Routine(_) => {}
+                Filing::Owner => read.cards.push(Cause::Owner {
                     card: line.card.clone(),
-                });
+                }),
             }
         }
         if self.log.is_some() {
-            read.ships(epoch, seen, &board).await?;
+            read.ships(epoch, seen).await?;
         }
         Ok(())
     }
@@ -536,12 +564,7 @@ struct Read {
 impl Read {
     /// A card that left the live board may have shipped or been cancelled. Include cards
     /// opened between polls too. The first page establishes a baseline, as does a restore.
-    async fn ships(
-        &mut self,
-        epoch: &Id,
-        seen: &Epoch,
-        board: &api::types::Board,
-    ) -> Result<(), Error> {
+    async fn ships(&mut self, epoch: &Id, seen: &Epoch) -> Result<(), Error> {
         let (lineage, after) = seen
             .read_to
             .as_ref()
@@ -554,7 +577,6 @@ impl Read {
             lineage
         )?;
         let last = events.entries.iter().map(|e| e.seq).max();
-        self.live = board.cards.iter().map(|line| line.card.clone()).collect();
         let same_history = lineage == Some(&events.lineage);
         self.read_to = Some((
             events.lineage,
