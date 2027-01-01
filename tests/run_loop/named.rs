@@ -834,6 +834,10 @@ fn data(rig: &Rig, api: &StandIn, args: &[&str]) -> Value {
 
 // The readers get a separate request log so a write or an extra card read is visible.
 fn start_views(full: bool) -> StandIn {
+    start_views_with_parent(full, None)
+}
+
+fn start_views_with_parent(full: bool, next_parent: Option<&str>) -> StandIn {
     let mut views = Vec::new();
     for id in [
         "a", "bug", "child", "front", "next", "change", "busy", "lost", "later", "retry",
@@ -863,6 +867,7 @@ fn start_views(full: bool) -> StandIn {
                     json!({"kind":"bug","why":"fault","filed":{"kind":"fault","body":"ab12"}});
             }
             "child" => view["line"]["parent"] = json!("BUG"),
+            "next" if let Some(parent) = next_parent => view["line"]["parent"] = json!(parent),
             "retry" => view["detail"]["standing"]["lease_until"] = json!(1),
             "lost" => view["line"]["parent"] = json!("absent"),
             "later" => {
@@ -872,8 +877,9 @@ fn start_views(full: bool) -> StandIn {
         }
         views.push(view);
     }
-    let mut build: Value = serde_json::from_str(&queue("build", &["front", "next"])).unwrap();
-    for (id, hold) in [
+    let rows = [
+        ("front", Value::Null),
+        ("next", Value::Null),
         ("a", json!({"kind":"submitted"})),
         ("change", json!({"kind":"submitted"})),
         ("busy", json!({"kind":"leased"})),
@@ -881,14 +887,16 @@ fn start_views(full: bool) -> StandIn {
         ("lost", Value::Null),
         ("child", Value::Null),
         ("retry", Value::Null),
-    ] {
-        let mut row: Value = serde_json::from_str(&queue("build", &[id])).unwrap();
-        let row = &mut row["cards"][0];
+    ];
+    let mut build: Value =
+        serde_json::from_str(&queue("build", &rows.each_ref().map(|(id, _)| *id))).unwrap();
+    for (row, (id, hold)) in build["cards"].as_array_mut().unwrap().iter_mut().zip(rows) {
+        let view = views.iter_mut().find(|v| v["line"]["card"] == id).unwrap();
+        view["detail"]["seat"] = row["seat"].clone();
         if !hold.is_null() {
             row["claimable"] = json!(false);
             row["hold"] = hold;
         }
-        build["cards"].as_array_mut().unwrap().push(row.take());
     }
     let mut ship: Value = serde_json::from_str(&queue("ship", &["land", "own"])).unwrap();
     if full {
@@ -918,6 +926,17 @@ fn start_views(full: bool) -> StandIn {
         }
         if path == "/health" {
             return health("0.2.11");
+        }
+        if let Some(link) = path.strip_prefix("/v1/epochs/demo/cards/link-") {
+            let n: usize = link.parse().unwrap();
+            let mut view = expired_view(&json!("past"), 1);
+            view["line"] = card(&format!("link-{n}"), "build");
+            view["line"]["parent"] = if n == 1 {
+                json!("B")
+            } else {
+                json!(format!("link-{}", n - 1))
+            };
+            return (200, view.to_string());
         }
         for view in &views {
             if path.ends_with(&format!(
@@ -1092,9 +1111,57 @@ fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
         );
     }
     assert_eq!(why("a")["next"], "wait for the script on own (ship)");
-    for card in ["own", "child", "busy"] {
+    for card in ["own", "busy"] {
         assert_eq!(why(card)["local_motorcade"]["starts"], json!({}));
     }
+    let child = |api: &StandIn, held: bool, expected: &str| {
+        let args = ["why", "child"];
+        let before = api.requests().len();
+        let answer = data(&rig, api, &args);
+        assert_eq!(
+            answer["steps"][0]["queue"]["claimable"],
+            json!({"count":3, "ahead":["front","next","lost"]})
+        );
+        if held {
+            assert_eq!(answer["local_motorcade"]["starts"], json!({}));
+        } else {
+            assert!(answer.get("local_motorcade").is_none());
+        }
+        assert_eq!(answer["next"], expected);
+        let after_json = api.requests().len();
+        let text = read(&rig, api, "demo", &args);
+        assert!(
+            text.contains("3 claimable ahead\n  - front\n  - next\n  - lost\n"),
+            "{text}"
+        );
+        assert_eq!(text.contains(&heading), held, "{text}");
+        assert_eq!(text.lines().last().unwrap(), format!("next: {expected}"));
+        let log = api.requests();
+        for snapshot in [&log[before..after_json], &log[after_json..]] {
+            let cards: Vec<_> = snapshot
+                .iter()
+                .filter_map(|r| r.path.strip_prefix("/v1/epochs/demo/cards/"))
+                .collect();
+            assert!(cards.len() <= 1 + 8, "{cards:?}");
+            assert!(
+                !cards
+                    .iter()
+                    .any(|id| matches!(*id, "front" | "next" | "lost")),
+                "{cards:?}"
+            );
+        }
+    };
+    let preview = "cm card first --card child --dry-run --epoch demo";
+    let wait = "wait for the builder on child (build)";
+    child(&api, true, wait);
+    child(&start_views_with_parent(false, Some("B")), true, preview);
+    // Following child to its bug leaves seven reads for missing links to B.
+    child(
+        &start_views_with_parent(false, Some("link-7")),
+        true,
+        preview,
+    );
+    child(&start_views_with_parent(false, Some("link-8")), true, wait);
     assert_eq!(
         why("later")["next"],
         "wait until 2099-01-01T00:00:00Z for later"
@@ -1127,6 +1194,7 @@ fn board_and_why_explain_only_new_starts_outside_the_local_motorcade() {
     );
     let record = dir.join("motorcade.json");
     assert!(record.exists());
+    child(&api, false, preview);
     ordinary();
     until(|| (UNIX_EPOCH.elapsed().unwrap().as_secs() > began).then_some(()));
     let stale = fs::File::open(&record).unwrap();

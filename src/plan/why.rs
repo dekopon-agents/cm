@@ -690,21 +690,17 @@ async fn snapshot(
     }) {
         return Ok(None);
     }
+    let mut lookup = Lookup::Why {
+        epoch,
+        lineage: &lineage,
+        remaining: 8,
+    };
     if let Some(hold) = &mut local_motorcade {
         let starts = steps
             .iter()
             .filter(|s| s.new_start())
             .map(|s| (s.card.as_str(), s.lane.as_str()));
-        hold.classify(
-            &mut ancestry,
-            starts,
-            Lookup::Why {
-                epoch,
-                lineage: &lineage,
-                remaining: 8,
-            },
-        )
-        .await;
+        hold.classify(&mut ancestry, starts, &mut lookup).await;
     }
     let report = Report {
         steps,
@@ -713,10 +709,15 @@ async fn snapshot(
         demand: None,
         next: None,
     };
-    next(reads, report).await
+    next(reads, report, ancestry, lookup).await
 }
 
-async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Error> {
+async fn next(
+    reads: Reads<'_>,
+    mut report: Report,
+    mut ancestry: Ancestry,
+    mut lookup: Lookup<'_>,
+) -> Result<Option<Report>, Error> {
     let epoch = reads.epoch;
     if let Some(decision) = report.steps.iter().find_map(Step::decision) {
         report.next = Some(format!("cm moves --card {decision} --epoch {epoch}"));
@@ -727,6 +728,15 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
     let swaps = reads.swaps(&report);
     if !swaps.is_empty() {
         let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
+        let roots = report
+            .local_motorcade
+            .as_ref()
+            .and_then(Motorcade::epoch_roots);
+        if roots.is_some() {
+            for line in &board.cards {
+                ancestry.record(line);
+            }
+        }
         let planned = |lane: &str, name: &str| {
             board.cards.iter().any(|c| {
                 c.state == StateWord::Planned
@@ -745,6 +755,11 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
                 return Ok(None);
             }
             if planned(&step.lane, other) {
+                if let Some(roots) = &roots
+                    && ancestry.epoch_start(roots, other, &mut lookup).await != Start::Family
+                {
+                    continue;
+                }
                 report.next = Some(format!(
                     "cm card first --card {} --dry-run --epoch {epoch}",
                     step.card
