@@ -6,7 +6,6 @@ use std::time::Duration;
 use tracing::Instrument;
 
 use super::{Config, History, Pass, SHIP, adjudicate, history};
-use crate::api::types::StateView;
 use crate::error::Error;
 use crate::file_lock::FileLock;
 use crate::id::{Id, same};
@@ -62,26 +61,23 @@ impl Pass<'_> {
         Ok(ended.map(|(card, lock)| (card, vec![lock])))
     }
 
-    pub(super) async fn close_ended(
-        &mut self,
-        epoch: &Id,
-        lineage: &str,
-        claims: &history::History,
-    ) {
+    pub(super) async fn close_ended(&mut self, epoch: &Id, claims: &history::History) {
         for (lane, launch, card) in self.history.claimed_starts(claims) {
-            let Some((_, generation)) = claims.working(launch.as_str()) else {
+            let Some(key) = claims.working(launch.as_str()) else {
                 continue;
             };
+            if self.settled.contains(launch.as_str()) {
+                continue;
+            }
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            let start = (lane, launch, card);
             let closed = close(
                 self.history,
                 self.config,
-                (epoch, lineage),
-                start,
-                *generation,
+                epoch,
+                (lane, launch, key),
+                self.settled,
             )
             .instrument(tracing::info_span!("ended", lane, card, %launch))
             .await;
@@ -115,9 +111,9 @@ impl Pass<'_> {
 async fn close(
     history: &History,
     config: Result<&Config, &Error>,
-    (epoch, lineage): (&Id, &str),
-    (lane, launch, card): (&str, &Id, &str),
-    generation: u64,
+    epoch: &Id,
+    (lane, launch, key): (&str, &Id, &history::Claim),
+    settled: &mut history::Settled,
 ) -> Result<Option<Closed>, Error> {
     // Held until the API answers, so no other loop here closes the same claim.
     let locks = history.lock_logs(lane, launch, LogLock::Exclusive)?;
@@ -125,16 +121,9 @@ async fn close(
         return Ok(None);
     }
     // The worker may have reported since the events were read, and they give no claim id.
-    let view = history::standing(epoch, card).await?;
-    let StateView::ClaimView(open) = view.detail.standing else {
+    let history::Standing::Open(open, _) = settled.check(epoch, launch.as_str(), key).await? else {
         return Ok(None);
     };
-    if view.lineage != lineage
-        || open.generation != generation
-        || !same(&open.launch, launch.as_str())
-    {
-        return Ok(None);
-    }
     let claim = open
         .claim
         .ok_or_else(|| Error::Input("the API did not give the claim's id".to_owned()))?;

@@ -191,6 +191,7 @@ async fn passes(
     let mut idle = Idle::default();
     let mut stepped_over = step_over::SteppedOver::default();
     let mut targets = Targets::default();
+    let mut settled = history::Settled::default();
     let mut registered = BTreeSet::new();
     let mut instructions = super::instructions::Notices::default();
     let mut outbox_unreadable = false;
@@ -410,6 +411,7 @@ async fn passes(
             stopped: BTreeMap::new(),
             named_blocks: BTreeMap::new(),
             targets: &mut targets,
+            settled: &mut settled,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
@@ -726,6 +728,7 @@ pub(super) struct Pass<'a> {
     stopped: BTreeMap<Provider, Stop>,
     named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
+    settled: &'a mut history::Settled,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -1050,7 +1053,8 @@ impl<'p> Pass<'p> {
         self.notices.status.ship_workers = self.history.live_ships(&history, &events.lineage);
         // Before a pass can return early. A named run does this too: it keeps the standing loop
         // from its passes.
-        self.close_ended(epoch, &events.lineage, &history).await;
+        self.settled.refresh(&events.lineage, &history);
+        self.close_ended(epoch, &history).await;
         if matches!(self.scope, Scope::Standing)
             && !lanes.iter().any(|lane| lane.capacity_left.is_some())
         {
@@ -1558,7 +1562,7 @@ impl<'p> Pass<'p> {
             };
             if !cards.is_empty() {
                 history
-                    .resolve_leases(epoch, lane, events, demand.received)
+                    .resolve_leases(epoch, lane, events, demand.received, self.settled)
                     .await;
                 if same(lane, SHIP) {
                     // A lease can have ended without a lapse event.
