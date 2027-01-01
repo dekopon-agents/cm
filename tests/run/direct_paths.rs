@@ -14,19 +14,44 @@ on:
 ";
 
 fn watched(source: &str) -> (World, PathBuf, String) {
-    let (w, origin, _) = granting("repository = 'o/r'\nworkflows = ['Source', 'Manifests']\n");
-    let c = &w.checkout;
-    sh(c, &["config", "user.email", "t@example.invalid"]);
-    sh(c, &["config", "user.name", "t"]);
-    let parent = commit(
-        c,
+    workflows(
+        "['Source', 'Manifests']",
         &[
             (SOURCE, source),
             (MANIFESTS, WATCH_MANIFESTS),
             ("src/old", "old"),
         ],
-        "watch source and manifests",
-    );
+    )
+}
+
+const BUILD: &str = "name: Build
+on:
+  push:
+    paths: ['packages/**/*.yaml', 'guides/**']
+";
+const PROBE: &str = "name: Probe
+on:
+  push:
+    paths: ['service/**', '!service/**.md', 'service/config/**']
+";
+
+fn build_and_probe() -> (World, PathBuf, String) {
+    workflows(
+        "['Build', 'Probe']",
+        &[
+            (".github/workflows/build.yml", BUILD),
+            (".github/workflows/probe.yml", PROBE),
+            ("packages/old.yaml", "old"),
+        ],
+    )
+}
+
+fn workflows(names: &str, files: &[(&str, &str)]) -> (World, PathBuf, String) {
+    let (w, origin, _) = granting(&format!("repository = 'o/r'\nworkflows = {names}\n"));
+    let c = &w.checkout;
+    sh(c, &["config", "user.email", "t@example.invalid"]);
+    sh(c, &["config", "user.name", "t"]);
+    let parent = commit(c, files, "watch paths");
     (w, origin, parent)
 }
 
@@ -51,8 +76,34 @@ fn absent(w: &World, notes: &[String]) -> Shipped {
 
 #[test]
 fn docs_and_recovery_use_one_listing_of_the_landed_commit() {
-    let (mut w, origin, parent) = watched(WATCH_SOURCE);
-    review(&mut w, &["docs/guide.md"]);
+    one_listing_and_recovery(
+        watched(WATCH_SOURCE),
+        "docs/guide.md",
+        "Source: excluded by paths; Manifests: excluded by paths",
+        SOURCE,
+        &WATCH_SOURCE.replace("src/**", "docs/**"),
+    );
+}
+
+#[test]
+fn directory_misses_exclude_both_workflows_on_push_and_recovery() {
+    one_listing_and_recovery(
+        build_and_probe(),
+        "archive/notes.md",
+        "Build: excluded by paths; Probe: excluded by paths",
+        ".github/workflows/build.yml",
+        &BUILD.replace("guides/**", "archive/**"),
+    );
+}
+
+fn one_listing_and_recovery(
+    (mut w, origin, parent): (World, PathBuf, String),
+    file: &str,
+    excluded: &str,
+    workflow: &str,
+    changed: &str,
+) {
+    review(&mut w, &[file]);
     let s = absent(&w, &[]);
     let landed = main_of(&origin);
     s.accepted(&landed);
@@ -60,7 +111,6 @@ fn docs_and_recovery_use_one_listing_of_the_landed_commit() {
     proves(&origin, &landed, &parent, &w.r);
     let note = landing(&w.r, &landed, &parent);
     assert_eq!(s.notes[0], note);
-    let excluded = "Source: excluded by paths; Manifests: excluded by paths";
     assert_eq!(s.notes[1], format!("runs on {landed}: {excluded}"));
     assert!(s.notes[2].contains("no runs required by paths"));
     let calls = [
@@ -74,9 +124,8 @@ fn docs_and_recovery_use_one_listing_of_the_landed_commit() {
     ];
     assert_eq!(w.log("log"), calls);
 
-    let changed = WATCH_SOURCE.replace("src/**", "docs/**");
     sh(&w.checkout, &["checkout", "-q", "--detach", &landed]);
-    let moved = commit(&w.checkout, &[(SOURCE, &changed)], "watch docs now");
+    let moved = commit(&w.checkout, &[(workflow, changed)], "watch the file now");
     sh(&w.checkout, &["checkout", "-q", "--detach", &w.other]);
     let again = absent(&w, &[note]);
     again.accepted(&landed);
@@ -184,20 +233,95 @@ fn matching_changes_ask_at_grace_without_closing_or_reverting() {
 }
 
 #[test]
+fn guides_wait_only_for_build() {
+    let (mut w, origin, parent) = build_and_probe();
+    review(&mut w, &["guides/start.md"]);
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (
+        RUNS,
+        vec![
+            listed(&[(1, "Build", "in_progress", "")]),
+            listed(&[(1, "Build", "completed", "success")]),
+        ],
+    );
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    assert_eq!(s.notes[0], landing(&w.r, &landed, &parent));
+    assert_eq!(
+        s.notes[1],
+        format!("runs on {landed}: Probe: excluded by paths")
+    );
+    assert!(s.notes[2].contains("Build: run 1 success"));
+    assert_eq!(w.count(&runs_on(&landed)), 2);
+    assert_eq!(w.log("log").len(), 6);
+}
+
+#[test]
+fn possible_package_and_service_matches_keep_grace() {
+    for (files, possible, excluded) in [
+        (&["packages/new.yaml"][..], "Build", "Probe"),
+        (&["packages/a/new.yaml"], "Build", "Probe"),
+        (&["archive/notes.md", "packages/new.yaml"], "Build", "Probe"),
+        (&[], "Build", "Probe"),
+        (&["service/readme.md"], "Probe", "Build"),
+    ] {
+        let (mut w, origin, _) = build_and_probe();
+        if files.is_empty() {
+            sh(&w.checkout, &["mv", "packages/old.yaml", "old.yaml"]);
+        }
+        review(&mut w, files);
+        let s = absent(&w, &[]);
+        let landed = main_of(&origin);
+        s.accepted(&landed);
+        assert_eq!(w.count(&runs_on(&landed)), 6);
+        assert_eq!(
+            s.notes[1],
+            format!("runs on {landed}: {excluded}: excluded by paths")
+        );
+        assert!(s.notes[2].contains(&format!(
+            "{possible}: no run after 5 minutes, counted as passed"
+        )));
+    }
+}
+
+#[test]
+fn a_known_match_in_a_mixed_list_still_requires_a_run() {
+    for (file, missing, excluded) in [
+        ("guides/start.md", "Build", "Probe"),
+        ("service/config/readme.md", "Probe", "Build"),
+    ] {
+        let (mut w, origin, _) = build_and_probe();
+        review(&mut w, &[file]);
+        let s = absent(&w, &[]);
+        let landed = main_of(&origin);
+        s.asked(&format!(
+            "landed as {landed}, but no run appeared for {missing} after 5 minutes"
+        ));
+        assert_eq!(
+            s.notes[1],
+            format!("runs on {landed}: {excluded}: excluded by paths")
+        );
+        assert_eq!(w.count(&runs_on(&landed)), 6);
+        assert!(!closes(&w));
+    }
+}
+
+#[test]
 fn the_first_listing_notes_an_exclusion_even_if_the_next_lists_a_failure() {
-    let (mut w, origin, parent) = watched(WATCH_SOURCE);
-    review(&mut w, &["src/new"]);
+    let (mut w, origin, parent) = build_and_probe();
+    review(&mut w, &["guides/start.md"]);
     let runs = vec![
-        listed(&[(1, "Source", "in_progress", "")]),
+        listed(&[(1, "Build", "in_progress", "")]),
         listed(&[
-            (1, "Source", "completed", "success"),
-            (2, "Manifests", "completed", "failure"),
+            (1, "Build", "completed", "success"),
+            (2, "Probe", "completed", "failure"),
         ]),
     ];
     let s = direct(&w, &[], &[(READ, vec![ok(pr(&w.r))]), (RUNS, runs)], |_| {});
     let revert = main_of(&origin);
     let landed = sh(&origin, &["rev-parse", &format!("{revert}^")]);
-    let why = format!("run 2 of Manifests on {landed} ended failure");
+    let why = format!("run 2 of Probe on {landed} ended failure");
     s.finding(
         "conflict",
         &format!("the merge with the base fails checks: {why}; reverted as {revert}"),
@@ -206,7 +330,7 @@ fn the_first_listing_notes_an_exclusion_even_if_the_next_lists_a_failure() {
         s.notes,
         [
             landing(&w.r, &landed, &parent),
-            format!("runs on {landed}: Manifests: excluded by paths"),
+            format!("runs on {landed}: Probe: excluded by paths"),
             format!("reverting {landed} as {revert}: {why}"),
         ]
     );
@@ -305,10 +429,32 @@ fn a_missing_match_waits_for_a_listed_run_to_finish() {
 }
 
 #[test]
-fn ambiguity_and_unsupported_filters_keep_grace_for_that_name() {
+fn unrelated_changes_miss_negative_lists_and_directory_globs() {
     for source in [
         WATCH_SOURCE.replace("'src/**'", "'src/**', '!src/old'"),
         WATCH_SOURCE.replace("src/**", "src/*.rs"),
+        WATCH_SOURCE.replace("src/**", "doc/*.rs"),
+    ] {
+        let (mut w, origin, _) = watched(&source);
+        review(&mut w, &["docs/text"]);
+        let s = absent(&w, &[]);
+        let landed = main_of(&origin);
+        s.accepted(&landed);
+        assert_eq!(w.count(&runs_on(&landed)), 1);
+        assert_eq!(
+            s.notes[1],
+            format!("runs on {landed}: Source: excluded by paths; Manifests: excluded by paths")
+        );
+    }
+}
+
+#[test]
+fn ambiguity_and_unsupported_filters_keep_grace_for_that_name() {
+    for source in [
+        WATCH_SOURCE.replace("'src/**'", "'src/**', '!src/old', 'docs/*.rs'"),
+        WATCH_SOURCE.replace("src/**", "**/*.rs"),
+        WATCH_SOURCE.replace("src/**", "doc/?s/text"),
+        WATCH_SOURCE.replace("src/**", "!src/old"),
         WATCH_SOURCE.replace("branches: [main]", "branches: [other]"),
         WATCH_SOURCE.replace("paths:", "paths-ignore:"),
         WATCH_SOURCE.to_owned(),

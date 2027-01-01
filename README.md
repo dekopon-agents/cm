@@ -1322,15 +1322,21 @@ A pull request based on another branch lands nothing.
 
 Ship checks named runs on the landed commit. For a push it made, ship compares
 that commit with its parent and reads the workflows from the landed tree. On restart
-it uses the workflow names from the verified parent's grant. If a
-uniquely named workflow's push paths exclude every change and the first listing
-shows no run, ship notes `excluded by paths` before waiting for other workflows.
-It understands literal files, `src/**` and `src/**/Cargo.toml` (including
-`src/Cargo.toml`). A listed run always takes precedence.
-If the paths match and the run is still missing after five minutes, ship finishes
-watching the other runs and asks for help. For a maintainer's merge, changed workflow
-definitions or filters and comparisons ship can't verify, a missing run still counts
-as passed after five minutes.
+it uses the workflow names from the verified parent's grant. A listed run always
+takes precedence.
+
+If a uniquely named workflow is absent from the first listing, ship notes
+`excluded by paths` when every change misses every positive push pattern.
+A negative pattern can remove a match, and a later positive can add one back.
+For `packages/**/*.yaml`, a change outside `packages/` is a definite miss.
+A change inside leaves the match uncertain.
+
+Ship can confirm matches for literal files, `src/**` and `src/**/Cargo.toml`
+(including `src/Cargo.toml`). If a confirmed match still has no run after five
+minutes, ship finishes watching the other runs and asks for help. When a match
+is uncertain, ship counts a missing run as passed after five minutes. The same
+wait applies to a maintainer's merge, changed workflow definitions, duplicate
+names and comparisons ship can't verify.
 
 When the runs pass and the forge's own main holds the commit, ship closes the pull request with a
 comment naming it. If the head or base has changed, ship leaves the pull request open
