@@ -39,7 +39,7 @@ async fn one(client: &api::Client, name: &Id) -> Result<Option<Epoch>, Error> {
             "epoch {name} can't be read, so its landed cards can't be found: {why}"
         ))
     };
-    let events = match call!(client, list_events, name.as_str(), None, None) {
+    let events = match call!(client, list_events, name.as_str(), None, None, None) {
         Ok(events) => events.entries,
         Err(error) if no_such_epoch(&error) => return Ok(None),
         Err(error) => return Err(unread(error)),

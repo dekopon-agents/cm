@@ -371,7 +371,7 @@ fn events_reads_both_archive_verbs_with_all_names() {
         )
     });
     assert_eq!(
-        success(run(&api, "read", &["events"])),
+        success(run(&api, "read", &["events", "--all"])),
         "1 120 planner archive\n2 120 planner unarchive\nlineage v1 (all)\n"
     );
 }

@@ -513,11 +513,25 @@ cm motorcade --repo example/widgets --card patch --word \"motorcade for patch in
     /// Export training rows for one epoch (read token).
     #[command(subcommand, after_help = dataset::HELP)]
     Dataset(dataset::Command),
-    /// The epoch's events after a lineage and sequence number (read token).
+    /// cm events --since 8h reads the last eight hours in one request (read token).
+    #[command(
+        group(clap::ArgGroup::new("range").required(true).args(["since", "after", "all"])),
+        override_usage = "cm events --since 8h [OPTIONS]
+       cm events --all [OPTIONS]                         # Send the whole log
+       cm events --after <SEQ> --lineage <ID> [OPTIONS]  # Tail the log"
+    )]
     Events {
+        /// Read events at or after the cutoff. Give whole minutes, hours or days (30m, 8h, 3d).
+        #[arg(long, value_name = "SPAN", allow_hyphen_values = true, value_parser = plan::event_span)]
+        since: Option<u64>,
+        /// Fetch the whole log to start a complete history.
         #[arg(long)]
+        all: bool,
+        /// Resume after the last sequence number from the previous page.
+        #[arg(long, value_name = "SEQ", requires = "lineage")]
         after: Option<u64>,
-        #[arg(long)]
+        /// Use the lineage from that page. A changed lineage returns the whole log.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["since", "all"])]
         lineage: Option<String>,
     },
     /// The API's version, schema, oldest cm accepted, runner and copy ages (no token).
@@ -1474,7 +1488,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             .await
         }
         Command::Dataset(command) => command.run(&ctx).await,
-        Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
+        Command::Events {
+            since,
+            after,
+            lineage,
+            ..
+        } => plan::events(&ctx, since, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
         Command::Api(ApiCommand::Floor { checkout }) => floor::show(&ctx, &checkout),

@@ -475,7 +475,7 @@ fn events(page: &Value) -> Output {
     let api = StandIn::start(move |_, _| (200, body.clone()));
     let dir = tempfile::tempdir().unwrap();
     token(dir.path(), "demo", "read", None);
-    let args = ["--epoch", "demo", "--json", "events"];
+    let args = ["--epoch", "demo", "--json", "events", "--all"];
     cm(&api.url, dir.path(), &args)
 }
 

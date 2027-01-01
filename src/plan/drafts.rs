@@ -70,7 +70,7 @@ async fn refresh(epoch: &Id) -> Result<BTreeSet<String>, Error> {
     let saved = setup::read::<Taken>(&path)?.map(|(_, state)| state);
     let after = saved.as_ref().map(|s| s.after);
     let lineage = saved.as_ref().map(|s| s.lineage.as_str());
-    let page = call!(read, list_events, epoch.as_str(), after, lineage)?;
+    let page = call!(read, list_events, epoch.as_str(), after, lineage, None)?;
     let bad = |why: &str| Error::BadReply {
         operation: "list_events",
         why: why.into(),

@@ -1028,10 +1028,35 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
     ctx.show(&out, || archive::append(live(), &ended))
 }
 
-pub async fn events(ctx: &Ctx, after: Option<u64>, lineage: Option<String>) -> Result<(), Error> {
+pub fn event_span(text: &str) -> Result<u64, String> {
+    if let Some(count) = text.strip_suffix(['m', 'h', 'd'])
+        && !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && let seconds = crate::tokens::seconds(text)?
+        && seconds > 0
+    {
+        return Ok(seconds as u64);
+    }
+    Err("give positive whole minutes, hours or days, such as 30m, 8h or 3d".into())
+}
+
+pub async fn events(
+    ctx: &Ctx,
+    since: Option<u64>,
+    after: Option<u64>,
+    lineage: Option<String>,
+) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let read = with(epoch, "read")?;
-    let page = call!(read, list_events, epoch.as_str(), after, lineage.as_deref())?;
+    let cutoff = since.map(|span| crate::run::blocked::now().saturating_sub(span));
+    let page = call!(
+        read,
+        list_events,
+        epoch.as_str(),
+        after,
+        lineage.as_deref(),
+        cutoff
+    )?;
     ctx.show(&page, || {
         let mut rows: Vec<String> = page
             .entries

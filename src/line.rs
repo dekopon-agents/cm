@@ -265,7 +265,7 @@ async fn count(
     };
     let created = match events {
         Some(entries) => created(entries),
-        None => created(&call!(read, list_events, epoch.as_str(), None, None)?.entries),
+        None => created(&call!(read, list_events, epoch.as_str(), None, None, None)?.entries),
     };
     let mut named: Vec<&Created> = created
         .iter()
@@ -1016,7 +1016,7 @@ pub(crate) async fn register_question(
             Err(Error::Refused(Problem::Plain(why)))
                 if why.code == ProblemPlainCode::WrongScope =>
             {
-                call!(read, list_events, epoch.as_str(), None, None)?.entries
+                call!(read, list_events, epoch.as_str(), None, None, None)?.entries
             }
             Err(why) => return Err(why),
         };
@@ -1072,6 +1072,7 @@ pub(crate) async fn front_commit(epoch: &Id, bug: &str) -> Result<Oid, Error> {
         with(epoch, "read")?,
         list_events,
         epoch.as_str(),
+        None,
         None,
         None
     )?;
