@@ -88,6 +88,158 @@ fn quiet(req: &Request) -> (u16, String) {
     no_history(req).unwrap_or_else(|| panic!("unexpected {}", req.path))
 }
 
+fn card_reads(api: &StandIn) -> Vec<Vec<String>> {
+    let mut polls = Vec::<Vec<String>>::new();
+    for req in api.requests() {
+        if board_read(&req) {
+            polls.push(Vec::new());
+        } else if let Some((_, card)) = req.path.split_once("/cards/") {
+            polls.last_mut().unwrap().push(card.to_owned());
+        }
+    }
+    polls
+}
+
+fn owner(dir: &Path, api: &StandIn, args: &[&str], card: &str) {
+    let out = wake(dir, api, &[args, &["--json"]].concat());
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({"epoch":"demo","kind":"owner","card":card})
+    );
+}
+
+#[test]
+fn owner_filings_survive_claims_and_restarts_but_only_observed_claims_rearm() {
+    let dir = rig();
+    let names: Vec<_> = (1..=12).map(|i| format!("waiting-{i}")).collect();
+    let reported: Vec<_> = names
+        .iter()
+        .map(|card| json!({"kind":"owner","card":card}))
+        .collect();
+    // State from before the watch saved filing decisions.
+    let state = json!({"epochs":{"demo":{"reported":reported,"loops":{},"noted":[],"live":[]}},
+        "heartbeat":null,"api":"Up"});
+    fs::write(dir.path().join("tokens.watch.json"), state.to_string()).unwrap();
+
+    let waiting: Vec<_> = names.iter().map(|name| line(name)).collect();
+    let polls = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if board_read(req) {
+            polls.set(polls.get() + 1);
+            let mut cards = waiting.clone();
+            // A claim and release between polls leaves the first three boards identical.
+            if polls.get() == 4 {
+                cards[0]["state"] = json!("working");
+            }
+            if polls.get() >= 8 {
+                cards.push(line("new"));
+            }
+            return board(cards);
+        }
+        if let Some((_, card)) = req.path.split_once("/cards/") {
+            return shown(line(card), "another");
+        }
+        quiet(req)
+    });
+    owner(dir.path(), &api, &[], "waiting-1");
+    let reads = card_reads(&api);
+    assert_eq!(reads.len(), 5);
+    assert_eq!(reads[0], names);
+    assert!(reads[1..].iter().all(Vec::is_empty), "{reads:?}");
+
+    owner(dir.path(), &api, &[], "new");
+    assert_eq!(&card_reads(&api)[5..], &[vec![], vec![], vec!["new"]]);
+}
+
+#[test]
+fn yields_and_lane_changes_rearm_the_owner_but_only_leaving_forgets_the_filing() {
+    let dir = rig();
+    let polls = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if board_read(req) {
+            polls.set(polls.get() + 1);
+            let mut card = line("ask");
+            match polls.get() {
+                4 => card["lane"] = json!("build"),
+                6 => return board(vec![]),
+                _ => {}
+            }
+            return board(vec![card]);
+        }
+        if req.path.ends_with("/yields") && polls.get() == 2 {
+            return (
+                200,
+                json!({"yields":[{"card":"ask","lane":"disputes",
+                "kind":"round_cap","age":1,"opened":1}]})
+                .to_string(),
+            );
+        }
+        if req.path.ends_with("/cards/ask") {
+            let mut card = line("ask");
+            if polls.get() == 7 {
+                // Claimed between the board and the first lookup after returning.
+                card["state"] = json!("working");
+            }
+            return shown(card, "another");
+        }
+        quiet(req)
+    });
+    for poll in [1, 3, 5, 8] {
+        owner(dir.path(), &api, &[], "ask");
+        assert_eq!(card_reads(&api).len(), poll);
+    }
+    let reads = card_reads(&api);
+    assert_eq!(reads[0], ["ask"]);
+    assert!(reads[1..6].iter().all(Vec::is_empty), "{reads:?}");
+    assert_eq!(reads[6], ["ask"]);
+    assert!(reads[7].is_empty());
+}
+
+#[test]
+fn a_failed_lookup_retries_without_losing_prior_filings_or_notices() {
+    let dir = rig();
+    let polls = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if board_read(req) {
+            polls.set(polls.get() + 1);
+            let mut cards = vec![line("old")];
+            if polls.get() == 2 {
+                cards[0]["state"] = json!("working");
+            }
+            if polls.get() >= 2 {
+                cards.extend([line("routine"), line("retry")]);
+            }
+            if polls.get() >= 5 {
+                cards.push(line("next"));
+            }
+            return board(cards);
+        }
+        if let Some((_, card)) = req.path.split_once("/cards/") {
+            return match card {
+                "retry" if polls.get() == 2 => (503, problem("store", "try again")),
+                "routine" => shown(line(card), "plan"),
+                _ => shown(line(card), "another"),
+            };
+        }
+        quiet(req)
+    });
+    owner(dir.path(), &api, &[], "old");
+    owner(dir.path(), &api, &[], "retry");
+    owner(dir.path(), &api, &["--log", "actions"], "next");
+    assert_eq!(
+        card_reads(&api),
+        [
+            vec!["old"],
+            vec!["routine", "retry"],
+            vec!["retry"],
+            vec![],
+            vec!["next"]
+        ]
+    );
+    let log = fs::read_to_string(dir.path().join("actions")).unwrap();
+    assert_eq!(log.matches("routine filed by plan").count(), 1, "{log}");
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
