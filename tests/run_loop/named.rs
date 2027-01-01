@@ -761,19 +761,12 @@ fn a_motorcade_needs_the_owners_words_before_anything_starts() {
             &["motorcade", "--repo", "o/r", "--word", " \n\t"],
             "give what the owner said",
         ),
-        (&["run", "--loop"], "cm motorcade --card <CARD> --word"),
+        (&["run", "--loop"], "unexpected argument '--card'"),
     ] {
         let out = rig.cmd(&api).args(args).args(loop_flags).output().unwrap();
         let err = text(&out).1;
         assert_eq!(out.status.code(), Some(2), "{err}");
         assert!(err.contains(why), "{err}");
-        if args[0] == "run" {
-            let line = err.lines().next().unwrap();
-            assert!(
-                line.contains(why) && line.contains("only the owner calls one"),
-                "{err}"
-            );
-        }
     }
     assert!(api.requests().is_empty());
     assert!(!rig.path("state").exists());

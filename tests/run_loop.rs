@@ -2851,7 +2851,18 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         (vec![], "--once"),
         (vec!["--loop"], "--key"),
         (vec!["--once", "--refresh-from-brew"], "--loop"),
-        (vec!["--once", "--card", "A"], "--loop"),
+        (
+            vec!["--once", "--card", "A"],
+            "unexpected argument '--card'",
+        ),
+        (
+            vec!["--loop", "--key", "k", "--card", "A"],
+            "unexpected argument '--card'",
+        ),
+        (
+            vec!["--loop", "--key", "k", "--reload-from", "d"],
+            "unexpected argument '--reload-from'",
+        ),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;

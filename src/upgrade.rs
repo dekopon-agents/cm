@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::run::Version;
 
 /// Where releases are downloaded from, `CM_RELEASES` if set.
 const RELEASES: &str = "https://github.com/dekopon-agents/cm/releases/download";
@@ -25,14 +26,9 @@ pub fn target() -> Result<&'static str, Error> {
 
 /// `major.minor.patch`, each a number.
 pub fn version(text: &str) -> Result<String, Error> {
-    let parts: Vec<&str> = text.split('.').collect();
-    match parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        true => Ok(text.to_owned()),
-        false => Err(Error::Input(format!(
+    match Version::parse(text) {
+        Some(_) => Ok(text.to_owned()),
+        None => Err(Error::Input(format!(
             "{text:?} is not a version: major.minor.patch"
         ))),
     }
@@ -145,8 +141,23 @@ mod tests {
     #[test]
     fn a_version_is_three_numbers() {
         assert!(version("0.20.1").is_ok());
-        for bad in ["0.20", "v0.20.1", "0.20.1-rc", "0..1", "a.b.c"] {
-            assert!(version(bad).is_err(), "{bad}");
+        assert_eq!(version("0.020.1").unwrap(), "0.020.1");
+        for bad in [
+            "0.20",
+            "v0.20.1",
+            "0.20.1-rc",
+            "0..1",
+            "a.b.c",
+            "1.2.3.4",
+            "",
+            "0.+1.0",
+            " 0.20.1",
+            "18446744073709551616.0.0",
+        ] {
+            assert_eq!(
+                version(bad).unwrap_err().to_string(),
+                format!("{bad:?} is not a version: major.minor.patch")
+            );
         }
     }
 }

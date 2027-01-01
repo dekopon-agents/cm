@@ -35,7 +35,6 @@ pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 
 use std::collections::BTreeSet;
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -119,9 +118,6 @@ pub struct RunArgs {
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires = "key")]
     pub(crate) loop_mode: bool,
-    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = moved)]
-    #[expect(dead_code, reason = "every value is refused")]
-    card: Vec<Infallible>,
     /// Between passes, at most every ten minutes, update Homebrew, upgrade
     /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
     ///
@@ -140,9 +136,6 @@ pub struct RunArgs {
     /// uncovered pins. For example, cm run --loop --key signing.pem --check.
     #[arg(long, requires = "loop", conflicts_with = "once")]
     pub(crate) check: bool,
-    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
-    #[expect(dead_code, reason = "every value is refused")]
-    reload_from: Option<Infallible>,
     /// Seconds between pass starts [default: 60]. An agent exit can start the next pass
     /// early. An event can bring just the next dispatch forward. Dispatches
     /// start at least 10 seconds apart, even with a smaller value.
@@ -225,18 +218,6 @@ pub struct RunArgs {
     /// Every duty but the script lanes, given a checkout or not.
     #[arg(long, conflicts_with = "loop")]
     no_ship: bool,
-}
-
-fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
-    Err("--refresh-from-brew replaces --reload-from: \
-         it takes each new release from Homebrew and needs no checkout")
-}
-
-fn moved(_card: &str) -> Result<Infallible, &'static str> {
-    Err(
-        "--loop no longer takes --card: cm motorcade --card <CARD> --word \"<what the owner said>\" \
-         drives named cards, and only the owner calls one",
-    )
 }
 
 /// What a loop reads and how often, by either command.
@@ -1401,22 +1382,16 @@ fn closing(reason: String) -> types::Closing {
 
 /// A time in seconds since 1970, as the forge writes one, `2026-12-09T10:00:00Z`.
 pub(crate) fn stamp(at: u64) -> String {
-    let (day, rest) = (i64::try_from(at / 86_400).unwrap_or(0), at % 86_400);
-    let z = day + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
+    match i64::try_from(at).map(OffsetDateTime::from_unix_timestamp) {
+        Ok(Ok(at)) => format!(
+            "{}T{:02}:{:02}:{:02}Z",
+            at.date(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        ),
+        Ok(Err(_)) | Err(_) => crate::line::utc(at),
+    }
 }
 
 #[cfg(test)]
@@ -1564,7 +1539,12 @@ mod tests {
 
     #[test]
     fn a_time_is_written_as_the_forge_writes_one() {
+        assert_eq!(super::stamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(super::stamp(1_796_810_400), "2026-12-09T10:00:00Z");
         assert_eq!(super::stamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(super::stamp(253_402_300_799), "9999-12-31T23:59:59Z");
+        for at in [253_402_300_800, u64::MAX] {
+            assert_eq!(super::stamp(at), crate::line::utc(at));
+        }
     }
 }
