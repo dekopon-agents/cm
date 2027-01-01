@@ -951,10 +951,11 @@ fn failed_cleanup_names_the_checkout_and_keeps_the_judge_error() {
 
 #[test]
 fn claude_thinking_totals_are_independent_of_model_contributions() {
-    for (stream, total, contribution) in [
-        (include_str!("run_loop/claude/two-calls.jsonl"), 0, 0),
-        (include_str!("run_loop/claude/subagent.jsonl"), 526, 641),
-    ] {
+    let two_calls = include_str!("run_loop/claude/two-calls.jsonl");
+    let subagent = include_str!("run_loop/claude/subagent.jsonl");
+    for (stream, total, contribution, attempt_output, run_output) in
+        [(two_calls, 0, 0, 158, 158), (subagent, 526, 641, 850, 1119)]
+    {
         let (draft, api) = (Draft::new(), engine_api("claude-print"));
         let out = draft
             .command(&api, ACCEPT)
@@ -965,16 +966,14 @@ fn claude_thinking_totals_are_independent_of_model_contributions() {
         let rows = common::attempts(&draft.root.path().join("state"));
         assert_eq!(rows.len(), 1);
         let evidence = &rows[0]["evidence"];
+        assert_eq!(evidence["usage"]["output_tokens"], attempt_output);
         assert_eq!(evidence["usage"]["reasoning_output_tokens"], total);
         assert_eq!(
             evidence["model_usage"]["claude-haiku-5-5"]["reasoning_output_tokens"],
             contribution
         );
         let sent = draft.sent(&api, &draft.tip);
-        assert_eq!(
-            sent["usage"]["output_tokens"],
-            evidence["usage"]["output_tokens"]
-        );
+        assert_eq!(sent["usage"]["output_tokens"], run_output);
         assert!(sent["usage"].get("reasoning_output_tokens").is_none());
     }
 }

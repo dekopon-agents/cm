@@ -2582,6 +2582,9 @@ or the turn is ambiguous, CM also leaves the terminal token total unresolved.
 Claude's `usage.reasoning_output_tokens` is the reported aggregate thinking count.
 The separate `model_usage` map breaks down contributions.
 Count `usage` and `total_cost_usd` once per attempt, without adding the breakdown.
+Claude's attempt keeps the top-level `usage`, which can omit earlier replies and
+subagents. The run sums the final result's `modelUsage` when the breakdown is
+nonempty and complete, so its token counts can be higher.
 
 The private files in `$XDG_STATE_HOME/cm/attempts/` keep metadata only. CM keeps
 the first receipt and warns on conflicting repeats. Capture errors produce a

@@ -14,6 +14,7 @@ struct Ran {
     /// The path and body of the one report, with the ids that differ by run left out.
     report: (String, Value),
     spend: Value,
+    run: Value,
     stdout: String,
     stderr: String,
 }
@@ -79,12 +80,93 @@ fn work(output: &str, end: &str, traced: bool) -> Ran {
         spans: spans(&otlp, TRACES, "command"),
         report: (report[0].path.clone(), report[0].json()),
         spend,
+        run,
         stdout,
         stderr,
     }
 }
 
 const ASKS: &str = r#"printf '{"ask":"a question"}' > .cm/result.json"#;
+
+fn assert_totals(ran: Ran, result: &Value, [input, read, write, output]: [u64; 4], inclusive: u64) {
+    assert_eq!(ran.spend["record"], *result);
+    assert_eq!(
+        ran.spend["usage"],
+        json!({"input_tokens":input, "cached_input_tokens":read,
+            "cache_write_input_tokens":write, "output_tokens":output})
+    );
+    assert_eq!(
+        ran.report.1["usage"],
+        json!({"input_tokens":inclusive, "cached_input_tokens":read, "output_tokens":output})
+    );
+    assert_eq!(ran.run["input_tokens"], inclusive);
+    assert_eq!(ran.run["cached_input_tokens"], read);
+    assert_eq!(ran.run["cache_write_input_tokens"], write);
+    assert_eq!(ran.run["output_tokens"], output);
+
+    let worker = named(&ran.spans, "cm.worker");
+    for (key, count) in [
+        ("gen_ai.usage.input_tokens", inclusive),
+        ("gen_ai.usage.cache_read.input_tokens", read),
+        ("gen_ai.usage.cache_creation.input_tokens", write),
+        ("gen_ai.usage.output_tokens", output),
+    ] {
+        assert_eq!(
+            attribute(worker, key)["intValue"],
+            count.to_string(),
+            "{key}"
+        );
+    }
+    let cost = &result["total_cost_usd"];
+    assert_eq!(ran.spend["cost_usd"], *cost);
+    assert_eq!(ran.run["cost_usd"], *cost);
+    assert_eq!(attribute(worker, "cm.cost_usd")["doubleValue"], *cost);
+}
+
+#[test]
+fn subagent_tokens_count_once_in_both_output_forms() {
+    let last = SUBAGENT.lines().last().unwrap();
+    let result = serde_json::from_str(last).unwrap();
+    for output in [SUBAGENT, last] {
+        assert_totals(
+            work(output, ASKS, true),
+            &result,
+            [10, 118889, 55157, 1119],
+            174056,
+        );
+    }
+}
+
+#[test]
+fn a_result_uses_all_models_or_all_of_the_top_level_usage() {
+    let mut result = json!({
+        "type":"result", "result_index":1, "total_cost_usd":0.75,
+        "usage":{"input_tokens":1, "cache_read_input_tokens":2,
+            "cache_creation_input_tokens":3, "output_tokens":4},
+        "modelUsage":{
+            "A":{"inputTokens":2, "cacheReadInputTokens":3, "cacheCreationInputTokens":5, "outputTokens":7},
+            "B":{"inputTokens":11, "cacheReadInputTokens":13, "cacheCreationInputTokens":17, "outputTokens":19}
+        }
+    });
+    let check = |result: &Value, counts, inclusive| {
+        assert_totals(
+            work(&result.to_string(), ASKS, true),
+            result,
+            counts,
+            inclusive,
+        );
+    };
+    check(&result, [13, 16, 22, 26], 51);
+    result["modelUsage"]["B"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cacheCreationInputTokens");
+    check(&result, [1, 2, 3, 4], 6);
+    result["modelUsage"] = json!({});
+    check(&result, [1, 2, 3, 4], 6);
+    result.as_object_mut().unwrap().remove("modelUsage");
+    check(&result, [1, 2, 3, 4], 6);
+}
 
 /// Milliseconds after the recordings' shared minute, 2026-12-14T21:36Z.
 fn at(span: &Value, key: &str) -> u64 {
