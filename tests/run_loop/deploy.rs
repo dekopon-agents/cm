@@ -2164,6 +2164,20 @@ pub(crate) fn deploy_for_handover(rig: &Rig) -> StandIn {
     serve_deploy(rig, live(&merge)).0
 }
 
+pub(crate) fn live_for_ship(rig: &Rig, hold: bool) -> (StandIn, Value, Option<Hold>) {
+    let (forge, _, merge) = ready(rig);
+    word::wanted_release(&forge);
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (argo, _) = serve_deploy(rig, app);
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    let mut wait = word::fact("running", "live", "dekopon");
+    wait["version"] = json!("0.122.0");
+    let comparison = hold.then(|| forge.hold(&word::comparison_path(REPO, 10, 30)));
+    (argo, wait, comparison)
+}
+
 #[test]
 fn another_loop_cannot_repeat_an_open_turn_between_rounds() {
     let rig = Rig::new();

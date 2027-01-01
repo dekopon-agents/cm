@@ -474,10 +474,15 @@ pub(in crate::run) async fn report(
             })
             .await;
     };
-    let (readings, ()) = tokio::join!(
-        readings(&evidence, stands, running, pass.wanted, received, deadline),
-        pending,
-    );
+    // Pulls and releases share a deadline but can finish independently.
+    // Keep all keys for a pull in one reader so they share its cache.
+    let (pulls, releases) = pass
+        .wanted
+        .into_iter()
+        .partition(|fact| fact.kind == FactKind::Pull);
+    let read = |wanted| readings(&evidence, stands, running, wanted, received, deadline);
+    let (mut readings, pulls, ()) = tokio::join!(read(releases), read(pulls), pending);
+    readings.extend(pulls);
     FactReport {
         lineage: pass.lineage,
         at: pass.at,
