@@ -324,6 +324,25 @@ fn first_release_yields_to_a_tag_or_publish_that_appears_during_counting() {
 }
 
 #[test]
+fn first_release_keeps_an_untagged_run_missing_from_the_refresh() {
+    let rig = Rig::new();
+    let forge = sun(&rig, 1, r#"bump = "minor""#);
+    let api = serve(&rig, vec![]);
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")]);
+    sun_publish(&forge, Some("success"));
+    let counting = forge.hold(&history_path(SUN));
+    let runner = rig.run(&api, "60");
+    counting.entered();
+    forge.answer(&runs_path(SUN), json!({"workflow_runs":[]}));
+    counting.release();
+    calls(&api, LOOP, 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")], "{log}");
+    has_line(&log, "made no tag; waiting for a newer source");
+}
+
+#[test]
 fn first_release_waits_for_the_tags_of_an_existing_publication() {
     let rig = Rig::new();
     let forge = sun(&rig, 1, r#"bump = "minor""#);
@@ -343,6 +362,36 @@ fn first_release_waits_for_the_tags_of_an_existing_publication() {
     sun_tag(&forge, "1.2.0");
     one_pass(&rig, &api);
     assert_eq!(writes(&rig), [sun_cut(2, "1.3.0")]);
+}
+
+#[test]
+fn first_release_waits_for_the_git_tag_of_a_registry_publication() {
+    let registry = StandIn::start(|req, n| {
+        assert_eq!(req.path, "/v2/acme/plugin-sun/tags/list");
+        match n {
+            0 => (200, json!({"tags":["latest", "v0.1.0"]}).to_string()),
+            _ => (503, "offline".into()),
+        }
+    });
+    let rig = Rig::new();
+    let forge = sun(
+        &rig,
+        1,
+        &format!(
+            "bump = \"minor\"\nregistry = \"{}/v2/acme/plugin-{{name}}\"",
+            registry.url
+        ),
+    );
+    sun_history(&forge, &["card/demo/new", "card/demo/released"]);
+    let api = serve(&rig, vec![]);
+    let log = one_pass(&rig, &api);
+    assert!(writes(&rig).is_empty(), "{log}");
+    has_line(&log, "no tag vX.Y.Z");
+    has_line(&one_pass(&rig, &api), "registry answered HTTP 503");
+    assert!(writes(&rig).is_empty());
+    sun_tag(&forge, "0.1.0");
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [sun_cut(2, "0.2.0")]);
 }
 
 #[test]

@@ -2489,7 +2489,7 @@ impl Releaser {
                     Ok(Step::First)
                 };
             }
-            let named = initial.named(&s.tag_prefix);
+            let mut named = initial.named(&s.tag_prefix);
             if let Some(step) = reconcile(s, gh, store, &named)? {
                 return Ok(step);
             }
@@ -2560,11 +2560,7 @@ impl Releaser {
                 (line, charted)
             } else {
                 // A temporarily empty ref list must not restart an established release.
-                let Some(published) = store
-                    .interrupt
-                    .reading(gh.has_publication(&s.tag_prefix))
-                    .await
-                else {
+                let Some(published) = store.interrupt.reading(gh.has_publication(s)).await else {
                     return Ok(Step::Stopping);
                 };
                 if published? {
@@ -2597,20 +2593,20 @@ impl Releaser {
             // Counting from the root (including file reads) can outlast a manual
             // publish. Give its tag or run the same turn as a normal listing.
             let fresh;
-            let named = if tagged.is_none() && cards >= s.every.get() as usize {
+            if tagged.is_none() && cards >= s.every.get() as usize {
                 let Some(read) = gh.initial(&s.workflow, &s.tag_prefix, s.generated)? else {
                     return Ok(Step::First);
                 };
                 fresh = read;
-                let named = fresh.named(&s.tag_prefix);
-                if !fresh.core.is_empty() || named.iter().any(|n| n.run.ended().is_none()) {
+                let refreshed = fresh.named(&s.tag_prefix);
+                if !fresh.core.is_empty() || refreshed.iter().any(|n| n.run.ended().is_none()) {
                     evidence = Evidence::AtTurn(Ok(Some(fresh)));
                     continue;
                 }
-                named
-            } else {
-                named
-            };
+                // The first listing may have confirmed a pending write that
+                // the refresh omits. Prefer the refresh on equal run IDs.
+                named.extend(refreshed);
+            }
             let source = from.first();
             let latest_for = |source: &str| {
                 named
