@@ -1033,7 +1033,14 @@ the spend limit or missing logins. A provider needs at least one registered acco
 local login folder. A named run also ends if the API holds every available login at a five-hour
 or weekly ceiling. It waits for running agents, pending starts, lane capacity, hourly ceilings,
 temporary API failures and unreadable gauges. The named run honors cancellations and
-renews tokens. It stops on renewal failure. If a ship gate's repository has no merge
+renews tokens. It stops on renewal failure.
+
+An unmet `released` or `live` wait blocks a card in a whole-epoch motorcade.
+On exit the motorcade names each such card, the wait, the release and any requested
+version. The standing loop then resumes reporting facts. With `--repo`, the motorcade
+reports those facts itself and can start the card once the API says it is claimable.
+
+If a ship gate's repository has no merge
 queue and takes no direct commits, the gate waits for a merge by hand once the checks pass.
 The named run identifies the blocked gate and pull request on
 exit, and the standing loop watches for the merge. SIGTERM

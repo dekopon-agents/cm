@@ -1411,6 +1411,125 @@ fn bad_signing_key_releases_the_epoch() {
 }
 
 #[test]
+fn live_wait_returns_reporting_to_the_standing_loop() {
+    release_handoff("live", "go live");
+}
+
+#[test]
+fn released_wait_returns_reporting_to_the_standing_loop() {
+    release_handoff("released", "be released");
+}
+
+fn release_handoff(kind: &str, action: &str) {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &[], 1, 0)]);
+    let mut a = card("A", "build");
+    a["outside"] = json!([{(kind):"app","version":"1.2.3","met":false}]);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([a])),
+        _ => state.answer(req),
+    });
+    let pause = api.hold(1, |req| req.path == BOARD);
+    let holder = rig.run_with_args(rig.cmd(&api), "1", &["--card", "A"]);
+    calls(&api, BOARD, 1);
+    let ordinary = rig.basic(vec![]).serve();
+    let runner = rig.run(&ordinary, "1");
+    until(|| rig.status()["waiting_at"].as_u64());
+    assert!(requests(&ordinary, FACTS).is_empty());
+    pause.send(()).unwrap();
+
+    let log = text(&holder.finish()).1;
+    assert!(
+        log.contains(&format!("A waits for app 1.2.3 to {action}")),
+        "{log}"
+    );
+    for path in ["/starts", "/claims", FACTS] {
+        assert!(requests(&api, path).is_empty(), "{path}: {log}");
+    }
+    assert_eq!(calls(&ordinary, FACTS, 2)[1].method, "PUT");
+    runner.stop();
+}
+
+#[test]
+fn release_wait_leaves_a_sibling_free_to_start_after_a_date() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["B"], 1, 0)]);
+    let mut a = card("A", "build");
+    a["outside"] = json!([{"live":"web","met":false}]);
+    let mut child = card("child", "build");
+    child["parent"] = json!("A");
+    child["outside"] = json!([{"released":"lib","met":false}]);
+    let first = Cell::new(true);
+    let done = Cell::new(false);
+    let api = serve(move |req| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            DEMAND if first.get() => {
+                return (200, json!({"lanes":[lane("build", &[], 1, 0)]}).to_string());
+            }
+            BOARD if done.get() => return live(json!([a, child])),
+            BOARD => {
+                let mut b = card("B", "build");
+                b["outside"] = if first.replace(false) {
+                    json!([{"after":"2030-01-01T00:00:00Z","met":false}])
+                } else {
+                    json!([{"live":"app","met":true}])
+                };
+                return live(json!([a, child, b]));
+            }
+            p if p.ends_with("/asks") => done.set(true),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_targets(&rig, &api, &["B"]);
+    assert!(log.contains("A waits for web to go live"), "{log}");
+    assert!(log.contains("child waits for lib to be released"), "{log}");
+}
+
+#[test]
+fn repository_motorcade_reports_the_release_and_claims_the_card() {
+    let rig = Rig::new();
+    let (forge, repos) = release::idle_rows(&rig, 1);
+    forge.published(&repos[0], "v1.0.0");
+    let wanted = json!({"key":"publication","kind":"released","row":"tool-00","repo":repos[0],
+        "version":"1.0.0","since":1,"answer":"unknown"});
+    let view = repositories::filed(&rig, "root", "o/r");
+    let state = rig.basic(vec![lane("build", &["root"], 1, 0)]);
+    let met = Cell::new(false);
+    let done = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            "/v1/epochs/demo/cards/root" => return (200, view.clone()),
+            DEMAND if !met.get() => {
+                return (200, json!({"lanes":[lane("build", &[], 1, 0)]}).to_string());
+            }
+            BOARD if !done.get() => {
+                let mut root = card("root", "build");
+                root["outside"] = json!([{"released":"tool-00","version":"1.0.0","met":met.get()}]);
+                return live(json!([root]));
+            }
+            FACTS if req.method == "GET" => {
+                let pass = json!({"lineage":"l-1","at":1,"pass":1,"wanted":[wanted]});
+                return (200, pass.to_string());
+            }
+            FACTS if req.method == "PUT" => {
+                let reading = &req.json()["readings"][0];
+                met.set(reading["key"] == "publication" && reading["answer"] == "yes");
+            }
+            p if p.ends_with("/asks") => done.set(true),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    scoped(&rig, &api, "root").finish();
+    assert_targets(&rig, &api, &["root"]);
+}
+
+#[test]
 fn a_named_ship_with_no_queue_names_the_pull_and_releases_the_loop() {
     let rig = Rig::new();
     ship::configure(&rig, 6);
