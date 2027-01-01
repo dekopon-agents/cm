@@ -1827,11 +1827,14 @@ fn a_named_run_waits_for_the_sweep_and_does_not_clean() {
     let runner = rig.run_with(command, "60");
     until(|| rig.path("home/checks").exists().then_some(()));
     calls(&api, LOOP, 1);
-    // A second standing loop can pass, but cannot start a second sweep.
+    // Registration follows the cleanup attempt even when the first loop still owns reporting.
     let second = rig.run_with(concurrent, "60");
-    calls(&named, LOOP, 1);
+    calls(&named, UNREGISTERED, 1);
+    calls(&named, EVENTS_WAIT, 1);
     second.stop();
     assert!(spare.join("cache/output").exists());
+    // Only the held sweep should keep the motorcade waiting.
+    wait_for_lock(&rig, "release.lock");
     let before = named.requests().len();
     let boards = requests(&named, BOARD).len();
     let active = rig.run_with_args(other, "1", &["--card", "A"]);
