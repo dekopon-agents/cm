@@ -405,9 +405,9 @@ A header `lane` or `--lane` overrides that choice. If you give both they must ag
 Use `lane = "rules"` for instruction changes or `lane = "mac"` for a person to take.
 `cm board`, `cm why` and `cm card check` show the kind when present (`promise` in JSON).
 
-For another try at earlier work, add
-`follows = "previous"` with the earlier card's local id. The loop reports a line
-refused twice on the board and files a question for the owner if none is waiting.
+For another try at earlier work, add `follows = "previous"` with the earlier card's local id.
+After [two failed builds](#when-a-card-line-stops), the loop reports the stop on the board
+and files a question for the owner if none is waiting.
 
 The loop checks the epoch's history with read access and sends only the card id and lane
 with run access. The API reads main and the file itself, two GitHub reads per registration
@@ -589,7 +589,7 @@ commit that changed the file, unless you give `--reason`.
 the states on each side, the counters it moved and why. Then it prints each lane the card went
 down and why. The heading names the event the record starts from. Earlier writes are only in
 the `history` that `--json` prints. With `--line` it prints
-[the card's line](#a-card-line-refused-twice) instead. From a longer list:
+[the card's line](#when-a-card-line-stops) instead. From a longer list:
 
 ```text
 transitions, recorded from event 2 (earlier writes are only in the history):
@@ -2712,12 +2712,12 @@ checking its line options and `Importance:` too. If pushing the file yourself, u
 `git commit --trailer 'Cm-Registration: explicit'` for the first commit and every
 correction so the loop leaves the child for its claim.
 
-### A card line refused twice
+### When a card line stops
 
 A card line is every version of one piece of work. The API keeps it from what each registration
 says, never from a card's name. On a work lane, `cm card create` starts a new line by
 default. For another try, give `--follows <card>` or write `follows = "topic"` in the header
-so that card's refusals count. If both are given they must agree. For `cm child`, give a
+so the line's failed builds count. If both are given they must agree. For `cm child`, give a
 predecessor or say `--new-line` explicitly.
 
 ```sh
@@ -2735,14 +2735,15 @@ This line has one failed build.
 ```text
 v1 topic build cancelled; preflight, topic~bug~1: fizzle: the file it edits is generated
 v2 topic-2 build cancelled; round cap, topic-2~bug~1: Round three said fix.
-refusals since the line began: 1
+A build counts when it runs out of review rounds. Preflight returns do not count.
+failed builds since the line began: 1
 ```
 
-Each version shows every refusal with its bug card and reason, including preflight fixes.
-Only builds that spent their review rounds count. The count restarts when a version ships,
-when the owner's answer is noted on a version, or at the filing of a stop card the owner has
-since answered, whichever is latest. With `--json`, `show --line` prints the API's read.
-The line of an epoch whose events were pruned is unavailable.
+Each version shows every refusal with its bug card and reason. Here only the round cap on
+`topic-2` counts. The count restarts when a version ships, when the owner's answer is noted
+on a version, or at the filing of a stop card the owner has since answered, whichever is latest.
+With `--json`, `show --line` prints the API's read. The line of an epoch whose events were
+pruned is unavailable.
 
 From the checkout holding the cards, an operator can ask the owner before drafting another
 version. Any work version on the line will do.
@@ -2755,8 +2756,9 @@ The `read` token gets the history. On the example above, `stop` prints the same 
 count and writes nothing. At two failed builds it names the question already waiting or
 uses Git to publish the question alone to `origin/main` and the `run` token to register it
 on `disputes`. If registration is unconfirmed, cm names the queued question and reports
-the cause. Repeat the command to reuse the file. The checkout and work versions stay
-unchanged.
+the cause. Repeat the command to reuse the file. After an upgrade, cm also reuses a
+question that exactly matches the previous wording for the same line history, restart,
+count, repo and ID. It leaves the original text, checkout and work versions unchanged.
 
 Before `cm card create` or `cm child` registers a card that follows another, it checks the
 same count. Below two it goes on, and prints the owner's answer if the count
@@ -2776,8 +2778,9 @@ checkout that holds the card files. When it can't count, there or on a failed re
 versions, then fails and says why.
 
 The owner's answer restarts the count in one of two ways. Where a stop card waits, ship it with
-the `cm answer` command the refusal prints: that answers the refusals it was filed for. An answer
-given any other way goes on the version that failed, with the admin token:
+the `cm answer` command the refusal prints. Only builds that failed after the question was
+filed still count. An answer given any other way goes on the version that failed, with the
+admin token:
 
 ```sh
 cm card note --card topic-2 --answer "$commit" --note "keep the first half and try once more"
@@ -3024,8 +3027,8 @@ cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
 cm reads the file at the commit, which origin/main must hold. Its filename without the
 extension names the new card, which follows the card the yield is filed on unless its lane is
 `disputes` or `mac`. Before checking the why, cm uses the read token to
-[count that line's refusals](#a-card-line-refused-twice). It prints the owner's answer if the
-count restarts from one. At two refusals cm prints the line, sends no move and files no stop
+[count failed builds on that line](#when-a-card-line-stops). It prints the owner's answer if the
+count restarts from one. At two failed builds cm prints the line, sends no move and files no stop
 card. Otherwise the move includes the file and lane as for `cm child --front` and replaces the
 subject in one write.
 

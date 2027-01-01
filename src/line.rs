@@ -24,13 +24,16 @@ use crate::reason::one_line;
 /// The lanes where a card waits for a person.
 const PEOPLE: [&str; 2] = [DISPUTES, "mac"];
 
-/// The refusals since the line last shipped or was answered that stop it.
+/// How many failed builds stop a line after a restart.
 const STOPS_AT: usize = 2;
+
+pub(crate) const COUNT_RULE: &str =
+    "A build counts when it runs out of review rounds. Preflight returns do not count.";
 
 /// What a registration says of its card's line. A child on a work lane must say which.
 #[derive(clap::Args)]
 pub struct Said {
-    /// Add this if the card is another try at that card's work, so its refusals count.
+    /// Add this if the card is another try at that card's work, so its failed builds count.
     #[arg(long, value_name = "CARD")]
     follows: Option<Id>,
     /// Start a line of its own (the default for card create).
@@ -39,7 +42,7 @@ pub struct Said {
 }
 
 impl Said {
-    /// Resolve the file and command together, before checking refusals or pushing.
+    /// Resolve the file and command together, before counting failed builds or pushing.
     pub fn create(mut self, lane: &Id, header: Option<Header>) -> Result<Option<Id>, Error> {
         if let Some(header) = header {
             self.agree(lane, header)?;
@@ -118,7 +121,7 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const CHOOSE: &str = "Add --follows <card> if this is another try at that card's work, \
-             so its refusals count; or --new-line if it isn't.";
+             so its failed builds count. Otherwise add --new-line.";
         match self {
             Self::Unsaid => f.write_str(CHOOSE),
             Self::Both => write!(
@@ -142,8 +145,8 @@ struct Counted {
     epoch: Id,
     line: LineView,
     restart: Restart,
-    /// The refusals since the restart.
-    refusals: usize,
+    /// Failed builds since the restart.
+    failed_builds: usize,
     /// The cards on `disputes` named like its stop card, filed since the restart and live, newest
     /// first.
     live: Vec<Created>,
@@ -153,7 +156,7 @@ struct Counted {
 
 /// What a line's count restarts from.
 enum Restart {
-    /// Nothing yet: it counts every refusal.
+    /// Nothing yet: it counts every failed build.
     Began,
     /// A version that shipped.
     Shipped(String),
@@ -185,10 +188,10 @@ enum Rows {
 impl Counted {
     fn text(&self, show: Rows) -> String {
         format!(
-            "{}\nrefusals since {}: {}",
+            "{}\n{COUNT_RULE}\nfailed builds since {}: {}",
             rows(&self.line, show),
             self.restart,
-            self.refusals
+            self.failed_builds
         )
     }
 }
@@ -235,9 +238,9 @@ fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// The count of `line`: its refusals after the newest of its last ship, the owner's last
+/// The count of `line`: its failed builds after the newest of its last ship, the owner's last
 /// answer on a version, and the filing of the last stop card filed that has shipped. So
-/// shipping a stop card answers the refusals it was filed for and no later ones. A stop card
+/// shipping a stop card covers the failed builds it was filed for and no later ones. A stop card
 /// filed before the ship or the answer changes nothing, and is not read.
 async fn count(
     read: &api::Client,
@@ -288,12 +291,12 @@ async fn count(
             StateWord::Shipped | StateWord::Cancelled => {}
         }
     }
-    let refusals = line.refusals_since.iter().filter(|r| r.seq > since).count();
+    let failed_builds = line.refusals_since.iter().filter(|r| r.seq > since).count();
     Ok(Counted {
         epoch: epoch.clone(),
         line,
         restart,
-        refusals,
+        failed_builds,
         live,
         created,
     })
@@ -304,18 +307,18 @@ async fn read_line(epoch: &Id, card: &str, mut checkout: Checkout) -> Result<Fil
     let read = with(epoch, "read")?;
     let line = call!(read, get_card_line, epoch.as_str(), card).map_err(|why| {
         Error::Input(format!(
-            "the line of {card} in epoch {epoch} can't be read, so its refusals can't be counted: {why}"
+            "the line of {card} in epoch {epoch} can't be read, so its failed builds can't be counted: {why}"
         ))
     })?;
     let counted = count(&read, epoch, line, &mut checkout, None).await?;
     Ok(Filing { counted, checkout })
 }
 
-/// The line of `follows`, which a card registered from `file` would join, once it was refused
-/// twice. Below that, print the answer that restarted the count, if any.
+/// The line of `follows`, which a card registered from `file` would join, after two failed
+/// builds. Below that, print the answer that restarted the count, if any.
 async fn stopped(epoch: &Id, follows: &str, file: &Path) -> Result<Option<Filing>, Error> {
     let filing = read_line(epoch, follows, Checkout::of(file)).await?;
-    if filing.counted.refusals >= STOPS_AT {
+    if filing.counted.failed_builds >= STOPS_AT {
         return Ok(Some(filing));
     }
     match &filing.counted.restart {
@@ -339,14 +342,26 @@ struct Filing {
     checkout: Checkout,
 }
 
+struct Question {
+    card: String,
+    path: String,
+    text: String,
+}
+
+enum Template {
+    Current,
+    /// Only for matching an unregistered question already on main.
+    Previous,
+}
+
 pub enum Source<'a> {
     Loop(&'a api::Client, &'a api::Client),
     Hand,
     Child,
 }
 
-/// Before a card that follows `follows` is registered from `file`: at two refusals nothing is,
-/// and the line's stop card is filed unless one filed since the restart is waiting.
+/// Before a card that follows `follows` is registered from `file`: at two failed builds,
+/// refuse the successor and file the line's stop card unless one is waiting.
 pub async fn check(epoch: &Id, follows: &Id, file: &Path, source: Source<'_>) -> Result<(), Error> {
     let Some(mut filing) = stopped(epoch, follows.as_str(), file).await? else {
         return Ok(());
@@ -361,7 +376,7 @@ pub async fn check(epoch: &Id, follows: &Id, file: &Path, source: Source<'_>) ->
 /// An operator can ask before there is a draft. Report the count even if filing fails.
 pub async fn stop(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let mut filing = read_line(ctx.epoch()?, card.as_str(), Checkout::here()).await?;
-    let result = if filing.counted.refusals >= STOPS_AT {
+    let result = if filing.counted.failed_builds >= STOPS_AT {
         filing
             .question(Source::Hand)
             .await
@@ -385,7 +400,7 @@ pub async fn stop(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let report = Report {
         line: &counted.line,
         since: counted.restart.to_string(),
-        count: counted.refusals,
+        count: counted.failed_builds,
         question,
     };
     ctx.show(&report, || {
@@ -419,7 +434,7 @@ pub(crate) async fn check_registration(
         tip: tip.clone(),
     });
     let counted = count(read, epoch, line, &mut checkout, Some(events)).await?;
-    if counted.refusals >= STOPS_AT {
+    if counted.failed_builds >= STOPS_AT {
         let mut filing = Filing { counted, checkout };
         // The batch already owns these questions. Register them once.
         let queued = pending
@@ -437,7 +452,7 @@ pub(crate) async fn check_registration(
             },
         };
         return Err(Error::Input(format!(
-            "the line of {follows} was refused twice. {result}"
+            "the line of {follows} stops at {STOPS_AT} failed builds ({result}). {COUNT_RULE}"
         )));
     }
     Ok(())
@@ -456,7 +471,7 @@ pub async fn check_replace(epoch: &Id, follows: &str, file: &Path) -> Result<(),
 }
 
 /// `cm card show --line`: the line of `card`, or that a pruned epoch has none to show. With
-/// `--json`, the API's own read, and its refusal where there is none. When the refusals can't
+/// `--json`, the API's own read, and its refusal where there is none. When failed builds can't
 /// be counted, the versions are printed and the command fails.
 pub async fn show(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
@@ -499,7 +514,7 @@ pub async fn takes_answer(epoch: &Id, card: &Id) -> Result<(), Error> {
     }
 }
 
-/// The line was refused twice.
+/// The line stopped after two failed builds.
 #[derive(Debug)]
 pub struct Stopped {
     /// The line, as `cm card show --line` prints it.
@@ -534,15 +549,16 @@ enum End {
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "the card line's versions:\n{}", self.line)?;
+        write!(f, "This line stops at {STOPS_AT} failed builds. ")?;
         let Some(stop) = &self.stop else {
             return f.write_str(
-                "This line has been refused twice. It is the owner's. Escalate the yield with `cm escalate`. No stop card was filed.",
+                "It is the owner's. Escalate the yield with `cm escalate`. No stop card was filed.",
             );
         };
         let Stop { card, epoch, end } = stop;
         write!(
             f,
-            "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}.\n{stop}"
+            "Do not write another version until the owner answers {card}.\n{stop}"
         )?;
         if !matches!(end, End::Filed | End::Waiting) {
             return Ok(());
@@ -824,22 +840,25 @@ impl Filing {
                 return self.unfiled(id, "(unknown)", why);
             }
         };
-        let (card, path) = match self.free_id(&repo) {
+        let question = match self.free_id(&repo) {
             Ok(free) => free,
             Err(why) => {
                 let id = format!("{}-stopped", self.counted.line.line);
                 return self.unfiled(id, &repo, why);
             }
         };
-        let text = self.text(&card, &repo);
-        match self.register(&card, &path, &text, source).await {
-            Ok(end) => (card, end),
-            Err(why) => self.unfiled(card, &repo, why),
-        }
+        let end = match self.register(&question, source).await {
+            Ok(end) => end,
+            Err(why) => End::Unfiled {
+                text: question.text,
+                why: Box::new(why),
+            },
+        };
+        (question.card, end)
     }
 
     fn unfiled(&self, card: String, repo: &str, why: Error) -> (String, End) {
-        let text = self.text(&card, repo);
+        let text = self.text(&card, repo, Template::Current);
         let why = Box::new(why);
         (card, End::Unfiled { text, why })
     }
@@ -880,16 +899,22 @@ impl Filing {
             .filter(|id| !created.iter().any(|c| same(&c.card, id)))
     }
 
-    /// The first free path in the scanner's folder. Reuse an identical filing.
-    fn free_id(&mut self, repo: &str) -> Result<(String, String), Error> {
+    /// Reuse an exact match in the scanner's folder with the bytes the scan will register.
+    fn free_id(&mut self, repo: &str) -> Result<Question, Error> {
         let ids: Vec<String> = self.ids().collect();
-        for id in ids {
-            let path = crate::card_files::card_path(&self.counted.epoch, &id);
-            match self.checkout.on_main(&path)? {
-                None => return Ok((id, path)),
-                Some(held) if held == self.text(&id, repo) => return Ok((id, path)),
-                Some(_) => {}
-            }
+        for card in ids {
+            let path = crate::card_files::card_path(&self.counted.epoch, &card);
+            let current = self.text(&card, repo, Template::Current);
+            let text = match self.checkout.on_main(&path)? {
+                None => current,
+                Some(held)
+                    if held == current || held == self.text(&card, repo, Template::Previous) =>
+                {
+                    held
+                }
+                Some(_) => continue,
+            };
+            return Ok(Question { card, path, text });
         }
         let line = &self.counted.line.line;
         Err(Error::Input(format!(
@@ -898,39 +923,51 @@ impl Filing {
     }
 
     /// The stop card's text, as the card `id`.
-    fn text(&self, id: &str, repo: &str) -> String {
+    fn text(&self, id: &str, repo: &str, template: Template) -> String {
         let Counted {
             epoch,
             line,
-            refusals,
+            failed_builds,
+            restart,
             ..
         } = &self.counted;
+        let subject = format!("The card line {}", line.line);
+        let (title, opening, history) = match template {
+            Template::Current => {
+                let stopped = format!("{subject} stopped after {failed_builds} failed builds");
+                (
+                    format!("{stopped}. What next?"),
+                    format!("{stopped} and awaits the owner's answer."),
+                    self.counted.text(Rows::Question),
+                )
+            }
+            Template::Previous => (
+                format!("{subject} stopped after {failed_builds} refusals: what next?"),
+                format!(
+                    "{subject} was refused {failed_builds} times and stops until the owner answers this card."
+                ),
+                format!(
+                    "{}\nrefusals since {restart}: {failed_builds}",
+                    rows(line, Rows::Question)
+                ),
+            ),
+        };
         format!(
             "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nlane = \"{DISPUTES}\"\nrepo = {repo}\nrelies_on = []\n+++\n\n\
-             The card line {line} was refused {refusals} times and stops until the owner answers this card.\n\n\
-             ```text\n{rows}\n```\n\n\
+             {opening}\n\n\
+             ```text\n{history}\n```\n\n\
              ## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n\
              ## Acceptance\n\nAn answer from the owner.\n",
             name = toml_string(&card_name(epoch, id)),
-            title = toml_string(&format!(
-                "The card line {} stopped after {refusals} refusals: what next?",
-                line.line
-            )),
+            title = toml_string(&title),
             repo = toml_string(repo),
-            line = line.line,
-            rows = self.counted.text(Rows::Question),
         )
     }
 
     /// Puts the stop card's file alone on origin's main at `path`, without moving the
     /// checkout, and creates the card on `disputes`.
-    async fn register(
-        &mut self,
-        card: &str,
-        path: &str,
-        text: &str,
-        source: Source<'_>,
-    ) -> Result<End, Error> {
+    async fn register(&mut self, question: &Question, source: Source<'_>) -> Result<End, Error> {
+        let Question { card, path, text } = question;
         let epoch = &self.counted.epoch;
         let id: Id = card.parse().map_err(Error::Input)?;
         let file = git::queue_question(&self.checkout.main()?.root, path, text)?;
