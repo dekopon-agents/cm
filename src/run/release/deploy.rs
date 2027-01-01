@@ -612,12 +612,11 @@ enum How {
 }
 
 impl Back {
-    /// The one line the owner is told: what failed, a release's deploy or its raise to `raise`,
-    /// then `outcome`.
-    fn told(&self, repo: &str, raise: Option<Version>, outcome: &str) -> String {
+    /// The failure and merge are shared, but each row has its own release.
+    fn told(&self, repo: &str, pin: &Pin, outcome: &str) -> String {
         format!(
             "{repo}: {} failed {}; it merged as {}. {outcome}",
-            subject(&self.core, raise),
+            subject(pin.tag(), pin.raise),
             self.failed,
             self.merge
         )
@@ -627,7 +626,6 @@ impl Back {
     fn put(&self, restored: &str, merge: &str) -> String {
         match self.how {
             How::Rollback => format!("Rolled back to {restored}, merged as {merge}"),
-            How::Found if restored == self.core => format!("main still pins {restored} at {merge}"),
             How::Found => format!("Main pins {restored} at {merge}"),
         }
     }
@@ -1265,6 +1263,16 @@ impl<'a> Store<'a> {
         self.save()
     }
 
+    fn keep_run(&mut self, flight: &Flight, run: &Run) -> Result<(), Problem> {
+        if flight.run_id != Some(run.id) {
+            self.keep(Flight {
+                run_id: Some(run.id),
+                ..flight.clone()
+            })?;
+        }
+        Ok(())
+    }
+
     /// Save a live check without changing which merges can be rolled back.
     fn keep_live(&mut self, flight: &Flight, live: &Live) -> Result<(), Problem> {
         let stage = match flight.stage {
@@ -1277,15 +1285,11 @@ impl<'a> Store<'a> {
         })
     }
 
-    fn end(&mut self, failure: Option<String>, merge: &str) -> Result<Step, Problem> {
-        self.end_with_card(failure, merge, None)
-    }
-
-    fn end_with_card(
+    fn end(
         &mut self,
-        failure: Option<String>,
-        merge: &str,
+        check_failed: bool,
         card: Option<(&str, OwnerCard)>,
+        notice: impl Fn(&Release, &Pin) -> String,
     ) -> Result<Step, Problem> {
         let Some(flight) = self.kept.flight.take() else {
             return Err(Problem::File("missing deploy in flight".into()));
@@ -1302,11 +1306,10 @@ impl<'a> Store<'a> {
             .members()
             .map(|pin| Ok((pin.row(self.rows)?, pin)))
             .collect::<Result<Vec<_>, Problem>>()?;
-        let failed = failure.is_some() || flight.pin.back.is_some();
+        let failed = check_failed || flight.pin.back.is_some();
         let resume = (failed && flight.pin.raise.is_none())
             .then(|| until(members.iter().map(|(row, pin)| (*row, pin.tag()))));
         for (row, pin) in members {
-            let repo = &row.repository;
             let tag = pin.tag();
             let kept = changes
                 .entry(pin.name.clone())
@@ -1315,28 +1318,14 @@ impl<'a> Store<'a> {
             kept.omitted = None;
             kept.last = None;
             if pin.raise.is_none()
-                && (matches!(flight.stage, Stage::Earlier(_)) && failure.is_some()
+                && (matches!(flight.stage, Stage::Earlier(_)) && check_failed
                     || pin.back.as_ref().is_some_and(|back| {
                         matches!(back.how, How::Found) && back.lines != pin.lines
                     }))
             {
                 kept.skipped = Some(tag.to_owned());
             }
-            let mut line = match (&failure, &pin.back, pin.raise, &pin.chart_version) {
-                (Some(why), _, _, _) => why.clone(),
-                (_, Some(back), _, _) => {
-                    let put = back.put(&pin.restores(), merge);
-                    back.told(repo, pin.raise, &format!("{put}: its live check passed."))
-                }
-                (_, _, Some(client), _) => format!(
-                    "{repo}: raised the oldest client {tag} accepts to {client}, at {merge}"
-                ),
-                (_, _, _, Some(chart)) => format!(
-                    "{repo}: deployed {tag} (chart {chart}, {}) at {merge}",
-                    pin.digest
-                ),
-                _ => format!("{repo}: deployed {tag} ({}) at {merge}", pin.digest),
-            };
+            let mut line = notice(row, pin);
             if let Some(resume) = &resume {
                 line = format!("{line} {resume}");
             }
@@ -1365,28 +1354,14 @@ impl<'a> Store<'a> {
         Ok(Step::Ended)
     }
 
-    fn fail(&mut self, release: &Release, tag: &str, failure: Failure) -> Result<Step, Problem> {
+    fn fail(&mut self, failure: Failure) -> Result<Step, Problem> {
         let Some(mut flight) = self.kept.flight.clone() else {
             return Err(Problem::File(failure.to_string()));
         };
-        let pin = &flight.pin;
-        let repo = &release.repository;
-        let subject = subject(tag, pin.raise);
-        if let Some(back) = &pin.back {
-            let outcome = match &flight.stage {
-                Stage::Live(live) => format!(
-                    "{}: its live check failed {failure}. Nothing more is tried: the app is down and needs the owner.",
-                    back.put(&pin.restores(), &live.merge)
-                ),
-                _ => format!(
-                    "The rollback to {} failed: {failure}. Nothing more is tried: {} stays up and needs the owner.",
-                    pin.restores(),
-                    back.stays(pin.raise)
-                ),
-            };
-            return self.end(Some(back.told(repo, pin.raise, &outcome)), "");
-        }
-        if let Stage::Live(live) = &flight.stage {
+        if flight.pin.back.is_none()
+            && let Stage::Live(live) = &flight.stage
+        {
+            let subject = subject(&flight.pin.core, flight.pin.raise);
             let failed = failure.to_string();
             flight.stage = Stage::Failed {
                 merge: live.merge.clone(),
@@ -1395,10 +1370,31 @@ impl<'a> Store<'a> {
             self.keep(flight)?;
             return Ok(Step::Failing { subject, failed });
         }
-        let line = format!(
-            "{repo}: {subject} failed {failure}. No rollback was attempted for a pin already on main."
-        );
-        self.end(Some(line), "")
+        self.end(true, None, |row, pin| {
+            let repo = &row.repository;
+            let Some(back) = &pin.back else {
+                let subject = subject(&pin.core, pin.raise);
+                return format!(
+                    "{repo}: {subject} failed {failure}. No rollback was attempted for a pin already on main."
+                );
+            };
+            let outcome = match &flight.stage {
+                Stage::Live(live) => {
+                    let put = back.put(&pin.restores(), &live.merge);
+                    let next = match back.how {
+                        How::Found => "The app needs the owner.",
+                        How::Rollback => "Nothing more is tried: the app is down and needs the owner.",
+                    };
+                    format!("{put}: its live check failed {failure}. {next}")
+                }
+                _ => format!(
+                    "The rollback to {} failed: {failure}. Nothing more is tried: {} stays up and needs the owner.",
+                    pin.restores(),
+                    back.stays(pin.raise)
+                ),
+            };
+            back.told(repo, pin, &outcome)
+        })
     }
 }
 
@@ -2413,7 +2409,7 @@ impl Deployer {
         let tag = flight.pin.core.clone();
         let next = s.turn(live.answered);
         let retry = match live.asked {
-            Asked::Answered => return passed(release, gh, store, flight, &live),
+            Asked::Answered => return passed(gh, store, flight, &live),
             Asked::Started {
                 sent,
                 spent,
@@ -2472,14 +2468,14 @@ impl Deployer {
                         store.keep_live(&flight, &live)?;
                         self.turn = None;
                     }
-                    let step = passed(release, gh, store, flight, &live)?;
+                    let step = passed(gh, store, flight, &live)?;
                     self.turn = None;
                     return Ok(step);
                 }
                 Turn::Ended(heard, spent) => {
                     let why = heard.to_string();
                     let step = if *spent >= turn::LIMIT || matches!(heard, Heard::Refused(_)) {
-                        store.fail(release, &tag, Failure::Live(Unmet::one(check, why)))?
+                        store.fail(Failure::Live(Unmet::one(check, why)))?
                     } else {
                         live.asked = Asked::Started {
                             sent,
@@ -2599,7 +2595,7 @@ impl Deployer {
         if let Some(ended) = ended {
             let ended = unmet.remove(ended);
             unmet.insert(0, ended);
-            return store.fail(release, &tag, Failure::Live(Unmet(unmet)));
+            return store.fail(Failure::Live(Unmet(unmet)));
         }
         if let Some(silent) = silent {
             let (check, saw) = unmet.remove(silent);
@@ -2609,7 +2605,7 @@ impl Deployer {
         if !unmet.is_empty() {
             let unmet = Unmet(unmet);
             return if late || expired {
-                store.fail(release, &tag, Failure::Live(unmet))
+                store.fail(Failure::Live(unmet))
             } else {
                 Ok(Step::Waiting(unmet))
             };
@@ -2622,10 +2618,10 @@ impl Deployer {
                 Some((check, _)) => Unmet::one(check, format!("not sent: {}", ran_out())),
                 None => live.late(s),
             };
-            return store.fail(release, &tag, Failure::Live(late));
+            return store.fail(Failure::Live(late));
         }
         let Some(((check, turn), key)) = next.zip(key) else {
-            return passed(release, gh, store, flight, &live);
+            return passed(gh, store, flight, &live);
         };
         if halted {
             return Ok(Step::Unasked);
@@ -2834,7 +2830,6 @@ fn document(gh: &Gh<'_>, path: &str, tag: &str) -> Result<serde_json::Value, Unu
 
 /// A pin we found on main must still be there after the last check.
 fn passed(
-    release: &Release,
     gh: &Gh<'_>,
     store: &mut Store<'_>,
     flight: Flight,
@@ -2843,10 +2838,28 @@ fn passed(
     if matches!(flight.stage, Stage::Earlier(_)) {
         let main = gh.main()?;
         if !flight.pinned_at(gh, &main)? {
-            return store.fail(release, &flight.pin.core, Failure::PinsMoved { main });
+            return store.fail(Failure::PinsMoved { main });
         }
     }
-    store.end(None, &live.merge)
+    let merge = &live.merge;
+    store.end(false, None, |row, pin| {
+        let repo = &row.repository;
+        let tag = pin.tag();
+        match (&pin.back, pin.raise, &pin.chart_version) {
+            (Some(back), _, _) => {
+                let put = back.put(&pin.restores(), merge);
+                back.told(repo, pin, &format!("{put}: its live check passed."))
+            }
+            (_, Some(client), _) => {
+                format!("{repo}: raised the oldest client {tag} accepts to {client}, at {merge}")
+            }
+            (_, _, Some(chart)) => format!(
+                "{repo}: deployed {tag} (chart {chart}, {}) at {merge}",
+                pin.digest
+            ),
+            _ => format!("{repo}: deployed {tag} ({}) at {merge}", pin.digest),
+        }
+    })
 }
 
 /// Why Argo CD's steps do not all hold this pass.

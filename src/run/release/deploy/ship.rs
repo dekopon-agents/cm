@@ -849,8 +849,10 @@ fn unmerged(
 ) -> Result<Step, Problem> {
     if let Some(back) = &flight.pin.back {
         if flight.pin.raise.is_none()
-            && let Some((_, main)) = completed
+            && let Some((run, main)) = completed
         {
+            // A retry after a failed read may find the run off the workflow page.
+            store.keep_run(&flight, run)?;
             let failed = flight.failed_deploy()?;
             let gh = store.interrupt.forge(&t.s.repository);
             if !failed.pinned_at(&gh, &main)? {
@@ -865,7 +867,7 @@ fn unmerged(
                 );
             }
         }
-        return store.fail(t.row, &flight.pin.core, Failure::Ship(why));
+        return store.fail(Failure::Ship(why));
     }
     let run = completed.map(|(run, _)| run);
     store.kept.flight = None;
@@ -909,10 +911,7 @@ impl Deployer {
                 let run = if let Some(at) = sent {
                     match flight.run(&gh, &gh.runs(&t.s.workflow)?, false, flight.run_id)? {
                         Some(run) if run.ended().is_none() => {
-                            if flight.run_id != Some(run.id) {
-                                flight.run_id = Some(run.id);
-                                store.keep(flight.clone())?;
-                            }
+                            store.keep_run(&flight, &run)?;
                             return Ok(Step::Ship(format!("waiting for deploy run {}", run.id)));
                         }
                         None if now().saturating_sub(at) < UNSEEN.as_secs() => {
@@ -1102,17 +1101,20 @@ fn restore(
             known.extend(s.lines.iter().map(|line| pin.pins(row).fill(line)));
         }
         let Some(previous) = Pinned::read(row, s, &text, &merged, &known) else {
-            let why = if found && pin.raise.is_none() {
-                format!(
-                    "The pins on main at {before} do not read as a release. Nothing was checked and the app needs the owner."
-                )
-            } else {
-                format!(
-                    "No rollback: the pins at {before} do not read as a release. {} stays up and needs the owner.",
-                    back.core
-                )
-            };
-            return store.end(Some(back.told(&row.repository, pin.raise, &why)), "");
+            return store.end(true, None, |member, p| {
+                let why = if found && pin.raise.is_none() {
+                    format!(
+                        "The pins for {} on main at {before} do not read as a release. Nothing was checked and the app needs the owner.",
+                        pin.name
+                    )
+                } else {
+                    format!(
+                        "No rollback: the pins at {before} do not read as a release. {} stays up and needs the owner.",
+                        p.tag()
+                    )
+                };
+                back.told(&member.repository, p, &why)
+            });
         };
         if !found && let Some(path) = &s.store_schema {
             let source = store.interrupt.forge(&row.repository);
@@ -1132,22 +1134,15 @@ fn restore(
                     "No rollback: {moved}, and a release refuses a newer store at start. {} stays up; {card}.",
                     back.core
                 );
-                return store.end_with_card(
-                    Some(back.told(&row.repository, None, &why)),
-                    "",
-                    owner,
-                );
+                return store.end(true, owner, |_, _| back.told(&row.repository, pin, &why));
             }
         }
         let mut restored = previous.restore(s, pin, back);
         if pin.raise.is_some() {
             let Some(line) = raise::previous(s, &text) else {
-                return store.end(
-                    Some(format!(
-                        "{failed}. No rollback: cannot read the previous client at {before}"
-                    )),
-                    "",
-                );
+                return store.end(true, None, |_, _| {
+                    format!("{failed}. No rollback: cannot read the previous client at {before}")
+                });
             };
             restored.lines.push(line);
         }
@@ -1160,10 +1155,10 @@ fn restore(
             .map(|p| format!("{} {}", p.name, p.restores()))
             .collect::<Vec<_>>()
             .join(", ");
-        let at = rollback.introduced(&gh, main.clone())?;
-        rollback.stage = Stage::Live(Live::new(at, now(), Duration::ZERO));
+        let at = rollback.introduced(&gh, main)?;
+        rollback.stage = Stage::Live(Live::new(at.clone(), now(), Duration::ZERO));
         store.keep(rollback)?;
-        return Ok(Step::Found { main, pins });
+        return Ok(Step::Found { main: at, pins });
     }
     if let Some(back) = &rollback.pin.back {
         tracing::info!(

@@ -2569,7 +2569,7 @@ fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
     has(
         &log,
         &format!(
-            "pins changed on main at {tip} after the failed deploy. Checking dekopon v0.122.0"
+            "pins changed on main at {reverted} after the failed deploy. Checking dekopon v0.122.0"
         ),
     );
     *scene.argo.lock().unwrap() = put_back(&reverted);
@@ -2723,7 +2723,7 @@ fn an_unmerged_rollback_checks_the_new_release_and_keeps_the_hold() {
         let outcome = if probe == "success" {
             "passed."
         } else {
-            "failed at step 4 (the probe): the probe run 610 ended failure"
+            "failed at step 4 (the probe): the probe run 610 ended failure. The app needs the owner."
         };
         assert!(
             told[0].contains(&format!(
@@ -2780,7 +2780,7 @@ fn an_unmerged_rollback_reports_unrecognizable_pins_without_claiming_what_runs()
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
         told[0].ends_with(&format!(
-            "The pins on main at {at} do not read as a release. Nothing was checked and the app needs the owner. {UNTIL}"
+            "The pins for dekopon on main at {at} do not read as a release. Nothing was checked and the app needs the owner. {UNTIL}"
         )),
         "{told:?}"
     );
@@ -2803,14 +2803,25 @@ fn an_unmerged_rollback_retries_the_read_and_probes_the_commit_that_changed_the_
     let path = format!("repos/{DEPLOY}/contents/apps/example/pins.yaml?ref={tip}");
     fs::write(failed.file(&path, "error"), "HTTP 503").unwrap();
     has(&passes(&rig, &api, 5), "HTTP 503");
-    assert!(journal(&rig, "deploy")["dekopon"]["flight"]["stage"]["ship"].is_object());
+    let flight = &journal(&rig, "deploy")["dekopon"]["flight"];
+    assert!(flight["stage"]["ship"].is_object());
+    assert_eq!(flight["run_id"], 512);
     assert!(deploy_told(&api).is_empty());
     assert_eq!(checks(&api), 0);
     assert_eq!(deploy_writes(&rig).len(), 2);
 
     fs::remove_file(forge.file(&path, "error")).unwrap();
+    // By the restart the completed run has fallen off the workflow page.
+    forge.deploy_runs(&[]);
+    let mut run = ship_run(512, &merge, Some("failure"));
+    run["display_title"] = json!(format!(
+        "deploy {} ship {merge}",
+        flight["branch"].as_str().unwrap()
+    ));
+    forge.answer(&format!("repos/{DEPLOY}/actions/runs/512"), run);
     *scene.argo.lock().unwrap() = put_back(&at);
-    passes(&rig, &api, 6);
+    let log = passes(&rig, &api, 6);
+    has(&log, &format!("pins changed on main at {at}"));
     let told = deploy_told(&api);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
@@ -4369,30 +4380,114 @@ fn a_schema_move_on_another_row_stops_the_whole_revert_and_names_that_row() {
     );
 }
 
+fn shared_unmerged_rollback(rig: &Rig, changed: &str, probe: &str) -> (StandIn, String, String) {
+    let (forge, merged, merge) = ready(rig);
+    let (api, scene) = serve_deploy(rig, live(&merge));
+    beside(rig, &forge, BOTH);
+    forge.pins_at(&sha(40), &together(BOTH, true).join("\n"));
+    forge.pins_at(&merge, &together(BOTH, false).join("\n"));
+    merged.probe(&merge, "failure");
+    let at = sha(48);
+    let failed = merged.after();
+    unmerged_rollback(&failed, &merge, &at, changed);
+    failed.probe(&at, probe);
+    passes(rig, &api, 4);
+    *scene.argo.lock().unwrap() = live(&at);
+    (api, merge, at)
+}
+
+fn shared_notices(rig: &Rig, api: &StandIn, merge: &str) -> Vec<String> {
+    next_released(rig);
+    has(&passes(rig, api, 3), "not deploying v0.124.0");
+    assert_eq!(
+        deploy_writes(rig),
+        [
+            expected(&sha(40), together(BOTH, false), &[], None),
+            expected(merge, together(BOTH, true), &[], Some(merge)),
+        ]
+    );
+    assert_eq!(checks(api), 0);
+    let told = deploy_told(api);
+    assert_eq!(told.len(), 3, "{told:?}");
+    let kept = journal(rig, "deploy");
+    for (name, repo) in [
+        ("dekopon", REPO),
+        ("rain", "example-org/rain"),
+        ("wind", "example-org/wind"),
+    ] {
+        let ended = &kept[name]["ended"][0];
+        assert_eq!(ended["tag"], "v0.123.0");
+        assert_eq!(ended["failed"]["merged"], true);
+        let line = ended["failed"]["line"].as_str().unwrap();
+        assert!(
+            line.starts_with(&format!("{repo}: the deploy of v0.123.0 failed at step 4")),
+            "{line}"
+        );
+        assert!(line.contains(&format!("it merged as {merge}.")), "{line}");
+        assert!(told.iter().any(|t| t == line), "{told:?}");
+    }
+    told
+}
+
+#[test]
+fn an_unmerged_rollback_reports_each_rows_pins_when_the_shared_probe_fails() {
+    let rig = Rig::new();
+    let changed = together(BOTH, false)
+        .join("\n")
+        .replace("wind-appVersion: 0.123.0", "wind-appVersion: 0.124.0");
+    let (api, merge, at) = shared_unmerged_rollback(&rig, &changed, "failure");
+    passes(&rig, &api, 3);
+    for line in shared_notices(&rig, &api, &merge) {
+        let version = if line.starts_with("example-org/wind:") {
+            "v0.124.0"
+        } else {
+            "v0.123.0"
+        };
+        assert!(line.contains(&format!(
+            "Main pins {version} at {at}: its live check failed at step 4 (the probe): the probe run 610 ended failure"
+        )), "{line}");
+    }
+}
+
+#[test]
+fn an_unmerged_rollback_names_the_unreadable_row_in_each_notice() {
+    let rig = Rig::new();
+    let changed = together(BOTH, false)
+        .join("\n")
+        .replace("wind-appVersion: 0.123.0", "");
+    let (api, merge, at) = shared_unmerged_rollback(&rig, &changed, "success");
+    for line in shared_notices(&rig, &api, &merge) {
+        assert!(
+            line.contains(&format!(
+                "The pins for wind on main at {at} do not read as a release. Nothing was checked"
+            )),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn an_unmerged_rollback_detects_only_a_siblings_digest_changing() {
     let rig = Rig::new();
-    let (forge, merged, merge) = ready(&rig);
-    let (api, scene) = serve_deploy(&rig, live(&merge));
-    beside(&rig, &forge, BOTH);
-    forge.pins_at(&sha(40), &together(BOTH, true).join("\n"));
-    let deployed = together(BOTH, false).join("\n");
-    forge.pins_at(&merge, &deployed);
-    merged.probe(&merge, "failure");
-    let at = sha(48);
-    let changed = deployed.replace(
+    let changed = together(BOTH, false).join("\n").replace(
         &format!("wind-image: {}", new()),
         &format!("wind-image: {}", digest(0xee)),
     );
-    let failed = merged.after();
-    unmerged_rollback(&failed, &merge, &at, &changed);
-    failed.probe(&at, "success");
-    passes(&rig, &api, 4);
-    *scene.argo.lock().unwrap() = live(&at);
+    let (api, merge, at) = shared_unmerged_rollback(&rig, &changed, "success");
     let log = passes(&rig, &api, 2);
     assert!(has(&log, "waiting at step 3").contains(&digest(0xee)));
-    assert_eq!(deploy_writes(&rig).len(), 2);
     assert!(deploy_told(&api).is_empty());
+    ends_in(&rig, 0);
+    passes(&rig, &api, 2);
+    for line in shared_notices(&rig, &api, &merge) {
+        assert!(
+            line.contains(&format!(
+                "Main pins v0.123.0 at {at}: its live check failed at step 3"
+            )),
+            "{line}"
+        );
+        assert!(line.contains(&digest(0xee)), "{line}");
+    }
 }
 
 #[test]
