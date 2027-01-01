@@ -1733,6 +1733,76 @@ fn a_new_pass_during_publication_rechecks_terminal_state_and_lineage() {
 }
 
 #[test]
+fn early_dispatch_keeps_a_terminal_clone_from_another_lineage() {
+    early_dispatch_during_publication("restored", "other", true);
+}
+
+#[test]
+fn early_dispatch_keeps_a_reopened_clone() {
+    early_dispatch_during_publication("submitted", "l-1", true);
+}
+
+#[test]
+fn early_dispatch_keeps_a_clone_when_the_card_read_fails() {
+    early_dispatch_during_publication("unreadable", "l-1", true);
+}
+
+#[test]
+fn early_dispatch_removes_a_clone_still_terminal_in_the_same_lineage() {
+    early_dispatch_during_publication("done", "l-1", false);
+}
+
+fn early_dispatch_during_publication(state: &'static str, lineage: &'static str, keep: bool) {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    let changed = rig.path("home/changed");
+    let waiting = |req: &Request| req.path.starts_with(EVENTS_WAIT);
+    let api = StandIn::start(move |req, _| {
+        if waiting(req) {
+            return (200, "true".into());
+        }
+        let updated = changed.exists();
+        if updated && events_read(req) {
+            let page = json!({"lineage":lineage,"page":"all","entries":service.events});
+            return (200, page.to_string());
+        }
+        if req.path.ends_with("/cards/done") {
+            return card_reply("done", if updated { state } else { "done" });
+        }
+        service.answer(req)
+    });
+    let hint = api.hold(1, waiting);
+    let _next = api.hold(1, waiting);
+    let began = Instant::now();
+    let runner = rig.run_with(rig.git_wrapper(&api, HOLD_ORIGIN), "60");
+    let checks = rig.path("home/checks");
+    until(|| checks.is_file().then_some(()));
+    let waits = calls(&api, EVENTS_WAIT, 1);
+    assert_eq!(waits[0].path, format!("{EVENTS_WAIT}?after=4&lineage=l-1"));
+
+    fs::write(rig.path("home/changed"), "").unwrap();
+    hint.send(()).unwrap();
+    calls(&api, DEMAND, 2);
+    let waits = calls(&api, EVENTS_WAIT, 2);
+    assert_eq!(
+        waits[1].path,
+        format!("{EVENTS_WAIT}?after=4&lineage={lineage}")
+    );
+    assert_eq!(requests(&api, "/cards/done").len(), 1);
+    fs::write(rig.path("home/continue"), "").unwrap();
+    swept(&rig);
+    let stderr = text(&runner.stop()).1;
+    assert!(began.elapsed() < Duration::from_secs(60), "{stderr}");
+    assert_eq!(requests(&api, DEMAND).len(), 2, "{stderr}");
+    assert_eq!(requests(&api, "/health").len(), 1, "{stderr}");
+    assert_eq!(fs::read_to_string(checks).unwrap().lines().count(), 1);
+    assert_eq!(tree.join(".git").is_dir(), keep, "{stderr}");
+    assert_eq!(tree.join("source").is_file(), keep, "{stderr}");
+    assert_eq!(requests(&api, "/cards/done").len(), 2, "{stderr}");
+}
+
+#[test]
 fn a_named_run_waits_for_the_sweep_and_does_not_clean() {
     let rig = scene();
     let mut service = rig.basic(vec![]);

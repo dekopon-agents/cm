@@ -221,10 +221,9 @@ async fn passes(
         draining = interrupt.draining();
         let began = Instant::now();
         let turn = schedule.begin(began, workers.ended, draining);
+        // Even a dispatch without maintenance can see a new lineage.
+        cleanup.next_pass();
         let maintain = turn != Turn::Dispatch;
-        if maintain {
-            cleanup.next_pass();
-        }
         // Worker passes during a round do not interrupt a deploy watch.
         if maintain && rounds.idle() {
             pass += 1;
