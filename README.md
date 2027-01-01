@@ -2394,12 +2394,16 @@ stops before the result. For Codex, when `thread.started` is
 present, `record` is an array with that event followed by the last usage event
 if any, and `session_id` is the thread ID.
 
-The line's `shape` says what the run did, counted when it ended from what the harness
-had already written. The API stores it with the run:
+The line's `shape` says what cm observed by the end of the run. The API stores it with the run:
 
 - `wall_ms` is how long the command ran, with the seconds of grace if cm stopped it.
-  `packet_bytes` is the size of the packet and `added_bytes` what cm sent after it, such as a
-  pull request's diff and files.
+- `packet_bytes` is the size of the packet. `added_bytes` is the number of bytes cm planned
+  to append to it on stdin, such as a pull request's diff and files. Zero means no addition.
+- For a nonzero `added_bytes`, `added_write` is `complete` if the pipe accepted the packet
+  and the entire addition, `failed` if the write returned an error, or `unknown` if cm
+  had no result when supervision ended. A positive count on an older run without
+  `added_write` also means the outcome is unknown. Even a complete write says nothing
+  about how much the worker read.
 - `model_calls` counts Claude's different reply IDs, or the different running token totals in
   the Codex thread's journal.
 - `tool_calls` counts calls by tool name for Claude and by item type for Codex, which needs
@@ -2493,7 +2497,7 @@ Processes the command leaves behind are ended with it.
   push` chooses them.
 - A resumed Codex thread prints a total that includes its earlier turns, so that run has no counts.
 - Its `shape` is as an agent's, with the current folder in place of the worktree and without
-  `packet_bytes` and `added_bytes`, since cm gave it no packet. An imported session has none.
+  `packet_bytes`, `added_bytes` or `added_write`, since cm gave it no packet. An imported session has none.
 
 What is missing is sent empty, and cm says so on standard error. There is no `cm spend attempts`
 row.
@@ -2542,8 +2546,9 @@ Drafts carry a check ID without a launch.
   or cutoff. It does not imply the server received a report.
 
 `cm spend attempts --json` returns one row per start with the available identities,
-generation, pins and SHA-256 of the packet. `added_bytes` counts what cm sent on stdin
-after the packet: 0 when nothing, null in a record from before cm kept the count.
+generation, pins and SHA-256 of the packet. `added_bytes` counts the bytes cm planned to
+append after the packet at attempt start, 0 for none and null in a record from before cm
+kept the count. The run's `shape` records how the write ended.
 Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named

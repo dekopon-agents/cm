@@ -69,6 +69,7 @@ impl Pull {
 
     /// Runs `script` as the claim's worker. What it wrote to `$SEEN`, and cm's output.
     fn run(&self, claim: Value, script: &str) -> (String, Output) {
+        let judging = !claim["judges"].is_null();
         let api = api(claim, |req, _| {
             req.path
                 .ends_with("/result")
@@ -78,7 +79,7 @@ impl Pull {
         let env = [("SEEN", seen.to_str().unwrap())];
         let to = (api.url.as_str(), self.tokens.as_path());
         let out = run(to, &self.work, "review", &[], script, &env, None);
-        if script == JUDGED {
+        if judging && out.status.success() {
             let writes = api.writes();
             let results: Vec<_> = writes
                 .iter()
@@ -86,12 +87,28 @@ impl Pull {
                 .map(|req| req.json()["verdict"].clone())
                 .collect();
             assert_eq!(results, ["accept"], "{:?}", text(&out));
+            let run = writes
+                .iter()
+                .find(|r| r.path.ends_with("/runs"))
+                .unwrap()
+                .json();
+            assert_eq!(run["shape"], records(&self.tokens).last().unwrap()["shape"]);
         }
         (std::fs::read_to_string(seen).unwrap(), out)
     }
 
     fn attempts(&self) -> Vec<Value> {
         attempts(&self.tokens.join("state"))
+    }
+
+    fn check_shape(&self, bytes: usize, write: Option<&str>) {
+        let rows = records(&self.tokens);
+        let row = rows.last().unwrap();
+        assert_eq!(row["delivery"]["packet_hash"], sha256(PACKET));
+        let shape = &row["shape"];
+        assert_eq!(shape["packet_bytes"], PACKET.len());
+        assert_eq!(shape["added_bytes"], bytes);
+        assert_eq!(shape.get("added_write"), write.map(Value::from).as_ref());
     }
 }
 
@@ -149,9 +166,7 @@ fn a_pull_requests_reviewer_reads_its_change_after_the_packet() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["packet_sha256"], sha256(PACKET));
     assert_eq!(rows[0]["added_bytes"], added.len());
-    let shape = &records(&pull.tokens)[0]["shape"];
-    assert_eq!(shape["packet_bytes"], PACKET.len());
-    assert_eq!(shape["added_bytes"], added.len());
+    pull.check_shape(added.len(), Some("complete"));
 }
 
 #[test]
@@ -194,6 +209,7 @@ fn a_change_that_cannot_be_built_leaves_the_review_its_packet() {
         let (seen, out) = pull.run(claim, JUDGED);
         assert!(out.status.success(), "{:?}", text(&out));
         assert_eq!(seen, PACKET);
+        pull.check_shape(0, None);
         let (_, stderr) = text(&out);
         let said: Vec<_> = stderr
             .lines()
@@ -210,14 +226,46 @@ fn a_change_that_cannot_be_built_leaves_the_review_its_packet() {
 fn a_reviewer_that_stops_reading_is_named_on_stderr() {
     // More than a pipe holds, so the write is still waiting when the reader goes.
     let pull = Pull::new(&[("large.txt", &"x\n".repeat(25_000))]);
-    let script = r#"dd bs=1 count=13 of="$SEEN" 2>/dev/null; exec 0<&-; sleep 1
-printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
-    let (seen, out) = pull.run(pull.claim("review"), script);
+    let script = format!(
+        r#"dd bs=1 count=13 of="$SEEN" 2>/dev/null; exec 0<&-; sleep 1
+{ACCEPT}"#
+    );
+    let (seen, out) = pull.run(pull.claim("review"), &script);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(seen, PACKET);
-    let added = pull.attempts()[0]["added_bytes"].to_string();
+    let added = pull.attempts()[0]["added_bytes"].as_u64().unwrap() as usize;
+    assert!(added > 0);
     let line = format!("closed its standard input before all {added} added bytes: ");
     assert!(text(&out).1.contains(&line), "{:?}", text(&out));
+    pull.check_shape(added, Some("failed"));
+}
+
+#[test]
+fn a_pending_write_does_not_hold_up_the_review() {
+    let pull = Pull::new(&[("large.txt", &"x\n".repeat(25_000))]);
+    // Keep the read end open in a queued datagram until cm exits. No process drains it.
+    let held = std::os::unix::net::UnixDatagram::bind(pull.dir.path().join("seen.sock")).unwrap();
+    let script = format!(
+        r#"dd bs=1 count=13 of="$SEEN" 2>/dev/null
+python3 -c '
+import array, os, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [0]))], 0, os.environ["SEEN"] + ".sock")
+' || exit 1
+{ACCEPT}"#
+    );
+    let (seen, out) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| pull.run(pull.claim("review"), &script));
+        let finished = wait_for(15, || worker.is_finished());
+        drop(held);
+        assert!(finished, "cm waited for the stdin writer");
+        worker.join().unwrap()
+    });
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(seen, PACKET);
+    let added = pull.attempts()[0]["added_bytes"].as_u64().unwrap() as usize;
+    assert!(added > 0);
+    pull.check_shape(added, Some("unknown"));
 }
 
 #[test]
@@ -261,6 +309,7 @@ fn a_returning_builder_reads_the_open_pull_requests_change() {
         pull.head
     );
     assert_eq!(added, two_files(&pull, &intro), "{log}");
+    pull.check_shape(added.len(), Some("complete"));
 }
 
 #[test]
