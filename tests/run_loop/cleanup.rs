@@ -126,7 +126,7 @@ pub(super) fn swept(rig: &Rig) {
     wait_for_lock(rig, "passes.lock");
 }
 
-fn wait_for_lock(rig: &Rig, name: &str) {
+pub(super) fn wait_for_lock(rig: &Rig, name: &str) {
     let lock = fs::File::open(rig.path("state/cm/demo").join(name)).unwrap();
     until(|| match lock.try_lock() {
         Ok(()) => Some(()),
