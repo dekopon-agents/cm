@@ -426,7 +426,7 @@ async fn passes(
         };
         telemetry::pass(pass.duties().then_some(epoch), async {
             if turn != Turn::Maintenance && pass.duties() && every > minimum && !draining {
-                cursor = wake::Cursor::before_demand(epoch, &mut events).await;
+                cursor = wake::Cursor::before_demand(epoch, pass.scope, &mut events).await;
                 if pass.interrupted().await {
                     return Ok(());
                 }
