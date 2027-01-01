@@ -574,7 +574,8 @@ impl Read {
             list_events,
             epoch.as_str(),
             after,
-            lineage
+            lineage,
+            None
         )?;
         let last = events.entries.iter().map(|e| e.seq).max();
         let same_history = lineage == Some(&events.lineage);

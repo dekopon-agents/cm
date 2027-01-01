@@ -14225,6 +14225,7 @@
     },
     "/v1/epochs/{epoch}/events": {
       "get": {
+        "description": "To resume, omit `since` and send both the last `seq` as `after` and the returned\n`lineage`. A changed lineage returns the whole log.",
         "operationId": "list_events",
         "parameters": [
           {
@@ -14257,6 +14258,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -14281,7 +14293,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's."
+        "summary": "Read events in sequence order. Without a query the response includes the whole log.\nUse `?since=1700000000` to receive only events recorded at or after that Unix\nsecond. Page `all` covers the requested interval."
       }
     },
     "/v1/epochs/{epoch}/events/wait": {
@@ -15029,6 +15041,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 32,
+              "format": "uint16",
+              "maximum": 512.0,
+              "minimum": 1.0,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -15053,7 +15079,7 @@
             "description": ""
           }
         },
-        "summary": "Up to 32 runs ordered by end time then id. Filter by card, stage and\ninclusive Unix seconds since. Pass next as after to continue. Totals\ncover all matching runs across pages, grouped by stage and requested model."
+        "summary": "Runs ordered by end time then id. Filter by card, stage and inclusive\nUnix seconds since. Use limit=512 for fewer requests or limit=1 for\ntotals with one run. Pass next as after to continue at any page size.\nTotals cover all matching runs, grouped by stage and requested model."
       },
       "post": {
         "operationId": "record_run",
@@ -17278,6 +17304,7 @@
       "queue": "queue:read:all",
       "quota": "quota:read",
       "run_spend": "run:read:all",
+      "suggestions": "traces:suggestions",
       "yields": "yield:read:all"
     }
   }

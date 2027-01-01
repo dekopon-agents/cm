@@ -677,7 +677,7 @@ fn a_spend_retry_that_fails_or_reaches_the_limit_holds_ship_and_adjudication() {
         let state = rig.basic(vec![lane("ship", &["one"], 1, 0)]);
         let first = Cell::new(true);
         let api = StandIn::start(move |req, _| {
-            if req.method == "GET" && req.path.ends_with("/runs") {
+            if req.method == "GET" && req.path.ends_with("/runs?limit=1") {
                 if first.replace(false) || offline {
                     return (503, problem("store", "runs offline"));
                 }

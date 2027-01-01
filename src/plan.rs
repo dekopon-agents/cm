@@ -1031,7 +1031,14 @@ pub async fn board(ctx: &Ctx, archived: bool, all: bool) -> Result<(), Error> {
 pub async fn events(ctx: &Ctx, after: Option<u64>, lineage: Option<String>) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let read = with(epoch, "read")?;
-    let page = call!(read, list_events, epoch.as_str(), after, lineage.as_deref())?;
+    let page = call!(
+        read,
+        list_events,
+        epoch.as_str(),
+        after,
+        lineage.as_deref(),
+        None
+    )?;
     ctx.show(&page, || {
         let mut rows: Vec<String> = page
             .entries
