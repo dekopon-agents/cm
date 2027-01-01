@@ -683,6 +683,22 @@ impl Flight {
     fn revert(&self) -> Option<&str> {
         self.pin.back.as_ref().map(|b| b.merge.as_str())
     }
+
+    // A rollback's own lines are the target. Compare main with the lines
+    // each row held when the original deploy failed.
+    fn failed_deploy(&self) -> Result<Self, Problem> {
+        let mut failed = self.clone();
+        for pin in std::iter::once(&mut failed.pin).chain(&mut failed.others) {
+            let back = pin
+                .back
+                .take()
+                .ok_or_else(|| Problem::File(format!("missing failed deploy for {}", pin.name)))?;
+            pin.core = back.core;
+            pin.lines = back.lines;
+        }
+        Ok(failed)
+    }
+
     fn run(
         &self,
         gh: &Gh<'_>,
@@ -828,12 +844,32 @@ fn unmerged(
     t: Target<'_>,
     store: &mut Store<'_>,
     flight: Flight,
-    run: Option<&Run>,
+    completed: Option<(&Run, String)>,
     why: String,
 ) -> Result<Step, Problem> {
-    if flight.pin.back.is_some() {
-        return store.fail(t.row, &flight.pin.core, Failure::Ship(why));
+    if let Some(back) = &flight.pin.back {
+        if flight.pin.raise.is_none()
+            && let Some((run, main)) = completed
+        {
+            // A retry after a failed read may find the run off the workflow page.
+            store.keep_run(&flight, run)?;
+            let failed = flight.failed_deploy()?;
+            let gh = store.interrupt.forge(&t.s.repository);
+            if !failed.pinned_at(&gh, &main)? {
+                return restore(
+                    t,
+                    store,
+                    &failed,
+                    &back.merge,
+                    &back.failed,
+                    main,
+                    How::Found,
+                );
+            }
+        }
+        return store.fail(Failure::Ship(why));
     }
+    let run = completed.map(|(run, _)| run);
     store.kept.flight = None;
     let attempt = run.map(|r| (r.id, r.run_attempt));
     if let Some(review) = &mut store.kept.review {
@@ -875,10 +911,7 @@ impl Deployer {
                 let run = if let Some(at) = sent {
                     match flight.run(&gh, &gh.runs(&t.s.workflow)?, false, flight.run_id)? {
                         Some(run) if run.ended().is_none() => {
-                            if flight.run_id != Some(run.id) {
-                                flight.run_id = Some(run.id);
-                                store.keep(flight.clone())?;
-                            }
+                            store.keep_run(&flight, &run)?;
                             return Ok(Step::Ship(format!("waiting for deploy run {}", run.id)));
                         }
                         None if now().saturating_sub(at) < UNSEEN.as_secs() => {
@@ -892,12 +925,22 @@ impl Deployer {
                 } else {
                     None
                 };
-                let run = run.as_ref();
                 let merged = if matches!(flight.stage, Stage::Ship { .. }) {
-                    match run {
-                        Some(run) => landed(&gh, store, &mut flight, run)?,
-                        None => None,
+                    let Some(run) = run.as_ref() else {
+                        let why = format!("no run listed for {}", flight.branch);
+                        return unmerged(t, store, flight, None, why);
+                    };
+                    let main = gh.main()?;
+                    let merged = landed(&gh, store, &mut flight, run, &main)?;
+                    if merged.is_none() {
+                        let why = format!(
+                            "ship run {} ended {} without a deploy",
+                            run.id,
+                            run.ended().unwrap_or("unknown")
+                        );
+                        return unmerged(t, store, flight, Some((run, main)), why);
                     }
+                    merged
                 } else if flight.pull.is_some() || sent.is_some() {
                     gh.pulls(&flight.branch)?
                         .iter()
@@ -911,20 +954,7 @@ impl Deployer {
                     None
                 };
                 let Some((merge, date)) = merged else {
-                    if !matches!(flight.stage, Stage::Ship { .. }) {
-                        return upgrade(t, store, flight);
-                    }
-                    let why = run.map_or_else(
-                        || format!("no run listed for {}", flight.branch),
-                        |r| {
-                            format!(
-                                "ship run {} ended {} without a deploy",
-                                r.id,
-                                r.ended().unwrap_or("unknown")
-                            )
-                        },
-                    );
-                    return unmerged(t, store, flight, run, why);
+                    return upgrade(t, store, flight);
                 };
                 let since = merged_since(gh.repo, &date);
                 flight.stage = Stage::Live(Live::new(merge, since, self.watch.since_merge(since)));
@@ -950,9 +980,9 @@ fn landed(
     store: &mut Store<'_>,
     flight: &mut Flight,
     run: &Run,
+    main: &str,
 ) -> Result<Option<(String, String)>, Problem> {
-    let main = gh.main()?;
-    let mut at = main.clone();
+    let mut at = main.to_owned();
     let marker = format!("Deploy run: {}", run.id);
     for _ in 0..HISTORY {
         if at == flight.head() {
@@ -980,7 +1010,7 @@ fn landed(
                     let current = if at == main {
                         after.clone()
                     } else {
-                        read(&main)?
+                        read(main)?
                     };
                     e.insert((read(&parent.sha)?, after, current))
                 }
@@ -1011,10 +1041,7 @@ fn landed(
 
 fn upgrade(t: Target<'_>, store: &mut Store<'_>, flight: Flight) -> Result<Step, Problem> {
     if let Some(back) = &flight.pin.back {
-        let mut failed = flight.clone();
-        failed.pin.core = back.core.clone();
-        failed.pin.lines = back.lines.clone();
-        failed.pin.back = None;
+        let failed = flight.failed_deploy()?;
         return rollback(t, store, &failed, &back.merge, &back.failed);
     }
     store.kept.flight = None;
@@ -1031,7 +1058,25 @@ fn rollback(
 ) -> Result<Step, Problem> {
     let gh = store.interrupt.forge(&t.s.repository);
     let main = gh.main()?;
-    let found = !flight.pinned_at(&gh, &main)?;
+    let how = if flight.pinned_at(&gh, &main)? {
+        How::Rollback
+    } else {
+        How::Found
+    };
+    restore(t, store, flight, merge, failed, main, how)
+}
+
+fn restore(
+    t: Target<'_>,
+    store: &mut Store<'_>,
+    flight: &Flight,
+    merge: &str,
+    failed: &str,
+    main: String,
+    how: How,
+) -> Result<Step, Problem> {
+    let gh = store.interrupt.forge(&t.s.repository);
+    let found = matches!(how, How::Found);
     let before = if found {
         main.clone()
     } else {
@@ -1046,7 +1091,7 @@ fn rollback(
             merge: merge.into(),
             failed: failed.into(),
             lines: pin.lines.clone(),
-            how: if found { How::Found } else { How::Rollback },
+            how,
         };
         let text = gh.file(&pin.file, &before)?.unwrap_or_default();
         let merged = gh.file(&pin.file, merge)?.unwrap_or_default();
@@ -1056,11 +1101,20 @@ fn rollback(
             known.extend(s.lines.iter().map(|line| pin.pins(row).fill(line)));
         }
         let Some(previous) = Pinned::read(row, s, &text, &merged, &known) else {
-            let why = format!(
-                "No rollback: the pins at {before} do not read as a release. {} stays up and needs the owner.",
-                back.core
-            );
-            return store.end(Some(back.told(&row.repository, pin.raise, &why)), "");
+            return store.end(true, None, |member, p| {
+                let why = if found && pin.raise.is_none() {
+                    format!(
+                        "The pins for {} on main at {before} do not read as a release. Nothing was checked and the app needs the owner.",
+                        pin.name
+                    )
+                } else {
+                    format!(
+                        "No rollback: the pins at {before} do not read as a release. {} stays up and needs the owner.",
+                        p.tag()
+                    )
+                };
+                back.told(&member.repository, p, &why)
+            });
         };
         if !found && let Some(path) = &s.store_schema {
             let source = store.interrupt.forge(&row.repository);
@@ -1080,22 +1134,15 @@ fn rollback(
                     "No rollback: {moved}, and a release refuses a newer store at start. {} stays up; {card}.",
                     back.core
                 );
-                return store.end_with_card(
-                    Some(back.told(&row.repository, None, &why)),
-                    "",
-                    owner,
-                );
+                return store.end(true, owner, |_, _| back.told(&row.repository, pin, &why));
             }
         }
         let mut restored = previous.restore(s, pin, back);
         if pin.raise.is_some() {
             let Some(line) = raise::previous(s, &text) else {
-                return store.end(
-                    Some(format!(
-                        "{failed}. No rollback: cannot read the previous client at {before}"
-                    )),
-                    "",
-                );
+                return store.end(true, None, |_, _| {
+                    format!("{failed}. No rollback: cannot read the previous client at {before}")
+                });
             };
             restored.lines.push(line);
         }
@@ -1108,10 +1155,10 @@ fn rollback(
             .map(|p| format!("{} {}", p.name, p.restores()))
             .collect::<Vec<_>>()
             .join(", ");
-        let at = rollback.introduced(&gh, main.clone())?;
-        rollback.stage = Stage::Live(Live::new(at, now(), Duration::ZERO));
+        let at = rollback.introduced(&gh, main)?;
+        rollback.stage = Stage::Live(Live::new(at.clone(), now(), Duration::ZERO));
         store.keep(rollback)?;
-        return Ok(Step::Found { main, pins });
+        return Ok(Step::Found { main: at, pins });
     }
     if let Some(back) = &rollback.pin.back {
         tracing::info!(
