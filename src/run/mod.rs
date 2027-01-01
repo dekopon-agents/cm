@@ -476,7 +476,8 @@ async fn events_page(epoch: &Id, saved: Option<&types::Events>) -> Result<types:
         list_events,
         epoch.as_str(),
         after,
-        lineage
+        lineage,
+        None
     )
 }
 

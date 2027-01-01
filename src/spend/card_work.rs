@@ -266,6 +266,7 @@ pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error>
         list_events,
         epoch.as_str(),
         None,
+        None,
         None
     )?;
     if events.entries.iter().any(|e| e.verb == VerbWord::Prune) {

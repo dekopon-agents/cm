@@ -75,7 +75,9 @@ echo '{"additions":70,"deletions":11,"mergedAt":"1970-01-01T01:01:00Z"}'"#,
         let api = StandIn::start(move |req, _| {
             assert_eq!(req.method, "GET");
             let reply = match req.path.as_str() {
-                "/v1/epochs/demo/runs" => json!({"runs":remote,"by_model":{},"by_stage":{}}),
+                "/v1/epochs/demo/runs?limit=512" => {
+                    json!({"runs":remote,"by_model":{},"by_stage":{}})
+                }
                 "/v1/epochs/demo/events" => events.clone(),
                 "/v1/epochs/demo/board" => board.clone(),
                 // Shipped work has disappeared from the live board.
