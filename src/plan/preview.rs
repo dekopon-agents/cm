@@ -8,7 +8,8 @@ use crate::api::{
     self,
     types::{
         CardKind, DraftBody, FileBody, KitRow, LaneHead, LaneRowModelLane, LaneRowModelLaneWorker,
-        LimitsRow, Preview, PreviewBody, Previewed, RecipeKind, RecipeRow,
+        LaneRowPersonLane, LaneRowPersonLaneWorker, LimitsRow, Preview, PreviewBody, Previewed,
+        RecipeKind, RecipeRow,
     },
 };
 use crate::error::Error;
@@ -89,23 +90,30 @@ fn draft(path: String, text: String) -> FileBody {
     }
 }
 
-/// Supply the template alone so the API fills its only slot from the current acceptance.
+/// Draft only the template so the preview uses the accepted worker rule.
 fn helper_preview(epoch: &Id) -> PreviewBody {
+    let head = |name: &str| LaneHead {
+        name: name.into(),
+        // A cap of one skips the preview's simulated ask.
+        asks: 1,
+        preflight: None,
+        after: vec![],
+        adopts: false,
+        conflicts: None,
+        direct: None,
+        merge_fixes: None,
+        replacements: None,
+        repos: vec![],
+        rounds: None,
+    };
+    let person = |name| LaneRowPersonLane {
+        worker: LaneRowPersonLaneWorker::Person,
+        lane: head(name),
+        kit: None,
+    };
     let lane = LaneRowModelLane {
         worker: LaneRowModelLaneWorker::Model,
-        lane: LaneHead {
-            name: HELPER.into(),
-            asks: 0,
-            preflight: None,
-            after: vec![],
-            adopts: false,
-            conflicts: None,
-            direct: None,
-            merge_fixes: None,
-            replacements: None,
-            repos: vec![],
-            rounds: None,
-        },
+        lane: head(HELPER),
         limits: LimitsRow {
             capacity: 1,
             lease: 3600,
@@ -130,12 +138,19 @@ fn helper_preview(epoch: &Id) -> PreviewBody {
     );
     PreviewBody {
         lane: HELPER.into(),
-        lanes: vec![lane.into()],
+        lanes: vec![
+            lane.into(),
+            person(crate::lanes::DISPUTES).into(),
+            person("mac").into(),
+        ],
         file: draft(format!("cards/{epoch}/{HELPER}.md"), card),
         drafts: vec![DraftBody {
             kind: RecipeKind::Template,
             id: HELPER.into(),
-            file: draft(format!("templates/{HELPER}.md"), "{{rules}}\n".into()),
+            file: draft(
+                format!("templates/{HELPER}.md"),
+                "{{rules}}\n{{card}}\n{{lease}}\n".into(),
+            ),
         }],
     }
 }
