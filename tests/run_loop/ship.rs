@@ -1447,11 +1447,24 @@ fn the_loop_resumes_a_by_hand_path_after_the_maintainer_merges() {
     );
 }
 
+fn pull_fact(head: &str) -> Value {
+    json!({"key":format!("pull-7-{head}"),"kind":"pull","repo":"o/r","pull":PULL,
+        "commit":head,"since":10,"answer":"unknown"})
+}
+
 fn pull_api(rig: &Rig, head: &str, parked: bool) -> StandIn {
+    pull_api_with(rig, head, parked, json!([pull_fact(head)]), || {})
+}
+
+fn pull_api_with(
+    rig: &Rig,
+    head: &str,
+    parked: bool,
+    wanted: Value,
+    on_report: impl Fn() + Send + 'static,
+) -> StandIn {
     let state = rig.basic(vec![lane("ship", &[LAND], 1, 0)]);
-    let key = format!("pull-7-{head}");
-    let wanted = json!([{"key":key,"kind":"pull","repo":"o/r","pull":PULL,
-        "commit":head,"since":10,"answer":"unknown"}]);
+    let key = pull_fact(head)["key"].clone();
     let mut held = lane("ship", &[], 1, 0);
     held["outside"] = json!({(LAND):[{"met":false,"pull":PULL}]});
     let reviewed = head.to_owned();
@@ -1463,8 +1476,13 @@ fn pull_api(rig: &Rig, head: &str, parked: bool) -> StandIn {
             json!({"lineage":"l-1","at":100,"pass":1,"wanted":wanted}).to_string(),
         ),
         FACTS if !opened.get() => {
-            let read = &req.json()["readings"][0];
-            if read["key"] == wanted[0]["key"] && read["answer"] == "yes" {
+            on_report();
+            if req.json()["readings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|read| read["key"] == key && read["answer"] == "yes")
+            {
                 opened.set(true);
                 (200, state.demand.to_string())
             } else {
@@ -1661,6 +1679,155 @@ fn a_slow_pull_read_can_be_stopped_or_time_out_without_starting_ship() {
         "{read}"
     );
     assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn a_live_timeout_still_wakes_ship_for_a_reviewed_merge() {
+    mixed_waits("merged");
+}
+
+#[test]
+fn a_live_timeout_still_wakes_ship_for_a_closed_pull() {
+    mixed_waits("closed");
+}
+
+#[test]
+fn a_live_timeout_keeps_an_unreadable_pull_waiting() {
+    mixed_waits("unreadable");
+}
+
+#[test]
+fn a_pull_timeout_keeps_a_healthy_live_reading() {
+    mixed_waits("slow");
+}
+
+fn mixed_waits(state: &str) {
+    let (rig, head) = reviewed(&[(
+        DIRECT_GRANT.0,
+        "repository = 'o/r'\nby_hand = ['reviewed']\nworkflows = ['CI']\n",
+    )]);
+    let merge = (state == "merged").then(|| squash(&rig));
+    fs::write(rig.path("home/state"), state).unwrap();
+    fs::rename(rig.path("bin/gh"), rig.path("bin/ship-gh")).unwrap();
+    let (_argo, live, held) = release::live_for_ship(&rig, state != "slow");
+    fs::rename(rig.path("bin/gh"), rig.path("bin/release-gh")).unwrap();
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$*" in
+  *"query Pull"*|*"o/r"*) exec ship-gh "$@" ;;
+  *) exec release-gh "$@" ;;
+esac
+"#,
+    );
+    let pull = pull_fact(&head);
+    let mut other = pull.clone();
+    other["key"] = json!("another-pull-key");
+    // Ask for the held reading first in either direction.
+    let wanted = if held.is_some() {
+        json!([live, pull, other])
+    } else {
+        json!([pull, other, live])
+    };
+    let pulls = rig.path("home/pulls");
+    let (send, before_put) = mpsc::channel();
+    let api = pull_api_with(&rig, &head, true, wanted, move || {
+        send.send(fs::read_to_string(&pulls)).unwrap();
+    });
+    let mut cmd = rig.cmd(&api);
+    cmd.env("CM_TEST_FACTS_MS", "500");
+    let runner = rig.run_with(cmd, "2");
+    let facts = calls(&api, FACTS, 2);
+    assert_eq!(facts[0].method, "GET");
+    assert_eq!(facts[1].method, "PUT");
+    if let Some(held) = held {
+        held.entered();
+        held.release();
+    }
+    let report = facts[1].json();
+    let readings = report["readings"].as_array().unwrap();
+    assert_eq!(readings.len(), 3, "{report}");
+    let sample = |key: &str| readings.iter().find(|r| r["key"] == key).unwrap();
+    let live = sample("running");
+    let pull = sample(pull["key"].as_str().unwrap());
+    let other = sample("another-pull-key");
+    let wakes = matches!(state, "merged" | "closed");
+    let expected = if wakes { "yes" } else { "unknown" };
+    assert_eq!(pull["answer"], expected, "{report}");
+    assert_eq!(other["answer"], expected, "{report}");
+    let timeout = if state == "slow" {
+        assert_eq!(live["answer"], "yes", "{report}");
+        pull
+    } else {
+        assert_eq!(live["answer"], "unknown", "{report}");
+        live
+    };
+    assert!(
+        timeout["reason"].as_str().unwrap().contains("timed out"),
+        "{report}"
+    );
+    if state == "unreadable" {
+        assert!(
+            pull["reason"].as_str().unwrap().contains("forge down"),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        before_put.recv_timeout(WAIT).unwrap().unwrap(),
+        format!("{state}\n")
+    );
+
+    // A worker pass can read demand while the report is still in flight.
+    // Wait through the first dispatch after PUT even if ship stays parked.
+    let put = api
+        .requests()
+        .iter()
+        .position(|r| r.path == FACTS && r.method == "PUT")
+        .unwrap();
+    until(|| {
+        api.requests()[put + 1..]
+            .iter()
+            .skip_while(|r| r.path != DEMAND)
+            .any(|r| r.path == "/health")
+            .then_some(())
+    });
+    if wakes {
+        calls(&api, "/result", 1);
+    }
+    let log = text(&runner.stop()).1;
+    let all = api.requests();
+    let mut after = all[put + 1..]
+        .iter()
+        .filter(|r| r.path == FACTS || r.path == DEMAND || r.path.ends_with(START));
+    assert_eq!(after.next().unwrap().path, DEMAND, "{log}");
+    assert_eq!(requests(&api, START).len(), usize::from(wakes), "{log}");
+    assert_eq!(requests(&api, CLAIM).len(), usize::from(wakes), "{log}");
+    if wakes {
+        assert!(after.next().unwrap().path.ends_with(START), "{log}");
+        let result = requests(&api, "/result")[0].json();
+        if let Some(merge) = merge {
+            assert_eq!(result["verdict"], "accept", "{result}");
+            assert_eq!(result["merge_commit"], merge);
+            assert!(
+                fs::read_to_string(rig.path("home/workflows"))
+                    .unwrap()
+                    .contains(&format!("--commit {merge}"))
+            );
+        } else {
+            assert_eq!(result["verdict"], "fix", "{result}");
+            assert!(
+                result["findings"]
+                    .to_string()
+                    .contains("closed without a merge"),
+                "{result}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(rig.path("home/pulls")).unwrap(),
+            format!("{state}\n{state}\n")
+        );
+    }
 }
 
 #[test]

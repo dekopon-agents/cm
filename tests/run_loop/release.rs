@@ -1183,7 +1183,7 @@ impl Hold {
         Self(file)
     }
 
-    fn entered(&self) {
+    pub(super) fn entered(&self) {
         let held = self.0.with_extension("held");
         until(|| held.exists().then_some(()));
     }
@@ -3284,4 +3284,4 @@ mod stuck;
 #[path = "word.rs"]
 mod word;
 
-pub(super) use deploy::deploy_for_handover;
+pub(super) use deploy::{deploy_for_handover, live_for_ship};
