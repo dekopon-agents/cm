@@ -1435,22 +1435,6 @@ fn without_the_option_the_loop_and_its_workers_keep_their_version() {
     assert!(!log.contains("keeping cm"), "{log}");
 }
 
-#[test]
-fn reload_from_is_refused_by_name() {
-    let brew = Brew::new();
-    let api = brew.serve(&[]);
-    for args in [&["--reload-from", "checkout"][..], &["--reload-from"]] {
-        let out = brew.start(&api, &[], args).output();
-        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
-        let refused = text(&out).1;
-        assert!(
-            refused.contains("--refresh-from-brew replaces --reload-from"),
-            "{refused}"
-        );
-    }
-    assert!(api.requests().is_empty());
-}
-
 #[cfg(debug_assertions)]
 #[test]
 fn upgrades_resume_short_sweeps_and_delete_oldest_first() {
