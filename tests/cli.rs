@@ -206,6 +206,131 @@ fn writes_send_the_first_usable_session() {
 }
 
 #[test]
+fn events_since_sends_only_the_inclusive_cutoff_and_prints_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let clock = dir.path().join("clock");
+    std::fs::write(&clock, "300000").unwrap();
+    let page = json!({"lineage":"l-1", "page":"all", "entries":[
+        {"seq":7, "at":294600, "actor":"writer", "verb":"edit"}
+    ]});
+    for (span, cutoff) in [("90m", 294600), ("8h", 271200), ("3d", 40800), ("4d", 0)] {
+        let body = page.to_string();
+        let api = StandIn::start(move |_, _| (200, body.clone()));
+        let mut command = cm_command();
+        command
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("CM_TEST_BLOCKED_CLOCK", &clock)
+            .args(["--epoch", "demo", "events", "--since", span]);
+        let json = span == "90m";
+        if json {
+            command.arg("--json");
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{span}: {:?}", text(&out));
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+                page
+            );
+        } else {
+            assert_eq!(text(&out).0, "7 294600 writer edit\nlineage l-1 (all)\n");
+        }
+        let requests = api.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            format!("/v1/epochs/demo/events?since={cutoff}")
+        );
+    }
+}
+
+#[test]
+fn events_requires_an_explicit_range_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let api = StandIn::start(|req, _| no_history(req).unwrap());
+    let events = |args: &[&str]| {
+        cm(
+            &api.url,
+            dir.path(),
+            &[&["--epoch", "demo", "events"][..], args].concat(),
+        )
+    };
+    let help = events(&["--help"]);
+    assert!(help.status.success());
+    assert!(text(&help).0.starts_with("cm events --since 8h"));
+    for args in [&[][..], &["--json"], &["--lineage", "l-1"]] {
+        let out = events(args);
+        let (stdout, err) = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(stdout.is_empty());
+        for hint in [
+            "--since 8h",
+            "--all",
+            "whole log",
+            "--after",
+            "--lineage",
+            "Tail",
+        ] {
+            assert!(err.contains(hint), "{args:?}: {err}");
+        }
+    }
+    for span in [
+        "0h",
+        "8",
+        "-1h",
+        "8w",
+        "1s",
+        "1.5h",
+        "+8h",
+        "9223372036854775807d",
+    ] {
+        let out = events(&["--since", span]);
+        let err = text(&out).1;
+        assert_eq!(out.status.code(), Some(2), "{span}: {err}");
+        assert!(err.contains("--since") && err.contains(span), "{err}");
+    }
+    for args in [
+        &["--since", "8h", "--after", "5"][..],
+        &["--since", "8h", "--all"],
+        &["--since", "8h", "--lineage", "l-1"],
+        &["--all", "--after", "5", "--lineage", "l-1"],
+        &["--all", "--lineage", "l-1"],
+        &["--after", "5"],
+    ] {
+        let out = events(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {:?}", text(&out));
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn events_all_and_tail_keep_the_original_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let api = StandIn::start(|req, _| no_history(req).unwrap());
+    for args in [&["--all"][..], &["--after", "5", "--lineage", "l-1"]] {
+        let out = cm(
+            &api.url,
+            dir.path(),
+            &[&["--epoch", "demo", "events"][..], args].concat(),
+        );
+        assert!(out.status.success(), "{args:?}: {:?}", text(&out));
+    }
+    let requests = api.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(events_read));
+    assert_eq!(requests[0].path, "/v1/epochs/demo/events");
+    assert_eq!(
+        requests[1].path,
+        "/v1/epochs/demo/events?after=5&lineage=l-1"
+    );
+}
+
+#[test]
 fn gzip_and_plain_events_print_the_same_large_page() {
     let entries: Vec<_> = (1..=10_000)
         .map(|seq| json!({"seq":seq, "at":60, "actor":"writer", "verb":"edit"}))
@@ -222,7 +347,7 @@ fn gzip_and_plain_events_print_the_same_large_page() {
         cm(
             &api.url,
             dir.path(),
-            &["--epoch", "demo", "events", "--json"],
+            &["--epoch", "demo", "events", "--all", "--json"],
         )
     };
     let plain = events();
@@ -282,7 +407,11 @@ fn events_reports_a_cut_gzip_stream_as_a_failed_read_without_retrying() {
     for length in [body.len() / 2, body.len() - 8] {
         let short = body[..length].to_vec();
         let api = StandIn::start_with(move |_, _| Reply::<String>::Gzip(200, short.clone()));
-        let out = cm(&api.url, dir.path(), &["--epoch", "demo", "events"]);
+        let out = cm(
+            &api.url,
+            dir.path(),
+            &["--epoch", "demo", "events", "--all"],
+        );
         assert!(!out.status.success());
         let (stdout, err) = text(&out);
         assert!(err.contains("the API did not answer"), "{err}");
@@ -307,7 +436,7 @@ fn events_distinguishes_sessions_for_one_actor() {
         .env("CM_API", &api.url)
         .env("CM_TOKEN_DIR", dir.path())
         .env("CODEX_THREAD_ID", "t-3")
-        .args(["--epoch", "demo", "events"]);
+        .args(["--epoch", "demo", "events", "--all"]);
     let out = command.output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
