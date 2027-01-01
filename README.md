@@ -1827,8 +1827,16 @@ On each pass the loop takes the distinct repositories in all the lanes' `repos`,
 ASCII case. Use exactly one `*` in `repositories`. It must match at least one repository,
 and two patterns cannot match the same one. The part the star matches, in lowercase, is
 the release name and replaces `{name}` in string values throughout the table. For example,
-`acme/plugin-weather` gets the row `weather`. A person cuts its first release. Until then
-its row waits while other releases go on.
+`acme/plugin-weather` gets the row `weather`.
+
+For a `release-each` row without a chart or a tag, cm checks for a published
+version with the row's `tag_prefix` in GitHub Releases or, when configured, the
+OCI `registry`. If it finds one, cm waits for the Git tag before counting.
+Otherwise, once the workflow is available, cm counts eligible changes from the
+start of `main`. At `every`, cm publishes `0.1.0` from the usual source, taking
+`paths` into account. A listed publish run can raise that version as for any
+other release. The row's `bump` or CI floor applies from the second release on.
+A generated row with a chart still waits for its first release.
 
 A handwritten row for the same repository takes its place in full, even under another
 name. To hold back a deploy, give that repository its own release table and leave out

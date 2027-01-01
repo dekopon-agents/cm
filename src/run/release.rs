@@ -71,8 +71,9 @@ const ENDED: usize = 20;
 /// Pages of `main`'s history, 100 commits each, searched in one pass for the newest release's
 /// source. The commits read stay in memory, so a pass after the first reads only the new ones.
 const PAGES: usize = 100;
-const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID!, \
-$cursor: String) { repository(owner: $owner, name: $name) { tag: object(oid: $tag) { ... on Commit { \
+const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID, \
+$tagged: Boolean!, $cursor: String) { repository(owner: $owner, name: $name) { \
+tag: object(oid: $tag) @include(if: $tagged) { ... on Commit { \
 parents(first: 1) { nodes { oid } } } } main: ref(qualifiedName: \"refs/heads/main\") { target { \
 ... on Commit { history(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { \
 oid message parents(first: 1) { nodes { oid } } associatedPullRequests(first: 10) { nodes { number \
@@ -820,8 +821,7 @@ enum Step {
         head: String,
         cards: usize,
         every: NonZeroU32,
-        tag: String,
-        source: String,
+        since: String,
     },
     Blocked {
         version: Version,
@@ -886,12 +886,11 @@ impl fmt::Display for Step {
             Self::Counting {
                 cards,
                 every,
-                tag,
-                source,
+                since,
                 ..
             } => write!(
                 f,
-                "{cards} of {every} card merges since {tag} (source {source}); no release yet"
+                "{cards} of {every} card merges since {since}; no release yet"
             ),
             Self::Blocked { version, source } => write!(
                 f,
@@ -1092,7 +1091,7 @@ impl fmt::Display for Problem {
     }
 }
 
-/// `main`'s first-parent line since the newest release's source.
+/// `main`'s first-parent line since the newest release, or through the root before it.
 struct Line {
     source: String,
     /// Newest first.
@@ -1134,7 +1133,7 @@ impl MergesData {
 /// Follow first parents across pages. Release checks can reuse journaled nodes,
 /// while a facts pass reads fresh pages under its own deadline.
 struct Walk<'a> {
-    tag: &'a str,
+    tag: Option<&'a str>,
     parent: Option<String>,
     line: Line,
     reverted: Reverted,
@@ -1142,11 +1141,15 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(tag: &'a str, parent: Option<String>, history: &History) -> Result<Self, Problem> {
+    fn new(
+        tag: Option<&'a str>,
+        parent: Option<String>,
+        history: &History,
+    ) -> Result<Self, Problem> {
         let head = history
             .nodes
             .first()
-            .ok_or_else(|| Problem::Unreached(tag.to_owned()))?;
+            .ok_or_else(|| Problem::Unreached(tag.unwrap_or("the root").to_owned()))?;
         Ok(Self {
             tag,
             parent,
@@ -1167,13 +1170,16 @@ impl<'a> Walk<'a> {
         known: &mut BTreeMap<String, Node>,
     ) -> Result<Option<String>, Problem> {
         self.pages += 1;
-        let unreached = || Problem::Unreached(self.tag.to_owned());
+        let unreached = || Problem::Unreached(self.tag.unwrap_or("the root").to_owned());
         known.extend(history.nodes.into_iter().map(|n| (n.oid.clone(), n)));
         let Line {
             source: at,
             commits,
         } = &mut self.line;
-        while at != self.tag && self.parent.as_ref() != Some(at) {
+        while self
+            .tag
+            .is_none_or(|tag| at != tag && self.parent.as_ref() != Some(at))
+        {
             let Some(node) = known.get(at) else {
                 return match history.page_info {
                     PageInfo {
@@ -1186,7 +1192,16 @@ impl<'a> Walk<'a> {
             let card = self.reverted.stands(node)
                 && (node.merged().any(|branch| s.counts(branch))
                     || paths::landed(&node.message).is_some());
-            let next = node.parents.nodes.first().ok_or_else(unreached)?;
+            let Some(next) = node.parents.nodes.first() else {
+                if self.tag.is_some() {
+                    return Err(unreached());
+                }
+                commits.push(Commit {
+                    oid: at.clone(),
+                    card,
+                });
+                break;
+            };
             commits.push(Commit {
                 oid: std::mem::replace(at, next.oid.clone()),
                 card,
@@ -1607,7 +1622,11 @@ impl Gh<'_> {
         })
     }
 
-    fn history_args(&self, tag: &str, cursor: Option<&str>) -> Result<Vec<String>, Problem> {
+    fn history_args(
+        &self,
+        tag: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<String>, Problem> {
         let (owner, name) = self
             .repo
             .split_once('/')
@@ -1617,9 +1636,12 @@ impl Gh<'_> {
             format!("query={MERGES}"),
             format!("owner={owner}"),
             format!("name={name}"),
-            format!("tag={tag}"),
         ] {
             args.extend(["-f".to_owned(), field]);
+        }
+        args.extend(["-F".to_owned(), format!("tagged={}", tag.is_some())]);
+        if let Some(tag) = tag {
+            args.extend(["-f".to_owned(), format!("tag={tag}")]);
         }
         if let Some(cursor) = cursor {
             args.extend(["-f".to_owned(), format!("cursor={cursor}")]);
@@ -1627,7 +1649,7 @@ impl Gh<'_> {
         Ok(args)
     }
 
-    fn history(&self, tag: &str, cursor: Option<&str>) -> HistoryRead {
+    fn history(&self, tag: Option<&str>, cursor: Option<&str>) -> HistoryRead {
         let args = self.history_args(tag, cursor)?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let text = self.read(Class::Local, &args)?;
@@ -1641,7 +1663,7 @@ impl Gh<'_> {
     /// on the way reverted it. `known` keeps the commits read, for the next pass.
     fn line(
         &self,
-        tag: &str,
+        tag: Option<&str>,
         s: &Release,
         known: &mut BTreeMap<String, Node>,
         first: Option<HistoryRead>,
@@ -2130,7 +2152,6 @@ pub(super) struct Tick {
 }
 
 /// Runs precede tags: a publish run seen finished has pushed its tags.
-#[derive(Default)]
 struct Initial {
     runs: Vec<Run>,
     core: BTreeMap<Version, Tag>,
@@ -2139,21 +2160,29 @@ struct Initial {
 }
 
 impl Initial {
+    fn named(&self, prefix: &str) -> Vec<Named<'_>> {
+        self.runs
+            .iter()
+            .filter_map(|run| Named::read(run, prefix))
+            .collect()
+    }
+
     /// A running publish stops before history. Otherwise a lightweight tag
     /// already gives the commit to look up, for both readiness and counting.
     fn idle_tag(&self, prefix: &str) -> Option<&str> {
         let (_, tag) = self.core.last_key_value()?;
-        let running = self
-            .runs
-            .iter()
-            .filter_map(|run| Named::read(run, prefix))
-            .any(|n| n.run.ended().is_none());
+        let running = self.named(prefix).iter().any(|n| n.run.ended().is_none());
         (!running && tag.object.kind == "commit").then_some(&tag.object.sha)
     }
 }
 
 impl Gh<'_> {
-    fn initial(&self, workflow: &str, prefix: &str, generated: bool) -> Result<Initial, Problem> {
+    fn initial(
+        &self,
+        workflow: &str,
+        prefix: &str,
+        generated: bool,
+    ) -> Result<Option<Initial>, Problem> {
         let runs = match self.runs(workflow) {
             Ok(runs) => runs,
             // A new repository may have neither a workflow nor a first release.
@@ -2161,20 +2190,20 @@ impl Gh<'_> {
             Err(Unread::Failed(Failed::Other(why)))
                 if generated && status(&why) == Some(404) && self.tags(prefix)?.is_empty() =>
             {
-                return Ok(Initial::default());
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
         let core = self.tags(prefix)?;
-        Ok(Initial {
+        Ok(Some(Initial {
             runs,
             core,
             first: None,
-        })
+        }))
     }
 }
 
-type ReadTask = tokio::task::JoinHandle<Result<Initial, Problem>>;
+type ReadTask = tokio::task::JoinHandle<Result<Option<Initial>, Problem>>;
 
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
@@ -2190,8 +2219,8 @@ pub(super) struct Read<'a> {
 
 enum Evidence {
     Deferred,
-    AtTurn(Result<Initial, Problem>),
-    Ahead(Result<Initial, Problem>),
+    AtTurn(Result<Option<Initial>, Problem>),
+    Ahead(Result<Option<Initial>, Problem>),
 }
 
 impl<'a> Reads<'a> {
@@ -2286,8 +2315,11 @@ impl Release {
                 repo: &repo,
             };
             let mut initial = gh.initial(&workflow, &prefix, generated)?;
-            if plain && let Some(tag) = initial.idle_tag(&prefix) {
-                initial.first = Some(gh.history(tag, None));
+            if plain
+                && let Some(initial) = &mut initial
+                && let Some(tag) = initial.idle_tag(&prefix)
+            {
+                initial.first = Some(gh.history(Some(tag), None));
             }
             Ok(initial)
         })
@@ -2349,7 +2381,7 @@ impl Releaser {
         // Known before the first read when an attempt is in flight.
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
-        let step = self.step(read, &gh, &mut store, &mut version);
+        let step = self.step(read, &gh, &mut store, &mut version).await;
         let counted_zero = match &step {
             Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
                 Some(head.clone())
@@ -2417,7 +2449,7 @@ impl Releaser {
     }
 
     /// `version` is set to the one the step is about, once there is one.
-    fn step(
+    async fn step(
         &mut self,
         read: Read<'_>,
         gh: &Gh<'_>,
@@ -2431,25 +2463,33 @@ impl Releaser {
                 return Ok(Step::Stopping);
             }
             let ahead = matches!(evidence, Evidence::Ahead(_));
-            let Initial { runs, core, first } = match evidence {
+            let initial = match evidence {
                 Evidence::Ahead(result) | Evidence::AtTurn(result) => result?,
                 Evidence::Deferred => gh.initial(&s.workflow, &s.tag_prefix, s.generated)?,
             };
-            // Only a read ahead can need another look. On the second trip
-            // through, read runs and then tags just as for a deferred row.
-            evidence = Evidence::Deferred;
-            let Some((&newest, newest_tag)) = core.last_key_value() else {
-                if s.generated && !store.kept.in_flight() && store.kept.ended.is_empty() {
-                    self.newest = None;
-                    return Ok(Step::First);
-                }
-                return Err(Problem::NoTag(s.tag_prefix.clone()));
+            let Some(mut initial) = initial else {
+                return Ok(Step::First);
             };
-            self.newest = Some(newest);
-            let named: Vec<Named> = runs
-                .iter()
-                .filter_map(|run| Named::read(run, &s.tag_prefix))
-                .collect();
+            evidence = Evidence::Deferred;
+            let first = initial.first.take();
+            let core = &initial.core;
+            let tagged = core.last_key_value();
+            if let Some((&newest, _)) = tagged {
+                self.newest = Some(newest);
+            } else if !s.generated
+                || self.newest.is_some()
+                || store.kept.ended.iter().any(Ended::finished_tag)
+                || store.kept.held.is_some()
+            {
+                return Err(Problem::NoTag(s.tag_prefix.clone()));
+            } else if s.chart_tag_prefix.is_some() {
+                return if store.kept.in_flight() || !store.kept.ended.is_empty() {
+                    Err(Problem::NoTag(s.tag_prefix.clone()))
+                } else {
+                    Ok(Step::First)
+                };
+            }
+            let mut named = initial.named(&s.tag_prefix);
             if let Some(step) = reconcile(s, gh, store, &named)? {
                 return Ok(step);
             }
@@ -2461,61 +2501,73 @@ impl Releaser {
                 };
                 return store.waiting(active.version, active.source, step);
             }
-            match &store.kept.held {
-                Some(held) if newest > held.after || s.bump.is_some() => {
-                    store.kept.held = None;
+            let (line, charted) = if let Some((&newest, newest_tag)) = tagged {
+                match &store.kept.held {
+                    Some(held) if newest > held.after || s.bump.is_some() => {
+                        store.kept.held = None;
+                        store.save()?;
+                    }
+                    Some(held) => return Ok(Step::Held(held.clone())),
+                    None => {}
+                }
+                let following = named.iter().any(|n| n.version == newest)
+                    && !store
+                        .kept
+                        .ended
+                        .iter()
+                        .any(|e| e.version == newest && e.finished_tag());
+                // Refresh a queued listing before a re-run or a failure notice, just
+                // as we do before dispatching a new release.
+                if following && ahead {
+                    continue;
+                }
+                let chart = match &s.chart_tag_prefix {
+                    Some(prefix) => gh.tags(prefix)?,
+                    None => BTreeMap::new(),
+                };
+                let charted = chart.last_key_value().map(|(&v, _)| v);
+                let tag = gh.peel(&newest_tag.object)?;
+                let line = gh.line(Some(&tag), s, &mut self.known, first)?;
+                if following {
+                    *version = Some(newest);
+                    let tags = match &s.chart_tag_prefix {
+                        None => Tags::Core([newest_tag.name.clone()]),
+                        Some(_) => {
+                            let Some(name) = gh.chart_at(&chart, &tag)? else {
+                                return store.wait_for_chart(s, newest, line.source, tag);
+                            };
+                            Tags::WithChart([newest_tag.name.clone(), name])
+                        }
+                    };
+                    match ready(s, gh, store, newest, &line.source, tags)? {
+                        Progress::Step(step) => return store.waiting(newest, &line.source, step),
+                        Progress::Done(outcome) => store.end(s, newest, &line.source, &outcome)?,
+                    }
+                }
+                *version = None;
+                if let Some(failed) = store.failed().map(|e| e.version)
+                    && later_released(s, gh, failed, core, &chart)?
+                    && let Some(last) = store.kept.ended.last_mut()
+                {
+                    last.superseded = true;
                     store.save()?;
                 }
-                Some(held) => return Ok(Step::Held(held.clone())),
-                None => {}
-            }
-            let following = named.iter().any(|n| n.version == newest)
-                && !store
-                    .kept
-                    .ended
-                    .iter()
-                    .any(|e| e.version == newest && e.finished_tag());
-            // Refresh a queued listing before a re-run or a failure notice, just
-            // as we do before dispatching a new release.
-            if following && ahead {
-                continue;
-            }
-            let chart = match &s.chart_tag_prefix {
-                Some(prefix) => gh.tags(prefix)?,
-                None => BTreeMap::new(),
-            };
-            let charted = chart.last_key_value().map(|(&v, _)| v);
-            let tag = gh.peel(&newest_tag.object)?;
-            let line = gh.line(&tag, s, &mut self.known, first)?;
-            if following {
-                *version = Some(newest);
-                let tags = match &s.chart_tag_prefix {
-                    None => Tags::Core([newest_tag.name.clone()]),
-                    Some(_) => {
-                        let Some(name) = gh.chart_at(&chart, &tag)? else {
-                            return store.wait_for_chart(s, newest, line.source, tag);
-                        };
-                        Tags::WithChart([newest_tag.name.clone(), name])
-                    }
-                };
-                match ready(s, gh, store, newest, &line.source, tags)? {
-                    Progress::Step(step) => return store.waiting(newest, &line.source, step),
-                    Progress::Done(outcome) => store.end(s, newest, &line.source, &outcome)?,
+                if let Some(prefix) = &s.chart_tag_prefix
+                    && charted.is_none()
+                {
+                    return Err(Problem::NoTag(prefix.clone()));
                 }
-            }
-            *version = None;
-            if let Some(failed) = store.failed().map(|e| e.version)
-                && later_released(s, gh, failed, &core, &chart)?
-                && let Some(last) = store.kept.ended.last_mut()
-            {
-                last.superseded = true;
-                store.save()?;
-            }
-            if let Some(prefix) = &s.chart_tag_prefix
-                && charted.is_none()
-            {
-                return Err(Problem::NoTag(prefix.clone()));
-            }
+                (line, charted)
+            } else {
+                // A temporarily empty ref list must not restart an established release.
+                let Some(published) = store.interrupt.reading(gh.has_publication(s)).await else {
+                    return Ok(Step::Stopping);
+                };
+                if published? {
+                    return Err(Problem::NoTag(s.tag_prefix.clone()));
+                }
+                (gh.line(None, s, &mut self.known, first)?, None)
+            };
             // The commit to release, then with `paths` those above it, where its floor may be.
             let head = line.commits.first().map_or(&line.source, |c| &c.oid);
             let (cards, from) = match &s.paths {
@@ -2538,6 +2590,23 @@ impl Releaser {
                     (cards, vec![head.clone()])
                 }
             };
+            // Counting from the root (including file reads) can outlast a manual
+            // publish. Give its tag or run the same turn as a normal listing.
+            let fresh;
+            if tagged.is_none() && cards >= s.every.get() as usize {
+                let Some(read) = gh.initial(&s.workflow, &s.tag_prefix, s.generated)? else {
+                    return Ok(Step::First);
+                };
+                fresh = read;
+                let refreshed = fresh.named(&s.tag_prefix);
+                if !fresh.core.is_empty() || refreshed.iter().any(|n| n.run.ended().is_none()) {
+                    evidence = Evidence::AtTurn(Ok(Some(fresh)));
+                    continue;
+                }
+                // The first listing may have confirmed a pending write that
+                // the refresh omits. Prefer the refresh on equal run IDs.
+                named.extend(refreshed);
+            }
             let source = from.first();
             let latest_for = |source: &str| {
                 named
@@ -2589,65 +2658,74 @@ impl Releaser {
                         head: head.clone(),
                         cards,
                         every: s.every,
-                        tag: newest_tag.name.clone(),
-                        source: line.source,
+                        since: match tagged {
+                            Some((_, tag)) => format!("{} (source {})", tag.name, line.source),
+                            None => "the start of main".to_owned(),
+                        },
                     });
                 }
             };
             // A queued list cannot rule out a publish started by hand. Only
             // rows ready to cut need a fresh count from the latest tags.
-            if !ahead {
+            if !ahead || tagged.is_none() {
                 let highest = named.iter().map(|n| (n.version, n.run.id)).max();
-                break (newest, charted, source, from, highest);
+                break (self.newest, charted, source, from, highest);
             }
         };
         let floor = s.floor();
-        let basis = if let Some(bump) = s.bump {
-            Basis::Settings { bump }
-        } else if s.paths.is_some() {
-            let read = |commit: &str| gh.seen(commit, commit == source, floor);
-            match self.above.floor(&from, now(), read)? {
-                Ok(basis) => basis,
-                Err(why) => {
-                    return Ok(Step::Unfloored {
-                        floor: floor.to_owned(),
-                        source,
-                        why,
-                    });
+        let (basis, next) = if let Some(newest) = newest {
+            let basis = if let Some(bump) = s.bump {
+                Basis::Settings { bump }
+            } else if s.paths.is_some() {
+                let read = |commit: &str| gh.seen(commit, commit == source, floor);
+                match self.above.floor(&from, now(), read)? {
+                    Ok(basis) => basis,
+                    Err(why) => {
+                        return Ok(Step::Unfloored {
+                            floor: floor.to_owned(),
+                            source,
+                            why,
+                        });
+                    }
                 }
-            }
+            } else {
+                match gh.floor(&source, floor)? {
+                    Floored::Running(runs) => {
+                        return Ok(Step::Checking {
+                            floor: floor.to_owned(),
+                            source,
+                            runs,
+                        });
+                    }
+                    Floored::Read { bump, run } => Basis::Floor { bump, run },
+                    Floored::Missing(why) => Basis::Fallback { why },
+                }
+            };
+            let next = match basis.after(newest) {
+                Choice::Release(next) => next,
+                Choice::Owner(run) => {
+                    let held = Held {
+                        floor: floor.to_owned(),
+                        after: newest,
+                        source,
+                        run,
+                        card: None,
+                    };
+                    store.kept.held = Some(held.clone());
+                    store.save()?;
+                    return Ok(Step::Held(held));
+                }
+            };
+            (Some(basis), next)
         } else {
-            match gh.floor(&source, floor)? {
-                Floored::Running(runs) => {
-                    return Ok(Step::Checking {
-                        floor: floor.to_owned(),
-                        source,
-                        runs,
-                    });
-                }
-                Floored::Read { bump, run } => Basis::Floor { bump, run },
-                Floored::Missing(why) => Basis::Fallback { why },
-            }
-        };
-        let next = match basis.after(newest) {
-            Choice::Release(next) => next,
-            Choice::Owner(run) => {
-                let held = Held {
-                    floor: floor.to_owned(),
-                    after: newest,
-                    source,
-                    run,
-                    card: None,
-                };
-                store.kept.held = Some(held.clone());
-                store.save()?;
-                return Ok(Step::Held(held));
-            }
+            (None, Version::new(0, 1, 0))
         };
         if store.interrupt.halted() {
             return Ok(Step::Stopping);
         }
-        let mut description = basis.describe(floor);
+        let mut description = basis
+            .as_ref()
+            .map_or_else(|| "first release".to_owned(), |b| b.describe(floor));
         let (next, raised_by) = match highest {
             Some((higher, run)) if higher > next => {
                 description.push_str(&format!(", raised to {higher} by publish run {run}"));
@@ -2663,7 +2741,11 @@ impl Releaser {
             source: source.clone(),
             at: now(),
         };
-        let flight = Flight::new(next, source.clone(), Some(CutBasis { basis, raised_by }));
+        let flight = Flight::new(
+            next,
+            source.clone(),
+            basis.map(|basis| CutBasis { basis, raised_by }),
+        );
         if let Some(failure) = store.write(pending, Some(flight), || {
             gh.cut(s, &source, next, chart_next)
         })? {
