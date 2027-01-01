@@ -145,8 +145,208 @@ fn editing_the_pattern_threshold_publishes_on_the_next_pass() {
     });
 }
 
+const SUN: &str = "acme/plugin-sun";
+const SUN_TAGS: &str = "repos/acme/plugin-sun/git/matching-refs/tags/v";
+
+fn sun_history(forge: &Forge, branches: &[&'static str]) {
+    let mut nodes = line(&merges(0, branches), "");
+    nodes.last_mut().unwrap()["parents"]["nodes"] = json!([]);
+    forge.history_for(SUN, "", &sha(1), nodes, None);
+}
+
+fn sun(rig: &Rig, every: u32, extra: &str) -> Forge {
+    let forge = Forge::new(rig);
+    list(rig, &["sun"]);
+    let row = EACH.split_once("[release-each.plugin.deploy]").unwrap().0;
+    let row = row.replace("every = 1", &format!("every = {every}"));
+    settings(rig, &format!("{row}webhook_file = \"hook-url\"\n{extra}\n"));
+    forge.answer(&runs_path(SUN), json!({"workflow_runs":[]}));
+    forge.answer(SUN_TAGS, json!([[]]));
+    word::publications(&forge, SUN, json!([]));
+    sun_history(&forge, &["card/demo/first"]);
+    forge
+}
+
+fn sun_publish(forge: &Forge, conclusion: Option<&str>) {
+    let publish = run(
+        801,
+        &format!("Release v0.1.0 publish {}", sha(1)),
+        conclusion,
+        1,
+    );
+    forge.answer(&runs_path(SUN), json!({"workflow_runs":[publish]}));
+}
+
+fn sun_tag(forge: &Forge, version: &str) {
+    forge.answer(
+        SUN_TAGS,
+        json!([[{
+            "ref":format!("refs/tags/v{version}"), "object":{"sha":sha(30),"type":"commit"}
+        }]]),
+    );
+}
+
+fn sun_cut(commit: u32, version: &str) -> String {
+    cut(&sha(commit), version, None).replace(REPO, SUN)
+}
+
 #[test]
-fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
+fn first_release_survives_restart_and_hands_off_to_the_first_tag() {
+    let rig = Rig::new();
+    let forge = sun(&rig, 1, r#"bump = "minor""#);
+    let api = serve(&rig, vec![]);
+    let write = forge.hold("write");
+    let runner = start(&rig, &api);
+    write.entered();
+    assert!(journal(&rig, "release")["sun"]["pending"].is_object());
+    runner.signal("KILL");
+    write.release();
+    assert!(!runner.output().status.success());
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")]);
+    has_line(&one_pass(&rig, &api), "the forge does not show it yet");
+    sun_publish(&forge, None);
+    has_line(
+        &one_pass(&rig, &api),
+        "waiting for the publish run 801 of 0.1.0",
+    );
+    sun_publish(&forge, Some("success"));
+    sun_tag(&forge, "0.1.0");
+    forge.answer(
+        &format!("repos/{SUN}/actions/runs?branch=v0.1.0&per_page=100"),
+        json!({"workflow_runs":[run(900, "build", None, 1)]}),
+    );
+    let jobs = format!("repos/{SUN}/actions/runs/900/jobs?per_page=100");
+    forge.answer(
+        &jobs,
+        json!([{"jobs":[{"name":"verify","conclusion":null}]}]),
+    );
+    has_line(&one_pass(&rig, &api), "waiting for verify");
+    assert!(told(&api).is_empty());
+    forge.answer(
+        &jobs,
+        json!([{"jobs":[{"name":"verify","conclusion":"success"}]}]),
+    );
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")]);
+    assert_eq!(
+        told(&api),
+        [format!("{SUN}: released v0.1.0 from {}", sha(1))]
+    );
+    sun_history(&forge, &["card/demo/second", "card/demo/first"]);
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0"), sun_cut(2, "0.2.0")]);
+    assert_eq!(told(&api).len(), 1);
+}
+
+#[test]
+fn first_release_selects_the_matching_commit_and_waits_after_an_untagged_run() {
+    let rig = Rig::new();
+    let forge = sun(&rig, 1, "paths = [\"src/\"]\nbump = \"patch\"");
+    let files = |commit, path| {
+        forge.answer(
+            &format!("repos/{SUN}/commits/{}?per_page=100", sha(commit)),
+            json!([{"files":[{"filename":path}]}]),
+        )
+    };
+    files(1, "src/lib.rs");
+    files(2, "docs/guide.md");
+    files(3, "src/main.rs");
+    sun_history(&forge, &["card/demo/docs", "card/demo/first"]);
+    let api = serve(&rig, vec![]);
+    let log = one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")], "{log}");
+    sun_publish(&forge, Some("success"));
+    has_line(
+        &passes(&rig, &api, 2),
+        "made no tag; waiting for a newer source",
+    );
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0")]);
+    assert!(told(&api).is_empty());
+    sun_history(
+        &forge,
+        &["card/demo/new", "card/demo/docs", "card/demo/first"],
+    );
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [sun_cut(1, "0.1.0"), sun_cut(3, "0.1.0")]);
+}
+
+#[test]
+fn first_release_counts_only_eligible_changes_through_the_root() {
+    let rig = Rig::new();
+    let forge = sun(&rig, 2, "also_counts = [\"deps/\"]");
+    let mut nodes = line(&merges(1, &["manual", "card/demo/reverted"]), &sha(1));
+    nodes[0]["message"] = json!(format!("Undo\n\nThis reverts commit {}.", sha(2)));
+    forge.history_for(SUN, "", &sha(1), nodes, Some("older"));
+    let mut root = line(&[(sha(1), "deps/update")], "");
+    root[0]["parents"]["nodes"] = json!([]);
+    forge.history_for(SUN, "-older", &sha(1), root, None);
+    let api = serve(&rig, vec![]);
+    has_line(&one_pass(&rig, &api), "1 of 2 card merges");
+    assert!(writes(&rig).is_empty());
+
+    let forge = sun(&rig, 1, "paths = [\"!docs/\"]\nbump = \"minor\"");
+    forge.answer(
+        &format!("repos/{SUN}/commits/{}?per_page=100", sha(1)),
+        json!([{"files":[{"filename":"docs/guide.md"}]}]),
+    );
+    has_line(&one_pass(&rig, &api), "0 of 1 card merges");
+    assert!(writes(&rig).is_empty());
+}
+
+#[test]
+fn first_release_yields_to_a_tag_or_publish_that_appears_during_counting() {
+    for tag in [true, false] {
+        let rig = Rig::new();
+        let forge = sun(&rig, 1, r#"bump = "minor""#);
+        let counting = forge.hold(&history_path(SUN));
+        let api = serve(&rig, vec![]);
+        let runner = rig.run(&api, "60");
+        counting.entered();
+        if tag {
+            sun_tag(&forge, "0.1.0");
+        } else {
+            sun_publish(&forge, None);
+        }
+        counting.release();
+        calls(&api, LOOP, 1);
+        let log = text(&runner.stop()).1;
+        assert!(writes(&rig).is_empty(), "{log}");
+        assert!(told(&api).is_empty());
+        has_line(
+            &log,
+            if tag {
+                "0 of 1 card merges since v0.1.0"
+            } else {
+                "waiting for the publish run 801"
+            },
+        );
+    }
+}
+
+#[test]
+fn first_release_waits_for_the_tags_of_an_existing_publication() {
+    let rig = Rig::new();
+    let forge = sun(&rig, 1, r#"bump = "minor""#);
+    sun_history(&forge, &["card/demo/new", "card/demo/released"]);
+    let api = serve(&rig, vec![]);
+    fs::write(
+        forge.file(&word::publication_path(SUN), "error"),
+        "release list unavailable",
+    )
+    .unwrap();
+    has_line(&one_pass(&rig, &api), "release list unavailable");
+    assert!(writes(&rig).is_empty());
+    fs::remove_file(forge.file(&word::publication_path(SUN), "error")).unwrap();
+    word::publications(&forge, SUN, json!([{"tagName":"v1.2.0","isDraft":false}]));
+    has_line(&one_pass(&rig, &api), "no tag vX.Y.Z");
+    assert!(writes(&rig).is_empty());
+    sun_tag(&forge, "1.2.0");
+    one_pass(&rig, &api);
+    assert_eq!(writes(&rig), [sun_cut(2, "1.3.0")]);
+}
+
+#[test]
+fn three_plugins_release_in_order_and_a_fourth_counts_its_first_merges() {
     let rig = Rig::new();
     let names = ["wind", "rain", "snow"];
     let forge = plugins(&rig, &names);
@@ -157,11 +357,10 @@ fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
     assert!(!first.contains("warning"), "{first}");
     fs::rename(rig.path("home/gh-calls"), rig.path("check-calls")).unwrap();
     let four = ["wind", "rain", "snow", "sun"];
-    forge.answer(&runs_path("acme/plugin-sun"), json!({"workflow_runs":[]}));
-    forge.answer(
-        "repos/acme/plugin-sun/git/matching-refs/tags/v",
-        json!([[]]),
-    );
+    forge.answer(&runs_path(SUN), json!({"workflow_runs":[]}));
+    forge.answer(SUN_TAGS, json!([[]]));
+    word::publications(&forge, SUN, json!([]));
+    sun_history(&forge, &["manual"]);
     let log = minute_passes(&rig, 2, |pass, report, calls| {
         let rows = report["releases"].as_array().unwrap();
         assert_eq!(calls.matches("/contents/apps/example/pins.yaml").count(), 1);
@@ -171,7 +370,12 @@ fn three_plugins_release_in_order_and_a_fourth_waits_for_its_first_tag() {
         } else {
             assert_eq!(rows.len(), 4);
             assert_eq!(rows[2]["name"], "sun");
-            assert_eq!(rows[2]["stands"], "waiting for its first release");
+            assert!(
+                rows[2]["stands"]
+                    .as_str()
+                    .unwrap()
+                    .contains("0 of 1 card merges")
+            );
             assert_eq!(rows[2]["needs_somebody"], false);
         }
     });

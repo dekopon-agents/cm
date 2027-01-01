@@ -54,6 +54,12 @@ struct Publication {
     description: Option<String>,
 }
 
+impl Publication {
+    fn version(&self, prefix: &str) -> Option<Version> {
+        Version::parse(self.tag_name.strip_prefix(prefix)?)
+    }
+}
+
 type Publications = OnceCell<Result<Vec<Publication>, Read>>;
 
 struct Evidence<'a> {
@@ -104,6 +110,14 @@ impl Release {
 }
 
 impl Gh<'_> {
+    pub(super) async fn has_publication(&self, prefix: &str) -> Result<bool, Failed> {
+        let releases = self
+            .publications()
+            .await
+            .map_err(|why| Failed::Other(why.reason()))?;
+        Ok(releases.iter().any(|r| r.version(prefix).is_some()))
+    }
+
     async fn publications(&self) -> Result<Vec<Publication>, Read> {
         let (owner, name) = self
             .repo
@@ -156,7 +170,7 @@ impl Evidence<'_> {
         Ok(published
             .iter()
             .filter_map(|r| {
-                let version = Version::parse(r.tag_name.strip_prefix(&self.row.tag_prefix)?)?;
+                let version = r.version(&self.row.tag_prefix)?;
                 Some((version, r.description.as_deref().unwrap_or_default()))
             })
             .collect())
