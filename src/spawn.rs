@@ -483,6 +483,8 @@ impl Watcher {
         let hold = self.child.stdin.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let hold = hold.as_raw_fd();
         let owner = std::process::id() as libc::pid_t;
+        #[cfg(test)]
+        let orphan_fixture = std::env::var_os(tests::HARNESS_MARKER).is_some();
         // SAFETY: std sets the process group before this hook. `hold` is open during
         // spawn and close and getppid are async-signal-safe. The forked copy must close
         // its writer so the watcher's read can see cm die even before exec.
@@ -495,6 +497,12 @@ impl Watcher {
                 // Authorize only while cm is still the parent. After this check, the
                 // watcher can reach the child in the group even while exec is pending.
                 if libc::getppid() != owner {
+                    // In the fixture, reporting the error to the dead owner makes
+                    // std abort on EPIPE. A core dump can outlast the test's wait.
+                    #[cfg(test)]
+                    if orphan_fixture {
+                        libc::_exit(libc::ECANCELED);
+                    }
                     return Err(io::Error::from_raw_os_error(libc::ECANCELED));
                 }
                 Ok(())

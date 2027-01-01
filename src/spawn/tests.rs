@@ -742,13 +742,14 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     assert!(!alive(&tree.grandchild()));
 }
 
+pub(super) const HARNESS_MARKER: &str = "CM_TEST_HARNESS_MARKER";
+
 /// Hold the forked command inside pre_exec. Suspending the watcher lets the start
 /// gate reject an orphan without relying on which process the scheduler runs first.
 #[test]
 fn cm_killed_before_authorization_cannot_start_the_harness() {
     const TEST: &str = "spawn::tests::cm_killed_before_authorization_cannot_start_the_harness";
-    const MARKER: &str = "CM_TEST_HARNESS_MARKER";
-    if let Some(marker) = std::env::var_os(MARKER) {
+    if let Some(marker) = std::env::var_os(HARNESS_MARKER) {
         let (watch, group) = Watcher::start(BaseEnv::Inherit).unwrap();
         let mut command = shell("echo ran > \"$1\"")
             .args([OsString::from("sh"), marker])
@@ -764,7 +765,7 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
         let marker = tree.path().join("ran");
         let mut owner = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
-            .env(MARKER, &marker)
+            .env(HARNESS_MARKER, &marker)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
