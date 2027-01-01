@@ -230,6 +230,140 @@ fn six_starts_read_spend_once_per_folder_in_one_pass() {
 }
 
 #[test]
+fn three_passes_keep_other_epochs_spend_until_reset() {
+    let rig = Rig::new();
+    limit(&rig, "5");
+    for epoch in ["first", "second"] {
+        token(&rig.path("tokens"), epoch, "read", None);
+    }
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/v1/epochs/first/runs" {
+            return (
+                200,
+                json!({"runs":[],"by_model":{},"by_stage":{"build":{"runs":1,"cost_usd":6.}}})
+                    .to_string(),
+            );
+        }
+        if spend_read(req) {
+            return state.runs.answer(req);
+        }
+        state.answer(req)
+    });
+    let third = api.hold(3, |req| req.path == "/health");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    assert!(requests(&api, "/starts").is_empty());
+    assert_eq!(rig.status()["held_since_reset"], 0);
+    assert_eq!(
+        spend_reads(&api),
+        [
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/first/runs",
+            "/v1/epochs/second/runs",
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/demo/runs",
+        ]
+    );
+    fs::write(rig.path("state/cm/spend.reset"), r#"{"since":43}"#).unwrap();
+    drop(third);
+    calls(&api, "/starts", 1);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["spent $6.00", "1 from API"]);
+    assert_eq!(
+        &spend_reads(&api)[5..],
+        [
+            "/v1/epochs/demo/runs?since=43",
+            "/v1/epochs/first/runs?since=43",
+            "/v1/epochs/second/runs?since=43",
+        ],
+        "{log}"
+    );
+}
+
+#[test]
+fn a_failed_other_epoch_holds_starts_and_retries_next_pass() {
+    let rig = Rig::new();
+    limit(&rig, "5");
+    for epoch in ["first", "second"] {
+        token(&rig.path("tokens"), epoch, "read", None);
+    }
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let offline = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            offline.set(false);
+        }
+        if req.path == "/v1/epochs/second/runs" && offline.get() {
+            return (503, problem("store", "runs offline"));
+        }
+        if spend_read(req) {
+            return state.runs.answer(req);
+        }
+        state.answer(req)
+    });
+    let first = api.hold(1, |req| req.path == "/health");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    assert!(requests(&api, "/starts").is_empty());
+    let before = spend_reads(&api);
+    assert!(before.len() > 3);
+    assert!(before[2..].iter().all(|p| p == "/v1/epochs/second/runs"));
+    drop(first);
+    calls(&api, "/starts", 1);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["runs offline", "Skipping starts"]);
+    assert_eq!(
+        &spend_reads(&api)[before.len()..],
+        ["/v1/epochs/demo/runs", "/v1/epochs/second/runs"],
+        "{log}"
+    );
+}
+
+#[test]
+fn a_delivery_after_the_cached_read_keeps_the_limit_held() {
+    let rig = Rig::new();
+    limit(&rig, "5");
+    token(&rig.path("tokens"), "other", "read", None);
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    fs::write(&path, pending("other", 1, 5.)).unwrap();
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let other = RunStore::default();
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/v1/epochs/other/runs" {
+            return other.answer(req);
+        }
+        if spend_read(req) {
+            return state.runs.answer(req);
+        }
+        state.answer(req)
+    });
+    let first = api.hold(1, |req| req.path == "/health");
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    assert!(posts(&api).is_empty());
+    token(&rig.path("tokens"), "other", "work", Some("build"));
+    token(&rig.path("tokens"), "new", "read", None);
+    drop(first);
+    calls(&api, "/health", 3);
+    let log = text(&runner.stop()).1;
+    assert_eq!(posts(&api).len(), 1, "{log}");
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert_eq!(
+        spend_reads(&api),
+        [
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/other/runs",
+            "/v1/epochs/demo/runs",
+            "/v1/epochs/new/runs",
+            "/v1/epochs/demo/runs",
+        ],
+        "{log}"
+    );
+}
+
+#[test]
 fn spend_crossing_during_client_setup_stops_the_whole_round() {
     let rig = Rig::new();
     let state = starts::three(&rig, 1);

@@ -2348,12 +2348,15 @@ the epoch.
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold all new starts, including ship, adjudication and preceptors, at $5,000.
 The limit is optional and accepts any finite non-negative dollar amount. At the start
-of each pass the loop reads unsent runs, then adds the stage totals from the first page
-for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover every page.
+of each pass the loop reads the local outbox and checks its own epoch's stage totals
+with its `read` token. The first page carries totals for every page. With the same token
+the loop checks each other epoch when it first sees its token folder, after a reset
+and once an hour. A late run from another machine in one of those epochs can take up
+to an hour to count. Restarting the loop or running `cm spend` reads every epoch afresh.
 Before each start and before filing stalls, the loop adds any new lines in the local
-outbox to the total. Runs from other machines and resets take effect next pass.
-A run sent during the API read can count twice until then. A lost receipt can also
-make a run count twice until a retry succeeds.
+outbox to the total. A local run still counts after delivery until the loop reads that
+epoch again. A run sent during the API read or one with a lost receipt can count twice
+until the loop has both the receipt and a fresh total.
 In-flight starts and agents finish, so the recorded total can go over the limit.
 Unknown costs do not count. If a file read fails or an epoch's total is still unreadable
 after retries, all starts wait for the next pass. The loop skips stall filing during either hold.
