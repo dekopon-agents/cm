@@ -161,7 +161,7 @@ async fn passes(
     let mut starting = true;
     let mut waiting = named::Waiting::default();
     let mut interrupt = Interrupt::listen()?;
-    let started = image::start(&dir, epoch, &inputs, refreshes, &mut interrupt).await?;
+    let started = image::start(&dir, epoch, &inputs, refreshes, &mut interrupt, cleanup).await?;
     let Some((cm, refreshing)) = started else {
         if interrupt.draining() {
             scope.drained();
