@@ -667,6 +667,184 @@ fn a_saved_report_the_api_refuses_gives_the_card_back() {
     assert!(!kept.exists());
 }
 
+// An unlocked log proves the worker ended here. Leave no clone for cleanup to inspect.
+fn ended_start(rig: &Rig, service: &mut Api, card: &str) -> Value {
+    prior_start(&mut service.events, "build", rig.now - 60, card, 1);
+    let launch = &service.events.last().unwrap()["event"]["launch"];
+    create(&rig.path("logs/build"));
+    fs::write(
+        rig.path(&format!("logs/build/{}.log", launch.as_str().unwrap())),
+        "log",
+    )
+    .unwrap();
+    let mut view = expired_view(launch, FAR);
+    view["line"]["card"] = json!(card);
+    view["line"]["lane"] = json!("build");
+    view["line"]["state"] = json!("cancelled");
+    view["detail"]["generation"] = json!(1);
+    view["detail"]["standing"] = json!({"kind":"cancelled"});
+    view
+}
+
+fn three_passes(rig: &Rig, api: &StandIn) -> String {
+    let mut command = rig.cmd(api);
+    command.env("CM_TEST_EVERY_MS", "100");
+    let runner = rig.run_with(command, "1");
+    calls(api, "/health", 3);
+    text(&runner.stop()).1
+}
+
+#[test]
+fn a_cancelled_card_is_read_once_while_events_leave_the_claim_open() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let view = ended_start(&rig, &mut service, "older");
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            return (200, view.to_string());
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert_eq!(requests(&api, "/cards/older").len(), 1, "{log}");
+    assert!(requests(&api, "/release").is_empty(), "{log}");
+}
+
+#[test]
+fn a_force_cancel_naming_only_the_parent_leaves_one_gate_read_including_leases() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut service = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    let mut view = ended_start(&rig, &mut service, "parent~review~1");
+    view["line"]["subject"] = json!("parent");
+    view["detail"]["role"] = json!({"kind":"after","gate":"review","stage":1,
+        "submission":1,"pin":1,"moves":0,"read":{"kind":"patch","patch":"0".repeat(40)}});
+    service.events.push(
+        json!({"seq":4, "at":rig.now, "actor":"owner", "verb":"force",
+        "event":{"verb":"force","card":"parent","reason":"obsolete",
+            "form":{"kind":"cancel","dependents":"keep"}}}),
+    );
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/parent~review~1") {
+            return (200, view.to_string());
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert_eq!(requests(&api, "/cards/parent~review~1").len(), 1, "{log}");
+    // The standing alone doesn't tell us how to charge the start.
+    assert!(log.contains("build held (hourly ceiling 1"), "{log}");
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+}
+
+#[test]
+fn a_failed_card_read_is_retried_until_cancellation_is_confirmed() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let view = ended_start(&rig, &mut service, "older");
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            if first.replace(false) {
+                return (503, problem("store", "card unavailable"));
+            }
+            return (200, view.to_string());
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert!(log.contains("card unavailable"), "{log}");
+    assert_eq!(requests(&api, "/cards/older").len(), 2, "{log}");
+}
+
+#[test]
+fn a_new_lineage_checks_the_same_launch_and_generation_again() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let view = ended_start(&rig, &mut service, "older");
+    let restored = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if events_read(req) && restored.get() {
+            let events = json!({"lineage":"l-2","page":"all","entries":service.events});
+            return (200, events.to_string());
+        }
+        if req.path.ends_with("/cards/older") {
+            let mut view = view.clone();
+            if restored.replace(true) {
+                view["lineage"] = json!("l-2");
+            }
+            return (200, view.to_string());
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert_eq!(requests(&api, "/cards/older").len(), 2, "{log}");
+}
+
+#[test]
+fn a_new_generation_on_the_same_launch_gets_its_own_check() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let mut view = ended_start(&rig, &mut service, "older");
+    let launch = &service.events[1]["launch"];
+    let next = claim_event(4, "build", rig.now, launch, "older", 2);
+    view["line"]["state"] = json!("working");
+    view["detail"]["generation"] = json!(2);
+    view["detail"]["standing"] = expired_view(launch, FAR)["detail"]["standing"].clone();
+    view["detail"]["standing"]["generation"] = json!(2);
+    let changed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if events_read(req) && changed.get() {
+            let mut entries = service.events.clone();
+            entries.push(next.clone());
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":entries}).to_string(),
+            );
+        }
+        if req.path.ends_with("/cards/older") {
+            let mut view = view.clone();
+            if changed.replace(true) {
+                view["detail"]["standing"]["launch"] = json!("other");
+            }
+            return (200, view.to_string());
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert_eq!(requests(&api, "/cards/older").len(), 2, "{log}");
+    assert!(requests(&api, "/release").is_empty(), "{log}");
+}
+
+#[test]
+fn a_lineage_mismatch_and_a_failed_release_both_leave_the_claim_to_retry() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let mut foreign = ended_start(&rig, &mut service, "older");
+    foreign["lineage"] = json!("other");
+    let mut open = expired_view(&service.events[1]["launch"], FAR);
+    open["detail"]["standing"]["generation"] = json!(1);
+    let first_read = Cell::new(true);
+    let first_release = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            let view = if first_read.replace(false) {
+                &foreign
+            } else {
+                &open
+            };
+            return (200, view.to_string());
+        }
+        if req.path.ends_with("/release") && first_release.replace(false) {
+            return (503, problem("store", "release unavailable"));
+        }
+        service.answer(req)
+    });
+    let log = three_passes(&rig, &api);
+    assert!(log.contains("release unavailable"), "{log}");
+    assert_eq!(requests(&api, "/claim-1/release").len(), 2, "{log}");
+}
+
 #[test]
 fn only_a_claim_still_open_whose_worker_provably_ended_here_is_closed() {
     let rig = Rig::new();
