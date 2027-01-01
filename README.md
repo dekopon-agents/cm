@@ -2743,8 +2743,9 @@ The `read` token gets the history. On the example above, `stop` prints the same 
 count and writes nothing. At two failed builds it names the question already waiting or
 uses Git to publish the question alone to `origin/main` and the `run` token to register it
 on `disputes`. If registration is unconfirmed, cm names the queued question and reports
-the cause. Repeat the command to reuse the file. The checkout and work versions stay
-unchanged.
+the cause. Repeat the command to reuse the file. After an upgrade, cm also reuses a
+question that exactly matches the previous wording for the same line history, restart,
+count, repo and ID. It leaves the original text, checkout and work versions unchanged.
 
 Before `cm card create` or `cm child` registers a card that follows another, it checks the
 same count. Below two it goes on, and prints the owner's answer if the count

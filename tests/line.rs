@@ -985,6 +985,28 @@ fn stop_from_either_version_files_one_question_without_a_draft() {
 }
 
 #[test]
+fn the_question_reports_all_failed_builds_since_the_answer() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    registers(&rig.answer("y", "go on"));
+    rig.with(|w| {
+        for (card, follows) in [("z", "y"), ("z-2", "z"), ("x-4", "z-2")] {
+            w.create(card, Some(follows));
+            w.cap(card);
+        }
+    });
+    registers(&rig.stop("x"));
+    let question = rig.stop_text();
+    for part in [
+        "title = \"The card line x stopped after 3 failed builds. What next?\"",
+        "+++\n\nThe card line x stopped after 3 failed builds and awaits the owner's answer.",
+        "failed builds since the owner's answer on y: 3",
+    ] {
+        assert!(question.contains(part), "{question}");
+    }
+}
+
+#[test]
 fn stop_retries_an_unconfirmed_registration_without_another_push() {
     let rig = Rig::new();
     twice_refused(&rig);

@@ -342,6 +342,18 @@ struct Filing {
     checkout: Checkout,
 }
 
+struct Question {
+    card: String,
+    path: String,
+    text: String,
+}
+
+enum Template {
+    Current,
+    /// Only for matching an unregistered question already on main.
+    Previous,
+}
+
 pub enum Source<'a> {
     Loop(&'a api::Client, &'a api::Client),
     Hand,
@@ -828,22 +840,25 @@ impl Filing {
                 return self.unfiled(id, "(unknown)", why);
             }
         };
-        let (card, path) = match self.free_id(&repo) {
+        let question = match self.free_id(&repo) {
             Ok(free) => free,
             Err(why) => {
                 let id = format!("{}-stopped", self.counted.line.line);
                 return self.unfiled(id, &repo, why);
             }
         };
-        let text = self.text(&card, &repo);
-        match self.register(&card, &path, &text, source).await {
-            Ok(end) => (card, end),
-            Err(why) => self.unfiled(card, &repo, why),
-        }
+        let end = match self.register(&question, source).await {
+            Ok(end) => end,
+            Err(why) => End::Unfiled {
+                text: question.text,
+                why: Box::new(why),
+            },
+        };
+        (question.card, end)
     }
 
     fn unfiled(&self, card: String, repo: &str, why: Error) -> (String, End) {
-        let text = self.text(&card, repo);
+        let text = self.text(&card, repo, Template::Current);
         let why = Box::new(why);
         (card, End::Unfiled { text, why })
     }
@@ -884,16 +899,22 @@ impl Filing {
             .filter(|id| !created.iter().any(|c| same(&c.card, id)))
     }
 
-    /// The first free path in the scanner's folder. Reuse an identical filing.
-    fn free_id(&mut self, repo: &str) -> Result<(String, String), Error> {
+    /// Reuse an exact match in the scanner's folder with the bytes the scan will register.
+    fn free_id(&mut self, repo: &str) -> Result<Question, Error> {
         let ids: Vec<String> = self.ids().collect();
-        for id in ids {
-            let path = crate::card_files::card_path(&self.counted.epoch, &id);
-            match self.checkout.on_main(&path)? {
-                None => return Ok((id, path)),
-                Some(held) if held == self.text(&id, repo) => return Ok((id, path)),
-                Some(_) => {}
-            }
+        for card in ids {
+            let path = crate::card_files::card_path(&self.counted.epoch, &card);
+            let current = self.text(&card, repo, Template::Current);
+            let text = match self.checkout.on_main(&path)? {
+                None => current,
+                Some(held)
+                    if held == current || held == self.text(&card, repo, Template::Previous) =>
+                {
+                    held
+                }
+                Some(_) => continue,
+            };
+            return Ok(Question { card, path, text });
         }
         let line = &self.counted.line.line;
         Err(Error::Input(format!(
@@ -902,39 +923,51 @@ impl Filing {
     }
 
     /// The stop card's text, as the card `id`.
-    fn text(&self, id: &str, repo: &str) -> String {
+    fn text(&self, id: &str, repo: &str, template: Template) -> String {
         let Counted {
             epoch,
             line,
             failed_builds,
+            restart,
             ..
         } = &self.counted;
-        let stopped = format!(
-            "The card line {} stopped after {failed_builds} failed builds",
-            line.line
-        );
+        let subject = format!("The card line {}", line.line);
+        let (title, opening, history) = match template {
+            Template::Current => {
+                let stopped = format!("{subject} stopped after {failed_builds} failed builds");
+                (
+                    format!("{stopped}. What next?"),
+                    format!("{stopped} and awaits the owner's answer."),
+                    self.counted.text(Rows::Question),
+                )
+            }
+            Template::Previous => (
+                format!("{subject} stopped after {failed_builds} refusals: what next?"),
+                format!(
+                    "{subject} was refused {failed_builds} times and stops until the owner answers this card."
+                ),
+                format!(
+                    "{}\nrefusals since {restart}: {failed_builds}",
+                    rows(line, Rows::Question)
+                ),
+            ),
+        };
         format!(
             "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nlane = \"{DISPUTES}\"\nrepo = {repo}\nrelies_on = []\n+++\n\n\
-             {stopped} and awaits the owner's answer.\n\n\
-             ```text\n{rows}\n```\n\n\
+             {opening}\n\n\
+             ```text\n{history}\n```\n\n\
              ## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n\
              ## Acceptance\n\nAn answer from the owner.\n",
             name = toml_string(&card_name(epoch, id)),
-            title = toml_string(&format!("{stopped}. What next?")),
+            title = toml_string(&title),
             repo = toml_string(repo),
-            rows = self.counted.text(Rows::Question),
         )
     }
 
     /// Puts the stop card's file alone on origin's main at `path`, without moving the
     /// checkout, and creates the card on `disputes`.
-    async fn register(
-        &mut self,
-        card: &str,
-        path: &str,
-        text: &str,
-        source: Source<'_>,
-    ) -> Result<End, Error> {
+    async fn register(&mut self, question: &Question, source: Source<'_>) -> Result<End, Error> {
+        let Question { card, path, text } = question;
         let epoch = &self.counted.epoch;
         let id: Id = card.parse().map_err(Error::Input)?;
         let file = git::queue_question(&self.checkout.main()?.root, path, text)?;
