@@ -1451,6 +1451,98 @@ fn reload_from_is_refused_by_name() {
     assert!(api.requests().is_empty());
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn upgrades_resume_short_sweeps_and_delete_oldest_first() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let mut service = rig.basic(vec![]);
+    let names = ["zulu", "middle", "alpha", "recent"];
+    let trees = names.map(|name| {
+        let tree = cleanup::claim_clone(rig, &mut service, "build", name);
+        fs::write(tree.join(".git/info/exclude"), "cache/\n.cm/\n").unwrap();
+        tree
+    });
+    let recent = fs::File::open(rig.path("logs/build/recent.log")).unwrap();
+    recent.try_lock().unwrap();
+    let api = cleanup::serve(service);
+    fs::rename(rig.path("bin/git"), rig.path("bin/real-git")).unwrap();
+    tool(
+        &rig.path("bin"),
+        "git",
+        r#"
+case " $* " in
+    *" clean -dfqX "*) basename "$2" >> "$HOME/cleans"; sleep "$CM_TEST_SWEEP_SECONDS" ;;
+    *" ls-remote --refs "*)
+        if [ -f trees.noindex/build/recent/cache/output ]; then echo early >> "$HOME/origins"; fi
+        basename "$2" >> "$HOME/origins" ;;
+esac
+exec real-git "$@"
+"#,
+    );
+    // Let each version finish exactly one sweep before replacing it.
+    brew.flag(
+        "on-update",
+        r#"
+while [ ! -f "$P/go-$CM_RUN_VERSION" ] && [ -d "$HOME" ]; do sleep .05; done
+"#,
+    );
+    let runner = brew.start(
+        &api,
+        &[("CM_TEST_SWEEP_SECONDS", "1"), ("CM_REFRESH_MS", "0")],
+        &["--refresh-from-brew"],
+    );
+    for (i, (from, to)) in [(OLD, NEW), (NEW, "0.32.0"), ("0.32.0", "0.33.0")]
+        .into_iter()
+        .enumerate()
+    {
+        until(|| (brew.called("update") == i + 1).then_some(()));
+        cleanup::wait_for_lock(rig, "cleanup.lock");
+        assert_eq!(brew.lines("cleans").len(), i + 1);
+        assert!(brew.lines("origins").is_empty());
+        if i == 2 {
+            assert!(trees[3].join("cache/output").exists());
+            recent.unlock().unwrap();
+        }
+        brew.release(to, "");
+        brew.flag(&format!("go-{from}"), "");
+    }
+    until(|| (brew.called("update") == 4).then_some(()));
+    cleanup::wait_for_lock(rig, "cleanup.lock");
+    let cleans = brew.lines("cleans");
+    let origins = brew.lines("origins");
+    assert_eq!(cleans, names, "origin visits: {origins:?}");
+    brew.flag("go-0.33.0", "");
+    until(|| {
+        trees
+            .iter()
+            .all(|tree| !tree.join(".git").exists())
+            .then_some(())
+    });
+    cleanup::wait_for_lock(rig, "cleanup.lock");
+    let log = text(&runner.stop()).1;
+    assert_eq!(brew.lines("cleans"), names, "{log}");
+    // A pass during the final checks can require a second proof. Each worker
+    // must get its first turn before any worker gets a retry.
+    let origins = brew.lines("origins");
+    assert!(
+        origins.starts_with(&names.map(String::from)),
+        "{origins:?}: {log}"
+    );
+    assert!(
+        origins.iter().all(|name| names.contains(&name.as_str())),
+        "{origins:?}"
+    );
+    for tree in trees {
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 1);
+        assert!(tree.join(".cm/claim.json").is_file());
+        assert_eq!(
+            fs::read_to_string(tree.join(".cm/packet.md")).unwrap(),
+            "packet"
+        );
+    }
+}
+
 fn held_sweep(brew: &Brew) -> (StandIn, PathBuf) {
     let rig = &brew.rig;
     let mut service = rig.basic(vec![]);
@@ -1504,6 +1596,56 @@ fn failed_handover_retries_an_interrupted_nested_checkout() {
         assert_eq!(pair, [outer, inner], "{paths:?}: {log}");
     }
     assert!(!done.join(".git").exists() && !nested.exists(), "{log}");
+}
+
+#[test]
+fn a_handover_rechecks_a_changed_checkout_and_a_restart_revisits_it() {
+    let brew = Brew::new();
+    let rig = &brew.rig;
+    let (api, done) = held_sweep(&brew);
+    brew.release(
+        NEW,
+        r#"
+case " $* " in
+    *" --check "*) touch "$HOME/checked" ;;
+    *" run --loop "*) echo changed > trees.noindex/build/done/source ;;
+esac
+"#,
+    );
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| rig.path("home/checked").is_file().then_some(()));
+    thread::sleep(Duration::from_secs(1));
+    fs::write(rig.path("home/continue"), "").unwrap();
+    calls(&api, "/cards/done", 2);
+    cleanup::wait_for_lock(rig, "cleanup.lock");
+    // Carry the retention decision through another upgrade, then start afresh
+    // through the same saved slot.
+    brew.release("0.32.0", "");
+    until(|| {
+        brew.lines("loops")
+            .iter()
+            .any(|line| line.starts_with("0.32.0"))
+            .then_some(())
+    });
+    brew.checked(
+        runner.0.as_ref().unwrap().id(),
+        brew.lines("brew/checks").len(),
+        1,
+    );
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("uncommitted changes"), "{log}");
+    assert_eq!(requests(&api, "/cards/done").len(), 2, "{log}");
+    assert_eq!(brew.lines("checks").len(), 1);
+    assert_eq!(
+        fs::read_to_string(done.join("source")).unwrap(),
+        "changed\n"
+    );
+
+    sh(&done, &["restore", "source"]);
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| (!done.join(".git").exists()).then_some(()));
+    runner.stop();
+    assert!(done.join(".cm/packet.md").exists());
 }
 
 #[test]

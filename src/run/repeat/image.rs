@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::Interrupt;
+use super::cleanup::Cleaner;
 use super::named::{hold_pass, lock_file};
 use super::release::Version;
 use super::wake::Wake;
@@ -145,6 +146,9 @@ struct Handoff {
     source: PathBuf,
     /// Whether a refresh just ended, so a handoff does not bring the next one forward.
     refreshed: bool,
+    /// Only a live upgrade that saved its sweep can use the refresh folder's copy.
+    #[serde(default)]
+    cleanup: bool,
     /// Why a restart went back to this version.
     kept: Option<Kept>,
 }
@@ -251,6 +255,7 @@ impl Working {
             cm: self.cm,
             source: self.source,
             refreshed: false,
+            cleanup: false,
             kept: held.map(|held| Kept {
                 key: held.key(),
                 why: held.to_string(),
@@ -267,6 +272,7 @@ pub(super) async fn start(
     inputs: &LoopInputs,
     refresh: bool,
     interrupt: &mut Interrupt,
+    cleanup: &mut Cleaner,
 ) -> Result<Option<(PathBuf, Option<Refresh>)>, Error> {
     if !refresh {
         // This loop runs whatever it was started as, so it needs one slot and no record.
@@ -283,6 +289,9 @@ pub(super) async fn start(
     })?;
     let args = arguments(epoch, Some(inputs));
     if let Some(handoff) = Handoff::received() {
+        if handoff.cleanup {
+            *cleanup = Cleaner::resume(&hold.home);
+        }
         let cm = handoff.cm.clone();
         return Ok(Some((cm, Some(Refresh::new(handoff, hold, args)?))));
     }
@@ -340,6 +349,7 @@ pub(super) async fn start(
                 cm: next,
                 source,
                 refreshed: false,
+                cleanup: false,
                 kept: None,
             }
             .exec(&args);
@@ -670,7 +680,7 @@ impl Refresh {
         interrupt: &mut Interrupt,
         began: Instant,
         minimum: Duration,
-        cleanup: &mut super::cleanup::Cleaner,
+        cleanup: &mut Cleaner,
         rounds: &mut super::rounds::Rounds,
     ) -> bool {
         if interrupt.wait(Duration::ZERO).await {
@@ -730,7 +740,7 @@ impl Refresh {
                 return false;
             }
             let held = match found {
-                Ok(candidate) => self.hand_over(candidate),
+                Ok(candidate) => self.hand_over(candidate, cleanup),
                 Err(held) => held,
             };
             self.keep(&held);
@@ -739,7 +749,7 @@ impl Refresh {
     }
 
     /// Returns only if the candidate could not start.
-    fn hand_over(&self, candidate: Candidate) -> Held {
+    fn hand_over(&self, candidate: Candidate, cleanup: &Cleaner) -> Held {
         let Candidate {
             version,
             commit,
@@ -756,6 +766,7 @@ impl Refresh {
             cm: self.next(),
             source,
             refreshed: true,
+            cleanup: cleanup.save(&self.hold.home),
             kept: None,
         }
         .exec(&self.args);

@@ -1695,6 +1695,35 @@ esac
 "#;
 
 #[test]
+fn scheduled_passes_start_work_and_refresh_the_card_while_origin_is_busy() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let done = claim_clone(&rig, &mut service, "build", "done");
+    let offered = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
+    let checks = rig.path("home/checks");
+    let api = serve_with(service, move |req| {
+        (checks.exists() && (req.path == DEMAND || req.path.ends_with("/starts")))
+            .then(|| offered.answer(req))
+    });
+    drain::hold_workers(&rig);
+    let runner = rig.run_with(rig.git_wrapper(&api, HOLD_ORIGIN), "1");
+    drain::held(&rig, &api);
+    drain::more_passes(&api, 2);
+    let checks = fs::read_to_string(rig.path("home/checks")).unwrap();
+    assert_eq!(checks.lines().count(), 1);
+    assert!(alive(checks.trim()));
+    assert_eq!(requests(&api, "/cards/done").len(), 1);
+    assert!(done.join(".git").exists());
+    fs::write(rig.path("home/continue"), "").unwrap();
+    calls(&api, "/cards/done", 2);
+    until(|| (!done.join(".git").exists()).then_some(()));
+    drain::let_go(&rig);
+    calls(&api, "/asks", 1);
+    runner.stop();
+    assert!(done.join(".cm/packet.md").exists());
+}
+
+#[test]
 fn a_new_pass_during_publication_rechecks_terminal_state_and_lineage() {
     for (name, check, changed) in [
         ("reopened", "ls-remote --refs", "submitted"),

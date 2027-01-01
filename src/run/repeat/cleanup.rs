@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::super::setup::LogLock;
 use super::adjudicate::{self, SessionKind};
 use super::{Folders, History, Pass, SHIP, history};
-use crate::api::types::{Events, Pin, RoleView, StateView};
+use crate::api::types::{Events, Logged, Pin, RoleView, StateView, VerbWord};
 use crate::card_files::CardFiles;
 use crate::error::Error;
 use crate::git::{self, CleanError, PublicationSource};
@@ -40,6 +41,7 @@ fn a_sweep_defaults_to_thirty_seconds() {
     assert_eq!(bound(), Duration::from_secs(30));
 }
 
+#[derive(Deserialize, Serialize)]
 enum Stage {
     /// One more scratch pass for the whole checkout, including all its children.
     RetryScratch,
@@ -50,18 +52,52 @@ enum Stage {
 
 /// Every clone's scratch goes before the first clone is deleted. Deleting asks origin, so a
 /// backlog of finished clones would otherwise hold back the space that new exits leave.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 enum Step {
     Scratch,
     Delete,
 }
 
-/// What the loop remembers between passes.
-#[derive(Default)]
+impl Step {
+    const ALL: [Self; 2] = [Self::Scratch, Self::Delete];
+}
+
+/// Only scheduling crosses a handover. The sweep rebuilds its candidates from
+/// history and never takes a path, card or publication proof from this file.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Progress {
     stages: BTreeMap<PathBuf, Stage>,
     /// Clones already visited in a round that ran out of time. The next pass starts with the others.
     visited: BTreeSet<(Step, PathBuf)>,
+}
+
+impl Progress {
+    fn skips(&self, step: Step, dir: &Path) -> bool {
+        let done = match self.stages.get(dir) {
+            Some(Stage::Finished) => true,
+            Some(Stage::WaitingForCard) => step == Step::Scratch,
+            // Scratch comes first: a clone it could not clear is not deleted either.
+            None | Some(Stage::RetryScratch) => step == Step::Delete,
+        };
+        done || self.visited.contains(&(step, dir.to_owned()))
+    }
+}
+
+// A start confirmed locally can precede one recovered from history, or follow it.
+// Only the start events put both in the same order.
+fn oldest_first(workers: &mut [(String, Id, String)], events: &[Logged]) {
+    let starts: BTreeMap<_, _> = events
+        .iter()
+        .filter(|event| event.verb == VerbWord::Start)
+        .filter_map(|event| Some((event.launch.as_ref()?.to_ascii_lowercase(), event.seq)))
+        .collect();
+    workers.sort_by_cached_key(|(_, launch, _)| {
+        starts
+            .get(&launch.as_str().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(u64::MAX)
+    });
 }
 
 enum Owner<'a> {
@@ -109,6 +145,39 @@ impl Default for Cleaner {
 }
 
 impl Cleaner {
+    const FILE: &str = "cleanup.json";
+
+    pub(super) fn save(&self, home: &Path) -> bool {
+        let Self::Idle(progress) = self else {
+            return false;
+        };
+        match crate::setup::write(&home.join(Self::FILE), progress) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!("cm run: cannot pass on clone cleanup progress: {error}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn resume(home: &Path) -> Self {
+        let path = home.join(Self::FILE);
+        match crate::setup::read(&path) {
+            Ok(Some((_, progress))) => Self::Idle(progress),
+            Ok(None) => {
+                tracing::warn!(
+                    "cm run: missing clone cleanup progress at {}",
+                    path.display()
+                );
+                Self::default()
+            }
+            Err(error) => {
+                tracing::warn!("cm run: cannot resume clone cleanup: {error}");
+                Self::default()
+            }
+        }
+    }
+
     pub(super) fn next_pass(&self) {
         if let Self::Running { control, .. } = self {
             control.send_replace(Control::Pass);
@@ -159,12 +228,13 @@ impl Pass<'_> {
             }
         };
         let claims = history::History::read(&events.entries);
-        let workers: Vec<_> = self
+        let mut workers: Vec<_> = self
             .history
             .claimed_starts(&claims)
             .filter(|(lane, _, _)| !same(lane, SHIP))
             .map(|(lane, launch, card)| (lane.to_owned(), launch.clone(), card.to_owned()))
             .collect();
+        oldest_first(&mut workers, &events.entries);
         let logs = match History::open(epoch) {
             Ok(logs) => logs,
             Err(error) => {
@@ -211,14 +281,14 @@ impl Pass<'_> {
 
 impl Sweep<'_> {
     async fn run(&mut self, folders: &Folders, logs: &History, workers: &[(String, Id, String)]) {
-        for step in [Step::Scratch, Step::Delete] {
+        for step in Step::ALL {
             self.step = step;
             for (lane, launch, card) in workers {
                 if self.over() {
                     return;
                 }
                 let dir = folders.worktrees(lane).join(launch.as_str());
-                if self.skips(&dir) {
+                if self.progress.skips(step, &dir) {
                     continue;
                 }
                 let locks = match logs.lock_logs(lane, launch, LogLock::Shared) {
@@ -265,16 +335,6 @@ impl Sweep<'_> {
 
     fn over(&self) -> bool {
         self.stopped() || self.began.elapsed() >= bound()
-    }
-
-    fn skips(&self, dir: &Path) -> bool {
-        let done = match self.progress.stages.get(dir) {
-            Some(Stage::Finished) => true,
-            Some(Stage::WaitingForCard) => self.step == Step::Scratch,
-            // Scratch comes first: a clone it could not clear is not deleted either.
-            None | Some(Stage::RetryScratch) => self.step == Step::Delete,
-        };
-        done || self.progress.visited.contains(&(self.step, dir.to_owned()))
     }
 
     async fn session(
@@ -324,7 +384,7 @@ impl Sweep<'_> {
     }
 
     async fn visit(&mut self, dir: &Path, card: &str, owner: Owner<'_>) {
-        if self.skips(dir) {
+        if self.progress.skips(self.step, dir) {
             return;
         }
         self.progress.visited.insert((self.step, dir.to_owned()));
@@ -349,11 +409,19 @@ impl Sweep<'_> {
                 stages.insert(dir.to_owned(), Stage::Finished);
             }
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
-        } else if self.step == Step::Delete && self.stopped() {
-            // If exec fails, the same loop must retry an interrupted group.
-            self.progress
-                .stages
-                .insert(dir.to_owned(), Stage::WaitingForCard);
+        } else if self.stopped() {
+            match self.step {
+                Step::Scratch => {
+                    // A stop before clean must not put this exit behind origin checks.
+                    self.progress.visited.remove(&(self.step, dir.to_owned()));
+                }
+                Step::Delete => {
+                    // The successor (or this loop if exec fails) must retry the group.
+                    self.progress
+                        .stages
+                        .insert(dir.to_owned(), Stage::WaitingForCard);
+                }
+            }
         }
     }
 
@@ -663,4 +731,100 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
         }
         Err(error) => Err(Error::io(path, error)),
     }
+}
+
+#[test]
+fn unreadable_handover_progress_starts_again_with_scratch() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(Cleaner::FILE);
+    for contents in [
+        r#"{"stages":{"clone":"Finished"},"visited":[],"extra":1}"#,
+        r#"{"stages":{"clone":"Finished"}"#,
+    ] {
+        fs::write(&path, contents).unwrap();
+        let Cleaner::Idle(progress) = Cleaner::resume(home.path()) else {
+            unreachable!()
+        };
+        assert!(!progress.skips(Step::Scratch, Path::new("clone")));
+        assert!(progress.skips(Step::Delete, Path::new("clone")));
+    }
+    assert!(!Cleaner::default().save(&path));
+}
+
+#[test]
+fn short_sweeps_reach_the_tail_across_handovers() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut workers = Vec::new();
+    let mut starts = Vec::new();
+    for i in 0..=1000 {
+        let name = format!("worker-{i:04}");
+        workers.push(("build".into(), name.parse().unwrap(), name.clone()));
+        starts.push(
+            serde_json::from_value(json!({
+                "seq": 1001 - i, "at": 1, "actor": "run", "verb": "start",
+                "lane": "build", "launch": name,
+            }))
+            .unwrap(),
+        );
+    }
+    oldest_first(&mut workers, &starts);
+    // The newest worker is still running through the first deletion sweep.
+    let newest = workers.pop().unwrap();
+    let mut progress = Progress::default();
+    let mut cleaned = 0;
+    let mut deletions = Vec::new();
+    for round in 0..140 {
+        if round == 34 {
+            assert!(!deletions.is_empty());
+            workers.push(newest.clone());
+        }
+        let mut seconds = 0;
+        'sweep: for step in Step::ALL {
+            for (_, launch, _) in &workers {
+                let dir = Path::new(launch.as_str());
+                if progress.skips(step, dir) {
+                    continue;
+                }
+                progress.visited.insert((step, dir.to_owned()));
+                match step {
+                    Step::Scratch => {
+                        cleaned += 1;
+                        progress
+                            .stages
+                            .insert(dir.to_owned(), Stage::WaitingForCard);
+                        seconds += 1;
+                    }
+                    Step::Delete => {
+                        assert_eq!(cleaned, workers.len());
+                        deletions.push(launch.to_string());
+                        // Leave the oldest card open to exercise the round's visit set.
+                        if deletions.len() > 1 {
+                            progress.stages.insert(dir.to_owned(), Stage::Finished);
+                        }
+                        seconds += 3;
+                    }
+                }
+                if Duration::from_secs(seconds) >= BOUND {
+                    break 'sweep;
+                }
+            }
+        }
+        if deletions.len() == workers.len() {
+            break;
+        }
+        assert!(Cleaner::Idle(progress).save(home.path()));
+        let Cleaner::Idle(resumed) = Cleaner::resume(home.path()) else {
+            unreachable!()
+        };
+        progress = resumed;
+    }
+    assert_eq!(
+        deletions,
+        (0..=1000)
+            .rev()
+            .map(|i| format!("worker-{i:04}"))
+            .collect::<Vec<_>>()
+    );
 }

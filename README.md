@@ -1677,9 +1677,12 @@ The same cleanup applies to individual clones in an adjudication session. When t
 session ends, the loop also removes build folders marked with `CACHEDIR.TAG` outside
 checkouts. Session notes and records stay. Ship clones and hand-launched agents are exempt.
 After starting its agents, the standing loop or repository motorcade runs one cleanup
-sweep alongside registration, releases and later passes. It clears scratch before removing clones. After 30 seconds it finishes
-the current visit and leaves the rest for a later pass. A named run, shutdown or handover waits
-for cleanup to finish.
+sweep alongside registration, releases and later passes. It clears scratch first, including
+for newly exited agents, then checks worker clones for removal in launch order, oldest first.
+After 30 seconds it finishes the current visit and leaves the rest for a later pass.
+A named run, shutdown or handover waits for cleanup to finish. A Homebrew upgrade carries
+the sweep's place forward. The new version checks the card and publication again before
+removing a clone. Restarting the loop gives retained clones another turn.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
