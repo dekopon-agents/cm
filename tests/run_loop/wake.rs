@@ -386,7 +386,7 @@ fn hints_neither_split_nor_combine_the_maintenance_due_on_exits() {
     // At 10 a hint starts a dispatch in both loops. In the first, the 14s
     // boundary groups both exits at 24. In the second the exit at 13 must
     // bring maintenance forward immediately, and the next one to 23.
-    let runs = ["14", "60"].map(|every| {
+    let run = |every: &str, exits: [u64; 2]| {
         let rig = Rig::new();
         release::idle_rows(&rig, 1);
         drain::hold_workers(&rig);
@@ -417,33 +417,25 @@ fn hints_neither_split_nor_combine_the_maintenance_due_on_exits() {
                 tree
             })
             .collect::<Vec<_>>();
-        (rig, api, runner, began, trees)
-    });
-    let finish = |i: usize, n: usize, when| {
-        let (_, api, _, began, trees) = &runs[i];
-        at(*began, when);
-        fs::write(trees[n].join("let-worker-finish"), "").unwrap();
-        calls(api, "/asks", n + 1);
-    };
-    for (_, api, _, _, _) in &runs {
-        calls(api, DEMAND, 2);
-    }
-    finish(1, 0, 13);
-    finish(0, 0, 17);
-    finish(1, 1, 19);
-    finish(0, 1, 21);
-    for (rig, api, _, _, _) in &runs {
-        assert_eq!(tips(rig), 2);
-        assert_eq!(requests(api, UNREGISTERED).len(), 2);
-    }
-    for (rig, api, runner, began, _) in runs {
+        calls(&api, DEMAND, 2);
+        for (n, when) in exits.into_iter().enumerate() {
+            at(began, when);
+            fs::write(trees[n].join("let-worker-finish"), "").unwrap();
+            calls(&api, "/asks", n + 1);
+        }
+        assert_eq!(tips(&rig), 2, "--every {every}");
+        assert_eq!(requests(&api, UNREGISTERED).len(), 2, "--every {every}");
         at(began, 26);
         runner.stop();
-        assert_eq!(requests(&api, LOOP).len(), 3);
-        assert_eq!(requests(&api, UNREGISTERED).len(), 3);
-        assert_eq!(tips(&rig), 3);
-        assert_eq!(requests(&api, "/starts").len(), 2);
-    }
+        assert_eq!(requests(&api, LOOP).len(), 3, "--every {every}");
+        assert_eq!(requests(&api, UNREGISTERED).len(), 3, "--every {every}");
+        assert_eq!(tips(&rig), 3, "--every {every}");
+        assert_eq!(requests(&api, "/starts").len(), 2, "--every {every}");
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| run("14", [17, 21]));
+        scope.spawn(|| run("60", [13, 19]));
+    });
 }
 
 #[test]
