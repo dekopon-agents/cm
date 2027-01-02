@@ -1099,8 +1099,16 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
             .exists())
         .then_some(())
     });
-    passes(&api, 2);
+    let move_posts = || {
+        requests(&api, MOVES)
+            .into_iter()
+            .filter(|req| req.method == "POST")
+    };
+    let posted = until(|| move_posts().next());
     let log = text(&runner.stop()).1;
+    assert_eq!(move_posts().count(), 1, "{log}");
+    let why: toml::Table = toml::from_str(posted.json()["why"].as_str().unwrap()).unwrap();
+    assert_eq!(why["move"].as_str(), Some("escalate"));
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
 }
