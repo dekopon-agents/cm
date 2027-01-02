@@ -944,8 +944,9 @@ fn one_read_token_reads_every_epoch_with_a_token_folder() {
             .unwrap()
             .replace("spend_limit_usd = 100", "spend_limit_usd = 11"),
     );
+    let health = requests(&api, "/health").len();
     let runner = rig.run(&api, "60");
-    calls(&api, "/health", 2);
+    calls(&api, "/health", health + 1);
     let log = text(&runner.stop()).1;
     logging::has(&log, &["spent $11.00", "from API"]);
     assert_eq!(requests(&api, "/starts").len(), 1);
