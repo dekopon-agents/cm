@@ -1284,6 +1284,30 @@ impl<'p> Pass<'p> {
         }
     }
 
+    fn all_stopped(&self, model: &Model<'_>) -> bool {
+        model
+            .engines
+            .iter()
+            .all(|engine| self.stopped.contains_key(&engine.provider))
+    }
+
+    // This lane may have received a grant while another learned the hold.
+    fn shared_hold(&mut self, lane: &str, model: &Model<'_>) {
+        if !self.account_holds.insert(lane.to_owned()) {
+            return;
+        }
+        for (provider, stop) in &self.stopped {
+            if let Stop::Held { detail, .. } = stop
+                && model
+                    .engines
+                    .iter()
+                    .any(|engine| engine.provider == *provider)
+            {
+                self.notices.accounts_hold(lane, detail.clone());
+            }
+        }
+    }
+
     fn account_hold(&mut self, lane: &str, card: &str, unknown_target: bool, stop: Stop) {
         self.account_holds.insert(lane.to_owned());
         let blocker = match stop {
@@ -1664,6 +1688,15 @@ impl<'p> Pass<'p> {
                     plan.room = 0;
                     continue;
                 }
+                // Named runs still need the blocker for each card's own engine.
+                if matches!(self.scope, Scope::Standing)
+                    && let Ready::Model(model) = ready
+                    && self.all_stopped(model)
+                {
+                    self.shared_hold(lane, model);
+                    plan.room = 0;
+                    continue;
+                }
                 if matches!(self.refresh_starts(lane), Starts::Hold) {
                     plan.room = 0;
                     continue;
@@ -1837,10 +1870,7 @@ impl<'p> Pass<'p> {
         for (plan, ready) in planned {
             if plan.row.capacity_left == Some(0)
                 && let Ready::Model(model) = ready
-                && model
-                    .engines
-                    .iter()
-                    .all(|engine| self.stopped.contains_key(&engine.provider))
+                && self.all_stopped(&model)
             {
                 self.account_holds.insert(plan.row.lane.clone());
             }
