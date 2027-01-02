@@ -15,6 +15,7 @@ mod sweep;
 mod trail;
 mod wait;
 mod why;
+pub(crate) use archive::ended_page;
 pub use archive::{archive, unarchive};
 pub use first::first;
 pub(crate) use header::{Header, misjudged, unfit};

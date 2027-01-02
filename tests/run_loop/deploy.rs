@@ -81,6 +81,7 @@ struct Argo {
 
 struct Scene {
     argo: Arc<Mutex<Argo>>,
+    endings: Arc<Mutex<Vec<Value>>>,
     turns: Arc<Mutex<VecDeque<Turn>>>,
     /// What the app answers `/health/<core>` with the right header: none is no answer at all.
     health: Arc<Mutex<Option<(u16, Value)>>>,
@@ -269,10 +270,12 @@ fn serve_report(
     let state = rig.basic(lanes);
     let scene = Scene {
         argo: Arc::new(Mutex::new(argo)),
+        endings: Arc::default(),
         turns: Arc::default(),
         health: Arc::new(Mutex::new(Some((200, json!({"version": "0.123.0"}))))),
     };
     let (argo, turn) = (scene.argo.clone(), scene.turns.clone());
+    let endings = scene.endings.clone();
     let health = scene.health.clone();
     let questions = questions(rig);
     let api = StandIn::start_with(move |req, _| {
@@ -282,6 +285,16 @@ fn serve_report(
                 pass.set(pass.get() + 1);
             }
             return word::answer(req, pass.get(), &wanted, pending);
+        }
+        if let Some(query) = path.strip_prefix("/v1/epochs/demo/ended") {
+            let cards = endings.lock().unwrap();
+            let start = match query.strip_prefix("?after=") {
+                Some(after) => cards.iter().position(|c| c["card"] == after).unwrap() + 1,
+                None => 0,
+            };
+            let end = (start + 1).min(cards.len());
+            let page = json!({"cards": &cards[start..end], "left_out": cards.len() - end});
+            return Reply::Answer(200, page.to_string());
         }
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
@@ -5000,6 +5013,74 @@ fn pending_cards_decode_merged_and_direct_child_branches() {
 }
 
 #[test]
+fn pending_cards_credit_an_adopted_merge() {
+    adopted_pull(release_paths::Did::From("card/demo/draft"));
+}
+
+#[test]
+fn pending_cards_credit_an_adopted_direct_landing() {
+    adopted_pull(release_paths::Did::Landed);
+}
+
+fn adopted_history(forge: &Forge, scene: &Scene, landing: release_paths::Did, recorded: u32) {
+    use release_paths::{Did::*, main_line};
+
+    let mut nodes = main_line(
+        &[
+            (24, From("card/other/foreign")),
+            (23, From("card/demo/PEAR")),
+            (22, From("card/demo/pear")),
+            (21, landing),
+        ],
+        20,
+    );
+    if matches!(landing, Landed) {
+        nodes[3]["message"] = json!(
+            nodes[3]["message"]
+                .as_str()
+                .unwrap()
+                .replace("one~ship", "orchard~ship")
+        );
+        forge.answer(
+            &format!("repos/{REPO}/pulls/5"),
+            json!({"head":{"ref":"card/demo/draft"}}),
+        );
+    }
+    forge.history("", &sha(20), nodes, None);
+    *scene.endings.lock().unwrap() = vec![
+        json!({"card":"draft","lane":"build","state":"cancelled","replaced_by":["orchard"],"merge_commit":sha(21)}),
+        json!({"card":"orchard","lane":"build","state":"shipped","merge_commit":sha(recorded),"archived_at":10}),
+    ];
+}
+
+fn adopted_pull(landing: release_paths::Did) {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    advance(&forge);
+    let mut app = live(&merge);
+    app.tree["nodes"][1]["images"] = json!([IMAGE]);
+    let (api, scene) = serve_report(&rig, app, vec![], json!([]), Some(true));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("enabled = true", "enabled = false"));
+    word::tag(&forge, "0.123.0", 20, 19, "On main");
+    word::tag(&forge, "0.124.0", 24, 23, "On main");
+    adopted_history(&forge, &scene, landing, 21);
+    let check = |expected: Value| {
+        let n = word::reports(&api).len();
+        let log = passes(&rig, &api, 1);
+        let report = &word::reports(&api)[n];
+        assert_eq!(report["readings"], json!([]));
+        assert_eq!(
+            report["rows"][0]["pending_cards"], expected,
+            "{report} {log}"
+        );
+    };
+    check(json!(["orchard", "pear"]));
+    scene.argo.lock().unwrap().tree["nodes"][1]["images"] = json!([IMAGE.replace("123", "124")]);
+    check(json!([]));
+}
+
+#[test]
 fn unknown_pending_cards_leave_other_rows_and_wait_readings_intact() {
     let rig = Rig::new();
     let (forge, _, merge) = ready(&rig);
@@ -5093,6 +5174,15 @@ jobs = ["build"]
     assert!(check("yes", None).contains("timed out"));
     held.release();
     check("yes", Some(json!([])));
+    adopted_history(&forge, &scene, release_paths::Did::Landed, 25);
+    let log = check("yes", None);
+    assert!(log.contains("disagrees with card orchard"), "{log}");
+    scene.endings.lock().unwrap()[1]["merge_commit"] = json!(sha(21));
+    let before = requests(&api, "/ended").len();
+    check("yes", Some(json!(["orchard", "pear"])));
+    // Both live rows use the same two pages, read afresh for this report.
+    assert_eq!(requests(&api, "/ended").len(), before + 2);
+    scene.endings.lock().unwrap().clear();
     scene.argo.lock().unwrap().app["status"]["health"]["status"] = json!("Progressing");
     forge.history(
         "",

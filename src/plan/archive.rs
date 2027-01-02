@@ -124,6 +124,26 @@ pub(super) async fn ended(epoch: &Id, all: bool) -> Result<types::Ended, Error> 
     Ok(types::Ended { cards, left_out })
 }
 
+/// One page of endings and the cursor for the next page, if any.
+pub(crate) async fn ended_page(
+    read: &api::Client,
+    epoch: &Id,
+    after: Option<&str>,
+) -> Result<(types::Ended, Option<String>), Error> {
+    let page = call!(read, get_ended, epoch.as_str(), after)?;
+    if page.left_out == 0 {
+        return Ok((page, None));
+    }
+    let next = page.cards.last().map(|c| c.card.clone());
+    if next.is_none() || next.as_deref() == after {
+        return Err(Error::BadReply {
+            operation: "get_ended",
+            why: "more cards but no new name for the next page".into(),
+        });
+    }
+    Ok((page, next))
+}
+
 /// Visit a page at a time until the caller has the endings it needs.
 pub(super) async fn read_ended(
     read: &api::Client,
@@ -132,16 +152,9 @@ pub(super) async fn read_ended(
 ) -> Result<u64, Error> {
     let mut after = None;
     loop {
-        let page = call!(read, get_ended, epoch.as_str(), after.as_deref())?;
-        let next = page.cards.last().map(|c| c.card.clone());
-        if !more(page.cards) || page.left_out == 0 {
+        let (page, next) = ended_page(read, epoch, after.as_deref()).await?;
+        if !more(page.cards) || next.is_none() {
             return Ok(page.left_out);
-        }
-        if next.is_none() || next == after {
-            return Err(Error::BadReply {
-                operation: "get_ended",
-                why: "more cards but no new name for the next page".into(),
-            });
         }
         after = next;
     }

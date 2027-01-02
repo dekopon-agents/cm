@@ -1,16 +1,83 @@
 //! Cards on main since the running build, independent of pins and newer tags.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 
 use super::super::{Data, Gh, History, MergesData, Node, Problem, Walk, forge, paths};
-use super::{Evidence, Read, Version};
-use crate::api::types::PendingCards;
+use super::{Evidence, PAGES, Read, Version};
+use crate::api::types::{Ending, PendingCards};
 use crate::git::unsigned;
 use crate::id::{Id, same};
+use crate::{api, plan};
+
+/// Read the epoch's endings newest first, sharing each page across live rows.
+/// A recent shipment need not wait for the rest of the archive.
+pub(super) struct Shipments<'a> {
+    epoch: &'a Id,
+    read: OnceLock<Option<api::Client>>,
+    pages: Vec<OnceCell<Option<Page>>>,
+}
+
+struct Page {
+    shipped: BTreeMap<String, String>,
+    after: Option<String>,
+}
+
+impl<'a> Shipments<'a> {
+    pub(super) fn new(epoch: &'a Id) -> Self {
+        Self {
+            epoch,
+            read: OnceLock::new(),
+            pages: (0..PAGES).map(|_| OnceCell::new()).collect(),
+        }
+    }
+
+    async fn page(&self, after: Option<&str>) -> Option<Page> {
+        let read = self
+            .read
+            .get_or_init(|| checked(plan::with(self.epoch, "read")))
+            .as_ref()?;
+        let (page, after) = checked(plan::ended_page(read, self.epoch, after).await)?;
+        let shipped = page
+            .cards
+            .into_iter()
+            .filter(|c| c.state == Ending::Shipped)
+            .filter_map(|c| Some((c.merge_commit?, c.card)))
+            .collect();
+        Some(Page { shipped, after })
+    }
+
+    async fn card(&self, oid: &str) -> Option<&str> {
+        let mut after = None;
+        for cell in &self.pages {
+            let page = cell.get_or_init(|| self.page(after)).await.as_ref()?;
+            if let Some(name) = page.shipped.get(oid) {
+                return Some(name);
+            }
+            after = Some(page.after.as_deref()?);
+        }
+        None
+    }
+}
+
+// Without a recorded shipment the branch and gate still supply their usual evidence.
+fn checked<T>(result: Result<T, crate::Error>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(why) => {
+            tracing::info!(
+                "cm run: cannot check shipments: {}",
+                unsigned(&why.to_string())
+            );
+            None
+        }
+    }
+}
 
 impl Gh<'_> {
     async fn main_page(&self, source: &str, cursor: Option<&str>) -> Result<History, Problem> {
@@ -24,7 +91,7 @@ impl Gh<'_> {
 impl Evidence<'_> {
     pub(super) async fn pending(
         &self,
-        epoch: &Id,
+        shipments: &Shipments<'_>,
         running: Version,
         deadline: Instant,
     ) -> Option<PendingCards> {
@@ -35,7 +102,7 @@ impl Evidence<'_> {
             // Health also gates a live wait. For this range we only need the
             // version, which running returns only when the images agree.
             let workload = self.running(running).await?;
-            self.since(epoch, workload.version)
+            self.since(shipments, workload.version)
                 .await
                 .map_err(|why| Read::Unread(why.to_string()))
         };
@@ -52,7 +119,11 @@ impl Evidence<'_> {
         None
     }
 
-    async fn since(&self, epoch: &Id, version: Version) -> Result<PendingCards, Problem> {
+    async fn since(
+        &self,
+        shipments: &Shipments<'_>,
+        version: Version,
+    ) -> Result<PendingCards, Problem> {
         let prefix = &self.row.tag_prefix;
         let source = self.gh.tag(prefix, version).await?.source(prefix, version);
         let mut history = self.gh.main_page(&source, None).await?;
@@ -65,7 +136,7 @@ impl Evidence<'_> {
         let mut seen = BTreeSet::new();
         let mut cards = Vec::new();
         for commit in walk.line.commits.iter().rev().filter(|c| c.card) {
-            let Some(card) = self.local_card(epoch, &nodes[&commit.oid]).await? else {
+            let Some(card) = self.local_card(shipments, &nodes[&commit.oid]).await? else {
                 continue;
             };
             let key = card.to_ascii_lowercase();
@@ -83,9 +154,19 @@ impl Evidence<'_> {
         Ok(PendingCards(cards))
     }
 
-    async fn local_card(&self, epoch: &Id, node: &Node) -> Result<Option<String>, Problem> {
+    async fn local_card(
+        &self,
+        shipments: &Shipments<'_>,
+        node: &Node,
+    ) -> Result<Option<String>, Problem> {
+        let epoch = shipments.epoch;
         if let Some(name) = node.merged_card(&self.row.card_prefix) {
-            return local_name(epoch, name);
+            let Some(branch) = local_name(epoch, name)? else {
+                return Ok(None);
+            };
+            // An adopted pull keeps the original card's branch.
+            let shipped = shipments.card(&node.oid).await;
+            return Ok(Some(shipped.map_or(branch, str::to_owned)));
         }
         let Some(card) = paths::landed(&node.message) else {
             return Ok(None);
@@ -114,7 +195,12 @@ impl Evidence<'_> {
         let Some(named) = local_name(epoch, name)? else {
             return Ok(None);
         };
-        if !same(&named, card) {
+        if !same(&named, card)
+            && !shipments
+                .card(&node.oid)
+                .await
+                .is_some_and(|shipped| same(shipped, card))
+        {
             return Err(forge::Failed::Other(format!(
                 "branch {branch} disagrees with card {card} on {}",
                 node.oid
