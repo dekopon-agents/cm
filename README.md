@@ -1977,7 +1977,7 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths`, `also_counts`, `bump` or `tell` refuses settings that have it, at startup.
+A cm older than `paths`, `also_counts`, `bump`, `floor_workflow` or `tell` refuses settings that have it, at startup.
 Upgrade the loop's cm before adding any of them.
 
 ##### The floor of a release
@@ -2203,6 +2203,27 @@ workflow on `main` in the client's repository, with no inputs. It starts on the 
 with no runs, or when all runs have finished and the newest started more than ten minutes
 ago. Each round checks GitHub again, counting every trigger even after a restart. A failed
 lookup or dispatch leaves the deploy on hold and the hold line says why.
+
+The client's `api-document.yml` proposes the API's newest document on `main`, even before a
+release. It copies only the document, ignores a change to `info.version` alone and keeps one
+pull request up to date. It queues that pull request when CI passes. If CI fails because the
+document needs code, land both together and the next dispatch closes the pull request.
+
+If CI can pass without uploading a floor while it waits for a matching client, set
+`floor_workflow = "checks.yml"` in the release row, using the file name of the workflow that
+uploads the floor. This needs `paths` and `deploy.client` and cannot go with `bump`. While the
+floor is missing, the loop looks for that workflow's successful push to `main` on the source
+or the first commit above it with one. It compares `serves` at the source with `document` at
+the newest ready client tag. Any difference except `info.version` starts `client.workflow`
+if set, at the same spacing as for a held deploy. Once they match, the loop runs the whole
+push run again, once per source. The usual floor and red-run rules still apply.
+
+If the retry fails or finishes without a floor, or the documents still differ after an hour,
+the loop files one question on `disputes` through `owner_cards`. The clock and the limit of one
+question apply across new commits and restarts until the row gets a floor. If filing fails,
+the loop keeps trying even after a newer commit supplies a floor and the release goes ahead.
+`release.json` keeps the question until filing succeeds and records the run and attempt so a
+restart cannot repeat the retry.
 
 The live check has 30 minutes of looking from the merge to pass the checks before the turns.
 The loop reads the steps again each round. If time runs out, even during the last

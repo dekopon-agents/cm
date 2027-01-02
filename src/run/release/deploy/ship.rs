@@ -569,12 +569,7 @@ impl Pass<'_> {
         if holds(&snapshot.text, &candidate.pin.lines) {
             return Ok(Choice::Earlier(candidate));
         }
-        let client = row.client(self.rows).and_then(|r| {
-            Some(Tagged {
-                repository: &r.repository,
-                tag: self.released.get(&r.name)?.ready()?.core(),
-            })
-        });
+        let client = row.client(self.rows).and_then(|r| r.ready(self.released));
         let held = |hold| {
             Ok(Choice::Wait(Step::Held {
                 tag: core.to_owned(),

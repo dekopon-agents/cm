@@ -54,9 +54,12 @@ and go on.
 
 - `openapi/cm-api.json` is the API's OpenAPI document, vendored. `build.rs` generates the client
   from it, so a route the client and the API disagree on does not compile. The API server is not in
-  this repository; a change to the document lands with the client code that uses it. A release
-  whose document needs no code comes by itself: `.github/workflows/api-document.yml` opens the pull
-  request and queues it when CI passes. `ruby .github/scripts/check-api-document.rb` tests that.
+  this repository. `.github/workflows/api-document.yml` proposes the API's newest document on
+  `main`, even before release. It copies only that file, ignores changes to `info.version` alone
+  and queues the pull request when CI passes. When it needs code, land both together in another
+  pull request. Run `ruby .github/scripts/check-api-document.rb` with Ruby 3, Minitest and jq.
+  A release row with `floor_workflow` can start the document workflow before a release and retry
+  the checks once a client built from the same document is out. See README's `client` section.
 - `src/api.rs` is the generated client and the one way commands call the API. `src/strict.rs`
   refuses an answer with a key the document does not give.
 - `src/spawn.rs` is the only place that starts a process, and `cm-ci/src/git.rs` the only one in

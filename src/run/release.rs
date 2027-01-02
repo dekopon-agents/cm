@@ -37,6 +37,7 @@ mod deploy;
 pub(super) use deploy::deploy;
 mod each;
 pub(super) mod facts;
+mod floor_wait;
 mod paths;
 mod state;
 mod tips;
@@ -64,6 +65,8 @@ const FLOOR: &str = "semver-floor";
 const RERUNS: u32 = 2;
 /// The newest runs of the workflow, where any release in flight is.
 const RUNS: &str = "50";
+/// The first page of runs on a commit, across all workflows.
+const RUNS_PER_COMMIT: usize = 100;
 /// How long to wait for a write to appear or a chart tag to join its core tag.
 const UNSEEN: Duration = Duration::from_secs(30 * 60);
 /// The ended attempts `release.json` keeps.
@@ -93,6 +96,8 @@ pub(super) struct Release {
     generated: bool,
     /// The CI artifact with the bump a release needs, [`FLOOR`] when left out.
     floor: Option<String>,
+    /// The push workflow to run again when a matching client is out.
+    floor_workflow: Option<String>,
     /// The bump of every release, in place of a floor.
     bump: Option<Fixed>,
     /// `owner/name` on the forge.
@@ -212,6 +217,30 @@ fn settings(table: &Table, problems: &mut Vec<String>) -> Vec<Release> {
         };
         if let Some(deploy) = &s.deploy {
             problems.extend(deploy.problems(&name, &rows));
+        }
+        if let Some(workflow) = &s.floor_workflow {
+            if workflow.trim().is_empty() || workflow.contains('/') {
+                problems.push(format!(
+                    "[release.{name}]: floor_workflow needs a workflow file name"
+                ));
+            }
+            if s.paths.is_none() {
+                problems.push(format!("[release.{name}]: floor_workflow needs paths"));
+            }
+            if s.deploy
+                .as_ref()
+                .and_then(deploy::Settings::client_row)
+                .is_none()
+            {
+                problems.push(format!(
+                    "[release.{name}]: floor_workflow needs [release.{name}.deploy.client]"
+                ));
+            }
+            if s.bump.is_some() {
+                problems.push(format!(
+                    "[release.{name}]: remove bump to wait for floor_workflow"
+                ));
+            }
         }
         if s.bump.is_some() && s.floor.is_some() {
             problems.push(format!(
@@ -359,6 +388,11 @@ struct Runs<T = Run> {
     workflow_runs: Vec<T>,
 }
 
+enum Push {
+    Latest,
+    GreenMain,
+}
+
 /// An Actions run as the forge lists it.
 #[derive(Clone, Deserialize, Serialize)]
 struct Run {
@@ -368,6 +402,8 @@ struct Run {
     conclusion: Option<String>,
     run_attempt: u32,
     event: Option<String>,
+    path: Option<String>,
+    head_branch: Option<String>,
 }
 
 impl Run {
@@ -1482,10 +1518,25 @@ impl Gh<'_> {
         Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
     }
 
+    /// The newest matching push run of `workflow` for `sha`.
+    fn push_run(&self, workflow: &str, sha: &str, which: Push) -> Result<Option<Run>, Unread> {
+        let workflow = utf8_percent_encode(workflow, PART);
+        let filter = match which {
+            Push::Latest => String::new(),
+            Push::GreenMain => format!("&branch={MAIN}&status=success"),
+        };
+        let path = format!(
+            "repos/{}/actions/workflows/{workflow}/runs?event=push&head_sha={sha}{filter}&per_page=10",
+            self.repo
+        );
+        let runs: Runs = self.api(&path)?;
+        Ok(runs.workflow_runs.into_iter().max_by_key(|run| run.id))
+    }
+
     /// The runs on `sha`, of any workflow and event, newest first.
     fn runs_on(&self, sha: &str) -> Result<Vec<Run>, Failed> {
         let path = format!(
-            "repos/{}/actions/runs?head_sha={sha}&per_page=100",
+            "repos/{}/actions/runs?head_sha={sha}&per_page={RUNS_PER_COMMIT}",
             self.repo
         );
         let mut runs = self.api::<Runs>(&path)?.workflow_runs;
@@ -1553,14 +1604,12 @@ impl Gh<'_> {
 
     /// What the runs that test `commit` say, for a release of `paths`. The floor of a `source`
     /// that has not passed is not asked for.
-    fn seen(&self, commit: &str, source: bool, floor: &str) -> Result<Seen, Problem> {
-        let mut runs = self.runs_on(commit)?;
-        runs.retain(Run::tests);
-        let unsettled = unsettled(commit, &runs);
+    fn seen(&self, commit: &str, source: bool, floor: &str, runs: &[Run]) -> Result<Seen, Problem> {
+        let unsettled = unsettled(commit, runs);
         let uploaded = if source && unsettled.is_some() {
             Uploaded::None(Vec::new())
         } else {
-            self.uploaded(&runs, floor)?
+            self.uploaded(runs, floor)?
         };
         Ok(Seen {
             unsettled,
@@ -1702,14 +1751,13 @@ impl Gh<'_> {
         forge::call(Path::new("."), Class::Network, &args).map(drop)
     }
 
-    fn rerun(&self, run: u64) -> Result<(), Failed> {
+    fn rerun(&self, run: u64, failed_only: bool) -> Result<(), Failed> {
         let id = run.to_string();
-        forge::call(
-            Path::new("."),
-            Class::Network,
-            &["run", "rerun", &id, "-R", self.repo, "--failed"],
-        )
-        .map(drop)
+        let mut args = vec!["run", "rerun", &id, "-R", self.repo];
+        if failed_only {
+            args.push("--failed");
+        }
+        forge::call(Path::new("."), Class::Network, &args).map(drop)
     }
 }
 
@@ -1723,6 +1771,11 @@ struct Kept {
     /// The release stopped for the owner, while no newer one is tagged.
     #[serde(default)]
     held: Option<Held>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floor_wait: Option<floor_wait::Wait>,
+    /// Questions still owed, even after a later landing supplied the floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cards: Vec<OwnerCard>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
     /// The commits since the newest release whose files a row with `paths` has read.
@@ -2208,12 +2261,14 @@ type ReadTask = tokio::task::JoinHandle<Result<Option<Initial>, Problem>>;
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
 pub(super) struct Reads<'a> {
+    rows: &'a [Release],
     remaining: std::slice::Iter<'a, Release>,
     queued: VecDeque<(&'a Release, Option<ReadTask>)>,
 }
 
 pub(super) struct Read<'a> {
     pub(super) release: &'a Release,
+    client: Option<&'a Release>,
     evidence: Evidence,
 }
 
@@ -2226,6 +2281,7 @@ enum Evidence {
 impl<'a> Reads<'a> {
     pub(super) fn new(rows: &'a [Release]) -> Self {
         Self {
+            rows,
             remaining: rows.iter(),
             queued: VecDeque::new(),
         }
@@ -2282,7 +2338,11 @@ impl<'a> Reads<'a> {
                 ))
             }
         };
-        Some(Read { release, evidence })
+        Some(Read {
+            release,
+            client: release.client(self.rows),
+            evidence,
+        })
     }
 }
 
@@ -2292,12 +2352,19 @@ impl Release {
         rows.iter().find(|row| row.name == name)
     }
 
+    fn ready<'a>(&'a self, released: &'a state::File<Kept>) -> Option<deploy::Tagged<'a>> {
+        Some(deploy::Tagged {
+            repository: &self.repository,
+            tag: released.get(&self.name)?.ready()?.core(),
+        })
+    }
+
     fn uses(&self, repo: &str) -> bool {
         self.repository.eq_ignore_ascii_case(repo)
     }
 
     fn plain(&self, kept: Option<&Kept>) -> bool {
-        !kept.is_some_and(|k| k.held.is_some())
+        !kept.is_some_and(|k| k.held.is_some() || !k.cards.is_empty())
             && !kept
                 .and_then(|k| k.ended.last())
                 .is_some_and(|e| e.ending == Ending::Failed)
@@ -2336,6 +2403,7 @@ pub(super) struct Releaser {
     /// The newest version tagged, as last read.
     newest: Option<Version>,
     deployer: deploy::Deployer,
+    documents: deploy::Documents,
     quiet: Option<Passed>,
 }
 
@@ -2382,6 +2450,13 @@ impl Releaser {
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
         let step = self.step(read, &gh, &mut store, &mut version).await;
+        if !interrupt.halted()
+            && !matches!(step, Err(Problem::State(_)))
+            && file_cards(epoch, settings, &mut store.kept.cards, "release").await
+            && let Err(problem) = store.save()
+        {
+            tracing::info!("cm run: release: {repo}: {problem}");
+        }
         let counted_zero = match &step {
             Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
                 Some(head.clone())
@@ -2677,8 +2752,7 @@ impl Releaser {
             let basis = if let Some(bump) = s.bump {
                 Basis::Settings { bump }
             } else if s.paths.is_some() {
-                let read = |commit: &str| gh.seen(commit, commit == source, floor);
-                match self.above.floor(&from, now(), read)? {
+                match self.paths_floor(s, read.client, gh, store, &source, &from)? {
                     Ok(basis) => basis,
                     Err(why) => {
                         return Ok(Step::Unfloored {
@@ -2972,7 +3046,7 @@ fn ready(
             source: source.to_owned(),
             at: now(),
         };
-        if let Some(failure) = store.write(pending, None, || gh.rerun(run.id))? {
+        if let Some(failure) = store.write(pending, None, || gh.rerun(run.id, true))? {
             return Ok(Progress::Done(Outcome::Failed(failure)));
         }
         return Ok(Progress::Step(Step::Reran {
@@ -3042,6 +3116,44 @@ async fn file_owner_card(epoch: &Id, s: &Release, held: &Held) -> Result<Id, Err
          hand, and the loop counts from it.\n"
     );
     file_card(epoch, s, card, &text).await
+}
+
+/// An owner card to file in `owner_cards`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerCard {
+    card: Id,
+    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
+    text: String,
+}
+
+/// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
+/// else waits for it.
+/// Returns whether the journal needs saving.
+async fn file_cards(
+    epoch: &Id,
+    release: &Release,
+    cards: &mut Vec<OwnerCard>,
+    action: &str,
+) -> bool {
+    let repo = &release.repository;
+    let before = cards.len();
+    let mut left = Vec::new();
+    for owner in std::mem::take(cards) {
+        match file_card(epoch, release, owner.card.clone(), &owner.text).await {
+            Ok(card) => tracing::info!("cm run: {action}: {repo}: filed the owner card {card}"),
+            Err(error) => {
+                tracing::info!(
+                    "cm run: {action}: {repo}: the owner card {} was not filed, trying again next \
+                     pass: {error}",
+                    owner.card
+                );
+                left.push(owner);
+            }
+        }
+    }
+    *cards = left;
+    cards.len() != before
 }
 
 /// Writes `text`, headed as the card it is filed as, in `owner_cards` as the owner card
@@ -3166,6 +3278,8 @@ mod tests {
             conclusion: Some("success".to_owned()),
             run_attempt: 1,
             event: None,
+            path: None,
+            head_branch: None,
         }
     }
 

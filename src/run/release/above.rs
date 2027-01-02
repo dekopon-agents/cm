@@ -28,6 +28,11 @@ struct Silent {
 pub(super) struct Above(BTreeMap<String, Silent>);
 
 impl Above {
+    /// A push whose next attempt we are waiting for is no longer quiet.
+    pub fn watch(&mut self, commit: &str) {
+        self.0.remove(commit);
+    }
+
     /// The floor of `from`, the source and then each commit above it, oldest first. None while
     /// a run on the source, or on the commit with the floor, is going or red.
     ///

@@ -10,10 +10,9 @@ require "yaml"
 class TestApiDocument < Minitest::Test
   parallelize_me!
 
-  # The world: `docs` and `log` are the API's documents and commits at each ref, newest first; `main`
-  # and `next` are this repository's documents; `pull` is the open pull request, and `head` and
-  # `runs` its commit and CI's runs there, newest first. Whatever of the API's no log may show has
-  # "private" in it.
+  # The world: `api` is the API's newest document, `main` and `next` are this repository's documents,
+  # `pull` is the open pull request, and `head` and `runs` its commit and CI's runs there, newest
+  # first. Whatever of the API's no log may show has "private" in it.
   GH = <<~'RUBY'
     require "json"
     require "open3"
@@ -29,7 +28,6 @@ class TestApiDocument < Minitest::Test
       when "--input" then input = args.shift
       when "--jq" then filter = args.shift
       when "--silent" then silent = true
-      when "--paginate" then nil
       else url = arg
       end
     end
@@ -44,7 +42,6 @@ class TestApiDocument < Minitest::Test
     end
     pull = world["pull"]
     api = "repos/o/private-repo"
-    commits = ->(ref) { JSON.dump(world["log"].fetch(ref).map { |sha| { sha: sha, commit: { message: "private words" } } }) }
     abort "the wrong token" unless token == (url.start_with?(api) ? "api" : method == "GET" || %w[timelineItems associatedPullRequests].include?(query) ? "read" : "cm")
     answer =
       case "#{method} #{url}"
@@ -72,10 +69,7 @@ class TestApiDocument < Minitest::Test
         JSON.dump(author: world["committer"] && { login: world["committer"] }, commit: { verification: { verified: world["signed"] } })
       when "GET repos/o/r/actions/workflows/ci.yml/runs?head_sha=#{world['head']}&event=pull_request"
         JSON.dump(workflow_runs: world["runs"])
-      when "GET #{api}/git/matching-refs/tags/cm-api-?per_page=100"
-        world["tags"].map { |tag| JSON.dump([{ ref: "refs/tags/#{tag}" }]) }.join # a page each
-      when %r{\AGET #{api}/contents/private-path/api.json\?ref=(.+)\z} then world["docs"].fetch($1)
-      when %r{\AGET #{api}/commits\?sha=([^&]+)&path=private-path/api.json&per_page=100\z} then commits[$1]
+      when "GET #{api}/contents/private-path/api.json?ref=main" then world["api"]
       when "GET repos/o/r/contents/openapi/cm-api.json?ref=main-sha" then world["main"]
       when "GET repos/o/r/contents/openapi/cm-api.json?ref=api-document/next" then world["next"]
       when "POST repos/o/r/git/trees"
@@ -125,13 +119,8 @@ class TestApiDocument < Minitest::Test
     JSON.pretty_generate("info" => { "title" => "cm-api", "version" => version }, "paths" => routes) + "\n"
   end
 
-  # The API's main holds documents one, two and three, and releases 0.2.9 and 0.2.16 hold the first
-  # two, each with its version. This main has the first.
   def world(**changes)
-    { "tags" => %w[cm-api-0.2.9 cm-api-0.2.16 cm-api-0.2.17-rc1 cm-api-0.2.2],
-      "docs" => { "cm-api-0.2.16" => document("0.2.16", "one", "two"), "private-1" => document("0.1.0", "one"),
-                  "private-2" => document("0.1.0", "one", "two"), "private-3" => document("0.1.0", "one", "two", "three") },
-      "log" => { "cm-api-0.2.16" => %w[private-0.2.16 private-2 private-1], "main" => %w[private-3 private-2 private-1] },
+    { "api" => document("0.1.0", "one", "two"),
       "main" => document("0.2.9", "one"), "next" => nil, "pull" => nil, "calls" => [], "author" => APP,
       "committer" => APP, "signed" => true, "head" => "old-commit", "runs" => [] }
       .merge(changes.transform_keys(&:to_s))
@@ -161,6 +150,10 @@ class TestApiDocument < Minitest::Test
       assert_equal ok, passed, log
       refute_includes log, "private"
       world.replace(JSON.parse(File.read("#{dir}/world")))
+      %w[pull closed commit].each do |key|
+        refute_match(/private|[a-f0-9]{40}/, world[key].to_s)
+      end
+      refute_match(/[a-f0-9]{40}/, log)
       log
     end
   end
@@ -176,7 +169,7 @@ class TestApiDocument < Minitest::Test
       @waiting = outputs["waiting"].to_s
       if passed && !outputs["todo"].to_s.empty?
         more, passed = script(dir, act, env.merge("GH_TOKEN" => "cm", "TODO" => outputs["todo"],
-                                                  "PULL" => outputs["pull"], "VERSION" => outputs["version"]))
+                                                  "PULL" => outputs["pull"]))
         log += more
       end
       [log, passed]
@@ -200,46 +193,46 @@ class TestApiDocument < Minitest::Test
 
   def test_the_same_document_opens_nothing_whatever_its_version
     same = world(main: document("0.2.15", "one", "two"))
-    assert_includes propose(same), "main has the document of 0.2.16"
+    assert_includes propose(same), "main has the API's newest document"
     assert_empty writes(same)
   end
 
-  def test_a_new_document_opens_one_pull_request_with_that_file_whole
+  def test_a_merged_document_without_a_release_opens_one_pull_request_with_that_file_whole
     new = world
     propose(new)
-    file = { "path" => "openapi/cm-api.json", "mode" => "100644", "type" => "blob", "content" => new["docs"]["cm-api-0.2.16"] }
+    file = { "path" => "openapi/cm-api.json", "mode" => "100644", "type" => "blob", "content" => new["api"] }
     assert_equal({ "base_tree" => "main-tree", "tree" => [file] }, new["tree"])
     assert_equal "new-tree", new["commit"]["tree"]
     assert_equal "main-sha", new["commit"]["parents[]"]
     opened = new["pull"]
-    assert_equal ["Take the API document of release 0.2.16", "api-document/next", "main"], opened.values_at("title", "head", "base")
+    assert_equal ["Take the API's newest document", "api-document/next", "main"], opened.values_at("title", "head", "base")
+    assert_includes opened["body"], "the API's newest document"
+    refute_match(/release|0[.]1[.]0/, opened["body"])
     assert_equal "#{opened['title']}\n\n#{opened['body']}", new["commit"]["message"]
 
-    assert_includes propose(new), "#7 has the document of 0.2.16"
+    assert_includes propose(new), "#7 has the API's newest document"
     assert_empty writes(new) # or CI would start again every ten minutes
   end
 
   def test_a_branch_left_without_a_pull_request_is_used_again
     left = world(next: document("0.2.9", "one"))
     propose(left)
-    assert_equal left["docs"]["cm-api-0.2.16"], left["next"]
+    assert_equal left["api"], left["next"]
     assert_equal 7, left["pull"]["number"]
   end
 
   def test_a_newer_document_moves_the_open_pull_request
     newer = world
     propose(newer)
-    newer["tags"] << "cm-api-0.3.0"
-    newer["docs"]["cm-api-0.3.0"] = document("0.3.0", "one", "two", "three")
-    newer["log"]["cm-api-0.3.0"] = %w[private-0.3.0 private-3 private-2 private-1]
+    newer["api"] = document("0.1.0", "one", "two", "three")
     propose(newer)
-    assert_equal newer["docs"]["cm-api-0.3.0"], newer["next"]
-    assert_equal "Take the API document of release 0.3.0", newer["pull"]["title"]
+    assert_equal newer["api"], newer["next"]
+    assert_equal "Take the API's newest document", newer["pull"]["title"]
     assert_equal 1, writes(newer).count { |_, url, _| url.include?("git/refs") }
     refute(writes(newer).any? { |method, url, _| [method, url] == ["POST", "repos/o/r/pulls"] })
   end
 
-  def test_a_release_that_changes_only_the_version_moves_nothing
+  def test_a_change_to_only_the_version_moves_nothing
     still = world(next: document("0.2.15", "one", "two"), pull: pull)
     propose(still)
     assert_empty writes(still)
@@ -257,35 +250,19 @@ class TestApiDocument < Minitest::Test
     queued["main"] = queued["next"]
     queued["pull"] = nil
     dispatch(queued)
-    assert_equal queued["docs"]["cm-api-0.2.16"], queued["next"]
-    assert_equal "Take the API document of release 0.2.16", queued["pull"]["title"]
-  end
-
-  def test_a_main_ahead_of_the_release_opens_nothing
-    ahead = world(main: document("0.1.0", "one", "two", "three"))
-    assert_includes propose(ahead), "main has a newer document than 0.2.16's"
-    assert_empty writes(ahead)
-  end
-
-  def test_a_list_that_ends_before_the_release_stops_the_run
-    long = world(main: document("0.1.0", "one", "two", "three"))
-    long["log"]["main"] = %w[private-3]
-    long["docs"]["private-3"] = document("0.1.0", "another")
-    propose(long, ok: false)
-    assert_empty writes(long)
+    assert_equal queued["api"], queued["next"]
+    assert_equal "Take the API's newest document", queued["pull"]["title"]
   end
 
   def test_it_closes_the_pull_request_main_no_longer_needs
-    [%w[one two], %w[one two three]].each do |routes|
-      landed = world(main: document("0.1.0", *routes), next: document("0.2.16", "one", "two"), pull: pull)
-      propose(landed)
-      assert_nil landed["pull"]
-      assert_equal 1, writes(landed).size
-    end
+    landed = world(main: document("0.2.16", "one", "two"), next: document("0.1.0", "one", "two", "three"), pull: pull)
+    propose(landed)
+    assert_nil landed["pull"]
+    assert_equal 1, writes(landed).size
   end
 
   def test_an_error_or_a_document_that_does_not_read_changes_nothing
-    ["graphql", "matching-refs", "contents/private-path", "contents/openapi", "commits?sha=main", "ref=private-3"].each do |url|
+    ["graphql", "contents/private-path", "contents/openapi"].each do |url|
       [true, false].each do |offline|
         failed = world(fail: url, offline: offline)
         log = propose(failed, ok: false)
@@ -295,11 +272,10 @@ class TestApiDocument < Minitest::Test
     end
     ["", "{"].each do |text|
       broken = world
-      broken["docs"]["cm-api-0.2.16"] = text
+      broken["api"] = text
       assert_includes propose(broken, ok: false), "::error::line"
       assert_empty writes(broken)
     end
-    propose(world(tags: []), ok: false)
   end
 
   def test_a_run_that_stopped_half_way_is_finished_by_the_next
@@ -309,7 +285,7 @@ class TestApiDocument < Minitest::Test
       assert_nil stopped["pull"]
       stopped.delete("fail")
       propose(stopped)
-      assert_equal stopped["docs"]["cm-api-0.2.16"], stopped["next"]
+      assert_equal stopped["api"], stopped["next"]
       assert_equal 7, stopped["pull"]["number"]
     end
   end
