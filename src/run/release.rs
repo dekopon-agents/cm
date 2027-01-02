@@ -1751,6 +1751,9 @@ struct Kept {
     held: Option<Held>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     floor_wait: Option<floor_wait::Wait>,
+    /// Questions still owed, even after a later landing supplied the floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cards: Vec<OwnerCard>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
     /// The commits since the newest release whose files a row with `paths` has read.
@@ -2339,7 +2342,7 @@ impl Release {
     }
 
     fn plain(&self, kept: Option<&Kept>) -> bool {
-        !kept.is_some_and(|k| k.held.is_some())
+        !kept.is_some_and(|k| k.held.is_some() || !k.cards.is_empty())
             && !kept
                 .and_then(|k| k.ended.last())
                 .is_some_and(|e| e.ending == Ending::Failed)
@@ -2425,11 +2428,12 @@ impl Releaser {
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
         let step = self.step(read, &gh, &mut store, &mut version).await;
-        if settings.floor_workflow.is_some()
-            && !interrupt.halted()
-            && matches!(step, Ok(Step::Unfloored { .. }))
+        if !interrupt.halted()
+            && !matches!(step, Err(Problem::State(_)))
+            && file_cards(epoch, settings, &mut store.kept.cards, "release").await
+            && let Err(problem) = store.save()
         {
-            store.file_floor_question(epoch, settings).await;
+            tracing::info!("cm run: release: {repo}: {problem}");
         }
         let counted_zero = match &step {
             Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
@@ -3090,6 +3094,44 @@ async fn file_owner_card(epoch: &Id, s: &Release, held: &Held) -> Result<Id, Err
          hand, and the loop counts from it.\n"
     );
     file_card(epoch, s, card, &text).await
+}
+
+/// An owner card to file in `owner_cards`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerCard {
+    card: Id,
+    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
+    text: String,
+}
+
+/// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
+/// else waits for it.
+/// Returns whether the journal needs saving.
+async fn file_cards(
+    epoch: &Id,
+    release: &Release,
+    cards: &mut Vec<OwnerCard>,
+    action: &str,
+) -> bool {
+    let repo = &release.repository;
+    let before = cards.len();
+    let mut left = Vec::new();
+    for owner in std::mem::take(cards) {
+        match file_card(epoch, release, owner.card.clone(), &owner.text).await {
+            Ok(card) => tracing::info!("cm run: {action}: {repo}: filed the owner card {card}"),
+            Err(error) => {
+                tracing::info!(
+                    "cm run: {action}: {repo}: the owner card {} was not filed, trying again next \
+                     pass: {error}",
+                    owner.card
+                );
+                left.push(owner);
+            }
+        }
+    }
+    *cards = left;
+    cards.len() != before
 }
 
 /// Writes `text`, headed as the card it is filed as, in `owner_cards` as the owner card

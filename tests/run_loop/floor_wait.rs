@@ -174,6 +174,64 @@ fn a_second_run_without_a_floor_or_red_asks_once_across_restarts_and_landings() 
 }
 
 #[test]
+fn a_failed_question_push_survives_a_restart_and_a_newer_floor() {
+    let (rig, forge, api, _) = waiting();
+    passes(&rig, &api, 1);
+    tested(&forge, 101, Some("failure"), 2);
+    let hook = rig.path("ledger/origin.git/hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    executable(&hook, "#!/bin/sh\nexit 1\n");
+    let log = passes(&rig, &api, 1);
+    has_line(&log, "was not filed, trying again next pass");
+    assert!(requests(&api, "/register").is_empty());
+
+    landed(&forge);
+    forge.floor(902, "patch");
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), [rerun(901), cut(&sha(102), "0.122.1", None)]);
+    assert!(kept(&rig)["floor_wait"].is_null());
+    assert!(requests(&api, "/register").is_empty());
+
+    fs::remove_file(hook).unwrap();
+    passes(&rig, &api, 2);
+    passes(&rig, &api, 1);
+    question(&rig, &api, 101, "failure");
+}
+
+#[test]
+fn the_selected_push_can_leave_the_listing_before_the_client_is_ready() {
+    let (rig, forge, api, _) = waiting();
+    client_released(&rig, &forge, "0.4.0", &["/v1/gone"]);
+    passes(&rig, &api, 1);
+    matching(&rig, &forge);
+    forge.ci(&sha(101), &[push(903, Some("success"), 1)]);
+    let path = format!("repos/{REPO}/actions/runs/901");
+    forge.answer(&path, push(901, Some("success"), 1));
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig).last(), Some(&rerun(901)));
+    forge.answer(&path, push(901, Some("success"), 2));
+    forge.floor(901, "patch");
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig).last(), Some(&cut(&sha(101), "0.122.1", None)));
+}
+
+#[test]
+fn check_names_a_misspelled_retry_in_the_floor_wait() {
+    let (rig, _forge, api, _) = waiting();
+    passes(&rig, &api, 1);
+    let mut rows = journal(&rig, "release");
+    let wait = &mut rows["dekopon"]["floor_wait"];
+    wait["rety"] = wait["retry"].take();
+    write_journal(&rig, "release", &json!({"releases":rows}));
+    let out = rig
+        .run_with_args(rig.cmd(&api), "60", &["--check"])
+        .output();
+    assert!(!out.status.success());
+    let why = text(&out).1;
+    assert!(why.contains("unknown field `rety`"), "{why}");
+}
+
+#[test]
 fn an_hour_of_different_documents_names_the_route_and_run_once() {
     let (rig, forge, api, path) = waiting();
     client_released(&rig, &forge, "0.4.0", &["/v1/gone"]);

@@ -20,13 +20,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use self::raise::Ran;
-use super::Release;
 use super::condition::{self, After, Condition, Kind, Read, headers, key, secret};
 use super::turn::{self, Heard};
 use super::{
     Answer, Control, Failed, Gh, GitRef, PART, Report, Run, Runs, Stood, Tick, UNSEEN, Unread,
     Version, now, post, stuck,
 };
+use super::{OwnerCard, Release};
 use crate::compat;
 use crate::error::Error;
 use crate::id::Id;
@@ -1155,14 +1155,6 @@ fn until<'a>(members: impl Iterator<Item = (&'a Release, &'a str)>) -> String {
     format!(
         "For this shared deploy, set one of {settings} or set enabled = false on any of those rows."
     )
-}
-
-/// An owner card to file in `owner_cards`.
-#[derive(Clone, Deserialize, Serialize)]
-struct OwnerCard {
-    card: Id,
-    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
-    text: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -3039,30 +3031,11 @@ fn owner_card(release: &super::Release, back: &Back, moved: &str) -> Result<Owne
     Ok(OwnerCard { card, text })
 }
 
-/// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
-/// else waits for it.
 async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>) {
-    let repo = &release.repository;
-    if store.kept.cards.is_empty() {
-        return;
-    }
-    let mut left = Vec::new();
-    for owner in std::mem::take(&mut store.kept.cards) {
-        match super::file_card(epoch, release, owner.card.clone(), &owner.text).await {
-            Ok(card) => tracing::info!("cm run: deploy: {repo}: filed the owner card {card}"),
-            Err(error) => {
-                tracing::info!(
-                    "cm run: deploy: {repo}: the owner card {} was not filed, trying again next \
-                     pass: {error}",
-                    owner.card
-                );
-                left.push(owner);
-            }
-        }
-    }
-    store.kept.cards = left;
-    if let Err(problem) = store.save() {
-        tracing::info!("cm run: deploy: {repo}: {problem}");
+    if super::file_cards(epoch, release, &mut store.kept.cards, "deploy").await
+        && let Err(problem) = store.save()
+    {
+        tracing::info!("cm run: deploy: {}: {problem}", release.repository);
     }
 }
 

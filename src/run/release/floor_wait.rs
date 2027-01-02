@@ -5,37 +5,29 @@ use serde::{Deserialize, Serialize};
 
 use super::condition::Read;
 use super::{
-    Answer, Basis, Gh, Id, MAIN, Problem, Release, Releaser, Run, Store, UNSEEN, Unfloored,
-    Uploaded, file_card, now,
+    Answer, Basis, Gh, Id, MAIN, OwnerCard, Problem, Release, Releaser, Run, Store, UNSEEN,
+    Unfloored, Uploaded, now,
 };
 
 const HOUR: u64 = 60 * 60;
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Wait {
     since: u64,
     source: String,
     commit: String,
     run: u64,
     retry: Option<Retry>,
-    question: Option<Question>,
+    /// Once queued, this question covers every landing until the row gets a floor.
+    question: Option<Id>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Retry {
     attempt: u32,
     at: u64,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Question {
-    /// Keep the exact file across a failed registration, even if main or the client moves.
-    Pending {
-        card: Id,
-        text: String,
-    },
-    Filed(Id),
 }
 
 impl Releaser {
@@ -58,13 +50,21 @@ impl Releaser {
             .kept
             .floor_wait
             .as_ref()
-            .filter(|w| w.source == source);
+            .filter(|w| workflow.is_some() && w.source == source);
         if let Some(wait) = pinned {
             self.above.watch(&wait.commit);
         }
         let mut push = None;
         let found = self.above.floor(from, now(), |commit| {
             let mut runs = gh.runs_on(commit)?;
+            // The selected push can fall off the first page. Its status and floor still count.
+            if let Some(wait) = pinned
+                && wait.commit == commit
+                && !runs.iter().any(|run| run.id == wait.run)
+            {
+                let at = runs.partition_point(|run| run.id > wait.run);
+                runs.insert(at, gh.run(wait.run)?);
+            }
             runs.retain(Run::tests);
             if push.is_none()
                 && let Some(path) = &workflow
@@ -104,14 +104,14 @@ impl Releaser {
 }
 
 impl Wait {
-    fn ask(&mut self, s: &Release, why: &str) -> Result<(), Problem> {
+    fn ask(&mut self, s: &Release, cards: &mut Vec<OwnerCard>, why: &str) -> Result<(), Problem> {
         if self.question.is_some() {
             return Ok(());
         }
         let name = &s.name;
         let repo = &s.repository;
         let (source, commit, run, floor) = (&self.source, &self.commit, self.run, s.floor());
-        let card = format!("release-{name}-missing-floor-{run}")
+        let card: Id = format!("release-{name}-missing-floor-{run}")
             .parse()
             .map_err(|why| Problem::State(Box::new(super::Error::Input(why))))?;
         let text = format!(
@@ -121,7 +121,8 @@ impl Wait {
              CI run {run} on {commit} did not supply it. {why}\n\n\
              Check the client and the run. The loop can release once CI uploads the floor.\n"
         );
-        self.question = Some(Question::Pending { card, text });
+        self.question = Some(card.clone());
+        cards.push(OwnerCard { card, text });
         Ok(())
     }
 
@@ -131,6 +132,7 @@ impl Wait {
         &mut self,
         s: &Release,
         gh: &Gh<'_>,
+        cards: &mut Vec<OwnerCard>,
         listed: Option<&Run>,
         missing: bool,
     ) -> Result<(), Problem> {
@@ -147,7 +149,11 @@ impl Wait {
         };
         if run.run_attempt <= retry.attempt {
             if now().saturating_sub(retry.at) >= UNSEEN.as_secs() {
-                self.ask(s, "The forge has not shown the requested second run.")?;
+                self.ask(
+                    s,
+                    cards,
+                    "The forge has not shown the requested second run.",
+                )?;
             }
             return Ok(());
         }
@@ -155,14 +161,14 @@ impl Wait {
             return Ok(());
         };
         if ended != "success" {
-            self.ask(s, &format!("The second run ended with {ended}."))?;
+            self.ask(s, cards, &format!("The second run ended with {ended}."))?;
         } else if (listed.is_some() && missing)
             || matches!(
                 gh.uploaded(std::slice::from_ref(run), s.floor())?,
                 Uploaded::None(_)
             )
         {
-            self.ask(s, "The second run ended in success without a floor.")?;
+            self.ask(s, cards, "The second run ended in success without a floor.")?;
         } else {
             // The retry produced an artifact, but a newer source needs its own.
             self.retry = None;
@@ -196,7 +202,7 @@ impl Store<'_> {
                 .as_ref()
                 .map(|(_, run)| run)
                 .filter(|r| r.id == wait.run);
-            wait.retried(s, gh, listed, missing)?;
+            wait.retried(s, gh, &mut self.kept.cards, listed, missing)?;
             if wait.question.is_some() {
                 return self.keep_wait(wait.clone());
             }
@@ -245,9 +251,11 @@ impl Store<'_> {
                 if let Err(failed) = gh.rerun(run.id, false) {
                     match Answer::of(&failed) {
                         Answer::Unmade => wait.retry = None,
-                        Answer::Refused => {
-                            wait.ask(s, &format!("The forge refused the second run: {failed}"))?
-                        }
+                        Answer::Refused => wait.ask(
+                            s,
+                            &mut self.kept.cards,
+                            &format!("The forge refused the second run: {failed}"),
+                        )?,
                         Answer::Unclear => return Err(Problem::Forge(failed)),
                     }
                     self.keep_wait(wait)?;
@@ -257,32 +265,11 @@ impl Store<'_> {
             Read::Unmet(why)
                 if wait.question.is_none() && now().saturating_sub(wait.since) >= HOUR =>
             {
-                wait.ask(s, &why)?;
+                wait.ask(s, &mut self.kept.cards, &why)?;
                 self.keep_wait(wait)?;
             }
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) async fn file_floor_question(&mut self, epoch: &Id, s: &Release) {
-        let Some(wait) = &mut self.kept.floor_wait else {
-            return;
-        };
-        let Some(Question::Pending { card, text }) = &wait.question else {
-            return;
-        };
-        match file_card(epoch, s, card.clone(), text).await {
-            Ok(card) => {
-                wait.question = Some(Question::Filed(card));
-                if let Err(problem) = self.save() {
-                    tracing::info!("cm run: release: {}: {problem}", s.repository);
-                }
-            }
-            Err(error) => tracing::info!(
-                "cm run: release: {}: {card} was not filed, trying again next pass: {error}",
-                s.repository
-            ),
-        }
     }
 }

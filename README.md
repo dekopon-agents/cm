@@ -2214,9 +2214,11 @@ if set, at the same spacing as for a held deploy. Once they match, the loop runs
 push run again, once per source. The usual floor and red-run rules still apply.
 
 If the retry fails or finishes without a floor, or the documents still differ after an hour,
-the loop files one question on `disputes` through `owner_cards`. The clock and question stay
-with the row across new commits and restarts until it gets a floor. `release.json` keeps the
-run and attempt so a restart cannot repeat the retry.
+the loop files one question on `disputes` through `owner_cards`. The clock and the limit of one
+question apply across new commits and restarts until the row gets a floor. If filing fails,
+the loop keeps trying even after a newer commit supplies a floor and the release goes ahead.
+`release.json` keeps the question until filing succeeds and records the run and attempt so a
+restart cannot repeat the retry.
 
 The live check has 30 minutes of looking from the merge to pass the checks before the turns.
 The loop reads the steps again each round. If time runs out, even during the last
