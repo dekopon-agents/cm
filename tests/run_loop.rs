@@ -2401,11 +2401,22 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/stalls", 1);
+    // The next pass can reach stalls while the facts report is still in flight.
+    let (facts, duties) = wait_for("the facts report and stalls", || {
+        let (facts, duties): (Vec<_>, Vec<_>) = api
+            .requests()
+            .into_iter()
+            .partition(|req| req.path == FACTS);
+        let stalled = duties.iter().any(|req| req.path.ends_with("/stalls"));
+        (facts.len() >= 2 && stalled).then_some((facts, duties))
+    });
+    assert_eq!(facts[0].method, "GET");
+    assert_eq!(facts[1].method, "PUT");
+    assert_eq!(facts[1].json()["pass"], 1);
     let out = runner.stop();
-    let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
+    let paths: Vec<_> = duties.into_iter().take(7).map(|req| req.path).collect();
     assert_eq!(
-        &paths[..9],
+        paths,
         [
             DEMAND,
             DEMAND,
@@ -2413,8 +2424,6 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
             "/v1/copies",
             ARCHIVE,
             LOOP,
-            FACTS,
-            FACTS,
             DEMAND
         ]
     );
