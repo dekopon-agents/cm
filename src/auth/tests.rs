@@ -22,6 +22,7 @@ const REFRESH: &str = "canary-refresh";
 const CODE: &str = "canary-code";
 const ORGANISATION: &str = "canary-organisation";
 const CHATGPT: &str = "canary-chatgpt-account";
+const SELECTOR: &str = "example.1password.com";
 
 fn chatgpt_access() -> String {
     let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": CHATGPT}});
@@ -261,6 +262,7 @@ impl Case {
 /// One `op` process, as it saw itself.
 struct Call {
     argv: String,
+    selected: bool,
     /// `clean`, or `secret` if a variable held one. The environment itself is the caller's,
     /// with whatever credentials their shell exports, so it is never kept.
     env: String,
@@ -319,6 +321,11 @@ fn stand_in(scratch: &Path, exit: u8) -> (PathBuf, PathBuf) {
         r#"#!/bin/sh
 d=$(mktemp -d '{}/XXXXXX')
 printf '%s\n' "$@" > "$d/argv"
+if [ "$OP_ACCOUNT" = '{SELECTOR}' ]; then
+    touch "$d/selected"
+    echo "$OP_ACCOUNT"
+    echo "$OP_ACCOUNT" >&2
+fi
 case $(env) in
     {secrets}) echo secret > "$d/env" ;;
     *) echo clean > "$d/env" ;;
@@ -355,6 +362,7 @@ fn calls_in(calls: &Path) -> Vec<Call> {
             let text = |name| std::fs::read_to_string(call.join(name)).unwrap();
             Call {
                 argv: text("argv"),
+                selected: call.join("selected").exists(),
                 env: text("env"),
                 stdin: text("stdin").into_bytes(),
             }
@@ -643,16 +651,28 @@ fn an_answer_that_is_not_json_shows_its_status() {
     );
 }
 
+#[track_caller]
+fn check_recovery(error: &str, item: &str) {
+    assert!(
+        error.ends_with(&format!(
+            "The login was dropped. Check that the item {item} exists in the vault cm-api. \
+             If you have multiple 1Password accounts, export OP_ACCOUNT before starting cm. \
+             Choose the account that holds the cm-api vault. Then run the command again"
+        )),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn an_op_that_fails_fails_the_command() {
     let ran = ran(Case::claude().with(|c| c.op_exit = 3)).await;
     assert_eq!(ran.op.len(), 1, "op is not tried again");
     let error = ran.result.err().unwrap().to_string();
-    assert_eq!(
-        error,
-        "op item edit ended with exit status: 3. The login was dropped. Check that the item \
-         cm-api-login-claude-example exists in the vault cm-api, then run the command again"
+    assert!(
+        error.starts_with("op item edit ended with exit status: 3. "),
+        "{error}"
     );
+    check_recovery(&error, "cm-api-login-claude-example");
 }
 
 #[tokio::test]
@@ -671,7 +691,7 @@ async fn an_op_that_cannot_start_fails_the_command() {
         error.starts_with("op item edit: could not start"),
         "{error}"
     );
-    assert!(error.contains("The login was dropped"), "{error}");
+    check_recovery(&error, "cm-api-login-codex");
 }
 
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -760,6 +780,7 @@ fn a_login_goes_nowhere_but_ops_stdin() {
         .env("HOME", &home)
         .env("TMPDIR", &tmp)
         .env(AUDIT, scratch.path())
+        .env("OP_ACCOUNT", SELECTOR)
         // No setting of the owner's can send a login elsewhere.
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")
@@ -773,6 +794,7 @@ fn a_login_goes_nowhere_but_ops_stdin() {
     // The library's own prompt, on the real stderr.
     assert!(printed.contains("Enter code: ABCD-EFGH"), "{printed}");
     no_secret(&printed, "the process's output");
+    assert!(!printed.contains(SELECTOR));
     no_exported_value(scratch.path());
     assert_eq!(files(&tmp), BTreeMap::new());
 }
@@ -783,32 +805,40 @@ async fn audited() {
     let scratch = PathBuf::from(std::env::var_os(AUDIT).unwrap());
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let passes = [Case::claude(), Case::codex()];
-    let cases = passes
+    let stores = passes
         .iter()
         .cloned()
-        .chain(passes.iter().cloned().map(|c| c.with(|c| c.op_exit = 1)))
-        .chain(
-            passes
-                .iter()
-                .cloned()
-                .map(|c| c.with(|c| c.end = End::Drop)),
-        )
+        .chain(passes.iter().cloned().map(|c| c.with(|c| c.op_exit = 1)));
+    let drops = passes
+        .iter()
+        .cloned()
+        .map(|c| c.with(|c| c.end = End::Drop))
         .chain([limited_on_the_fifth()])
         .chain(failures().into_iter().map(|(_, case)| case));
-    let mut spawned = 0;
+    let cases = stores.map(|c| (c, 1)).chain(drops.map(|c| (c, 0)));
     let mut expected = BTreeMap::new();
-    for (number, case) in cases.enumerate() {
+    for (number, (case, edits)) in cases.enumerate() {
         let home = home.join(number.to_string());
         expected.extend(records(&case, &home));
+        let exit = case.op_exit;
         let ran = play(case, &home, &scratch.join(number.to_string())).await;
         no_secret(&ran.printed, "what cm printed");
+        assert!(!ran.printed.contains(SELECTOR));
+        assert_eq!(ran.op.len(), edits, "case {number}");
         for call in &ran.op {
+            assert!(call.selected);
+            assert!(call.argv.starts_with("item\nedit\n"));
+            if exit == 0 {
+                assert!(ran.result.is_ok(), "{}", ran.printed);
+            } else {
+                let error = ran.result.as_ref().err().unwrap().to_string();
+                assert!(error.contains(&format!("exit status: {exit}.")), "{error}");
+                assert!(error.contains("OP_ACCOUNT"), "{error}");
+            }
             no_secret(&call.argv, "op's argv");
             assert_eq!(call.env, "clean\n", "op's environment");
-            spawned += 1;
         }
     }
-    assert_eq!(spawned, 4, "two stored and two refused by op");
     // The home is the working directory too. It holds the CLIs' records, unchanged, alone.
     assert_eq!(files(&home), expected);
 }
