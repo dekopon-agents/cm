@@ -158,6 +158,14 @@ fn a_recorded_stream_gives_its_spans_and_the_json_forms_report_and_spend() {
             (8616, 9234, model)
         ]
     );
+    assert_first_reply_usage(all);
+
+    for name in ["cm.tool_call", "cm.model_reply"] {
+        assert!(json.spans.iter().all(|span| span["name"] != name));
+    }
+}
+
+fn assert_first_reply_usage(all: &[Value]) {
     let first = all
         .iter()
         .find(|span| span["name"] == "cm.model_reply" && at(span, "endTimeUnixNano") == 6353)
@@ -170,10 +178,63 @@ fn a_recorded_stream_gives_its_spans_and_the_json_forms_report_and_spend() {
         assert_eq!(attribute(first, key)["intValue"], count, "{key}");
     }
     assert!(attribute(first, "gen_ai.usage.output_tokens").is_null());
+}
 
-    for name in ["cm.tool_call", "cm.model_reply"] {
-        assert!(json.spans.iter().all(|span| span["name"] != name));
-    }
+fn limit_after(before: &str, parent: Option<&str>) -> Ran {
+    let limit = refusals::CLAUDE;
+    let result: Value = serde_json::from_str(limit).unwrap();
+    let notice = json!({
+        "type": "assistant",
+        "timestamp": "2026-12-14T21:36:08.420Z",
+        "parent_tool_use_id": parent,
+        "message": {
+            "id": "msg_limit",
+            "model": "<synthetic>",
+            "role": "assistant",
+            "content": [{"type": "text", "text": result["result"]}],
+            "usage": result["usage"]
+        }
+    });
+    let output = format!("{before}\n{notice}\n{limit}");
+    let on = work(&output, "exit 1", true);
+    let off = work(&output, "exit 1", false);
+    assert!(on.report.0.ends_with("/release"));
+    assert_eq!(on.report, off.report);
+    assert_eq!(on.spend, off.spend);
+    on
+}
+
+#[test]
+fn a_limit_notice_before_work_returns_the_card_without_a_reply() {
+    let ran = limit_after(TWO_CALLS.lines().next().unwrap(), None);
+    assert_eq!(ran.report.1["setup"], true);
+    assert_eq!(
+        ran.report.1["reason"],
+        "claude:demo: Limit reached. Try later."
+    );
+    assert!(timeline(&ran.spans, "cm.model_reply", "gen_ai.response.model").is_empty());
+}
+
+#[test]
+fn a_subagent_limit_notice_is_not_a_reply() {
+    let ran = limit_after(TWO_CALLS.lines().next().unwrap(), Some("toolu_agent"));
+    assert!(timeline(&ran.spans, "cm.model_reply", "cm.agent_call").is_empty());
+}
+
+#[test]
+fn a_limit_notice_after_a_tool_keeps_the_paid_reply_and_call() {
+    let lines: Vec<_> = TWO_CALLS.lines().collect();
+    let ran = limit_after(&[lines[0], lines[1], lines[3]].join("\n"), None);
+    assert_ne!(ran.report.1["setup"], true);
+    assert_eq!(
+        timeline(&ran.spans, "cm.tool_call", "cm.outcome"),
+        [(6353, 7420, "succeeded")]
+    );
+    assert_eq!(
+        timeline(&ran.spans, "cm.model_reply", "gen_ai.response.model"),
+        [(5549, 6353, "claude-haiku-5-5")]
+    );
+    assert_first_reply_usage(&ran.spans);
 }
 
 #[test]
