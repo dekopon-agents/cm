@@ -8,6 +8,7 @@ use serde::Deserialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::ClaudeCounts;
+use super::transcript::SYNTHETIC;
 use crate::spend::{Counts, Meter};
 use crate::telemetry::{Failure, Launch, Span};
 
@@ -192,6 +193,9 @@ impl<'a> Stream<'a> {
                 let began = at.0;
                 self.calls.insert(id, Call { name, agent, began });
             }
+        }
+        if reply.model == SYNTHETIC {
+            return;
         }
         let (thread, before) = self.thread(agent.clone(), at);
         let ended = thread.ended;
