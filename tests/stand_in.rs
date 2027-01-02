@@ -1,6 +1,3 @@
-//! Keep the port reuse checks in a process that never forks. A child spawned by
-//! another test can inherit the listener until exec and make the next bind fail.
-
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -10,7 +7,7 @@ use common::{Reply, StandIn};
 #[test]
 fn dropping_a_stand_in_releases_only_its_listener() {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -34,7 +31,7 @@ fn dropping_a_stand_in_releases_only_its_listener() {
     }
 
     fn released(api: StandIn) {
-        let address = address(&api);
+        let listener = api.listener.clone();
         let history = Arc::downgrade(&api.seen);
         let (done, dropped) = mpsc::channel();
         std::thread::spawn(move || {
@@ -46,7 +43,10 @@ fn dropping_a_stand_in_releases_only_its_listener() {
             history.upgrade().is_none(),
             "server still owns the requests"
         );
-        TcpListener::bind(address).unwrap();
+        assert!(
+            listener.upgrade().is_none(),
+            "server still owns the listener"
+        );
     }
 
     let other = StandIn::start(|_, _| (200, "other"));
@@ -88,13 +88,18 @@ fn dropping_a_stand_in_releases_only_its_listener() {
         let _ = &alive;
         Reply::Stop
     });
+    // Take over the accept queue without racing another process to bind the port.
+    let replacement = stopped.listener.upgrade().unwrap().try_clone().unwrap();
     assert!(response(get(&stopped, "/stop")).is_empty());
     assert_eq!(
         exited.recv_timeout(WAIT),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
-    let replacement = TcpListener::bind(address(&stopped)).unwrap();
-    drop(stopped);
+    assert!(
+        stopped.listener.upgrade().is_none(),
+        "stopped server still owns the listener"
+    );
+    released(stopped);
     replacement.set_nonblocking(true).unwrap();
     assert_eq!(
         replacement.accept().unwrap_err().kind(),

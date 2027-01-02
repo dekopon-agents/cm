@@ -13,7 +13,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -136,6 +136,7 @@ impl Request {
 pub struct StandIn {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
+    pub(super) listener: Weak<TcpListener>,
     quota: Arc<Mutex<Option<quota::Handler>>>,
     held: Arc<Mutex<Vec<Held>>>,
     server: Server,
@@ -244,8 +245,9 @@ impl StandIn {
         address: &str,
         answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
-        let listener = Arc::new(TcpListener::bind(address).unwrap());
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let socket = Arc::new(TcpListener::bind(address).unwrap());
+        let listener = Arc::downgrade(&socket);
+        let url = format!("http://{}", socket.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
         let held = Arc::new(Mutex::new(Vec::<Held>::new()));
@@ -259,6 +261,8 @@ impl StandIn {
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
             use ServerState::*;
+            // Drop the listener before the captured answer, which can signal server exit.
+            let listener = socket;
             while Accept(listener.clone()).enter(&shared) {
                 let (stream, _) = listener.accept().unwrap();
                 let stream = Arc::new(stream);
@@ -378,6 +382,7 @@ impl StandIn {
         Self {
             url,
             seen,
+            listener,
             held,
             quota,
             server: Server {
