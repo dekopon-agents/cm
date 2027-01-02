@@ -174,6 +174,35 @@ fn a_second_run_without_a_floor_or_red_asks_once_across_restarts_and_landings() 
 }
 
 #[test]
+fn a_newer_floor_on_restart_still_reports_the_earlier_retry() {
+    for (ended, uploaded) in [("failure", false), ("success", false), ("success", true)] {
+        let (rig, forge, api, _) = waiting();
+        passes(&rig, &api, 1);
+        assert_eq!(writes(&rig), [rerun(901)]);
+
+        // Both runs finish before the loop sees either result.
+        forge.answer(
+            &format!("repos/{REPO}/actions/runs/901"),
+            push(901, Some(ended), 2),
+        );
+        if uploaded {
+            forge.floor(901, "minor");
+        }
+        landed(&forge);
+        forge.floor(902, "patch");
+        passes(&rig, &api, 1);
+        assert_eq!(writes(&rig), [rerun(901), cut(&sha(102), "0.122.1", None)]);
+        assert!(kept(&rig)["floor_wait"].is_null());
+        passes(&rig, &api, 1);
+        if uploaded {
+            assert!(requests(&api, "/register").is_empty());
+        } else {
+            question(&rig, &api, 101, ended);
+        }
+    }
+}
+
+#[test]
 fn a_failed_question_push_survives_a_restart_and_a_newer_floor() {
     let (rig, forge, api, _) = waiting();
     passes(&rig, &api, 1);
@@ -196,6 +225,42 @@ fn a_failed_question_push_survives_a_restart_and_a_newer_floor() {
     passes(&rig, &api, 2);
     passes(&rig, &api, 1);
     question(&rig, &api, 101, "failure");
+}
+
+#[test]
+fn the_first_lookup_finds_the_floor_push_beyond_a_full_page_of_other_runs() {
+    let mut runs = Vec::new();
+    for id in 1000..1100 {
+        let mut run = push(id, Some("success"), 1);
+        run["event"] = json!("workflow_dispatch");
+        runs.push(run);
+    }
+    for uploaded in [false, true] {
+        let (rig, forge, api, _) = waiting();
+        forge.ci(&sha(101), &runs);
+        forge.answer(
+            &format!(
+                "repos/{REPO}/actions/workflows/checks.yml/runs?event=push&head_sha={}\
+                 &branch=main&status=success&per_page=10",
+                sha(101)
+            ),
+            json!({"workflow_runs":[push(901, Some("success"), 1)]}),
+        );
+        let mut expected = Vec::new();
+        if !uploaded {
+            let path = format!("repos/{REPO}/actions/runs/901");
+            forge.answer(&path, push(901, Some("success"), 1));
+            passes(&rig, &api, 2);
+            expected.push(rerun(901));
+            assert_eq!(writes(&rig), expected);
+            forge.answer(&path, push(901, Some("success"), 2));
+        }
+        forge.floor(901, "patch");
+        passes(&rig, &api, 1);
+        expected.push(cut(&sha(101), "0.122.1", None));
+        assert_eq!(writes(&rig), expected);
+        assert!(requests(&api, "/register").is_empty());
+    }
 }
 
 #[test]

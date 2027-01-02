@@ -65,6 +65,8 @@ const FLOOR: &str = "semver-floor";
 const RERUNS: u32 = 2;
 /// The newest runs of the workflow, where any release in flight is.
 const RUNS: &str = "50";
+/// The first page of runs on a commit, across all workflows.
+const RUNS_PER_COMMIT: usize = 100;
 /// How long to wait for a write to appear or a chart tag to join its core tag.
 const UNSEEN: Duration = Duration::from_secs(30 * 60);
 /// The ended attempts `release.json` keeps.
@@ -384,6 +386,11 @@ struct Tag {
 #[derive(Deserialize, Serialize)]
 struct Runs<T = Run> {
     workflow_runs: Vec<T>,
+}
+
+enum Push {
+    Latest,
+    GreenMain,
 }
 
 /// An Actions run as the forge lists it.
@@ -1511,10 +1518,25 @@ impl Gh<'_> {
         Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
     }
 
+    /// The newest matching push run of `workflow` for `sha`.
+    fn push_run(&self, workflow: &str, sha: &str, which: Push) -> Result<Option<Run>, Unread> {
+        let workflow = utf8_percent_encode(workflow, PART);
+        let filter = match which {
+            Push::Latest => String::new(),
+            Push::GreenMain => format!("&branch={MAIN}&status=success"),
+        };
+        let path = format!(
+            "repos/{}/actions/workflows/{workflow}/runs?event=push&head_sha={sha}{filter}&per_page=10",
+            self.repo
+        );
+        let runs: Runs = self.api(&path)?;
+        Ok(runs.workflow_runs.into_iter().max_by_key(|run| run.id))
+    }
+
     /// The runs on `sha`, of any workflow and event, newest first.
     fn runs_on(&self, sha: &str) -> Result<Vec<Run>, Failed> {
         let path = format!(
-            "repos/{}/actions/runs?head_sha={sha}&per_page=100",
+            "repos/{}/actions/runs?head_sha={sha}&per_page={RUNS_PER_COMMIT}",
             self.repo
         );
         let mut runs = self.api::<Runs>(&path)?.workflow_runs;

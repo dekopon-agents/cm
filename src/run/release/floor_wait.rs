@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::condition::Read;
 use super::{
-    Answer, Basis, Gh, Id, MAIN, OwnerCard, Problem, Release, Releaser, Run, Store, UNSEEN,
-    Unfloored, Uploaded, now,
+    Answer, Basis, Gh, Id, MAIN, OwnerCard, Problem, Push, RUNS_PER_COMMIT, Release, Releaser, Run,
+    Store, UNSEEN, Unfloored, Uploaded, now,
 };
 
 const HOUR: u64 = 60 * 60;
@@ -30,6 +30,41 @@ struct Retry {
     at: u64,
 }
 
+impl Gh<'_> {
+    /// A busy commit can hide the push even on our first look. Once chosen, follow it by ID.
+    fn floor_push(
+        &self,
+        workflow: &str,
+        commit: &str,
+        runs: &[Run],
+        pinned: Option<&Wait>,
+    ) -> Result<Option<Run>, Problem> {
+        if let Some(wait) = pinned {
+            if wait.commit != commit {
+                return Ok(None);
+            }
+            return match runs.iter().find(|run| run.id == wait.run) {
+                Some(run) => Ok(Some(run.clone())),
+                None => Ok(Some(self.run(wait.run)?)),
+            };
+        }
+        let path = format!(".github/workflows/{workflow}");
+        let eligible = |run: &Run| {
+            run.path.as_ref() == Some(&path)
+                && run.head_branch.as_deref() == Some(MAIN)
+                && run.event.as_deref() == Some("push")
+                && run.ended() == Some("success")
+        };
+        let listed = runs.iter().find(|run| eligible(run));
+        if listed.is_none() && runs.len() == RUNS_PER_COMMIT {
+            return Ok(self
+                .push_run(workflow, commit, Push::GreenMain)?
+                .filter(eligible));
+        }
+        Ok(listed.cloned())
+    }
+}
+
 impl Releaser {
     /// Keep the usual floor and red-run rules across all testing runs. Pick the push from
     /// the same listings in source order so another workflow cannot take the retry.
@@ -42,10 +77,7 @@ impl Releaser {
         source: &str,
         from: &[String],
     ) -> Result<Result<Basis, Unfloored>, Problem> {
-        let workflow = s
-            .floor_workflow
-            .as_ref()
-            .map(|name| format!(".github/workflows/{name}"));
+        let workflow = s.floor_workflow.as_deref();
         let pinned = store
             .kept
             .floor_wait
@@ -57,34 +89,34 @@ impl Releaser {
         let mut push = None;
         let found = self.above.floor(from, now(), |commit| {
             let mut runs = gh.runs_on(commit)?;
-            // The selected push can fall off the first page. Its status and floor still count.
-            if let Some(wait) = pinned
-                && wait.commit == commit
-                && !runs.iter().any(|run| run.id == wait.run)
+            // Above may scan again including quiet commits. Use that scan's first push.
+            if commit == source {
+                push = None;
+            }
+            if push.is_none()
+                && let Some(workflow) = workflow
+                && let Some(run) = gh.floor_push(workflow, commit, &runs, pinned)?
             {
-                let at = runs.partition_point(|run| run.id > wait.run);
-                runs.insert(at, gh.run(wait.run)?);
+                // Its status and any floor it uploaded count even when read separately.
+                let at = runs.partition_point(|r| r.id > run.id);
+                if runs.get(at).is_none_or(|r| r.id != run.id) {
+                    runs.insert(at, run.clone());
+                }
+                push = Some((commit.to_owned(), run));
             }
             runs.retain(Run::tests);
-            if push.is_none()
-                && let Some(path) = &workflow
-                && let Some(run) = runs.iter().find(|run| match pinned {
-                    Some(wait) => run.id == wait.run,
-                    None => {
-                        run.path.as_ref() == Some(path)
-                            && run.head_branch.as_deref() == Some(MAIN)
-                            && run.event.as_deref() == Some("push")
-                            && run.ended() == Some("success")
-                    }
-                })
-            {
-                push = Some((commit.to_owned(), run.clone()));
-            }
             gh.seen(commit, commit == source, s.floor(), &runs)
         })?;
-        match &found {
-            Ok(_) if store.kept.floor_wait.take().is_some() => store.save()?,
-            Err(why) if workflow.is_some() && !store.interrupt.halted() => {
+        match (&found, &mut store.kept.floor_wait) {
+            (Ok(Basis::Floor { run, .. }), Some(wait)) => {
+                // A later push can supply the floor before we see how our retry ended.
+                if workflow.is_some() && wait.run != *run && wait.question.is_none() {
+                    wait.retried(s, gh, &mut store.kept.cards, push.as_ref(), false)?;
+                }
+                store.kept.floor_wait = None;
+                store.save()?;
+            }
+            (Err(why), _) if workflow.is_some() && !store.interrupt.halted() => {
                 if let (Some(client), Some(deploy)) = (client, &s.deploy) {
                     store.wait_for_floor(s, gh, source, push, why, |store| {
                         self.documents.check(
@@ -117,7 +149,7 @@ impl Wait {
         let text = format!(
             "+++\ntitle = \"How should {name} get its missing floor?\"\nrepo = \"{repo}\"\n\
              classes = [\"owner-question\"]\n+++\n\n\
-             The release row {name} is waiting for {floor} for {source}. \
+             The release row {name} needed {floor} for {source}. \
              CI run {run} on {commit} did not supply it. {why}\n\n\
              Check the client and the run. The loop can release once CI uploads the floor.\n"
         );
@@ -133,12 +165,13 @@ impl Wait {
         s: &Release,
         gh: &Gh<'_>,
         cards: &mut Vec<OwnerCard>,
-        listed: Option<&Run>,
+        push: Option<&(String, Run)>,
         missing: bool,
     ) -> Result<(), Problem> {
         let Some(retry) = &self.retry else {
             return Ok(());
         };
+        let listed = push.map(|(_, run)| run).filter(|r| r.id == self.run);
         let latest;
         let run = match listed {
             Some(run) => run,
@@ -198,11 +231,7 @@ impl Store<'_> {
             && wait.retry.is_some()
             && wait.question.is_none()
         {
-            let listed = push
-                .as_ref()
-                .map(|(_, run)| run)
-                .filter(|r| r.id == wait.run);
-            wait.retried(s, gh, &mut self.kept.cards, listed, missing)?;
+            wait.retried(s, gh, &mut self.kept.cards, push.as_ref(), missing)?;
             if wait.question.is_some() {
                 return self.keep_wait(wait.clone());
             }

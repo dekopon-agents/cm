@@ -1588,17 +1588,6 @@ impl Gh<'_> {
         );
         self.api(&path)
     }
-
-    /// The newest push run of `workflow` for `sha`.
-    fn push_run(&self, workflow: &str, sha: &str) -> Result<Option<Run>, Unread> {
-        let workflow = utf8_percent_encode(workflow, PART);
-        let path = format!(
-            "repos/{}/actions/workflows/{workflow}/runs?event=push&head_sha={sha}&per_page=10",
-            self.repo
-        );
-        let runs: Runs = self.api(&path)?;
-        Ok(runs.workflow_runs.into_iter().max_by_key(|run| run.id))
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2852,7 +2841,7 @@ async fn after(s: &Settings, gh: &Gh<'_>, live: &Live) -> (Vec<(Check, Read)>, O
 
 /// Whether the push run of `workflow` for `merge` succeeded.
 fn probed(gh: &Gh<'_>, workflow: &str, merge: &str) -> Read {
-    let run = match gh.push_run(workflow, merge) {
+    let run = match gh.push_run(workflow, merge, super::Push::Latest) {
         Ok(Some(run)) => run,
         Ok(None) => return Read::Unmet(format!("no push run of {workflow} for {merge}")),
         Err(Unread::Silent(why)) => return Read::Silent(format!("reading {workflow}: {why}")),
