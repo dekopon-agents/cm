@@ -432,6 +432,7 @@ pub(in crate::run) async fn report(
         if pass.report_pending != Some(true) {
             return;
         }
+        let shipments = pending::Shipments::new(epoch);
         // A stalled row must not hold up the other rows or the wanted readings.
         let live = rows
             .iter_mut()
@@ -439,8 +440,9 @@ pub(in crate::run) async fn report(
         stream::iter(live)
             .for_each_concurrent(4, |row| {
                 let e = &evidence[row.name.as_str()];
+                let shipments = &shipments;
                 async move {
-                    row.pending_cards = e.pending(epoch, running, deadline).await;
+                    row.pending_cards = e.pending(shipments, running, deadline).await;
                 }
             })
             .await;
