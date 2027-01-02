@@ -45,6 +45,15 @@ impl Run {
             .filter(|c| c["method"] == method)
             .collect()
     }
+
+    fn assert_quiet_since(&self, poll: &Value) {
+        // The stand-in logs the request before the final read can finish the quiet period.
+        let quiet_ms = self.finished_ms - u128::from(poll["time"].as_u64().unwrap());
+        assert!(
+            quiet_ms >= 9900,
+            "only {quiet_ms} ms since the answer changed"
+        );
+    }
 }
 
 fn play(scenario: &str, cases: &str, exit: i32) -> Run {
@@ -102,10 +111,7 @@ fn blocks_tables_and_files_on_a_second_page_pass_after_ten_quiet_seconds() {
     let polls = run.calls("conversations.replies");
     assert_eq!(polls[1]["cursor"], "next");
     assert!(polls.len() >= 12);
-    assert!(
-        polls.last().unwrap()["time"].as_u64().unwrap() - polls[0]["time"].as_u64().unwrap()
-            >= 9900
-    );
+    run.assert_quiet_since(polls[0]);
 }
 
 #[test]
@@ -133,12 +139,7 @@ fn a_long_pause_does_not_end_the_case() {
     let polls = run.calls("conversations.replies");
     assert!(polls.len() >= 12);
     assert!(polls[6]["time"].as_u64().unwrap() - polls[0]["time"].as_u64().unwrap() > 10000);
-    // The stand-in logs the request before the final read can finish the quiet period.
-    let quiet_ms = run.finished_ms - u128::from(polls[6]["time"].as_u64().unwrap());
-    assert!(
-        quiet_ms >= 9900,
-        "only {quiet_ms} ms since the answer changed"
-    );
+    run.assert_quiet_since(polls[6]);
 }
 
 fn fails(scenario: &str, check: &str, reason: &str) -> Run {
@@ -396,10 +397,7 @@ fn attachment_cells_count_and_edits_restart_the_quiet_period() {
     let check = "contains=['attached', '1', '2']\nexcludes=['12']";
     let run = play("attachments", &case(FIRST, check, 20), 0);
     let polls = run.calls("conversations.replies");
-    assert!(
-        polls.last().unwrap()["time"].as_u64().unwrap() - polls[1]["time"].as_u64().unwrap()
-            >= 9900
-    );
+    run.assert_quiet_since(polls[1]);
 }
 
 #[test]
