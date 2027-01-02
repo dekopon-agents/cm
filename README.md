@@ -651,10 +651,15 @@ reported the lane closed at that pass time. A lane can have claimable cards
 while its ceiling is zero. The report can be stale and never changes claimability.
 
 The current submission includes accepted gates that have left the board, even
-after an owner continues a submission or gives a verdict. Later stages come from
-the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
-to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
-marks the next stage. Missing or conflicting plans leave later stages unknown.
+after an owner continues a submission or gives a verdict. When a completed stage
+uses an earlier approval, the work card shows a line like
+`peer approval kept from submission 1 for submission 2`. In JSON, the work step lists
+`{"gate":"peer","submission":2,"accepted":1}` in `skipped_reviews`.
+
+Later stages come from the local lane table. `--lanes` overrides the path in
+`config.toml`, which defaults to `lanes.toml` beside it. In the local plan, `+`
+groups parallel gates and `->` marks the next stage. Missing or conflicting
+plans leave later stages unknown.
 A merge's later gates aren't worked out here.
 
 A builder does a work card. A reader handles preflight, review or adjudication.

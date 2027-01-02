@@ -923,6 +923,151 @@ fn review_after(table: Option<&str>, end: &[&str], submit: Value, opened: Value)
     data
 }
 
+const REPEAT_TABLE: &str = r#"
+[files]
+[[lanes]]
+worker = "person"
+kit = false
+lane = { name = "build", asks = 0, preflight = "screen", adopts = false, after = [
+  [{ name = "review", lane = "review" }, { name = "peer", lane = "reader", again = "if-it-refused" }],
+  [{ name = "ship", lane = "ship" }]
+] }
+"#;
+
+fn ship_after_review(skip: Option<u32>) -> (Vec<Value>, Vec<Value>) {
+    let (mut a, mut pre) = preflight();
+    pre["line"]["state"] = json!("shipped");
+    pre["detail"]["standing"] = json!({"kind":"judged","verdict":"accept"});
+    a["line"]["waits_on"] = json!([{"card":"a~ship~1","lane":"ship"}]);
+    a["line"]["state"] = json!("submitted");
+    a["detail"]["submissions"] = json!(2);
+    a["detail"]["standing"] = json!({"kind":"submitted","stage":1,"submission":{"adopts":[]}});
+    a["history"] = json!([
+        submitted(10, "a", 1, &["a~peer~1", "a~review~1"]),
+        submitted(20, "a", 2, &["a~review~2"])
+    ]);
+    if let Some(submission) = skip {
+        a["detail"]["role"]["skipped_reviews"] =
+            json!([{"gate":"peer","submission":submission,"accepted":1}]);
+    }
+    let mut peer = gate_view("a~peer~1", 1, verdict(11, "a~peer~1", "accept", "ok", &[]));
+    peer["line"]["lane"] = json!("reader");
+    peer["detail"]["role"]["gate"] = json!("peer");
+    let fix = gate_view(
+        "a~review~1",
+        1,
+        verdict(12, "a~review~1", "fix", "add a test", &[]),
+    );
+    let opened = verdict(21, "a~review~2", "accept", "covered", &["a~ship~1"]);
+    let review = gate_view("a~review~2", 2, opened.clone());
+    let mut ship = gate_on("a~ship~1", "a", vec![opened]);
+    ship["line"]["state"] = json!("planned");
+    ship["line"]["lane"] = json!("ship");
+    ship["detail"]["role"]["gate"] = json!("ship");
+    ship["detail"]["role"]["stage"] = json!(1);
+    ship["detail"]["role"]["submission"] = json!(2);
+    (
+        vec![a, pre, peer, fix, review, ship],
+        vec![
+            queue("build", &[("a", json!({"kind":"submitted"}))]),
+            queue("ship", &[("a~ship~1", Value::Null)]),
+        ],
+    )
+}
+
+#[test]
+fn kept_review_counts_only_for_its_submission_and_preserves_lane_checks() {
+    let conflict = REPEAT_TABLE.replace("lane = \"review\"", "lane = \"other\"");
+    let renamed = REPEAT_TABLE.replace("name = \"peer\"", "name = \"other\"");
+    let still_open = REPEAT_TABLE
+        .replace("}, { name = \"peer\"", "}], [{ name = \"peer\"")
+        .replace("}],\n  [{ name = \"ship\"", "}, { name = \"ship\"");
+    let unknown = "gate stages conflict with the card or are incomplete";
+    for (skip, table, matches) in [
+        (Some(2), REPEAT_TABLE, true),
+        (None, REPEAT_TABLE, false),
+        (Some(3), REPEAT_TABLE, false),
+        (Some(2), conflict.as_str(), false),
+        (Some(2), renamed.as_str(), false),
+        (Some(2), still_open.as_str(), false),
+    ] {
+        let (views, queues) = ship_after_review(skip);
+        let kept = if skip == Some(2) {
+            "  peer approval kept from submission 1 for submission 2\n"
+        } else {
+            ""
+        };
+        let parts: &[&str] = &[
+            &format!(
+                "a on build: submitted, waits on ~ship~1\n{kept}  pre on screen: shipped, preflight accepted"
+            ),
+            "~review~2 on review: shipped, submission 2 stage 1 accepted",
+            "~ship~1 on ship: planned, submission 2 stage 2 open",
+            if matches {
+                "local plan: no later stages"
+            } else {
+                "local plan: later stages unknown"
+            },
+            "next: wait for the script on a~ship~1 (ship)",
+        ];
+        let data = explain(views, queues, Some(table), parts);
+        let steps = data["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0]["waits_on"], json!(["a~ship~1"]));
+        if skip == Some(2) {
+            assert_eq!(
+                steps[0]["skipped_reviews"],
+                json!([{"gate":"peer","submission":2,"accepted":1}])
+            );
+        } else {
+            assert!(steps[0].get("skipped_reviews").is_none());
+        }
+        assert_eq!(steps[2]["name"], "review");
+        assert_eq!(steps[2]["submission"], 2);
+        assert_eq!(steps[2]["verdict"], "accept");
+        assert_eq!(steps[3]["name"], "ship");
+        assert_eq!(steps[3]["queue"]["claimable"]["count"], 0);
+        if matches {
+            assert_eq!(data["local_plan"], json!({"later_stages":[]}));
+        } else {
+            assert_eq!(data["local_plan"], json!({"unknown":unknown}));
+        }
+    }
+}
+
+#[test]
+fn kept_review_stays_with_the_dependency_that_earned_it() {
+    let (mut views, mut queues) = ship_after_review(Some(2));
+    views.insert(0, work("b", "build", &[("a", "build")]));
+    queues[0] = queue(
+        "build",
+        &[
+            ("b", json!({"kind":"waits","cards":["a"]})),
+            ("a", json!({"kind":"submitted"})),
+        ],
+    );
+    let data = explain(
+        views,
+        queues,
+        Some(TABLE),
+        &[
+            "b on build: planned, waits on a",
+            "  a on build: submitted, waits on ~ship~1\n    peer approval kept from submission 1 for submission 2",
+            "local plan: check on ci",
+            "next: wait for the script on a~ship~1 (ship)",
+        ],
+    );
+    assert!(data["steps"][0].get("skipped_reviews").is_none());
+    assert_eq!(
+        data["steps"][1]["skipped_reviews"],
+        json!([{"gate":"peer","submission":2,"accepted":1}])
+    );
+    assert_eq!(
+        data["local_plan"]["later_stages"][0],
+        json!([{"name":"check","lane":"ci"}])
+    );
+}
+
 #[test]
 fn study_and_eval_wait_for_researchers() {
     for lane in ["study", "EvAl"] {

@@ -12,8 +12,8 @@ use crate::adjudicate::{card_id, dates, held_text, lane_queue, unmet_dates};
 use crate::api;
 use crate::api::types::{
     BandWord, CardLine, CardView, EventView, FactKind, FormView, GateRow, HoldView, LaneQueue,
-    LaneReport, Outside, PromiseWord, Receipt, ReleaseFact, RoleView, StateView, StateWord,
-    VerdictWord, WhyWord,
+    LaneReport, Outside, PromiseWord, Receipt, ReleaseFact, RoleView, SkippedReviewView, StateView,
+    StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
 use crate::lanes::{DISPUTES, Lanes, work_agent};
@@ -90,7 +90,10 @@ struct Step {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Role {
-    Work,
+    Work {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        skipped_reviews: Vec<SkippedReviewView>,
+    },
     Bug {
         why: WhyWord,
     },
@@ -123,7 +126,7 @@ impl Role {
         what: &str,
     ) -> String {
         let work = match self {
-            Self::Work => Some(line.card.as_str()),
+            Self::Work { .. } => Some(line.card.as_str()),
             Self::Preflight { .. } | Self::Gate { .. } => line.subject.as_deref(),
             Self::Bug { .. } => None,
         };
@@ -311,7 +314,7 @@ impl Reads<'_> {
         if self.seen.contains(&subject.to_ascii_lowercase()) {
             return steps
                 .iter()
-                .find(|s| matches!(s.role, Role::Work) && same(&s.card, subject))
+                .find(|s| matches!(s.role, Role::Work { .. }) && same(&s.card, subject))
                 .map_or_else(BTreeSet::new, |s| builder_claims(&s.outside));
         }
         let read = async { view(self.epoch, &card_id(subject)?).await };
@@ -369,7 +372,7 @@ impl Reads<'_> {
         let mut swaps = Vec::new();
         for step in &report.steps {
             if report.start(step).is_some()
-                || !matches!(step.role, Role::Work)
+                || !matches!(step.role, Role::Work { .. })
                 || step.state != StateWord::Planned
                 || !matches!(step.queue, Some(Place::Claimable { count: 1.., .. }))
             {
@@ -475,7 +478,12 @@ fn verdict(card: &CardView) -> Option<VerdictWord> {
     }
 }
 
-fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) -> Plan {
+fn plan(
+    table: &Result<Lanes, Error>,
+    card: &CardView,
+    children: &[CardView],
+    skipped_reviews: &[SkippedReviewView],
+) -> Plan {
     if same(&card.line.lane, crate::worktree::MERGE) {
         return Plan::Unknown("a merge's later gates aren't worked out here".into());
     }
@@ -533,9 +541,16 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
         };
         expected.extend(stage.iter().map(|g| key(i, &g.name, &g.lane)));
     }
+    // A kept review names only the gate. It can account for one slot in a
+    // completed stage, never a gate in the open stage.
+    let mut kept: BTreeSet<_> = skipped_reviews
+        .iter()
+        .map(|r| r.gate.to_ascii_lowercase())
+        .collect();
+    expected.retain(|(stage, name, _)| stage + 1 == opened || !kept.remove(name));
     actual.sort();
     expected.sort();
-    if actual != expected {
+    if actual != expected || (opened > 0 && !kept.is_empty()) {
         return Plan::Unknown("gate stages conflict with the card or are incomplete".into());
     }
     Plan::LaterStages(head.after[opened..].to_vec())
@@ -586,7 +601,14 @@ async fn snapshot(
         }
         let machine_wait = crate::run::machine_wait(&card).map(|w| w.to_string());
         let role = match &card.detail.role {
-            RoleView::WorkView(_) => Role::Work,
+            RoleView::WorkView(work) => Role::Work {
+                skipped_reviews: work
+                    .skipped_reviews
+                    .iter()
+                    .filter(|r| r.submission == card.detail.submissions)
+                    .cloned()
+                    .collect(),
+            },
             RoleView::BugView(b) => Role::Bug { why: b.why },
             RoleView::PreflightView(_) => Role::Preflight {
                 verdict: verdict(&card),
@@ -618,8 +640,10 @@ async fn snapshot(
                 // A withdrawal or stage change can close the gates after the parent read.
                 return Ok(None);
             }
-            if for_card.is_none() && matches!(role, Role::Work) {
-                local_plan = Some(plan(table, &card, &children));
+            if for_card.is_none()
+                && let Role::Work { skipped_reviews } = &role
+            {
+                local_plan = Some(plan(table, &card, &children, skipped_reviews));
             }
             pending.extend(
                 children
@@ -798,7 +822,7 @@ async fn next(
                 let who = match step.role {
                     Role::Gate { .. } if same(lane, crate::run::SHIP) => "script",
                     Role::Preflight { .. } | Role::Gate { .. } => "reader",
-                    Role::Work | Role::Bug { .. } => work_agent(lane),
+                    Role::Work { .. } | Role::Bug { .. } => work_agent(lane),
                 };
                 if matches!(other, Some(Place::Held(HoldView::FullHold(_)))) {
                     format!("wait for a {who} to free a slot on {lane}")
@@ -904,7 +928,7 @@ impl Step {
             row.push_str(&format!(", kind={word}"));
         }
         match &self.role {
-            Role::Work => {}
+            Role::Work { .. } => {}
             Role::Bug { why } => row.push_str(&format!(", bug ({why})")),
             Role::Preflight { verdict } => {
                 row.push_str(&format!(", preflight {}", status(*verdict)))
@@ -952,6 +976,14 @@ impl Step {
             }
         }
         row.push_str(&crate::adjudicate::parking(&self.outside));
+        if let Role::Work { skipped_reviews } = &self.role {
+            for review in skipped_reviews {
+                row.push_str(&format!(
+                    "\n{indent}  {} approval kept from submission {} for submission {}",
+                    review.gate, review.accepted, review.submission
+                ));
+            }
+        }
         if let Some(start) = start {
             row.push_str(&format!("\n{indent}  {}", start.plain()));
         }
