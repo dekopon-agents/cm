@@ -122,6 +122,11 @@ The API reads each subscription's usage with a login of its own, never the one t
 stores it in 1Password. It needs no token and no API, and starts no vendor program. Run it
 yourself in a terminal. It refuses without one on stdin and stderr.
 
+If you have multiple 1Password accounts, set `OP_ACCOUNT` to the account that holds the `cm-api`
+vault before starting cm. For example, run `export OP_ACCOUNT=example.1password.com` in the same
+terminal. The `<account>` argument selects the subscription. To store the login, cm sends the
+whole item to `op item edit` on stdin, so `op` cannot read an account choice there.
+
 ```sh
 cm auth login claude:example --no-store
 cm auth login claude:example

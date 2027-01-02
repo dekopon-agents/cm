@@ -25,6 +25,8 @@ use crate::tokens::now;
 
 /// The vault that holds one item for each account.
 const VAULT: &str = "cm-api";
+const ACCOUNT_HELP: &str = "If you have multiple 1Password accounts, export OP_ACCOUNT before \
+                            starting cm. Choose the account that holds the cm-api vault.";
 /// The one scope a Claude login asks for: it reads the profile and usage, and runs no model.
 const SCOPES: [&str; 1] = ["user:profile"];
 /// The API reads usage with this User-Agent, so the login is checked with it.
@@ -55,11 +57,13 @@ pub(crate) enum Command {
     /// the one the account's own CLI is logged in to, one usage read and, for Claude, that a
     /// model request is refused. If a check fails, the login is dropped.
     ///
-    /// A login that passes goes to `op item edit` on stdin, once, which asks for one Touch ID.
+    /// To store the login, cm sends the whole item to `op item edit` on stdin, once, for one
+    /// Touch ID. That leaves no way for `op` to read an account choice on stdin.
     /// The item cm-api-login-<name> must already exist in the vault cm-api. cm keeps no copy.
-    #[command(after_help = "Examples:\n  \
+    #[command(after_help = format!("{ACCOUNT_HELP} \
+The <ACCOUNT> argument selects the subscription.\n\nExamples:\n  \
 cm auth login claude:example --no-store   check a login and drop it (takes a minute)\n  \
-cm auth login claude:example              check a login and store it")]
+cm auth login claude:example              check a login and store it"))]
     Login {
         /// codex or claude:<profile>.
         account: String,
@@ -814,8 +818,8 @@ impl fmt::Display for Failure {
                 }
                 write!(
                     f,
-                    ". {DROPPED} Check that the item {item} exists in the vault {VAULT}, then run \
-                     the command again"
+                    ". {DROPPED} Check that the item {item} exists in the vault {VAULT}. \
+                     {ACCOUNT_HELP} Then run the command again"
                 )
             }
         }
