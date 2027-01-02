@@ -309,7 +309,9 @@ fn a_refusal_and_a_lost_reply_leave_the_other_lane_free_to_launch() {
 #[test]
 fn a_hold_stops_later_asks_but_each_pending_ask_gets_its_answer() {
     let rig = Rig::new();
-    let api = three(&rig, 2).serve();
+    let mut state = three(&rig, 2);
+    state.events[0]["at"] = json!(rig.now - 2 * 86_400);
+    let api = state.serve();
     api.on_quota(|req, n| quota::after_grant(req, usize::from(n == 0), true));
     let held = api.hold(1, |r| r.path.ends_with("/quota/admit"));
     let runner = rig.run(&api, "60");
@@ -318,7 +320,13 @@ fn a_hold_stops_later_asks_but_each_pending_ask_gets_its_answer() {
     calls(&api, "/health", 1);
     calls(&api, "/asks", 2);
     let log = text(&runner.stop()).1;
-    assert!(log.contains("paid permission withdrawn"), "{log}");
+    for lane in LANES {
+        assert!(
+            log.contains(&format!("{lane} held (codex paid permission withdrawn)")),
+            "{log}"
+        );
+    }
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
     assert_eq!(api.admissions().len(), 3);
     assert_eq!(requests(&api, "/starts").len(), 2);
 }

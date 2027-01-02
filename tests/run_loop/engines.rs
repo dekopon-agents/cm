@@ -271,26 +271,61 @@ fn a_card_starts_on_its_own_account_while_the_first_engines_is_held() {
     assert!(log.contains("build held (codex weekly gauge: 95%"), "{log}");
 }
 
-#[test]
-fn each_cards_provider_is_asked_even_when_both_are_held() {
-    let rig = Rig::new();
+fn reads_while_both_held(rig: &Rig, lanes: Vec<Value>, codex_lane: &str) -> Vec<String> {
     rig.two_engines();
     rig.used("codex", 95);
     rig.used("claude:other", 95);
-    let api = serve(rig.basic(vec![lane("build", &["plain-1", "named-1"], 2, 0)]));
-    let (started, log) = one_pass(&rig, &api, 0);
-    assert!(started.is_empty(), "{log}");
-    let providers: Vec<_> = api
-        .admissions()
+    let mut state = rig.basic(lanes);
+    state.events[0]["at"] = json!(rig.now - 2 * 86_400);
+    let api = serve(state);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    let requests = api.requests();
+    let pass = &requests[..=requests.iter().position(|r| r.path == "/health").unwrap()];
+    let mut providers: Vec<_> = pass
         .iter()
-        .map(|r| r.json()["provider"].clone())
+        .filter(|r| r.path.ends_with("/quota/admit"))
+        .map(|r| r.json()["provider"].as_str().unwrap().to_owned())
         .collect();
+    providers.sort();
     assert_eq!(
         providers,
-        ["openai-chatgpt-subscription", "anthropic-subscription"]
+        ["anthropic-subscription", "openai-chatgpt-subscription"]
     );
-    assert!(log.contains("build held (codex weekly"), "{log}");
+    assert!(
+        log.contains(&format!("{codex_lane} held (codex weekly")),
+        "{log}"
+    );
     assert!(log.contains("build held (claude:other weekly"), "{log}");
+    for suffix in ["/starts", "/claims", "/stalls"] {
+        assert!(
+            !pass.iter().any(|r| r.path.ends_with(suffix)),
+            "{suffix}: {log}"
+        );
+    }
+    pass.iter().filter_map(read_of).map(str::to_owned).collect()
+}
+
+#[test]
+fn a_lane_stops_reading_cards_when_both_providers_are_held() {
+    let rig = Rig::new();
+    let cards = ["plain-1", "named-1", "plain-2", "named-2"];
+    let reads = reads_while_both_held(&rig, vec![lane("build", &cards, 1, 0)], "build");
+    assert_eq!(reads, ["plain-1", "named-1"]);
+}
+
+#[test]
+fn lanes_stop_reading_cards_when_they_learn_holds_from_each_other() {
+    let rig = Rig::new();
+    rig.configure(&["build", "check"].map(|lane| (lane, "codex-exec", "model-a", "high")));
+    let lanes = vec![
+        lane("build", &["named-1", "plain-2"], 1, 0),
+        lane("check", &["plain-1", "plain-3"], 1, 0),
+    ];
+    let mut reads = reads_while_both_held(&rig, lanes, "check");
+    reads.sort();
+    assert_eq!(reads, ["named-1", "plain-1"]);
 }
 
 #[test]
