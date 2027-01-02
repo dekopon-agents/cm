@@ -37,6 +37,7 @@ mod deploy;
 pub(super) use deploy::deploy;
 mod each;
 pub(super) mod facts;
+mod floor_wait;
 mod paths;
 mod state;
 mod tips;
@@ -93,6 +94,8 @@ pub(super) struct Release {
     generated: bool,
     /// The CI artifact with the bump a release needs, [`FLOOR`] when left out.
     floor: Option<String>,
+    /// The push workflow to run again when a matching client is out.
+    floor_workflow: Option<String>,
     /// The bump of every release, in place of a floor.
     bump: Option<Fixed>,
     /// `owner/name` on the forge.
@@ -212,6 +215,30 @@ fn settings(table: &Table, problems: &mut Vec<String>) -> Vec<Release> {
         };
         if let Some(deploy) = &s.deploy {
             problems.extend(deploy.problems(&name, &rows));
+        }
+        if let Some(workflow) = &s.floor_workflow {
+            if workflow.trim().is_empty() || workflow.contains('/') {
+                problems.push(format!(
+                    "[release.{name}]: floor_workflow needs a workflow file name"
+                ));
+            }
+            if s.paths.is_none() {
+                problems.push(format!("[release.{name}]: floor_workflow needs paths"));
+            }
+            if s.deploy
+                .as_ref()
+                .and_then(deploy::Settings::client_row)
+                .is_none()
+            {
+                problems.push(format!(
+                    "[release.{name}]: floor_workflow needs [release.{name}.deploy.client]"
+                ));
+            }
+            if s.bump.is_some() {
+                problems.push(format!(
+                    "[release.{name}]: remove bump to wait for floor_workflow"
+                ));
+            }
         }
         if s.bump.is_some() && s.floor.is_some() {
             problems.push(format!(
@@ -368,6 +395,8 @@ struct Run {
     conclusion: Option<String>,
     run_attempt: u32,
     event: Option<String>,
+    path: Option<String>,
+    head_branch: Option<String>,
 }
 
 impl Run {
@@ -1553,14 +1582,12 @@ impl Gh<'_> {
 
     /// What the runs that test `commit` say, for a release of `paths`. The floor of a `source`
     /// that has not passed is not asked for.
-    fn seen(&self, commit: &str, source: bool, floor: &str) -> Result<Seen, Problem> {
-        let mut runs = self.runs_on(commit)?;
-        runs.retain(Run::tests);
-        let unsettled = unsettled(commit, &runs);
+    fn seen(&self, commit: &str, source: bool, floor: &str, runs: &[Run]) -> Result<Seen, Problem> {
+        let unsettled = unsettled(commit, runs);
         let uploaded = if source && unsettled.is_some() {
             Uploaded::None(Vec::new())
         } else {
-            self.uploaded(&runs, floor)?
+            self.uploaded(runs, floor)?
         };
         Ok(Seen {
             unsettled,
@@ -1702,14 +1729,13 @@ impl Gh<'_> {
         forge::call(Path::new("."), Class::Network, &args).map(drop)
     }
 
-    fn rerun(&self, run: u64) -> Result<(), Failed> {
+    fn rerun(&self, run: u64, failed_only: bool) -> Result<(), Failed> {
         let id = run.to_string();
-        forge::call(
-            Path::new("."),
-            Class::Network,
-            &["run", "rerun", &id, "-R", self.repo, "--failed"],
-        )
-        .map(drop)
+        let mut args = vec!["run", "rerun", &id, "-R", self.repo];
+        if failed_only {
+            args.push("--failed");
+        }
+        forge::call(Path::new("."), Class::Network, &args).map(drop)
     }
 }
 
@@ -1723,6 +1749,8 @@ struct Kept {
     /// The release stopped for the owner, while no newer one is tagged.
     #[serde(default)]
     held: Option<Held>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floor_wait: Option<floor_wait::Wait>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
     /// The commits since the newest release whose files a row with `paths` has read.
@@ -2208,12 +2236,14 @@ type ReadTask = tokio::task::JoinHandle<Result<Option<Initial>, Problem>>;
 /// The pass owns at most four rows, including the one it is acting on.
 /// Deferred rows still take a slot: their writes matter to later reads too.
 pub(super) struct Reads<'a> {
+    rows: &'a [Release],
     remaining: std::slice::Iter<'a, Release>,
     queued: VecDeque<(&'a Release, Option<ReadTask>)>,
 }
 
 pub(super) struct Read<'a> {
     pub(super) release: &'a Release,
+    client: Option<&'a Release>,
     evidence: Evidence,
 }
 
@@ -2226,6 +2256,7 @@ enum Evidence {
 impl<'a> Reads<'a> {
     pub(super) fn new(rows: &'a [Release]) -> Self {
         Self {
+            rows,
             remaining: rows.iter(),
             queued: VecDeque::new(),
         }
@@ -2282,7 +2313,11 @@ impl<'a> Reads<'a> {
                 ))
             }
         };
-        Some(Read { release, evidence })
+        Some(Read {
+            release,
+            client: release.client(self.rows),
+            evidence,
+        })
     }
 }
 
@@ -2290,6 +2325,13 @@ impl Release {
     fn client<'a>(&self, rows: &'a [Release]) -> Option<&'a Release> {
         let name = self.deploy.as_ref()?.client_row()?;
         rows.iter().find(|row| row.name == name)
+    }
+
+    fn ready<'a>(&'a self, released: &'a state::File<Kept>) -> Option<deploy::Tagged<'a>> {
+        Some(deploy::Tagged {
+            repository: &self.repository,
+            tag: released.get(&self.name)?.ready()?.core(),
+        })
     }
 
     fn uses(&self, repo: &str) -> bool {
@@ -2336,6 +2378,7 @@ pub(super) struct Releaser {
     /// The newest version tagged, as last read.
     newest: Option<Version>,
     deployer: deploy::Deployer,
+    documents: deploy::Documents,
     quiet: Option<Passed>,
 }
 
@@ -2382,6 +2425,12 @@ impl Releaser {
         let pending = store.kept.pending.as_ref().map(|p| p.version);
         let mut version = pending.or(store.kept.flight.as_ref().map(|f| f.version));
         let step = self.step(read, &gh, &mut store, &mut version).await;
+        if settings.floor_workflow.is_some()
+            && !interrupt.halted()
+            && matches!(step, Ok(Step::Unfloored { .. }))
+        {
+            store.file_floor_question(epoch, settings).await;
+        }
         let counted_zero = match &step {
             Ok(Step::Counting { cards: 0, head, .. }) if settings.plain(Some(&store.kept)) => {
                 Some(head.clone())
@@ -2677,8 +2726,7 @@ impl Releaser {
             let basis = if let Some(bump) = s.bump {
                 Basis::Settings { bump }
             } else if s.paths.is_some() {
-                let read = |commit: &str| gh.seen(commit, commit == source, floor);
-                match self.above.floor(&from, now(), read)? {
+                match self.paths_floor(s, read.client, gh, store, &source, &from)? {
                     Ok(basis) => basis,
                     Err(why) => {
                         return Ok(Step::Unfloored {
@@ -2972,7 +3020,7 @@ fn ready(
             source: source.to_owned(),
             at: now(),
         };
-        if let Some(failure) = store.write(pending, None, || gh.rerun(run.id))? {
+        if let Some(failure) = store.write(pending, None, || gh.rerun(run.id, true))? {
             return Ok(Progress::Done(Outcome::Failed(failure)));
         }
         return Ok(Progress::Step(Step::Reran {
@@ -3166,6 +3214,8 @@ mod tests {
             conclusion: Some("success".to_owned()),
             run_attempt: 1,
             event: None,
+            path: None,
+            head_branch: None,
         }
     }
 

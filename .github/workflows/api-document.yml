@@ -1,7 +1,7 @@
 name: API document
 
-# Keeps openapi/cm-api.json at the newest API release. When that release's document differs from
-# main's in more than its version, `propose` opens one pull request from the branch
+# Keeps openapi/cm-api.json at the API's newest document on main, even before release. When it
+# differs from our main's in more than its version, `propose` opens one pull request from the branch
 # api-document/next, or moves the open one, and `queue` puts it in the merge queue once CI passed
 # on it, as CI finishes or on the next dispatch if that was missed. When CI fails it stays
 # open: the document needs code, which lands in a pull request that also brings the document, and
@@ -9,8 +9,8 @@ name: API document
 #
 # The API's repository is private, and this file and its logs are public. Two secrets say where the
 # document is, so that the logs mask it: API_DOCUMENT_REPOSITORY, the repository's name without its
-# owner, and API_DOCUMENT_PATH, the file in it. The scripts print the version and their decision,
-# and keep every answer and error in a file.
+# owner, and API_DOCUMENT_PATH, the file in it. Only the document is copied. The scripts log
+# their decision and keep the API's answers and errors in files.
 #
 # A push or a pull request by the built-in GITHUB_TOKEN starts no CI and cannot be queued, so the
 # release App makes them. A commit it makes through the API is signed by GitHub, and `queue` looks
@@ -70,7 +70,7 @@ jobs:
           permission-contents: read
       # `todo` is open, move, close or, when there is nothing to do, empty. `waiting` is true when
       # the open pull request is right as it is, so that `queue` looks whether CI passed on it.
-      - name: Compare the newest release's document with main's
+      - name: Compare the API's newest document with ours
         id: compare
         shell: bash
         env:
@@ -83,9 +83,6 @@ jobs:
           trap 'echo "::error::line $LINENO of this script failed ($(grep -m1 -oE "HTTP [0-9]{3}" errors || echo "no HTTP status"))"' ERR
 
           raw='Accept: application/vnd.github.raw+json'
-          # Without their `return`, the shell would stop inside these two and the trap would say nothing.
-          api() { GH_TOKEN=$API_TOKEN gh api "repos/${GITHUB_REPOSITORY%/*}/$API_REPOSITORY/$1" "${@:2}" || return; }
-          # The release's own commit writes the version, so no copy from the API's main has it.
           bare() { jq -eS 'del(.info.version)' "$1" > "$1.bare" || return; }
 
           # shellcheck disable=SC2016 # the query's own variables
@@ -109,53 +106,30 @@ jobs:
           pull=$(jq -r '.number // empty' pull.json)
           main=$(jq -r .data.repository.main.target.oid cm.json)
 
-          api "git/matching-refs/tags/cm-api-?per_page=100" --paginate > tags.json
-          version=$(jq -rs 'add | [.[].ref | capture("^refs/tags/cm-api-(?<v>[0-9]+[.][0-9]+[.][0-9]+)$").v]
-            | max_by(split(".") | map(tonumber)) // error("no cm-api-X.Y.Z tag")' tags.json)
-          api "contents/$API_PATH?ref=cm-api-$version" -H "$raw" > released.json
+          GH_TOKEN=$API_TOKEN gh api "repos/${GITHUB_REPOSITORY%/*}/$API_REPOSITORY/contents/$API_PATH?ref=main" -H "$raw" > api.json
           gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT?ref=$main" -H "$raw" > main.json
-          bare released.json
+          bare api.json
           bare main.json
-
-          has=
-          if cmp -s released.json.bare main.json.bare; then
-            has="the document of $version"
-          else
-            # A change here can bring a document the API's main has and no release has yet. The list
-            # has to reach back to a released commit, or the document could be behind its end.
-            api "commits?sha=cm-api-$version&path=$API_PATH&per_page=100" > released-commits.json
-            api "commits?sha=main&path=$API_PATH&per_page=100" > commits.json
-            unreleased=$(jq -r --slurpfile released released-commits.json '[.[].sha] as $all
-              | $all - [$released[0][].sha] | if . == $all then error("too many") else .[] end' commits.json)
-            for commit in $unreleased; do
-              api "contents/$API_PATH?ref=$commit" -H "$raw" > unreleased.json
-              bare unreleased.json
-              if cmp -s unreleased.json.bare main.json.bare; then
-                has="a newer document than $version's"
-                break
-              fi
-            done
-          fi
 
           # A push restarts CI, so an open pull request moves only when it has to.
           todo=
           waiting=
-          if [[ -n $has ]]; then
-            echo "::notice::main has $has"
+          if cmp -s api.json.bare main.json.bare; then
+            echo "::notice::main has the API's newest document"
             if [[ -n $pull ]]; then todo=close; fi
           elif [[ -z $pull ]]; then
             todo=open
           else
             gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT?ref=$BRANCH" -H "$raw" > next.json
             bare next.json
-            if [[ $(jq -r .mergeable pull.json) == CONFLICTING ]] || ! cmp -s released.json.bare next.json.bare; then
+            if [[ $(jq -r .mergeable pull.json) == CONFLICTING ]] || ! cmp -s api.json.bare next.json.bare; then
               todo=move
             else
               waiting=true
-              echo "::notice::#$pull has the document of $version"
+              echo "::notice::#$pull has the API's newest document"
             fi
           fi
-          printf '%s\n' "todo=$todo" "waiting=$waiting" "pull=$pull" "version=$version" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "todo=$todo" "waiting=$waiting" "pull=$pull" >> "$GITHUB_OUTPUT"
       - id: cm-token
         if: steps.compare.outputs.todo != ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -175,22 +149,21 @@ jobs:
           GH_TOKEN: ${{ steps.cm-token.outputs.token }}
           TODO: ${{ steps.compare.outputs.todo }}
           PULL: ${{ steps.compare.outputs.pull }}
-          VERSION: ${{ steps.compare.outputs.version }}
         run: |
           cd "$RUNNER_TEMP"
           repo=repos/$GITHUB_REPOSITORY
           if [[ $TODO == close ]]; then
             gh api -X PATCH "$repo/pulls/$PULL" -f state=closed \
-              -f body="Closed: main has this document, or a newer one." --silent
+              -f body="Closed because main has the API's newest document." --silent
             echo "::notice::closed #$PULL"
             exit 0
           fi
 
-          title="Take the API document of release $VERSION"
-          body="Replaces \`$DOCUMENT\` with the one the API's release $VERSION ships, and changes nothing else.
+          title="Take the API's newest document"
+          body="Replaces \`$DOCUMENT\` with the API's newest document, and changes nothing else.
 
           The workflow \`api-document.yml\` made this and puts it in the merge queue when CI passes. When CI fails, the document needs code: land the document with that code in another pull request, and this one closes."
-          jq --rawfile content released.json --arg path "$DOCUMENT" '{
+          jq --rawfile content api.json --arg path "$DOCUMENT" '{
               base_tree: .data.repository.main.target.tree.oid,
               tree: [{path: $path, mode: "100644", type: "blob", content: $content}]
             }' cm.json > tree.json
@@ -210,7 +183,7 @@ jobs:
           if [[ $TODO == open ]]; then
             PULL=$(gh api "$repo/pulls" -f title="$title" -f body="$body" -f head="$BRANCH" -f base=main --jq .number)
           fi
-          echo "::notice::#$PULL has the document of $VERSION"
+          echo "::notice::#$PULL has the API's newest document"
 
   queue:
     name: queue the document

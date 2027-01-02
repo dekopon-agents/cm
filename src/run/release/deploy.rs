@@ -2275,6 +2275,120 @@ pub(super) struct Deployer {
 /// The repository, tag and path of a client's document, then of a release's.
 type Pair = [[String; 3]; 2];
 
+/// The source commit and the client's release tag are immutable. Keep only the last comparison.
+#[derive(Default)]
+pub(super) struct Documents(Option<(Pair, Read)>);
+
+impl Documents {
+    pub(super) fn check(
+        &mut self,
+        settings: &Settings,
+        source: &Gh<'_>,
+        commit: &str,
+        client: Option<Tagged<'_>>,
+        interrupt: &Control,
+    ) -> Read {
+        let Some(settings) = &settings.client else {
+            return Read::Unread("no client configured".into());
+        };
+        let Some(client) = client else {
+            return Read::Unread(format!("{} has no ready release yet", settings.row));
+        };
+        let pair = settings.pair(source, commit, &client);
+        let mut read = match &self.0 {
+            Some((kept, read)) if kept == &pair => read.clone(),
+            _ => {
+                let read = match settings.compare(source, commit, &client) {
+                    Ok(read) => read,
+                    Err(error) => return Read::Unread(error.to_string()),
+                };
+                self.0 = Some((pair, read.clone()));
+                read
+            }
+        };
+        settings.fetch(&mut read, Some(client), interrupt);
+        read
+    }
+}
+
+impl Client {
+    fn pair(&self, source: &Gh<'_>, core: &str, client: &Tagged<'_>) -> Pair {
+        [
+            [client.repository, client.tag, &self.document],
+            [source.repo, core, &self.serves],
+        ]
+        .map(|file| file.map(str::to_owned))
+    }
+
+    /// Retesting needs the same document, even for a change compatible with the old client.
+    fn compare(
+        &self,
+        source: &Gh<'_>,
+        commit: &str,
+        client: &Tagged<'_>,
+    ) -> Result<Read, Unusable> {
+        let theirs = Gh {
+            repo: client.repository,
+            cancelled: source.cancelled,
+        };
+        let mut ours = document(&theirs, &self.document, client.tag)?;
+        let mut live = document(source, &self.serves, commit)?;
+        for doc in [&mut ours, &mut live] {
+            if let Some(info) = doc
+                .get_mut("info")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                info.remove("version");
+            }
+        }
+        if ours == live {
+            return Ok(Read::Met(format!("{} has the same document", client.tag)));
+        }
+        let refusals = compat::refusals(&ours, &live);
+        if refusals.is_empty() {
+            let at = match crate::strict::exact(ours, &live) {
+                Err(why) => format!(": {why}"),
+                Ok(_) => String::new(),
+            };
+            return Ok(Read::Unmet(format!(
+                "{} has a different document from {commit}{at}",
+                client.tag
+            )));
+        }
+        Ok(self.verdict(commit, client, &refusals))
+    }
+
+    fn fetch(&self, read: &mut Read, client: Option<Tagged<'_>>, interrupt: &Control) {
+        if let (Read::Unmet(why), Some(workflow), Some(client)) = (read, &self.workflow, client)
+            && let Err(failed) = interrupt
+                .forge(client.repository)
+                .fetch_document(workflow, interrupt)
+        {
+            why.push_str(&format!(
+                "; fetching the document with {workflow}: {failed}"
+            ));
+        }
+    }
+
+    fn verdict(&self, core: &str, client: &Tagged<'_>, refusals: &[String]) -> Read {
+        let tag = client.tag;
+        if refusals.is_empty() {
+            Read::Met(format!("{tag} reads every answer {core} sends"))
+        } else {
+            let named = refusals.iter().take(NAMED).cloned().collect::<Vec<_>>();
+            let more = match refusals.len().saturating_sub(NAMED) {
+                0 => String::new(),
+                more => format!("; and {more} more"),
+            };
+            Read::Unmet(format!(
+                "{tag}, the newest ready release of {}, cannot read {core}: {}{more}",
+                self.row,
+                named.join("; ")
+            ))
+        }
+    }
+}
+
 impl Deployer {
     /// Whether the turn was asked and has no answer yet.
     pub(super) fn asking(&self) -> bool {
@@ -2305,19 +2419,7 @@ impl Deployer {
             Some(client) => self.reads(settings, source, core, client),
             None => Read::Unread(format!("{} has no ready release yet", settings.row)),
         };
-        if let (Read::Unmet(why), Some(workflow), Some(client)) =
-            (&mut read, &settings.workflow, client)
-        {
-            let gh = Gh {
-                cancelled: source.cancelled,
-                repo: client.repository,
-            };
-            if let Err(failed) = gh.fetch_document(workflow, store.interrupt) {
-                why.push_str(&format!(
-                    "; fetching the document with {workflow}: {failed}"
-                ));
-            }
-        }
+        settings.fetch(&mut read, client, store.interrupt);
         let name = format!("a client that reads {core}");
         let stands = Some(Condition::new(store.kept.client.as_ref(), name, &read));
         let incompatible = matches!(read, Read::Unmet(_)) && store.kept.review.take().is_some();
@@ -2346,21 +2448,7 @@ impl Deployer {
                 return Read::Unread(why.join("; "));
             }
         };
-        let tag = client.tag;
-        if refusals.is_empty() {
-            Read::Met(format!("{tag} reads every answer {core} sends"))
-        } else {
-            let named = refusals.iter().take(NAMED).cloned().collect::<Vec<_>>();
-            let more = match refusals.len().saturating_sub(NAMED) {
-                0 => String::new(),
-                more => format!("; and {more} more"),
-            };
-            Read::Unmet(format!(
-                "{tag}, the newest ready release of {}, cannot read {core}: {}{more}",
-                settings.row,
-                named.join("; ")
-            ))
-        }
+        settings.verdict(core, client, refusals)
     }
 
     /// Why `client` cannot read the document the release `core` serves, none when it can. The
@@ -2376,11 +2464,7 @@ impl Deployer {
             cancelled: source.cancelled,
             repo: client.repository,
         };
-        let pair: Pair = [
-            [client.repository, client.tag, &settings.document],
-            [source.repo, core, &settings.serves],
-        ]
-        .map(|file| file.map(str::to_owned));
+        let pair = settings.pair(source, core, client);
         // Only the newest release looked at is asked for again.
         self.judged.retain(|[_, serves], _| *serves == pair[1]);
         match self.judged.entry(pair) {
@@ -3442,6 +3526,8 @@ mod tests {
             conclusion: None,
             run_attempt: 1,
             event: None,
+            path: None,
+            head_branch: None,
         };
         let ship = run("deploy example-abc ship def", "queued");
         assert_eq!(titled(&ship), Some(("example-abc", "ship", "def")));

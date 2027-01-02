@@ -15,6 +15,8 @@ use super::*;
 mod config;
 #[path = "release_each.rs"]
 pub(super) mod each;
+#[path = "floor_wait.rs"]
+mod floor_wait;
 #[path = "deploy_raise.rs"]
 mod raise;
 
